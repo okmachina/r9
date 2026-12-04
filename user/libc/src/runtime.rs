@@ -8,7 +8,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
-    AWAIT, BRK_, CLOSE, DUP, ERRSTR, EXEC, EXITS, OPEN, PREAD, PWRITE, RFORK, SEEK, SLEEP,
+    AWAIT, BRK_, CLOSE, DUP, ERRSTR, EXEC, EXITS, OPEN, PIPE, PREAD, PWRITE, RFORK, SEEK, SLEEP,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -116,6 +116,13 @@ pub fn pwrite(fd: i32, buf: &[u8], off: i64) -> isize {
 /// Write `buf` to `fd`, as Plan 9's write: pwrite at the current offset.
 pub fn write(fd: i32, buf: &[u8]) -> isize {
     pwrite(fd, buf, -1)
+}
+
+/// Make a pipe, as Plan 9's pipe: the two descriptors are written to
+/// `fds`, the read end first and the write end second, as syspipe writes
+/// data and data1.  Return 0, or -1.
+pub fn pipe(fds: &mut [i32; 2]) -> i32 {
+    syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0) as i32
 }
 
 /// Make a new process, or change this one's resources, as `flags` say, as

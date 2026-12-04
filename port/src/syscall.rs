@@ -1060,6 +1060,39 @@ mod tests {
         });
     }
 
+    #[test]
+    fn pipe_wired_to_stdio() {
+        // The shell's pipeline wiring, as run_pipeline does it: the write
+        // end duped onto fd 1 for the writing stage, the read end onto fd
+        // 0 for the reading stage, and the pipe's own descriptors closed.
+        // A write to fd 1 is read from fd 0.
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // The fd array at base, a Write page; the write buffer at
+            // base + 4K, a Read page; the read buffer at base + 16.
+            let fd_array = base;
+            let wbuf = base + 4096;
+            let rbuf = base + 16;
+            assert_eq!(syscall::<Fake>(PIPE, [fd_array as u64, 0, 0, 0, 0, 0]), 0);
+            let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as u64;
+            let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as u64;
+            assert_eq!((fd0, fd1), (3, 4), "the first free fds");
+            // The write end onto fd 1, the read end onto fd 0, as the
+            // shell dups them in the pipeline's children.
+            assert_eq!(syscall::<Fake>(DUP, [fd1, 1, 0, 0, 0, 0]), 1);
+            assert_eq!(syscall::<Fake>(DUP, [fd0, 0, 0, 0, 0, 0]), 0);
+            // The pipe's own descriptors closed, as the children close them.
+            assert_eq!(syscall::<Fake>(CLOSE, [fd1, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall::<Fake>(CLOSE, [fd0, 0, 0, 0, 0, 0]), 0);
+            // Write to fd 1, read from fd 0.
+            mem.0[4096..4101].copy_from_slice(b"hello");
+            assert_eq!(syscall::<Fake>(PWRITE, [1, wbuf as u64, 5, u64::MAX, 0, 0]), 5);
+            assert_eq!(syscall::<Fake>(PREAD, [0, rbuf as u64, 8, u64::MAX, 0, 0]), 5);
+            assert_eq!(&mem.0[16..21], b"hello");
+        });
+    }
+
     // A Current for a writer thread that may briefly contend on a queue's
     // writer lock: its qlock spins until the lock is free. Its sleep
     // polls, and its wakeup is a no-op; a pipe write that fits the queue

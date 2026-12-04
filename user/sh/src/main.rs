@@ -13,9 +13,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use libc::{
-    ERRMAX, Errstr, Lines, exec, exits, fork, fprint, read, rerrstr, wait, werrstr, write,
+    ERRMAX, Errstr, Lines, close, dup, exec, exits, fork, fprint, pipe, read, rerrstr, wait,
+    werrstr, write,
 };
-use sh::{Parsed, file, parse, words};
+use sh::{MAXSTAGES, Parsed, Stage, file, parse, words};
 
 /// The longest command, its lines together, as a Biobuf's.
 const CMDSIZE: usize = 8 * 1024;
@@ -39,6 +40,97 @@ fn run(cmd: &[u8], n: usize, status: &mut [u8]) -> usize {
         }
     }
     0
+}
+
+/// Run a pipeline, as rc's Xpipe: for each joint, make a pipe; fork a
+/// process per stage, wiring the pipe ends onto stdin and stdout; and wait
+/// for all the stages, setting `status` to the last stage's exit.  Return
+/// the status's length.  The leftmost stage reads the shell's stdin, the
+/// rightmost writes its stdout.  A failing pipe or fork is rc's "try
+/// again": the pipe ends are closed and the stages already forked are left
+/// to be reaped by the next wait, rather than waited for here, since a
+/// stage reading the shell's stdin would hang the wait.
+fn run_pipeline(
+    cmd: &[u8],
+    stages: [Stage; MAXSTAGES],
+    nstages: usize,
+    status: &mut [u8],
+) -> usize {
+    let mut pids = [0i32; MAXSTAGES];
+    // The read end of the pipe feeding this stage, or -1 for the first.
+    let mut prev = -1;
+    for i in 0..nstages {
+        // A pipe for this stage's stdout, unless it's the last stage.
+        let mut p = [-1; 2];
+        if i + 1 < nstages && pipe(&mut p) < 0 {
+            if prev >= 0 {
+                close(prev);
+            }
+            fprint(2, format_args!("sh: try again: {Errstr}\n"));
+            return copy(status, b"try again");
+        }
+        let pid = fork();
+        if pid < 0 {
+            if i + 1 < nstages {
+                close(p[0]);
+                close(p[1]);
+            }
+            if prev >= 0 {
+                close(prev);
+            }
+            fprint(2, format_args!("sh: try again: {Errstr}\n"));
+            return copy(status, b"try again");
+        }
+        if pid == 0 {
+            if prev >= 0 {
+                dup(prev, 0);
+                close(prev);
+            }
+            if i + 1 < nstages {
+                dup(p[1], 1);
+                close(p[0]);
+                close(p[1]);
+            }
+            execute(&cmd[stages[i].offset as usize..], stages[i].count as usize);
+        }
+        pids[i] = pid;
+        if prev >= 0 {
+            close(prev);
+        }
+        if i + 1 < nstages {
+            close(p[1]);
+            prev = p[0];
+        } else {
+            prev = -1;
+        }
+    }
+    if prev >= 0 {
+        close(prev);
+    }
+    // Wait for all the stages, not just the next child to exit: a wait
+    // reaps any child, so one from an earlier failed pipeline is ignored
+    // and the wait goes on.  The status is the last stage's.
+    let mut done = [false; MAXSTAGES];
+    let mut ndone = 0;
+    let mut slen = 0;
+    while ndone < nstages {
+        match wait() {
+            Some(w) => {
+                for (i, &pid) in pids[..nstages].iter().enumerate() {
+                    if pid == w.pid && !done[i] {
+                        done[i] = true;
+                        ndone += 1;
+                        if i == nstages - 1 {
+                            slen = copy(status, w.msg());
+                        }
+                        break;
+                    }
+                }
+            }
+            None => break,
+        }
+    }
+    slen
 }
 
 /// Exec the command, in the child, as rc's Execute, then, if that fails, say
@@ -96,8 +188,17 @@ extern "C" fn main(_argc: usize, _argv: *const *const u8) {
             Parsed::More => continue,
             Parsed::Words(0) => {}
             Parsed::Words(n) => slen = run(&cmd[..len], n, &mut status),
+            Parsed::Pipeline(stages, nstages) => {
+                slen = run_pipeline(&cmd[..len], stages, nstages, &mut status)
+            }
             Parsed::Unbuilt(c) => {
                 fprint(2, format_args!("sh: rc's {} isn't built\n", c as char));
+            }
+            Parsed::EmptyStage => {
+                fprint(2, format_args!("sh: empty stage in pipeline\n"));
+            }
+            Parsed::TooManyStages => {
+                fprint(2, format_args!("sh: too many stages in pipeline\n"));
             }
         }
         len = 0;
