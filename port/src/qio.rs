@@ -276,6 +276,9 @@ fn qputback(s: &mut QState, b: Block) {
 /// Read a queue, as Plan 9's qread: the bytes read, or 0 at EOF, or the
 /// queue's error past its EOFs. A reader waits when the queue is empty.
 pub fn qread(q: &Queue, buf: &mut [u8]) -> Result<usize, Error> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
     q.rlock.qlock();
     let node = LockNode::new();
     let mut guard = q.state.ilock(&node);
@@ -380,11 +383,13 @@ pub fn qbread(q: &Queue, len: usize) -> Result<Option<Block>, Error> {
     guard.len -= b.alloc_len();
     guard.dlen -= b.len();
     // Split the block if it's too big and this is not a message queue.
-    if b.len() > len && guard.state & QMSG == 0 {
-        let rest = b.len() - len;
-        let mut nb = allocb(rest);
-        nb.write(&b.data()[len..]);
-        qputback(&mut guard, nb);
+    if b.len() > len {
+        if guard.state & QMSG == 0 {
+            let rest = b.len() - len;
+            let mut nb = allocb(rest);
+            nb.write(&b.data()[len..]);
+            qputback(&mut guard, nb);
+        }
         b.truncate(len);
     }
     qwakeup_iunlock(q, guard);
