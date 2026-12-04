@@ -604,6 +604,53 @@ mod tests {
     }
 
     #[test]
+    fn read_time_through_a_bind_mount() {
+        // What the aarch64 smoke test does (CI run 47438885972): bind /dev
+        // over /bin, then read /bin/time through the mount. The read must
+        // return the time and then EOF, so cat exits; a hang here would be
+        // a kernel hang in the mount walk or the time read. The guest hang
+        // turned out to be the smoke harness's prompt count, not this, but
+        // this pins the kernel side down.
+        use crate::clock;
+        use crate::devroot::{BootFile, init as root_init};
+        use std::cell::Cell;
+        use sys::MBEFORE;
+
+        thread_local! {
+            static NOW: Cell<u64> = const { Cell::new(0) };
+        }
+        static CLOCK: clock::Ops =
+            clock::Ops { now: || NOW.get(), frequency: || 1000, set_timer: |_| {} };
+        clock::init(&CLOCK);
+        NOW.set(2500);
+
+        static FILES: &[BootFile] = &[BootFile { name: "echo", data: b"echo's image" }];
+        root_init(&FILES);
+
+        let pgrp = Pgrp::new();
+        let from = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        let to = open_name("/dev", OREAD, &pgrp).expect("/dev");
+        pgrp.bind(&from, to, MBEFORE, None).expect("bind /dev over /bin");
+
+        let c = open_name("/bin/time", OREAD, &pgrp).expect("/bin/time");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 2), "the console's time, through /bin");
+        // Read it the way cat does: until a read returns 0.
+        let mut buf = [0u8; 128];
+        let mut got = Vec::new();
+        loop {
+            let n = c.dev().read(&c, &mut buf, got.len() as u64).expect("a read");
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n as usize]);
+            assert!(got.len() <= 78, "the time text is 78 bytes");
+        }
+        let text = String::from_utf8(got).expect("UTF-8");
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        assert_eq!(fields, ["2", "2500000000", "2500", "1000"], "the time, through the mount");
+    }
+
+    #[test]
     fn long_names_are_shortened() {
         // A name short enough beside its error is shown whole.
         let short = nameerror("/dev/nope", 9, ENONEXIST);

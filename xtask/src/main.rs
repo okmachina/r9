@@ -738,6 +738,19 @@ fn time_line(line: &str) -> Option<Vec<u64>> {
         .then_some(fields)
 }
 
+/// How many prompts the shell has printed, in the complete `lines` and the
+/// incomplete `partial`: a prompt wherever it appears, not only at the
+/// start of a line.  The time file's text has no trailing newline, so the
+/// prompt after `cat /bin/time` follows the time on its line, and a
+/// start-of-line count never sees it — the shell then waits for input the
+/// test never sends, and the test waits for a prompt that is already there,
+/// until the timeout (CI run 47438885972).  No program output in this
+/// session contains "% ", so every occurrence is a prompt the shell printed.
+fn count_prompts(lines: &[String], partial: &[u8]) -> usize {
+    lines.iter().map(|l| l.matches(PROMPT).count()).sum::<usize>()
+        + smoke_line(partial).matches(PROMPT).count()
+}
+
 /// The four numbers of `line`, if it's the time read through the bind:
 /// the same time text, but here the shell's next prompt and the unmount's
 /// echo follow it on its line, since the time has no newline.
@@ -841,8 +854,7 @@ impl SmokeStep {
                     // Type at each prompt the shell prints, once it's printed,
                     // so the console's echo follows it.  Errors are ignored:
                     // QEMU may have exited, which is reported below.
-                    let prompts = lines.iter().filter(|l| l.starts_with(PROMPT)).count()
-                        + usize::from(smoke_line(&partial).starts_with(PROMPT));
+                    let prompts = count_prompts(&lines, &partial);
                     if typed < SHELL_INPUT.len() && prompts > typed {
                         let _ = stdin.write_all(SHELL_INPUT[typed]).and_then(|_| stdin.flush());
                         typed += 1;
@@ -1447,4 +1459,54 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_are_counted_after_output_without_a_newline() {
+        // The session up to the second `cat /bin/time`: each command's
+        // prompt at the start of its line.
+        let lines: Vec<String> = [
+            "% factor 21",
+            "21",
+            "     3",
+            "     7",
+            "",
+            "% cat",
+            "typed at the console",
+            "typed at the console",
+            "% nosuch",
+            "nosuch: '/bin/nosuch' file does not exist",
+            "% echo typed at the shell",
+            "typed at the shell",
+            "% cat /bin/time",
+            "cat: can't open /bin/time: '/bin/time' file does not exist",
+            "% bind /dev /bin",
+            "% cat /bin/time",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Seven prompts printed, seven inputs sent: nothing to type yet.
+        assert_eq!(count_prompts(&lines, b""), 7);
+        // The second cat prints the time, which has no trailing newline,
+        // and the shell prints its prompt on the same line.  That prompt
+        // is the eighth, and a start-of-line count misses it, so the test
+        // would never send `unmount /bin` and both sides would wait out
+        // the timeout.
+        let time =
+            format!("{:>11} {:>21} {:>21} {:>21} ", 4, 4823174752u64, 301448422u64, 62500000u64);
+        assert_eq!(time.len(), 78);
+        let mut partial = time.as_bytes().to_vec();
+        partial.extend_from_slice(b"% ");
+        assert_eq!(count_prompts(&lines, &partial), 8);
+        // Once the unmount is typed and echoed, its line carries the
+        // prompt, and the next prompt is a bare one in the partial.
+        let mut lines = lines;
+        lines.push(format!("{time}% unmount /bin"));
+        assert_eq!(count_prompts(&lines, b"% "), 9);
+    }
 }

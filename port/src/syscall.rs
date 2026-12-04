@@ -789,6 +789,48 @@ mod tests {
     }
 
     #[test]
+    fn read_time_through_a_bind_mount() {
+        // What the aarch64 smoke test does (CI run 47438885972): bind /dev
+        // over /bin, then open and read /bin/time through the mount,
+        // entirely through syscalls, as the shell's cat does. The read must
+        // return the time and then EOF. The guest hang turned out to be the
+        // smoke harness's prompt count, not this, but this pins the
+        // syscall side down.
+        use sys::MBEFORE;
+        as_proc(|| {
+            static CLOCK: crate::clock::Ops =
+                crate::clock::Ops { now: || 1000, frequency: || 1000, set_timer: |_| {} };
+            crate::clock::init(&CLOCK);
+            crate::devroot::init(&BOOT);
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"/dev");
+            put(&mut mem, 16, b"/bin");
+            put(&mut mem, 32, b"/bin/time");
+            let at = |off: usize| base as u64 + off as u64;
+            let bind = |n0, n1, flag| syscall::<Fake>(BIND, [n0, n1, flag, 0, 0, 0]);
+            let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            let pread = |fd, len, off| syscall::<Fake>(PREAD, [fd, base as u64, len, off, 0, 0]);
+
+            assert_ne!(bind(at(0), at(16), MBEFORE as u64), u64::MAX, "bind /dev over /bin");
+            let fd = open(at(32), OREAD as u64);
+            assert_ne!(fd, u64::MAX, "/bin/time");
+            // As cat reads it: all of it, then nothing, its end.
+            assert_eq!(pread(fd, 600, u64::MAX), 78, "the whole time text");
+            assert_eq!(pread(fd, 600, u64::MAX), 0, "the end");
+            let fields: Vec<&str> = core::str::from_utf8(&mem.0[..78])
+                .unwrap()
+                .split_whitespace()
+                .collect();
+            assert_eq!(fields, ["1", "1000000000", "1000", "1000"], "the time, through the mount");
+        });
+    }
+
+    #[test]
     fn mount_mounts_the_tree_on_a_descriptor() {
         use sys::MBEFORE;
         as_proc(|| {
