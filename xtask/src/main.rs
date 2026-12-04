@@ -641,16 +641,19 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What the smoke test types at the shell, each at its next prompt, with a
 /// return ending a line, as a terminal sends it: factor 21; cat, a line for
-/// it, and ^D, cat's end of file; a command that doesn't exist; echo, so the
-/// last command succeeds and so does the shell, which exits with its
-/// status; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 5] = [
+/// it, and ^D, cat's end of file; a missing command; two- and three-stage
+/// pipelines, including a literal pipe inside quotes; then a pipeline whose
+/// first command fails. End with an echo after the next prompt and ^D.
+const SHELL_INPUT: [&[u8]; 8] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
     // prints it.
     b"cat\rtyped at the console\r\x04",
     b"nosuch\r",
+    b"echo through two|cat\r",
+    b"echo 'through three | literally' | cat | cat\r",
+    b"nosuch | cat\r",
     b"echo typed at the shell\r",
     b"\x04",
 ];
@@ -658,9 +661,10 @@ const SHELL_INPUT: [&[u8]; 5] = [
 /// What the shell's session prints, prompts and the console's echo of what's
 /// typed included, ^D's echo dropped: factor's number, its factors and a
 /// blank line; the line typed for cat, echoed, then printed; rc's error for
-/// the missing command; echo's words; and the kernel's report of the shell's
-/// exit after its last prompt.
-const SHELL_OUTPUT: [&str; 13] = [
+/// the missing command; pipeline output on its own line (not command echo);
+/// and a failed stage followed by a new prompt. The last echo succeeds, so
+/// the kernel reports a clean shell exit.
+const SHELL_OUTPUT: [&str; 19] = [
     "% factor 21",
     "21",
     "     3",
@@ -670,6 +674,12 @@ const SHELL_OUTPUT: [&str; 13] = [
     "typed at the console",
     "typed at the console",
     "% nosuch",
+    "nosuch: '/bin/nosuch' file does not exist",
+    "% echo through two|cat",
+    "through two",
+    "% echo 'through three | literally' | cat | cat",
+    "through three | literally",
+    "% nosuch | cat",
     "nosuch: '/bin/nosuch' file does not exist",
     "% echo typed at the shell",
     "typed at the shell",
