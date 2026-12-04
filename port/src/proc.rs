@@ -20,6 +20,7 @@ use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFN
 use crate::irq;
 use crate::mcslock::LockNode;
 use crate::pagealloc::{PageAllocError, free_physpage};
+use crate::pgrp::Pgrp;
 use crate::timer::{self, Mode, Timer};
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
@@ -171,27 +172,32 @@ pub enum NewprocError {
 /// it runs, the process's standard files are open: the console on 0, OREAD,
 /// and on 1 and 2, OWRITE, as Plan 9's opencons.
 pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
+    // A new process starts in a new, empty name space, as Plan 9's
+    // newproc gives it a new pgrp.
+    let pgrp = Arc::new(Pgrp::new());
     // The standard files, as Plan 9's opencons: the console on 0, OREAD,
     // and on 1 and 2, OWRITE.  They're opened as #c/cons, which names the
     // device whatever's bound on /dev.
     let mut fds = [const { None }; NOPEN];
     for (slot, mode) in fds.iter_mut().zip([OREAD, OWRITE, OWRITE]) {
-        *slot = Some(open_name("#c/cons", mode).expect(
+        *slot = Some(open_name("#c/cons", mode, &pgrp).expect(
             "newproc: opening #c/cons can't fail: attach has nothing to fail \
              it, cons is in the table, and 0660's group bits grant both modes",
         ));
     }
-    alloc::<A>(Some(start), Arc::new(Fds::new(fds)), |kstack| {
+    alloc::<A>(Some(start), Arc::new(Fds::new(fds)), pgrp, |kstack| {
         A::new_context(proc_start::<A>, kstack)
     })
 }
 
 /// A new process, with an empty address space and a kernel stack, the
-/// descriptors `fds`, and the start function `start`, if any.  Its first
-/// context is the one `context` makes on its kernel stack.
+/// descriptors `fds`, the name space `pgrp`, and the start function
+/// `start`, if any.  Its first context is the one `context` makes on
+/// its kernel stack.
 fn alloc<A: ProcArch>(
     start: Option<fn()>,
     fds: Arc<Fds>,
+    pgrp: Arc<Pgrp>,
     context: impl FnOnce(&A::KStack) -> A::Label,
 ) -> Result<Box<Proc<A>>, NewprocError> {
     let pmmu = A::newpmmu().map_err(NewprocError::AddressSpace)?;
@@ -214,6 +220,7 @@ fn alloc<A: ProcArch>(
         segments: Vec::new(),
         bss: None,
         fds: Some(fds),
+        pgrp,
         exit_status: Vec::new(),
         errstr: [0; sys::ERRMAX],
         state: State::Ready,
@@ -239,16 +246,45 @@ pub(crate) fn adopt<A: ProcArch>(parent: &Proc<A>, child: &mut Proc<A>) {
     child.parent = Some(parent.waitq.clone());
 }
 
+/// The name space a child gets for `flags`, as Plan 9's sysrfork:
+/// RFNAMEG makes a new group with a copy of the parent's mounts;
+/// RFCNAMEG, a new empty one; and neither, the parent's own group,
+/// shared.  A new group inherits noattach, and RFNOMNT sets it.
+/// RFNOMNT makes a new empty group that may not attach or mount —
+/// the rfork(2) man page's "a new name space group with no mounts",
+/// so a child with RFNOMNT starts with an empty mount table.  Plan
+/// 9's code only sets noattach on the group the child ends up with,
+/// which would leave it sharing the parent's mounts; r9 takes the
+/// man page's reading.
+fn child_namespace<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<Pgrp> {
+    let pgrp = if flags & RFNAMEG != 0 {
+        parent.pgrp.copy()
+    } else if flags & (RFCNAMEG | RFNOMNT) != 0 {
+        Pgrp::new()
+    } else {
+        return parent.pgrp.clone();
+    };
+    if parent.pgrp.noattach() || flags & RFNOMNT != 0 {
+        pgrp.set_noattach();
+    }
+    Arc::new(pgrp)
+}
+
 /// rfork(flags), as Plan 9's sysrfork: with RFPROC, start a child that
 /// returns from this call with 0, and return its pid; without, change the
 /// current process.  RFFDG gives the child a copy of the descriptors, sharing
 /// their channels; RFCFDG, none; and neither, the parent's own table, shared.
-/// Without RFPROC, the same flags replace the current process's table.  With
-/// RFNOWAIT, the child has no parent.  RFREND, RFNOTEG, RFNAMEG and RFENVG
-/// separate groups r9 doesn't have yet, so a copy is the same as sharing,
-/// and they're accepted; RFMEM, RFCNAMEG, RFCENVG and RFNOMNT need what r9
-/// doesn't have, and are Ebadarg.  The child's memory is a copy of the
-/// parent's, made now, and its FP state is the parent's at the call.
+/// Without RFPROC, the same flags replace the current process's table.
+/// RFNAMEG gives the child a new name space with a copy of the parent's
+/// mounts; RFCNAMEG, a new empty one; RFNOMNT, a new empty one that may not
+/// attach or mount; and none of them, the parent's own name space, shared.
+/// Without RFPROC, RFNAMEG and RFCNAMEG replace the current process's name
+/// space the same way, and RFNOMNT only sets noattach on its own group, as
+/// Plan 9's code does.  RFREND and RFNOTEG separate groups r9 doesn't have
+/// yet, so they're accepted; RFMEM needs segments shared between address
+/// spaces, and RFCENVG needs an env group, and r9 has neither yet, so
+/// they're Ebadarg.  The child's memory is a copy of the parent's, made
+/// now, and its FP state is the parent's at the call.
 pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     let both = |a, b| flags & (a | b) == a | b;
     if both(RFFDG, RFCFDG) || both(RFNAMEG, RFCNAMEG) || both(RFENVG, RFCENVG) {
@@ -257,7 +293,7 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     if flags & RFPROC == 0 && flags & (RFMEM | RFNOWAIT) != 0 {
         return Err(EBADARG);
     }
-    if flags & (RFMEM | RFCNAMEG | RFCENVG | RFNOMNT) != 0 {
+    if flags & (RFMEM | RFCENVG) != 0 {
         return Err(EBADARG);
     }
     let up = A::up();
@@ -274,9 +310,16 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     };
     if flags & RFPROC == 0 {
         parent.fds = Some(fds);
+        if flags & (RFNAMEG | RFCNAMEG) != 0 {
+            parent.pgrp = child_namespace(parent, flags);
+        }
+        if flags & RFNOMNT != 0 {
+            parent.pgrp.set_noattach();
+        }
         return Ok(0);
     }
-    let mut child = alloc::<A>(None, fds, |kstack| A::fork_context(&parent.kstack, kstack))
+    let pgrp = child_namespace(parent, flags);
+    let mut child = alloc::<A>(None, fds, pgrp, |kstack| A::fork_context(&parent.kstack, kstack))
         .map_err(|_| ENOVMEM)?;
     if let Err(err) =
         copy_segments::<A>(&parent.segments, parent.bss, &parent.pmmu, &child.pmmu)
@@ -1015,7 +1058,7 @@ mod tests {
 
     #[test]
     fn rfork_checks_its_flags_as_plan_9s() {
-        use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFMEM, RFNAMEG, RFNOMNT};
+        use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFMEM, RFNAMEG};
         let mut p = newproc::<Fake>(start).unwrap();
         for (flags, why) in [
             (RFFDG | RFCFDG, "both FDGs"),
@@ -1024,9 +1067,7 @@ mod tests {
             (RFMEM, "RFMEM without RFPROC"),
             (RFNOWAIT, "RFNOWAIT without RFPROC"),
             (RFPROC | RFMEM, "RFMEM, which isn't built"),
-            (RFPROC | RFCNAMEG, "RFCNAMEG, which isn't built"),
             (RFPROC | RFCENVG, "RFCENVG, which isn't built"),
-            (RFPROC | RFNOMNT, "RFNOMNT, which isn't built"),
         ] {
             assert_eq!(rfork_from(&mut p, flags), Err(EBADARG), "{why}");
         }
@@ -1077,6 +1118,67 @@ mod tests {
         assert!(orphan.parent.is_none());
         assert_eq!(state(&p).1, 3, "not counted");
         reap_all([child, shared, empty, orphan, p]);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn rfork_namespace_flags() {
+        use crate::chan::{Chan, Qid, QTDIR};
+        use crate::devcons::CONS;
+        use sys::{MBEFORE, RFCNAMEG, RFNAMEG, RFNOMNT};
+        let mut p = newproc::<Fake>(start).unwrap();
+        let from = Chan::new(&CONS, Qid { path: 0, kind: QTDIR });
+        let to = Chan::new(&CONS, Qid { path: 1, kind: QTDIR });
+        p.pgrp.bind(&from, to, MBEFORE, None).expect("bind");
+        assert_eq!(p.pgrp.mount_count(), 2, "the bind and the old node");
+
+        // Neither flag: the parent's own name space, shared.
+        rfork_from(&mut p, RFPROC).expect("rfork");
+        let shared = next().expect("the child");
+        assert!(Arc::ptr_eq(&shared.pgrp, &p.pgrp), "the same group");
+
+        // RFNAMEG: a new group with a copy of the parent's mounts.
+        rfork_from(&mut p, RFPROC | RFNAMEG).expect("rfork");
+        let copied = next().expect("the child");
+        assert!(!Arc::ptr_eq(&copied.pgrp, &p.pgrp), "its own group");
+        assert_eq!(copied.pgrp.mount_count(), 2, "the copy");
+        copied.pgrp.unmount(&from, None).expect("unmount");
+        assert_eq!(p.pgrp.mount_count(), 2, "the parent keeps its mounts");
+
+        // RFCNAMEG: a new, empty group.
+        rfork_from(&mut p, RFPROC | RFCNAMEG).expect("rfork");
+        let cleared = next().expect("the child");
+        assert!(!Arc::ptr_eq(&cleared.pgrp, &p.pgrp), "its own group");
+        assert_eq!(cleared.pgrp.mount_count(), 0, "empty");
+        assert!(!cleared.pgrp.noattach(), "may still mount");
+
+        // RFNOMNT: a new, empty group that may not attach or mount.
+        rfork_from(&mut p, RFPROC | RFNOMNT).expect("rfork");
+        let nomnt = next().expect("the child");
+        assert!(!Arc::ptr_eq(&nomnt.pgrp, &p.pgrp), "its own group");
+        assert_eq!(nomnt.pgrp.mount_count(), 0, "empty");
+        assert!(nomnt.pgrp.noattach(), "may not mount");
+        reap_all([shared, copied, cleared, nomnt, p]);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn rfork_without_rfproc_changes_the_callers_namespace() {
+        use crate::chan::{Chan, Qid, QTDIR};
+        use crate::devcons::CONS;
+        use sys::{MBEFORE, RFCNAMEG, RFNAMEG, RFNOMNT};
+        let mut p = newproc::<Fake>(start).unwrap();
+        let from = Chan::new(&CONS, Qid { path: 0, kind: QTDIR });
+        let to = Chan::new(&CONS, Qid { path: 1, kind: QTDIR });
+        p.pgrp.bind(&from, to, MBEFORE, None).expect("bind");
+        assert_eq!(rfork_from(&mut p, RFNAMEG), Ok(0));
+        assert_eq!(p.pgrp.mount_count(), 2, "a copy of the mounts");
+        assert_eq!(rfork_from(&mut p, RFCNAMEG), Ok(0));
+        assert_eq!(p.pgrp.mount_count(), 0, "an empty group");
+        assert_eq!(rfork_from(&mut p, RFNOMNT), Ok(0));
+        assert_eq!(p.pgrp.mount_count(), 0, "the mounts are untouched");
+        assert!(p.pgrp.noattach(), "may not mount");
+        reap_all([p]);
         assert_eq!(held(), (0, 0));
     }
 

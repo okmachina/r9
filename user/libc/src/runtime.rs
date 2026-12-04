@@ -8,20 +8,22 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
-    AWAIT, BRK_, CLOSE, DUP, ERRSTR, EXEC, EXITS, OPEN, PIPE, PREAD, PWRITE, RFORK, SEEK, SLEEP,
+    AWAIT, BIND, BRK_, CLOSE, DUP, ERRSTR, EXEC, EXITS, MOUNT, OPEN, PIPE, PREAD, PWRITE, RFORK,
+    SEEK, SLEEP, UNMOUNT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
 
-pub use sys::{ERRMAX, OCEXEC, OEXEC, OREAD, ORCLOSE, ORDWR, OTRUNC, OWRITE};
+pub use sys::{ERRMAX, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+pub use sys::{MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL};
 pub use sys::{
     RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOTEG, RFNOWAIT, RFPROC,
     RFREND,
 };
 
 /// Make system call `nr`: svc #0, with the number in x8, the arguments in x0
-/// to x3 and the result in x0.  The kernel preserves every other register.
-fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+/// to x5 and the result in x0.  The kernel preserves every other register.
+fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     let r;
     // SAFETY: the kernel only reads the arguments it's given, and only
     // changes x0.
@@ -32,6 +34,8 @@ fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
             in("x1") a1,
             in("x2") a2,
             in("x3") a3,
+            in("x4") a4,
+            in("x5") a5,
             in("x8") nr,
             options(nostack),
         )
@@ -64,7 +68,7 @@ pub fn exits(status: &str) -> ! {
         buf[..n].copy_from_slice(&status.as_bytes()[..n]);
         buf.as_ptr().addr() as u64
     };
-    syscall(EXITS, p, 0, 0, 0);
+    syscall(EXITS, p, 0, 0, 0, 0, 0);
     // exits doesn't return.
     loop {
         core::hint::spin_loop();
@@ -75,31 +79,58 @@ pub fn exits(status: &str) -> ! {
 /// OCEXEC and ORCLOSE or'ed in, as Plan 9's open.  Return the lowest free
 /// fd, or -1.
 pub fn open(file: &CStr, mode: u32) -> i32 {
-    syscall(OPEN, file.as_ptr().addr() as u64, mode.into(), 0, 0) as i32
+    syscall(OPEN, file.as_ptr().addr() as u64, mode.into(), 0, 0, 0, 0) as i32
 }
 
 /// Close `fd`, as Plan 9's close.  Return 0, or -1.
 pub fn close(fd: i32) -> i32 {
-    syscall(CLOSE, fd as u64, 0, 0, 0) as i32
+    syscall(CLOSE, fd as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Bind the tree `name0` names on the directory `name1` names, as Plan 9's
+/// bind.  `flag` is the order, MREPL, MBEFORE or MAFTER, or'ed with MCREATE.
+/// Return the new binding's mount id, or -1.
+pub fn bind(name0: &CStr, name1: &CStr, flag: u32) -> i64 {
+    syscall(BIND, name0.as_ptr().addr() as u64, name1.as_ptr().addr() as u64, flag.into(), 0, 0, 0)
+        as i64
+}
+
+/// Mount the file tree the channel on `fd` names on the directory `name`
+/// names, as Plan 9's mount.  `afd` is the authentication descriptor, or -1.
+/// `flag` is the order, MREPL, MBEFORE or MAFTER, or'ed with MCREATE, and
+/// `spec` is the attach specifier, or none.  Return the new binding's mount
+/// id, or -1.
+pub fn mount(fd: i32, afd: i32, name: &CStr, flag: u32, spec: Option<&CStr>) -> i64 {
+    let spec = spec.map(|s| s.as_ptr().addr() as u64).unwrap_or(0);
+    syscall(MOUNT, fd as u64, afd as u64, name.as_ptr().addr() as u64, flag.into(), spec, 0) as i64
+}
+
+/// Unmount the binding for the tree `name0` names at the directory `name1`
+/// names, or all of them if `name0` is none, as Plan 9's unmount.  Return 0,
+/// or -1.
+pub fn unmount(name0: Option<&CStr>, name1: &CStr) -> i32 {
+    let name0 = name0.map(|s| s.as_ptr().addr() as u64).unwrap_or(0);
+    syscall(UNMOUNT, name0, name1.as_ptr().addr() as u64, 0, 0, 0, 0) as i32
 }
 
 /// Make `new` refer to what `old` does, closing what `new` did, or if `new`
 /// is -1, the lowest free fd, as Plan 9's dup.  Return the new fd, or -1.
 pub fn dup(old: i32, new: i32) -> i32 {
-    syscall(DUP, old as u64, new as u64, 0, 0) as i32
+    syscall(DUP, old as u64, new as u64, 0, 0, 0, 0) as i32
 }
 
 /// Set `fd`'s offset to `n` from the start, for `kind` 0, from the current
 /// offset, for 1, or from the end, for 2, as Plan 9's seek.  Return the new
 /// offset, or -1.
 pub fn seek(fd: i32, n: i64, kind: i32) -> i64 {
-    syscall(SEEK, fd as u64, n as u64, kind as u64, 0) as i64
+    syscall(SEEK, fd as u64, n as u64, kind as u64, 0, 0, 0) as i64
 }
 
 /// Read into `buf` from `fd` at offset `off`, or at the current offset if
 /// it's -1.  Return the count read, 0 at the end of the file, or -1.
 pub fn pread(fd: i32, buf: &mut [u8], off: i64) -> isize {
-    syscall(PREAD, fd as u64, buf.as_mut_ptr().addr() as u64, buf.len() as u64, off as u64) as isize
+    syscall(PREAD, fd as u64, buf.as_mut_ptr().addr() as u64, buf.len() as u64, off as u64, 0, 0)
+        as isize
 }
 
 /// Read into `buf` from `fd`, as Plan 9's read: pread at the current offset.
@@ -110,7 +141,8 @@ pub fn read(fd: i32, buf: &mut [u8]) -> isize {
 /// Write `buf` to `fd` at offset `off`, or at the current offset if it's -1.
 /// Return the count written, or -1.
 pub fn pwrite(fd: i32, buf: &[u8], off: i64) -> isize {
-    syscall(PWRITE, fd as u64, buf.as_ptr().addr() as u64, buf.len() as u64, off as u64) as isize
+    syscall(PWRITE, fd as u64, buf.as_ptr().addr() as u64, buf.len() as u64, off as u64, 0, 0)
+        as isize
 }
 
 /// Write `buf` to `fd`, as Plan 9's write: pwrite at the current offset.
@@ -122,14 +154,14 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
 /// `fds`, the read end first and the write end second, as syspipe writes
 /// data and data1.  Return 0, or -1.
 pub fn pipe(fds: &mut [i32; 2]) -> i32 {
-    syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0) as i32
+    syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
 }
 
 /// Make a new process, or change this one's resources, as `flags` say, as
 /// Plan 9's rfork.  With RFPROC, return the child's pid in the parent and 0
 /// in the child; without it, 0.  Return -1 on failure.
 pub fn rfork(flags: u32) -> i32 {
-    syscall(RFORK, flags.into(), 0, 0, 0) as i32
+    syscall(RFORK, flags.into(), 0, 0, 0, 0, 0) as i32
 }
 
 /// Start a child with a copy of this process's memory and descriptors, as
@@ -145,7 +177,7 @@ pub fn fork() -> i32 {
 pub fn exec(name: &CStr, argv: &[&CStr]) -> i32 {
     let mut ptrs: Vec<*const c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     ptrs.push(core::ptr::null());
-    syscall(EXEC, name.as_ptr().addr() as u64, ptrs.as_ptr().addr() as u64, 0, 0) as i32
+    syscall(EXEC, name.as_ptr().addr() as u64, ptrs.as_ptr().addr() as u64, 0, 0, 0, 0) as i32
 }
 
 /// Wait for a child's exit, and write it into `buf` as Plan 9's await
@@ -153,7 +185,7 @@ pub fn exec(name: &CStr, argv: &[&CStr]) -> i32 {
 /// and truncated to fit.  Return its length, or -1.  It keeps Plan 9's
 /// name, which is a keyword in Rust, so it's a raw identifier.
 pub fn r#await(buf: &mut [u8]) -> i32 {
-    syscall(AWAIT, buf.as_mut_ptr().addr() as u64, buf.len() as u64, 0, 0) as i32
+    syscall(AWAIT, buf.as_mut_ptr().addr() as u64, buf.len() as u64, 0, 0, 0, 0) as i32
 }
 
 /// Wait for a child's exit, as Plan 9's wait: await's text parsed into a
@@ -182,13 +214,13 @@ pub fn werrstr(msg: &str) {
 /// sleep: the SLEEP syscall.  Zero or negative yields the CPU instead of
 /// sleeping.
 pub fn sleep(ms: i64) -> i64 {
-    syscall(SLEEP, ms as u64, 0, 0, 0) as i64
+    syscall(SLEEP, ms as u64, 0, 0, 0, 0, 0) as i64
 }
 
 /// Swap the process's error string with the NUL-terminated string in `buf`,
 /// as Plan 9's errstr.  Both are truncated to fit `buf`.  Return 0, or -1.
 pub fn errstr(buf: &mut [u8]) -> i32 {
-    syscall(ERRSTR, buf.as_mut_ptr().addr() as u64, buf.len() as u64, 0, 0) as i32
+    syscall(ERRSTR, buf.as_mut_ptr().addr() as u64, buf.len() as u64, 0, 0, 0, 0) as i32
 }
 
 /// Copy the process's error string into `buf`, NUL-terminated and truncated
@@ -226,7 +258,7 @@ impl fmt::Display for Errstr {
 /// Move the end of the bss to `addr`, or return its start if `addr` is 0.
 /// Return 0, or -1 if it couldn't be moved.
 pub fn brk_(addr: usize) -> isize {
-    syscall(BRK_, addr as u64, 0, 0, 0) as isize
+    syscall(BRK_, addr as u64, 0, 0, 0, 0, 0) as isize
 }
 
 unsafe extern "C" {

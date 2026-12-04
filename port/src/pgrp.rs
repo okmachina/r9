@@ -9,13 +9,22 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::chan::Chan;
+use sys::{MAFTER, MBEFORE, MMASK, MORDER, MREPL};
+
+use crate::chan::{Chan, QTDIR};
+use crate::error::{EBADARG, EMOUNT};
 use crate::mcslock::{Lock, LockNode};
 
 static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Two channels name the same directory, as Plan 9's eqchan with the
+/// version skipped: the same device, and the same qid.
+pub(crate) fn same_dir(a: &Chan, b: &Chan) -> bool {
+    a.dev().dc() == b.dev().dc() && a.qid() == b.qid()
+}
 
 /// A mount-point identity. r9 currently has one instance per registered device
 /// letter. A future device with multiple instances must include the instance
@@ -61,18 +70,22 @@ struct MountHead {
 pub struct Pgrp {
     id: u64,
     heads: Lock<BTreeMap<MountKey, MountHead>>,
+    /// Whether this group's processes may attach or mount, as Plan 9's
+    /// `noattach`: set by RFNOMNT, and inherited by a child group.
+    noattach: AtomicBool,
 }
 
 impl Pgrp {
     /// A fresh group with no mounts, as newpgrp.
     pub fn new() -> Self {
-        Self::from_heads(BTreeMap::new())
+        Self::from_heads(BTreeMap::new(), false)
     }
 
-    fn from_heads(heads: BTreeMap<MountKey, MountHead>) -> Self {
+    fn from_heads(heads: BTreeMap<MountKey, MountHead>, noattach: bool) -> Self {
         Self {
             id: NEXT_GROUP_ID.fetch_add(1, Ordering::Relaxed),
             heads: Lock::new("mount table", heads),
+            noattach: AtomicBool::new(noattach),
         }
     }
 
@@ -80,8 +93,27 @@ impl Pgrp {
         self.id
     }
 
+    /// Whether this group's processes may attach or mount, as Plan 9's
+    /// noattach: set by RFNOMNT, and inherited by a child group.
+    pub fn noattach(&self) -> bool {
+        self.noattach.load(Ordering::Relaxed)
+    }
+
+    /// Forbid this group's processes from attaching or mounting, as Plan
+    /// 9's `up->pgrp->noattach = 1` for RFNOMNT.
+    pub fn set_noattach(&self) {
+        self.noattach.store(true, Ordering::Relaxed);
+    }
+
+    /// The number of mounts in the whole table, across all heads.
+    pub fn mount_count(&self) -> usize {
+        let node = LockNode::new();
+        self.heads.lock(&node).values().map(|head| head.mounts.len()).sum()
+    }
+
     /// Copy a single consistent view. The parent and child mutate independent
-    /// tables, but both retain the same source and target channels.
+    /// tables, but both retain the same source and target channels. The copy
+    /// inherits noattach, as Plan 9's pgrpcpy copies the group whole.
     pub fn copy(&self) -> Self {
         let node = LockNode::new();
         let mut heads = self.heads.lock(&node).clone();
@@ -94,7 +126,7 @@ impl Pgrp {
         for (i, mount) in order.into_iter().enumerate() {
             mount.id = first + i as u64;
         }
-        Self::from_heads(heads)
+        Self::from_heads(heads, self.noattach())
     }
 
     /// Take a snapshot instead of holding a table lock while walking devices.
@@ -140,6 +172,103 @@ impl Pgrp {
         id
     }
 
+    /// Bind `target` over `source`, as Plan 9's cmount: validate the flag
+    /// and the directory-ness, then insert. The flag's order is MREPL,
+    /// MBEFORE or MAFTER, or'ed with MCREATE; the source and target must
+    /// agree on being directories, and a non-directory mount needs
+    /// MREPL. When a head is made with an order other than MREPL, the
+    /// old node (the source itself) is added to the union, so the
+    /// original contents stay visible. Returns the new binding's mount id.
+    pub fn bind(
+        &self,
+        source: &Arc<Chan>,
+        target: Arc<Chan>,
+        flag: u32,
+        spec: Option<String>,
+    ) -> crate::Result<u64> {
+        if (flag & !MMASK) != 0 || (flag & MORDER) == (MBEFORE | MAFTER) {
+            return Err(EBADARG);
+        }
+        let order = flag & MORDER;
+        let from_dir = source.qid().kind & QTDIR != 0;
+        let to_dir = target.qid().kind & QTDIR != 0;
+        if from_dir != to_dir || (!from_dir && order != MREPL) {
+            return Err(EMOUNT);
+        }
+        let node = LockNode::new();
+        let mut heads = self.heads.lock(&node);
+        let key = MountKey::from(source.as_ref());
+        let is_new = !heads.contains_key(&key);
+        if is_new && order != MREPL {
+            // The old node goes in first, so it has the lower id and
+            // sits after the new target for MBEFORE, before it for
+            // MAFTER (the target is inserted next, in its order).
+            let old_id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+            let old = Mount { id: old_id, target: source.clone(), flags: 0, spec: None };
+            heads
+                .entry(key)
+                .or_insert_with(|| MountHead { _source: source.clone(), mounts: Vec::new() });
+            let head = heads.get_mut(&key).expect("just created");
+            if order == MBEFORE {
+                head.mounts.push(old);
+            } else {
+                head.mounts.insert(0, old);
+            }
+        }
+        let id = NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed);
+        let mount = Mount { id, target, flags: flag, spec };
+        let head = heads
+            .entry(key)
+            .or_insert_with(|| MountHead { _source: source.clone(), mounts: Vec::new() });
+        let replaced = match order {
+            MREPL => core::mem::replace(&mut head.mounts, alloc::vec![mount]),
+            MBEFORE => {
+                head.mounts.insert(0, mount);
+                Vec::new()
+            }
+            _ => {
+                head.mounts.push(mount);
+                Vec::new()
+            }
+        };
+        // A channel's device close may take locks or sleep.
+        drop(heads);
+        drop(replaced);
+        Ok(id)
+    }
+
+    /// Unmount the binding for the tree `mounted` names at `source`, or
+    /// all of them if `mounted` is none, as Plan 9's cunmount. The
+    /// mounted tree is matched by directory (same device and qid), as
+    /// Plan 9's eqchan matches it. Returns EUNMOUNT when `source` is
+    /// not a mount point, EUNION when the tree is not in its union.
+    pub fn unmount(&self, source: &Arc<Chan>, mounted: Option<&Arc<Chan>>) -> crate::Result<()> {
+        use crate::error::{EUNION, EUNMOUNT};
+        let node = LockNode::new();
+        let mut heads = self.heads.lock(&node);
+        let key = MountKey::from(source.as_ref());
+        let Some(head) = heads.get_mut(&key) else {
+            return Err(EUNMOUNT);
+        };
+        match mounted {
+            None => {
+                heads.remove(&key);
+            }
+            Some(mounted) => {
+                let Some(index) =
+                    head.mounts.iter().position(|mount| same_dir(&mount.target, mounted))
+                else {
+                    return Err(EUNION);
+                };
+                head.mounts.remove(index);
+                if head.mounts.is_empty() {
+                    heads.remove(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Remove an entire mount head or one target by ID. Return false if absent.
     pub fn remove(&self, source: &Chan, id: Option<u64>) -> bool {
         let node = LockNode::new();
@@ -179,7 +308,9 @@ mod tests {
     use crate::dev::open_name;
 
     fn chan(path: &str) -> Arc<Chan> {
-        open_name(path, OREAD).expect("test channel")
+        // A fresh, empty group: these are # names, which never cross a
+        // mount point, so the group is only there for the signature.
+        open_name(path, OREAD, &Pgrp::new()).expect("test channel")
     }
 
     #[test]

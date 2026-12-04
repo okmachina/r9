@@ -263,6 +263,7 @@ mod tests {
     use crate::chan::{ORDWR, OWRITE};
     use crate::dev::open_name;
     use crate::error::{EHUNGUP, Error};
+    use crate::pgrp::Pgrp;
 
     /// The two ends of a fresh pipe, opened: data and data1, as
     /// syspipe opens them.
@@ -326,18 +327,18 @@ mod tests {
     fn names() {
         // A pipe's directory opens OREAD only, and its files are data
         // and data1; anything else doesn't exist.
-        assert!(open_name("#|", OREAD).is_ok(), "the directory");
-        let err = open_name("#|", OWRITE).err().expect("a directory write");
+        assert!(open_name("#|", OREAD, &Pgrp::new()).is_ok(), "the directory");
+        let err = open_name("#|", OWRITE, &Pgrp::new()).err().expect("a directory write");
         assert_eq!(err, Error::Str(EPERM), "a directory write");
         assert_eq!(
-            open_name("#|/nope", OREAD).err().expect("a missing name"),
+            open_name("#|/nope", OREAD, &Pgrp::new()).err().expect("a missing name"),
             Error::Name("#|/nope".into(), ENONEXIST),
             "a missing name"
         );
         // Each open of #|/data is a new pipe: the two ends of one pipe
         // only come from the PIPE syscall.
-        let a = open_name("#|/data", ORDWR).expect("data");
-        let b = open_name("#|/data", ORDWR).expect("data again");
+        let a = open_name("#|/data", ORDWR, &Pgrp::new()).expect("data");
+        let b = open_name("#|/data", ORDWR, &Pgrp::new()).expect("data again");
         assert_ne!(a.qid().path, b.qid().path, "a new pipe each time");
     }
 

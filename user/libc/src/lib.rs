@@ -25,9 +25,10 @@ pub use math::{modf, sqrt};
 pub use parse::{atof, strtol};
 #[cfg(target_os = "none")]
 pub use runtime::{
-    ERRMAX, Errstr, OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG,
-    RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await,
-    brk, brk_, close, dup, errstr, exec, exits, fork, fprint, open, pipe, pread, pwrite, read,
-    rerrstr, rfork, sbrk, seek, sleep, wait, werrstr, write,
+    ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
+    OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
+    RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, close, dup, errstr, exec, exits,
+    fork, fprint, mount, open, pipe, pread, pwrite, read, rerrstr, rfork, sbrk, seek, sleep,
+    unmount, wait, werrstr, write,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

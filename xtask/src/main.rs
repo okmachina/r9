@@ -643,8 +643,12 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// return ending a line, as a terminal sends it: factor 21; cat, a line for
 /// it, and ^D, cat's end of file; a missing command; two- and three-stage
 /// pipelines, including a literal pipe inside quotes; then a pipeline whose
-/// first command fails. End with an echo after the next prompt and ^D.
-const SHELL_INPUT: [&[u8]; 8] = [
+/// first command fails; echo, so the last command succeeds; then the bind
+/// round-trip: cat a file that isn't there, bind /dev over /bin, cat the
+/// time through the mount, unmount /bin, and cat the time again, which must
+/// fail now; and echo, so the last command succeeds and so does the shell,
+/// which exits with its status; and ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 14] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -655,16 +659,26 @@ const SHELL_INPUT: [&[u8]; 8] = [
     b"echo 'through three | literally' | cat | cat\r",
     b"nosuch | cat\r",
     b"echo typed at the shell\r",
+    b"cat /bin/time\r",
+    b"bind /dev /bin\r",
+    b"cat /bin/time\r",
+    b"unmount /bin\r",
+    b"cat /bin/time\r",
+    b"echo bind ok\r",
     b"\x04",
 ];
 
-/// What the shell's session prints, prompts and the console's echo of what's
-/// typed included, ^D's echo dropped: factor's number, its factors and a
-/// blank line; the line typed for cat, echoed, then printed; rc's error for
-/// the missing command; pipeline output on its own line (not command echo);
-/// and a failed stage followed by a new prompt. The last echo succeeds, so
-/// the kernel reports a clean shell exit.
-const SHELL_OUTPUT: [&str; 19] = [
+/// What the shell's session prints up to the bind round-trip's time read,
+/// prompts and the console's echo of what's typed included, ^D's echo
+/// dropped: factor's number, its factors and a blank line; the line typed
+/// for cat, echoed, then printed; rc's error for the missing command;
+/// pipeline output on its own line (not command echo); a failed stage
+/// followed by a new prompt; echo's words; cat failing on /bin/time, which
+/// isn't there yet; and the bind and the second cat's echo.  The time the
+/// second cat prints has no newline, so it shares its line with the
+/// unmount's prompt and echo, and its numbers change, so that line is
+/// checked by `bind_time_line`, not here; what follows it is BIND_OUTPUT.
+const SHELL_OUTPUT: [&str; 22] = [
     "% factor 21",
     "21",
     "     3",
@@ -683,6 +697,20 @@ const SHELL_OUTPUT: [&str; 19] = [
     "nosuch: '/bin/nosuch' file does not exist",
     "% echo typed at the shell",
     "typed at the shell",
+    "% cat /bin/time",
+    "cat: can't open /bin/time: '/bin/time' file does not exist",
+    "% bind /dev /bin",
+    "% cat /bin/time",
+];
+
+/// What the shell's session prints after the bind round-trip's time read,
+/// the third cat failing on /bin/time, which the unmount took away, echo's
+/// words, and the kernel's report of the shell's exit after its last prompt.
+const BIND_OUTPUT: [&str; 5] = [
+    "% cat /bin/time",
+    "cat: can't open /bin/time: '/bin/time' file does not exist",
+    "% echo bind ok",
+    "bind ok",
     "% sh: exited",
 ];
 
@@ -710,14 +738,41 @@ fn time_line(line: &str) -> Option<Vec<u64>> {
         .then_some(fields)
 }
 
+/// How many prompts the shell has printed, in the complete `lines` and the
+/// incomplete `partial`: a prompt wherever it appears, not only at the
+/// start of a line.  The time file's text has no trailing newline, so the
+/// prompt after `cat /bin/time` follows the time on its line, and a
+/// start-of-line count never sees it — the shell then waits for input the
+/// test never sends, and the test waits for a prompt that is already there,
+/// until the timeout (CI run 47438885972).  No program output in this
+/// session contains "% ", so every occurrence is a prompt the shell printed.
+fn count_prompts(lines: &[String], partial: &[u8]) -> usize {
+    lines.iter().map(|l| l.matches(PROMPT).count()).sum::<usize>()
+        + smoke_line(partial).matches(PROMPT).count()
+}
+
+/// The four numbers of `line`, if it's the time read through the bind:
+/// the same time text, but here the shell's next prompt and the unmount's
+/// echo follow it on its line, since the time has no newline.
+fn bind_time_line(line: &str) -> Option<Vec<u64>> {
+    let text = line.strip_suffix("% unmount /bin")?;
+    let fields: Vec<u64> = text.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+    (text.len() == 78
+        && [11, 33, 55, 77].iter().all(|&i| text.as_bytes()[i] == b' ')
+        && fields.len() == 4)
+        .then_some(fields)
+}
+
 /// Boot r9 under QEMU, and check that the user programs run: factor's output
 /// must be exactly right, sleep and factor must both exit, cat must print the
 /// time, echo must run after, and the shell last, printing exactly what
-/// SHELL_OUTPUT says for what's typed at it, all with no panic.  QEMU doesn't
-/// exit by itself, so it's killed once the shell has exited, a program has
-/// failed, the kernel has panicked, or SMOKE_TIMEOUT has passed.  With
-/// semihosting, the kernel makes QEMU exit, with status 0 only if all
-/// succeeded, and that status must be 0 too.
+/// SHELL_OUTPUT says for what's typed at it, then the bind round-trip: cat
+/// failing on /bin/time, bind putting /dev over /bin, cat reading the time
+/// through the mount, unmount taking it away, and cat failing again, all
+/// with no panic.  QEMU doesn't exit by itself, so it's killed once the
+/// shell has exited, a program has failed, the kernel has panicked, or
+/// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
+/// with status 0 only if all succeeded, and that status must be 0 too.
 struct SmokeStep {
     qemu: QemuStep,
 }
@@ -799,8 +854,7 @@ impl SmokeStep {
                     // Type at each prompt the shell prints, once it's printed,
                     // so the console's echo follows it.  Errors are ignored:
                     // QEMU may have exited, which is reported below.
-                    let prompts = lines.iter().filter(|l| l.starts_with(PROMPT)).count()
-                        + usize::from(smoke_line(&partial).starts_with(PROMPT));
+                    let prompts = count_prompts(&lines, &partial);
                     if typed < SHELL_INPUT.len() && prompts > typed {
                         let _ = stdin.write_all(SHELL_INPUT[typed]).and_then(|_| stdin.flush());
                         typed += 1;
@@ -844,8 +898,21 @@ impl SmokeStep {
             l.strip_prefix("Counter frequency: ")?.strip_suffix(" Hz")?.parse::<u64>().ok()
         });
         let time_at = lines.iter().position(|l| time_line(l).is_some_and(|f| Some(f[3]) == hz));
-        // Then the shell's session, exactly.
+        // Then the shell's session, exactly, and the bind round-trip
+        // after it: the time read through the mount is the line right
+        // after SHELL_OUTPUT, its numbers checked against the counter's
+        // frequency, and BIND_OUTPUT starts right after that line.
         let shell_at = lines.windows(SHELL_OUTPUT.len()).position(|w| w == SHELL_OUTPUT);
+        let bind_at = shell_at.and_then(|s| {
+            let t = s + SHELL_OUTPUT.len();
+            let time_ok =
+                lines.get(t).is_some_and(|l| bind_time_line(l).is_some_and(|f| Some(f[3]) == hz));
+            let b = t + 1;
+            (time_ok
+                && lines.len() >= b + BIND_OUTPUT.len()
+                && lines[b..b + BIND_OUTPUT.len()] == BIND_OUTPUT)
+                .then_some(b)
+        });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
             Err(e) => format!("QEMU exited: {e}"),
@@ -883,6 +950,12 @@ impl SmokeStep {
                 "timed out before the shell exited".to_string()
             } else {
                 "the shell's session isn't exactly right".to_string()
+            })
+        } else if bind_at.is_none() {
+            Some(if timed_out {
+                "timed out before the bind round-trip finished".to_string()
+            } else {
+                "the bind round-trip isn't exactly right".to_string()
             })
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
@@ -1029,6 +1102,24 @@ impl TestStep {
                 "test".to_string(),
                 "--package".to_string(),
                 "echo".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
+            // bind's flag parsing is a library, tested on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "bind".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
+            // unmount's argument parsing is a library, tested on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "unmount".to_string(),
                 "--lib".to_string(),
                 "--target".to_string(),
                 target.to_string(),
@@ -1293,7 +1384,8 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 7] = ["cat", "echo", "elftest", "exectest", "factor", "sh", "sleep"];
+const USER_PROGRAMS: [&str; 9] =
+    ["bind", "cat", "echo", "elftest", "exectest", "factor", "sh", "sleep", "unmount"];
 
 /// The target user programs are built for.
 const USER_TARGET: &str = "aarch64-unknown-none";
@@ -1367,4 +1459,54 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_are_counted_after_output_without_a_newline() {
+        // The session up to the second `cat /bin/time`: each command's
+        // prompt at the start of its line.
+        let lines: Vec<String> = [
+            "% factor 21",
+            "21",
+            "     3",
+            "     7",
+            "",
+            "% cat",
+            "typed at the console",
+            "typed at the console",
+            "% nosuch",
+            "nosuch: '/bin/nosuch' file does not exist",
+            "% echo typed at the shell",
+            "typed at the shell",
+            "% cat /bin/time",
+            "cat: can't open /bin/time: '/bin/time' file does not exist",
+            "% bind /dev /bin",
+            "% cat /bin/time",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        // Seven prompts printed, seven inputs sent: nothing to type yet.
+        assert_eq!(count_prompts(&lines, b""), 7);
+        // The second cat prints the time, which has no trailing newline,
+        // and the shell prints its prompt on the same line.  That prompt
+        // is the eighth, and a start-of-line count misses it, so the test
+        // would never send `unmount /bin` and both sides would wait out
+        // the timeout.
+        let time =
+            format!("{:>11} {:>21} {:>21} {:>21} ", 4, 4823174752u64, 301448422u64, 62500000u64);
+        assert_eq!(time.len(), 78);
+        let mut partial = time.as_bytes().to_vec();
+        partial.extend_from_slice(b"% ");
+        assert_eq!(count_prompts(&lines, &partial), 8);
+        // Once the unmount is typed and echoed, its line carries the
+        // prompt, and the next prompt is a bare one in the partial.
+        let mut lines = lines;
+        lines.push(format!("{time}% unmount /bin"));
+        assert_eq!(count_prompts(&lines, b"% "), 9);
+    }
 }

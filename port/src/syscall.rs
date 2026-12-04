@@ -9,10 +9,11 @@ use core::time::Duration;
 
 use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
 use crate::dat::{Access, ProcArch};
-use crate::dev::{Dev, open_name};
+use crate::dev::{Dev, open_name, open_name_nomount};
 use crate::devpipe;
+use crate::error::{EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, ENOVMEM, Error};
 use crate::exec;
-use crate::error::{EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOVMEM, Error};
+use crate::pgrp::Pgrp;
 use crate::println;
 use crate::proc::{pexit, pwait, rfork, tsleep, yield_now};
 use crate::qio::MAXATOMIC;
@@ -24,8 +25,8 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, OPEN, PIPE, PREAD, PWRITE, RFORK, SEEK,
-    SLEEP, SYSR1,
+    AWAIT, BIND, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, MOUNT, OPEN, PIPE, PREAD, PWRITE,
+    RFORK, SEEK, SLEEP, SYSR1, UNMOUNT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -38,14 +39,17 @@ const TICK: Duration = Duration::from_nanos(1_000_000_000 / timer::HZ);
 pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
     let r = match nr {
         SYSR1 => sysr1(&args),
+        BIND => sysbind::<A>(&args),
         CLOSE => sysclose::<A>(&args),
         DUP => sysdup::<A>(&args),
         EXEC => sysexec::<A>(&args),
         EXITS => sysexits::<A>(&args),
         OPEN => sysopen::<A>(&args),
         BRK_ => sysbrk_::<A>(&args),
+        UNMOUNT => sysunmount::<A>(&args),
         SEEK => sysseek::<A>(&args),
         ERRSTR => syserrstr::<A>(&args),
+        MOUNT => sysmount::<A>(&args),
         AWAIT => sysawait::<A>(&args),
         PREAD => syspread::<A>(&args),
         PWRITE => syspwrite::<A>(&args),
@@ -79,6 +83,15 @@ fn set_errstr<A: ProcArch>(err: &Error) {
         let n = err.text(&mut errstr[..ERRMAX - 1]);
         errstr[n] = 0;
     });
+}
+
+/// The current process's name space, as a new reference to it.
+fn pgrp<A: ProcArch>() -> Arc<Pgrp> {
+    let up = A::up();
+    assert!(!up.is_null(), "syscall: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, use its name space.
+    unsafe { (*up).pgrp.clone() }
 }
 
 /// Run `f` on the current process's file descriptors.
@@ -208,12 +221,76 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, mode) = (args[0] as usize, args[1] as u32);
     openmode(mode)?;
     let name = user_name::<A>(name)?;
-    let c = open_name(&name, mode)?;
+    let c = open_name(&name, mode, &pgrp::<A>())?;
     with_fds::<A, _>(|fds| {
         let fd = freefd(fds)?;
         fds[fd] = Some(c);
         Ok(fd as u64)
     })
+}
+
+/// bind(name0, name1, flag): mount the tree `name0` names on the
+/// directory `name1` names, as Plan 9's sysbind, and return the new
+/// binding's mount id.  The source is resolved as a bind source, so
+/// it crosses a mount point to the tree mounted there; the target is
+/// resolved without crossing, as it is the mount point itself.
+fn sysbind<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (name0, name1, flag) = (args[0] as usize, args[1] as usize, args[2] as u32);
+    let name0 = user_name::<A>(name0)?;
+    let name1 = user_name::<A>(name1)?;
+    let pgrp = pgrp::<A>();
+    let to = open_name(&name0, OREAD, &pgrp)?;
+    let from = open_name_nomount(&name1, OREAD, &pgrp)?;
+    Ok(pgrp.bind(&from, to, flag, None)?)
+}
+
+/// mount(fd, afd, name, flag, spec): mount the file tree the channel
+/// on `fd` names on the directory `name` names, as Plan 9's
+/// sysmount, and return the new binding's mount id.  A process that
+/// may not attach or mount is refused.  The tree is the channel on
+/// `fd` itself: r9 has no devmnt, so there is no 9P attach to a file
+/// server, and `afd` is only taken and closed, as Plan 9's bindmount
+/// closes it.  The descriptors are closed once the tree is mounted,
+/// as Plan 9's bindmount closes them, the mount holding its own
+/// reference to the tree; on a failure they stay open.
+fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (fd, afd, name, flag, spec) =
+        (args[0], args[1] as i64, args[2] as usize, args[3] as u32, args[4] as usize);
+    let pgrp = pgrp::<A>();
+    if pgrp.noattach() {
+        return Err(ENOATTACH.into());
+    }
+    let name = user_name::<A>(name)?;
+    let spec = if spec == 0 { None } else { Some(user_name::<A>(spec)?) };
+    let to = with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, fd, None))?;
+    if afd >= 0 {
+        with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, afd as u64, None))?;
+    }
+    let from = open_name_nomount(&name, OREAD, &pgrp)?;
+    let id = pgrp.bind(&from, to, flag, spec)?;
+    with_fds::<A, _>(|fds| {
+        fds[fd as usize] = None;
+        if afd >= 0 {
+            fds[afd as usize] = None;
+        }
+    });
+    Ok(id)
+}
+
+/// unmount(name0, name1): remove the binding for the tree `name0`
+/// names at the directory `name1` names, or all of them if `name0`
+/// is null, as Plan 9's sysunmount.  The mounted tree is resolved as
+/// an open, so it crosses a mount point to the tree mounted there,
+/// and the mount point is resolved without crossing, as it is the
+/// mount point itself.
+fn sysunmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (name0, name1) = (args[0] as usize, args[1] as usize);
+    let pgrp = pgrp::<A>();
+    let mounted =
+        if name0 == 0 { None } else { Some(open_name(&user_name::<A>(name0)?, OREAD, &pgrp)?) };
+    let from = open_name_nomount(&user_name::<A>(name1)?, OREAD, &pgrp)?;
+    pgrp.unmount(&from, mounted.as_ref())?;
+    Ok(0)
 }
 
 /// pipe(fd): create a pipe and put its two ends on two descriptors, as
@@ -477,8 +554,8 @@ mod tests {
     use super::*;
     use crate::dat::ProcArch;
     use crate::chan::ORDWR;
-    use crate::error::{EHUNGUP, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP};
-    use crate::fake::{Fake, cons_output, fake_cons, user_mem};
+    use crate::error::{EBADARG, EBADFD, EHUNGUP, ENOATTACH, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP, EUNION, EUNMOUNT};
+    use crate::fake::{Fake, Mem, cons_output, fake_cons, user_mem};
     use crate::mcslock::LockNode;
     use crate::mem::PAGE_SIZE_4K;
     use crate::proc::{newproc, reap};
@@ -665,6 +742,151 @@ mod tests {
             mem[NAMEMAX - 1] = b'a';
             assert_eq!(open(), u64::MAX, "NAMEMAX bytes");
             assert_eq!(current_errstr(), ENAMETOOLONG.as_bytes());
+        });
+    }
+
+    #[test]
+    fn bind_mount_and_unmount() {
+        use sys::MBEFORE;
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // The names, NUL-terminated, at fixed offsets in user memory.
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"#/");
+            put(&mut mem, 16, b"/dev");
+            put(&mut mem, 32, b"/dev/boot");
+            put(&mut mem, 48, b"/dev/cons");
+            put(&mut mem, 64, b"#//boot");
+            let at = |off: usize| base as u64 + off as u64;
+            let bind = |n0, n1, flag| syscall::<Fake>(BIND, [n0, n1, flag, 0, 0, 0]);
+            let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            let unmount = |n0, n1| syscall::<Fake>(UNMOUNT, [n0, n1, 0, 0, 0, 0]);
+
+            // Bind #/ over /dev: the mount id comes back, and /dev/boot
+            // is the root device's boot, while /dev/cons is still the
+            // console, from the old node in the union.
+            assert_ne!(bind(at(0), at(16), MBEFORE as u64), u64::MAX, "bind");
+            assert_ne!(open(at(32), OREAD as u64), u64::MAX, "/dev/boot");
+            assert_ne!(open(at(48), OREAD as u64), u64::MAX, "/dev/cons");
+            // A bad flag, and an unmount of a tree that is not mounted
+            // there, fail.
+            assert_eq!(bind(at(0), at(16), 0x20), u64::MAX, "a bad flag");
+            assert_eq!(current_errstr(), EBADARG.as_bytes(), "a bad flag");
+            assert_eq!(unmount(at(64), at(16)), u64::MAX, "a tree not mounted there");
+            assert_eq!(current_errstr(), EUNION.as_bytes(), "a tree not mounted there");
+            // Unmounting all of /dev takes boot away and leaves cons.
+            assert_eq!(unmount(0, at(16)), 0, "unmount");
+            assert_eq!(open(at(32), OREAD as u64), u64::MAX, "boot, gone");
+            assert_eq!(current_errstr(), b"'/dev/boot' file does not exist", "boot, gone");
+            assert_ne!(open(at(48), OREAD as u64), u64::MAX, "cons, back");
+            assert_eq!(unmount(0, at(16)), u64::MAX, "nothing mounted");
+            assert_eq!(current_errstr(), EUNMOUNT.as_bytes(), "nothing mounted");
+        });
+    }
+
+    #[test]
+    fn read_time_through_a_bind_mount() {
+        // What the aarch64 smoke test does (CI run 47438885972): bind /dev
+        // over /bin, then open and read /bin/time through the mount,
+        // entirely through syscalls, as the shell's cat does. The read must
+        // return the time and then EOF. The guest hang turned out to be the
+        // smoke harness's prompt count, not this, but this pins the
+        // syscall side down.
+        use sys::MBEFORE;
+        as_proc(|| {
+            static CLOCK: crate::clock::Ops =
+                crate::clock::Ops { now: || 1000, frequency: || 1000, set_timer: |_| {} };
+            crate::clock::init(&CLOCK);
+            crate::devroot::init(&BOOT);
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"/dev");
+            put(&mut mem, 16, b"/bin");
+            put(&mut mem, 32, b"/bin/time");
+            let at = |off: usize| base as u64 + off as u64;
+            let bind = |n0, n1, flag| syscall::<Fake>(BIND, [n0, n1, flag, 0, 0, 0]);
+            let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            let pread = |fd, len, off| syscall::<Fake>(PREAD, [fd, base as u64, len, off, 0, 0]);
+
+            assert_ne!(bind(at(0), at(16), MBEFORE as u64), u64::MAX, "bind /dev over /bin");
+            let fd = open(at(32), OREAD as u64);
+            assert_ne!(fd, u64::MAX, "/bin/time");
+            // As cat reads it: all of it, then nothing, its end.
+            assert_eq!(pread(fd, 600, u64::MAX), 78, "the whole time text");
+            assert_eq!(pread(fd, 600, u64::MAX), 0, "the end");
+            let fields: Vec<&str> = core::str::from_utf8(&mem.0[..78])
+                .unwrap()
+                .split_whitespace()
+                .collect();
+            assert_eq!(fields, ["1", "1000000000", "1000", "1000"], "the time, through the mount");
+        });
+    }
+
+    #[test]
+    fn mount_mounts_the_tree_on_a_descriptor() {
+        use sys::MBEFORE;
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"#c");
+            put(&mut mem, 16, b"/dev");
+            put(&mut mem, 32, b"/dev/cons");
+            let at = |off: usize| base as u64 + off as u64;
+            let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            let close = |fd| syscall::<Fake>(CLOSE, [fd, 0, 0, 0, 0, 0]);
+            // The console's root, on a descriptor, mounted over /dev.
+            let fd = open(at(0), OREAD as u64);
+            assert_ne!(fd, u64::MAX, "#c");
+            let mount = syscall::<Fake>(MOUNT, [fd, u64::MAX, at(16), MBEFORE as u64, 0, 0]);
+            assert_ne!(mount, u64::MAX, "mount");
+            // The descriptor is closed by the mount, and the tree shows.
+            assert_eq!(close(fd), u64::MAX, "the descriptor, closed");
+            assert_eq!(current_errstr(), EBADFD.as_bytes(), "the descriptor, closed");
+            assert_ne!(open(at(32), OREAD as u64), u64::MAX, "/dev/cons");
+            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(16), 0, 0, 0, 0]), 0, "unmount");
+        });
+    }
+
+    #[test]
+    fn noattach_refuses_mount_but_not_bind() {
+        use sys::{MBEFORE, RFNOMNT};
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"#c");
+            put(&mut mem, 16, b"/dev");
+            let at = |off: usize| base as u64 + off as u64;
+            let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            // No mounts may be attached from here on.
+            assert_eq!(syscall::<Fake>(RFORK, [RFNOMNT as u64, 0, 0, 0, 0, 0]), 0, "rfork");
+            let fd = open(at(0), OREAD as u64);
+            assert_ne!(fd, u64::MAX, "#c");
+            let mount = syscall::<Fake>(MOUNT, [fd, u64::MAX, at(16), MBEFORE as u64, 0, 0]);
+            assert_eq!(mount, u64::MAX, "mount, refused");
+            assert_eq!(current_errstr(), ENOATTACH.as_bytes(), "mount, refused");
+            // A bind of a local name is still allowed.
+            assert_ne!(
+                syscall::<Fake>(BIND, [at(0), at(16), MBEFORE as u64, 0, 0, 0]),
+                u64::MAX,
+                "bind, allowed"
+            );
+            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(16), 0, 0, 0, 0]), 0, "unmount");
         });
     }
 
