@@ -18,6 +18,9 @@ const MBOX_WRITE: usize = 0x20;
 const MBOX_FULL: u32 = 0x8000_0000;
 const MBOX_EMPTY: u32 = 0x4000_0000;
 
+/// Upper bound on polling iterations for any single mailbox wait.
+const MBOX_MAX_SPINS: usize = 10_000_000;
+
 static MAILBOX: Lock<Option<Mailbox>> = Lock::new("mailbox", None);
 
 /// Mailbox init.  Mainly initialises a lock to ensure only one mailbox request
@@ -74,9 +77,12 @@ impl Mailbox {
             .ok_or("can't find mbox")
     }
 
-    fn request(&self) {
+    /// Submit the request buffer and wait for the matching response.  Every
+    /// wait is bounded so a dead or wedged VideoCore produces an error rather
+    /// than a silent hang.
+    fn request(&self) -> Result<()> {
         // Read status register until full flag not set
-        while (read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_FULL) != 0 {}
+        spin_while(|| (read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_FULL) != 0)?;
 
         // Write the request address combined with the channel to the write register
         let channel = ChannelId::ArmToVc as u32;
@@ -84,16 +90,26 @@ impl Mailbox {
         let r = (uart_mbox_u32 & !0xF) | channel;
         write_reg(&self.mbox_virtrange, MBOX_WRITE, r);
 
-        // Wait for response
-        // FIXME: two infinite loops - could go awry
-        loop {
-            while (read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_EMPTY) != 0 {}
-            let response = read_reg(&self.mbox_virtrange, MBOX_READ);
-            if response == r {
-                break;
+        // Wait for response; responses to other requests are discarded.
+        for _ in 0..MBOX_MAX_SPINS {
+            spin_while(|| (read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_EMPTY) != 0)?;
+            if read_reg(&self.mbox_virtrange, MBOX_READ) == r {
+                return Ok(());
             }
         }
+        Err("mailbox response not received")
     }
+}
+
+/// Spin while `busy` holds, giving up after `MBOX_MAX_SPINS` iterations.
+fn spin_while(mut busy: impl FnMut() -> bool) -> Result<()> {
+    for _ in 0..MBOX_MAX_SPINS {
+        if !busy() {
+            return Ok(());
+        }
+        core::hint::spin_loop();
+    }
+    Err("mailbox request timed out")
 }
 
 #[repr(u8)]
@@ -157,7 +173,7 @@ where
                 msg
             };
 
-            mb.request();
+            mb.request().expect("mailbox request failed");
             unsafe { msg.response.tags.body }
         })
         .expect("mailbox not initialised")
