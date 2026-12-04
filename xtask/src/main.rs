@@ -123,6 +123,8 @@ impl RustupState {
     }
 }
 
+mod x86_smoke;
+
 fn main() {
     let matches = clap::Command::new("xtask")
         .version("0.1.0")
@@ -212,7 +214,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("smoke")
-                .about("Boot r9 under QEMU, type at its console, and check that the user programs run")
+                .about("Boot r9 under QEMU and check the serial console")
                 .args(&[
                     clap::arg!(--release "Build a release version").conflicts_with("debug"),
                     clap::arg!(--debug "Build a debug version").conflicts_with("release"),
@@ -252,7 +254,7 @@ fn main() {
             let s1 = BuildStep::new(m);
             let s2 = DistStep::new(m);
             let s3 = SmokeStep::new(m);
-            s1.run().and_then(|_| s2.run()).and_then(|_| s3.run())
+            s3.validate().and_then(|_| s1.run()).and_then(|_| s2.run()).and_then(|_| s3.run())
         }
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
@@ -505,7 +507,7 @@ impl QemuStep {
     }
 
     fn run(self) -> Result<()> {
-        let mut cmd = self.command()?;
+        let mut cmd = self.command(false)?;
         let status = annotated_status(&mut cmd)?;
         if !status.success() {
             return Err("qemu failed".into());
@@ -514,7 +516,7 @@ impl QemuStep {
     }
 
     /// The QEMU command to run r9 with, with its serial console on stdio.
-    fn command(&self) -> Result<Command> {
+    fn command(&self, boot_smoke: bool) -> Result<Command> {
         let target = self.arch.target();
         let dir = self.profile.dir();
         let qemu_system = self.arch.qemu_system();
@@ -604,11 +606,13 @@ impl QemuStep {
                     cmd.arg("-M").arg("q35");
                     cmd.arg("-cpu").arg("qemu64,pdpe1gb,xsaveopt,fsgsbase,apic,msr");
                 }
-                cmd.arg("-smp");
-                cmd.arg("8");
-                cmd.arg("-s");
-                cmd.arg("-m");
-                cmd.arg("8192");
+                if boot_smoke {
+                    cmd.args([
+                        "-smp", "2", "-m", "1024", "-nic", "none", "-monitor", "none", "-no-reboot",
+                    ]);
+                } else {
+                    cmd.args(["-smp", "8", "-s", "-m", "8192"]);
+                }
                 if self.wait_for_gdb {
                     cmd.arg("-s").arg("-S");
                 }
@@ -724,11 +728,20 @@ impl SmokeStep {
         Self { qemu }
     }
 
-    fn run(self) -> Result<()> {
-        if self.qemu.arch != Arch::Aarch64 {
-            return Err("smoke test: only aarch64 runs user programs".into());
+    fn validate(&self) -> Result<()> {
+        match self.qemu.arch {
+            Arch::Aarch64 => Ok(()),
+            Arch::X86_64 if !self.qemu.semihosting => Ok(()),
+            Arch::X86_64 => Err("smoke test: x86-64 does not use semihosting".into()),
+            Arch::Riscv64 => Err("smoke test: RISC-V is not supported".into()),
         }
-        let mut cmd = self.qemu.command()?;
+    }
+
+    fn run(self) -> Result<()> {
+        if self.qemu.arch == Arch::X86_64 {
+            return x86_smoke::run(self.qemu.command(true)?);
+        }
+        let mut cmd = self.qemu.command(false)?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", cmd.get_program().display()))?;
         let stdout = child.stdout.take().ok_or("smoke test: no stdout from QEMU")?;

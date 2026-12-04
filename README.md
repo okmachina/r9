@@ -52,6 +52,14 @@ R9 can be run using qemu for the various supported architectures:
 | x86-64 (with kvm) | q35               | cargo xtask qemu --arch x86-64 --kvm --verbose |
 | riscv             | virt              | cargo xtask qemu --arch riscv64 --verbose      |
 
+## Boot smoke tests
+
+Run `cargo xtask smoke --arch x86-64` to boot the kernel and check its
+serial console in CI or locally. The test checks a context switch and a
+return from the breakpoint trap. This is a kernel boot check, not a
+userspace smoke test. On aarch64, `cargo xtask smoke --arch aarch64
+--semihosting` exercises the kernel's user programs and console shell.
+
 ## Running on Real Hardware™️
 
 R9 has been run on the following hardware to a greater or lesser degree:
