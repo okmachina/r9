@@ -306,6 +306,10 @@ mod runtime;
 static ECHO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/echo"));
 static CAT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cat"));
 
+/// bind and unmount, built by xtask (user/bind and user/unmount).
+static BIND: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/bind"));
+static UNMOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/unmount"));
+
 /// sleep and factor, built by xtask (user/sleep and user/factor).
 static SLEEP: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sleep"));
 static FACTOR: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/factor"));
@@ -315,11 +319,13 @@ static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 
 /// The programs in #/boot, and so in /bin.
 static BOOT: &[BootFile] = &[
+    BootFile { name: "bind", data: BIND },
     BootFile { name: "cat", data: CAT },
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "factor", data: FACTOR },
     BootFile { name: "sh", data: SH },
     BootFile { name: "sleep", data: SLEEP },
+    BootFile { name: "unmount", data: UNMOUNT },
 ];
 
 /// factor's argument: 94906249 times 94906247, the largest product of two

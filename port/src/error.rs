@@ -17,8 +17,14 @@ pub const EGREG: &str = "jmk added reentrancy for threads";
 pub const EHUNGUP: &str = "i/o on hungup channel";
 pub const EINUSE: &str = "device or object already in use";
 pub const EISDIR: &str = "file is a directory";
+/// The two sides of a mount are not both directories, as Plan 9's
+/// Emount, "inconsistent mount" (error.h).
+pub const EMOUNT: &str = "inconsistent mount";
 pub const ENAMETOOLONG: &str = "name too long";
 pub const ENEGOFF: &str = "negative i/o offset";
+/// A mount is not allowed here, as Plan 9's Enoattach,
+/// "mount/attach disallowed" (error.h).
+pub const ENOATTACH: &str = "mount/attach disallowed";
 pub const ENOCHILD: &str = "no living children";
 pub const ENOFD: &str = "no free file descriptors";
 pub const ENONEXIST: &str = "file does not exist";
@@ -27,6 +33,12 @@ pub const ENOTDIR: &str = "not a directory";
 pub const ENOVMEM: &str = "virtual memory allocation failed";
 pub const EPERM: &str = "permission denied";
 pub const ESOVERLAP: &str = "segments overlap";
+/// The name is not mounted, as Plan 9's Eunmount, "not mounted"
+/// (error.h).
+pub const EUNMOUNT: &str = "not mounted";
+/// The mount is not in the union, as Plan 9's Eunion, "not in union"
+/// (error.h).
+pub const EUNION: &str = "not in union";
 
 /// An error as a syscall reports it: one of the strings above, or one from
 /// resolving a name, which shows the name, as Plan 9's namelenerror does.

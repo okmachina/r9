@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
+use crate::pgrp::{Pgrp, same_dir};
 use crate::{devcons, devpipe, devroot};
 use crate::error::{EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, Error};
 use sys::ERRMAX;
@@ -61,8 +62,10 @@ fn devno(dc: char) -> Option<&'static dyn Dev> {
 }
 
 /// The names in the root and the # names they stand for, as Plan 9's
-/// /lib/namespace binds #c on /dev, and its boot binds /bin.  There's no
-/// bind yet, so every process sees this one table.
+/// /lib/namespace binds #c on /dev, and its boot binds /bin.  A bind
+/// over one of them hangs its tree on the directory the # name
+/// attaches, so the bound name is the mount point, and what is bound
+/// on it is what the name shows.
 static BINDS: &[(&str, &str)] = &[("bin", "#//boot"), ("dev", "#c")];
 
 /// The device, attach spec and path a # name names, from what follows its
@@ -136,28 +139,72 @@ fn end(name: &str, elem: &str) -> usize {
     start + elem.len()
 }
 
-/// The channel `name` opens in `omode`, as Plan 9's namec: the mode is
-/// checked first, as Plan 9's sysopen does with openmode, then an empty name
-/// refused, as namec's first check, then the name resolved, the device
-/// attached, the path walked an element at a time, and the channel opened in
-/// the mode without OCEXEC, which is recorded on the channel.  A directory
-/// can't be opened OEXEC.  An error from the walk or after it shows the name as namec's
-/// does: up to the element that failed, or for an element that isn't a
-/// directory, up to that element; past the walk, the whole name; and none if
-/// the name has no elements.
-pub(crate) fn open_name(name: &str, omode: u32) -> Result<Arc<Chan>, Error> {
+/// The channel `name` opens in `omode`, in the name space `pgrp`,
+/// as Plan 9's namec: the mode is checked first, as Plan 9's sysopen
+/// does with openmode, then an empty name refused, as namec's first
+/// check, then the name resolved, the device attached, the path walked
+/// an element at a time, and the channel opened in the mode without
+/// OCEXEC, which is recorded on the channel.  A directory can't be
+/// opened OEXEC.  A # name never crosses a mount point, as Plan 9's
+/// namec sets nomount for one.  Any other name crosses one: a
+/// directory that is a mount point shows the bindings on it, in
+/// order, as Plan 9's walk tries the union, and `..` from a mounted
+/// tree's root steps back to the directory it is mounted on, as
+/// Plan 9's undomount does.  An error from the walk or after it shows
+/// the name as namec's does: up to the element that failed, or for an
+/// element that isn't a directory, up to that element; past the walk,
+/// the whole name; and none if the name has no elements.
+pub(crate) fn open_name(name: &str, omode: u32, pgrp: &Pgrp) -> Result<Arc<Chan>, Error> {
+    open_name_cross(name, omode, pgrp, !name.starts_with('#'))
+}
+
+/// The channel `name` opens in `omode`, without crossing a mount
+/// point, as Plan 9's namec with Amount: for the target of a bind,
+/// mount or unmount, which is the mount point itself, not what is
+/// mounted on it.
+pub(crate) fn open_name_nomount(name: &str, omode: u32, pgrp: &Pgrp) -> Result<Arc<Chan>, Error> {
+    open_name_cross(name, omode, pgrp, false)
+}
+
+fn open_name_cross(name: &str, omode: u32, pgrp: &Pgrp, cross: bool) -> Result<Arc<Chan>, Error> {
     chan::openmode(omode)?;
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
     let Start { mut c, elems, mustbedir, mut walked } = resolve(name)?;
-    let dev = c.dev();
+    // The mount points crossed into, as Plan 9's namec keeps a Path:
+    // each entry is the directory mounted on, and the tree mounted
+    // there, so `..` can step back out of a mounted tree.  Only a
+    // crossing into a different tree is kept: mounting a directory
+    // on itself is no step at all.
+    let mut crossed: Vec<(Arc<Chan>, Arc<Chan>)> = Vec::new();
     for elem in elems {
         if c.qid().kind != QTDIR {
             return Err(nameerror(name, walked, ENOTDIR));
         }
         walked = end(name, elem);
-        c = dev.walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
+        if elem == ".." {
+            // `..` is never domounted, as Plan 9's walk skips it: from
+            // a mounted tree's root it steps back to the directory it
+            // is mounted on, and from anywhere else it walks in the
+            // device.
+            if let Some((from, to)) = crossed.last()
+                && same_dir(&c, to)
+            {
+                c = from.clone();
+                crossed.pop();
+                continue;
+            }
+            c = c.dev().walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
+            continue;
+        }
+        c = walk_in(&c, elem, pgrp, cross, &mut crossed)
+            .map_err(|err| nameerror(name, walked, err))?;
+    }
+    // The final channel, as Plan 9's namec domounts it for Aopen:
+    // opening a mount point opens what is mounted on it.
+    if cross && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        c = mount.target;
     }
     let whole = if walked == 0 { 0 } else { name.len() };
     if mustbedir && c.qid().kind != QTDIR {
@@ -166,11 +213,53 @@ pub(crate) fn open_name(name: &str, omode: u32) -> Result<Arc<Chan>, Error> {
     if omode & 3 == OEXEC && c.qid().kind == QTDIR {
         return Err(nameerror(name, whole, EEXECDIR));
     }
+    let dev = c.dev();
     let c = dev.open(&c, omode & !OCEXEC).map_err(|err| nameerror(name, whole, err))?;
     if omode & OCEXEC != 0 {
         c.set_cexec();
     }
     Ok(c)
+}
+
+/// Walk `elem` in `c`, as Plan 9's walk: if `c` is a mount point, try
+/// each binding in order, as Plan 9's walk tries the union, and step
+/// into the one that has the element.  The crossing is recorded in
+/// `crossed`, as Plan 9's namec keeps a Path, so `..` can step back
+/// out.  Without crossing, walk in `c` itself, as Plan 9's walk with
+/// nomount.  If no binding has the element, the first binding's
+/// error is the one reported.
+fn walk_in(
+    c: &Arc<Chan>,
+    elem: &str,
+    pgrp: &Pgrp,
+    cross: bool,
+    crossed: &mut Vec<(Arc<Chan>, Arc<Chan>)>,
+) -> crate::Result<Arc<Chan>> {
+    if !cross {
+        return c.dev().walk(c, &[elem]);
+    }
+    let mounts = pgrp.mounts_at(c);
+    if mounts.is_empty() {
+        return c.dev().walk(c, &[elem]);
+    }
+    let mut err = None;
+    for mount in &mounts {
+        let to = &mount.target;
+        match to.dev().walk(to, &[elem]) {
+            Ok(next) => {
+                if !same_dir(c, to) {
+                    crossed.push((c.clone(), to.clone()));
+                }
+                return Ok(next);
+            }
+            Err(e) => {
+                if err.is_none() {
+                    err = Some(e);
+                }
+            }
+        }
+    }
+    Err(err.expect("a mount point has a binding"))
 }
 
 /// The error `err` from resolving `name`, showing its first `len` bytes, as
@@ -253,9 +342,15 @@ mod tests {
         devpath(name).map(|(d, s, p)| (d.dc(), s, p))
     }
 
+    /// Open `name` in an empty name space, as the tests that cross
+    /// no mount do.
+    fn open(name: &str, omode: u32) -> Result<Arc<Chan>, Error> {
+        open_name(name, omode, &Pgrp::new())
+    }
+
     /// The text of the error a name's open fails with.
     fn err(name: &str, omode: u32) -> String {
-        text(&open_name(name, omode).err().expect("the open to fail"))
+        text(&open(name, omode).err().expect("the open to fail"))
     }
 
     /// An error's text, as the error string would hold it.
@@ -318,7 +413,7 @@ mod tests {
     #[test]
     fn opens() {
         // A bare #c opens the root channel.
-        let c = open_name("#c", OREAD).expect("a bare #c");
+        let c = open("#c", OREAD).expect("a bare #c");
         assert_eq!(c.qid().path, 0);
         assert_eq!(c.qid().kind, QTDIR);
         assert_eq!(c.mode(), OREAD);
@@ -326,7 +421,7 @@ mod tests {
         assert_eq!(c.offset(), 0, "an opened channel's offset");
 
         // #c/cons, in the access its 0220 grants, and the flags strip.
-        let c = open_name("#c/cons", OWRITE | OTRUNC).expect("#c/cons");
+        let c = open("#c/cons", OWRITE | OTRUNC).expect("#c/cons");
         assert_eq!(c.qid().path, 1);
         assert_eq!(c.qid().kind, QTFILE);
         assert_eq!(c.mode(), OWRITE, "the flags strip");
@@ -351,8 +446,8 @@ mod tests {
         assert_eq!(err("#c", OREAD | OTRUNC), "permission denied", "a directory truncated");
 
         // OCEXEC is recorded on the channel, and doesn't reach the device.
-        assert!(open_name("#c/cons", OWRITE | OCEXEC).expect("OCEXEC").cexec(), "OCEXEC");
-        assert!(!open_name("#c/cons", OWRITE).expect("cons").cexec(), "no OCEXEC");
+        assert!(open("#c/cons", OWRITE | OCEXEC).expect("OCEXEC").cexec(), "OCEXEC");
+        assert!(!open("#c/cons", OWRITE).expect("cons").cexec(), "no OCEXEC");
 
         // An empty name, after the mode, as sysopen's openmode comes
         // before namec's first check.
@@ -376,9 +471,9 @@ mod tests {
         // a . is skipped.
         assert_eq!(err("#c/cons/", OWRITE), "'#c/cons/' not a directory", "a trailing slash");
         assert_eq!(err("#c/cons/.", OWRITE), "'#c/cons/.' not a directory", "a trailing .");
-        open_name("#c//cons", OWRITE).expect("a doubled slash");
-        open_name("#c/./cons", OWRITE).expect("a .");
-        open_name("#c/", OREAD).expect("the root, with a trailing slash");
+        open("#c//cons", OWRITE).expect("a doubled slash");
+        open("#c/./cons", OWRITE).expect("a .");
+        open("#c/", OREAD).expect("the root, with a trailing slash");
 
         // A bad # prefix, before there's a name to show.
         assert_eq!(err("#x/cons", OWRITE), "unknown device in # filename", "an unknown device");
@@ -422,7 +517,7 @@ mod tests {
         for (name, target) in BINDS {
             let path = alloc::format!("/{name}");
             let bound = resolve(&path).expect("a bound name");
-            let c = open_name(target, OREAD).expect("its target");
+            let c = open(target, OREAD).expect("its target");
             assert_eq!(bound.c.dev().dc(), c.dev().dc(), "{name}'s device");
             assert_eq!(bound.c.qid(), c.qid(), "{name}'s directory");
         }
@@ -431,12 +526,12 @@ mod tests {
     #[test]
     fn opens_through_dev() {
         fake_cons();
-        let c = open_name("/dev/cons", OWRITE).expect("/dev/cons");
+        let c = open("/dev/cons", OWRITE).expect("/dev/cons");
         assert_eq!(c.qid().path, 1, "the same file as #c/cons");
         assert_eq!(c.dev().write(&c, b"dev\n", 0).expect("a write"), 4);
         assert_eq!(cons_output(), b"dev\r\n", "through the console");
 
-        let root = open_name("/dev", OREAD).expect("/dev");
+        let root = open("/dev", OREAD).expect("/dev");
         assert_eq!(root.qid().kind, QTDIR, "the console's root");
 
         assert_eq!(err("/dev/pid", OWRITE), "'/dev/pid' permission denied", "pid's permissions");
@@ -450,16 +545,62 @@ mod tests {
     #[test]
     fn dotdot_walks_up_a_devices_table() {
         // .. is a no-op at a device's root, as Plan 9's devgen gives it.
-        assert_eq!(open_name("#c/..", OREAD).expect("#c/..").qid().path, 0, "the root");
-        let c = open_name("#c/../cons", OWRITE).expect("#c/../cons");
+        assert_eq!(open("#c/..", OREAD).expect("#c/..").qid().path, 0, "the root");
+        let c = open("#c/../cons", OWRITE).expect("#c/../cons");
         assert_eq!(c.qid().path, 1, "cons, from the root's ..");
-        assert_eq!(open_name("/dev/../time", OREAD).expect("/dev/../time").qid().path, 2);
+        assert_eq!(open("/dev/../time", OREAD).expect("/dev/../time").qid().path, 2);
         // From #/'s boot, it's #/'s root, and from there, the root again.
         for name in ["#//boot/..", "#//boot/../..", "/bin/.."] {
-            let c = open_name(name, OREAD).expect(name);
+            let c = open(name, OREAD).expect(name);
             assert_eq!((c.dev().dc(), c.qid().path, c.qid().kind), ('/', 0, QTDIR), "{name}");
         }
-        assert!(open_name("#//boot/../boot", OREAD).is_ok(), "boot, back down");
+        assert!(open("#//boot/../boot", OREAD).is_ok(), "boot, back down");
+    }
+
+    #[test]
+    fn binds_show_through() {
+        use crate::devroot::{BootFile, init as root_init};
+        use sys::MBEFORE;
+        // /bin has echo, so the union shows both trees.
+        static FILES: &[BootFile] = &[BootFile { name: "echo", data: b"echo's image" }];
+        root_init(&FILES);
+        let pgrp = Pgrp::new();
+        // Bind #c over /bin: /bin/cons is the console, and /bin/echo
+        // is still there, from the old node in the union.
+        let from = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        let to = open_name("#c", OREAD, &pgrp).expect("#c");
+        pgrp.bind(&from, to, MBEFORE, None).expect("bind");
+        let c = open_name("/bin/cons", OREAD, &pgrp).expect("/bin/cons");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 1), "the console, through /bin");
+        let c = open_name("/bin/echo", OREAD, &pgrp).expect("/bin/echo");
+        assert_eq!(c.dev().dc(), '/', "the old node, through the union");
+        // A # name never crosses a mount point.
+        let c = open_name("#//boot/echo", OREAD, &pgrp).expect("#//boot/echo");
+        assert_eq!(c.dev().dc(), '/', "the root device, directly");
+        // Opening the mount point opens what is mounted on it.
+        let c = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 0), "the mounted tree's root");
+        // Unmounting shows the old tree again.
+        pgrp.unmount(&from, None).expect("unmount");
+        assert!(open_name("/bin/cons", OREAD, &pgrp).is_err(), "cons, gone again");
+        assert!(open_name("/bin/echo", OREAD, &pgrp).is_ok(), "echo, back");
+    }
+
+    #[test]
+    fn dotdot_steps_out_of_a_mount() {
+        use sys::MBEFORE;
+        let pgrp = Pgrp::new();
+        // Bind #/ over /dev: /dev/boot is the root device's boot, and
+        // .. from it is the root device's root.
+        let from = open_name("/dev", OREAD, &pgrp).expect("/dev");
+        let to = open_name("#/", OREAD, &pgrp).expect("#/");
+        pgrp.bind(&from, to, MBEFORE, None).expect("bind");
+        let c = open_name("/dev/boot/..", OREAD, &pgrp).expect("/dev/boot/..");
+        assert_eq!((c.dev().dc(), c.qid().path), ('/', 0), "the mounted tree's root");
+        // .. from there steps back out of the mount to /dev, and the
+        // final open crosses /dev to what is mounted on it again.
+        let c = open_name("/dev/boot/../..", OREAD, &pgrp).expect("/dev/boot/../..");
+        assert_eq!((c.dev().dc(), c.qid().path), ('/', 0), "back out, and crossed again");
     }
 
     #[test]
@@ -496,13 +637,13 @@ mod tests {
     #[test]
     fn writes() {
         fake_cons();
-        let c = open_name("#c/cons", OWRITE).expect("cons");
+        let c = open("#c/cons", OWRITE).expect("cons");
         assert_eq!(c.dev().write(&c, b"hi\n", 0).expect("a write"), 3);
         assert_eq!(cons_output(), b"hi\r\n", "through the console");
 
         // A directory's read isn't supported yet.
         let mut buf = [0u8; 4];
-        let root = open_name("#c", OREAD).expect("the root");
+        let root = open("#c", OREAD).expect("the root");
         assert_eq!(root.dev().read(&root, &mut buf, 0), Err(ENOTSUP), "a directory read");
     }
 }

@@ -35,7 +35,12 @@ const CHUNK: usize = 64 * 1024;
 /// replaces the old.  Plan 9 can't fail there, as it pages on demand, but
 /// r9 maps eagerly, so a failure there exits the process with the error.
 pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs, Error> {
-    let c = open_name(&name, OEXEC)?;
+    let up = A::up();
+    assert!(!up.is_null(), "exec: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, use its name space.
+    let pgrp = unsafe { (*up).pgrp.clone() };
+    let c = open_name(&name, OEXEC, &pgrp)?;
     let image = read_image(&c, A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO)?;
     drop(c);
     layout::<A>(&elf::parse(&image).map_err(|_| EBADEXEC)?)?;
@@ -319,6 +324,7 @@ mod tests {
     use super::*;
     use crate::dat::ProcArch;
     use crate::fake::{Fake, USTKTOP, mapped, user_mem};
+    use crate::pgrp::Pgrp;
 
     /// The ELF loader's test program, built by xtask (user/elftest).
     static ELFTEST: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/elftest"));
@@ -527,7 +533,7 @@ mod tests {
         use crate::chan::{OCEXEC, OWRITE};
         let mut p = crate::proc::newproc::<Fake>(|| {}).expect("newproc");
         Fake::set_up(&mut *p);
-        let cexec = open_name("#c/cons", OWRITE | OCEXEC).expect("an OCEXEC open");
+        let cexec = open_name("#c/cons", OWRITE | OCEXEC, &Pgrp::new()).expect("an OCEXEC open");
         assert!(cexec.cexec(), "OCEXEC is recorded");
         p.fds().with(|fds| {
             fds[3] = Some(cexec.clone());

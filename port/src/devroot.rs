@@ -124,6 +124,7 @@ mod tests {
     use crate::chan::OWRITE;
     use crate::dev::open_name;
     use crate::error::Error;
+    use crate::pgrp::Pgrp;
 
     static FILES: &[BootFile] =
         &[BootFile { name: "echo", data: b"echo's image" }, BootFile { name: "cat", data: b"cat" }];
@@ -139,13 +140,13 @@ mod tests {
     #[test]
     fn bin_reads_a_registered_file() {
         init(&FILES);
-        let c = open_name("/bin/echo", OREAD).expect("/bin/echo");
+        let c = open_name("/bin/echo", OREAD, &Pgrp::new()).expect("/bin/echo");
         assert_eq!(c.length(), 12, "the image's length");
         assert_eq!(read(&c, 0, 100).expect("a read"), b"echo's image");
         assert_eq!(read(&c, 7, 3).expect("a read from an offset"), b"ima");
         assert_eq!(read(&c, 12, 100).expect("the end"), b"");
 
-        let c = open_name("#//boot/cat", OREAD).expect("#//boot/cat");
+        let c = open_name("#//boot/cat", OREAD, &Pgrp::new()).expect("#//boot/cat");
         assert_eq!(read(&c, 0, 100).expect("a read"), b"cat", "the same files through #/");
     }
 
@@ -153,25 +154,28 @@ mod tests {
     fn boot_is_as_plan9s() {
         init(&FILES);
         // The directories are 0555, and open OREAD only.
-        assert_eq!(open_name("/bin", OREAD).expect("/bin").qid().kind, QTDIR);
-        assert_eq!(open_name("#/", OREAD).expect("#/").qid().kind, QTDIR);
-        assert_eq!(open_name("/bin", OWRITE).err(), Some(Error::Name("/bin".into(), EPERM)));
+        assert_eq!(open_name("/bin", OREAD, &Pgrp::new()).expect("/bin").qid().kind, QTDIR);
+        assert_eq!(open_name("#/", OREAD, &Pgrp::new()).expect("#/").qid().kind, QTDIR);
+        assert_eq!(
+            open_name("/bin", OWRITE, &Pgrp::new()).err(),
+            Some(Error::Name("/bin".into(), EPERM))
+        );
 
         // A file's open checks no permission, as rootopen's, and its write
         // is Egreg, as rootwrite's.
-        let c = open_name("/bin/echo", OWRITE).expect("a write open");
+        let c = open_name("/bin/echo", OWRITE, &Pgrp::new()).expect("a write open");
         assert_eq!(c.dev().write(&c, b"x", 0), Err(EGREG));
 
         assert_eq!(
-            open_name("/bin/nosuch", OREAD).err(),
+            open_name("/bin/nosuch", OREAD, &Pgrp::new()).err(),
             Some(Error::Name("/bin/nosuch".into(), ENONEXIST))
         );
         assert_eq!(
-            open_name("/bin/echo/x", OREAD).err(),
+            open_name("/bin/echo/x", OREAD, &Pgrp::new()).err(),
             Some(Error::Name("/bin/echo".into(), ENOTDIR))
         );
         assert_eq!(
-            open_name("#//nosuch", OREAD).err(),
+            open_name("#//nosuch", OREAD, &Pgrp::new()).err(),
             Some(Error::Name("#//nosuch".into(), ENONEXIST)),
             "only boot is in the root"
         );
@@ -180,7 +184,7 @@ mod tests {
     #[test]
     fn boot_is_empty_until_registered() {
         assert_eq!(
-            open_name("/bin/echo", OREAD).err(),
+            open_name("/bin/echo", OREAD, &Pgrp::new()).err(),
             Some(Error::Name("/bin/echo".into(), ENONEXIST))
         );
     }

@@ -11,6 +11,7 @@ use crate::chan::Fds;
 use crate::mcslock::Lock;
 use crate::mem::{PhysAddr, VirtRange};
 use crate::pagealloc::PageAllocError;
+use crate::pgrp::Pgrp;
 use crate::timer::Timer;
 
 /// A kind of access to memory.
@@ -209,6 +210,9 @@ pub struct Proc<A: ProcArch> {
     /// share with other processes.  newproc opens the console on 0, 1 and 2.
     /// None once it has exited, so pexit can let them go without allocating.
     pub(crate) fds: Option<Arc<Fds>>,
+    /// The process's name space, as Plan 9's up->pgrp, which it may
+    /// share with other processes.  newproc starts with an empty one.
+    pub(crate) pgrp: Arc<Pgrp>,
     /// Set by pexit.  Empty means success, as in Plan 9.
     pub(crate) exit_status: Vec<u8>,
     /// The error string of the last syscall that failed, NUL-terminated, as

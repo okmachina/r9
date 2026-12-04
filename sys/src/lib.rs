@@ -5,6 +5,7 @@
 #![no_std]
 
 pub const SYSR1: u64 = 0;
+pub const BIND: u64 = 2;
 pub const CLOSE: u64 = 4;
 pub const DUP: u64 = 5;
 pub const EXEC: u64 = 7;
@@ -14,8 +15,10 @@ pub const SLEEP: u64 = 17;
 pub const RFORK: u64 = 19;
 pub const PIPE: u64 = 21;
 pub const BRK_: u64 = 24;
+pub const UNMOUNT: u64 = 35;
 pub const SEEK: u64 = 39;
 pub const ERRSTR: u64 = 41;
+pub const MOUNT: u64 = 46;
 pub const AWAIT: u64 = 47;
 pub const PREAD: u64 = 50;
 pub const PWRITE: u64 = 51;
@@ -45,3 +48,13 @@ pub const RFCENVG: u32 = 1 << 11;
 pub const RFCFDG: u32 = 1 << 12;
 pub const RFREND: u32 = 1 << 13;
 pub const RFNOMNT: u32 = 1 << 14;
+
+/// The mount flags, as Plan 9's libc.h: the order (MREPL, MBEFORE,
+/// MAFTER), or'ed with MCREATE and MCACHE.
+pub const MORDER: u32 = 0x0003;
+pub const MREPL: u32 = 0x0000;
+pub const MBEFORE: u32 = 0x0001;
+pub const MAFTER: u32 = 0x0002;
+pub const MCREATE: u32 = 0x0004;
+pub const MCACHE: u32 = 0x0010;
+pub const MMASK: u32 = 0x0017;
