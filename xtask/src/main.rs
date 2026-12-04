@@ -835,6 +835,8 @@ impl SmokeStep {
             Some("timed out before QEMU exited".to_string())
         } else if self.qemu.semihosting && !matches!(&status, Ok(s) if s.success()) {
             Some(qemu_exited(&status))
+        } else if !has("pipe smoke: ok") {
+            Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
             Some("factor's output isn't exactly right".to_string())
         } else if !has("factor: exited") {
