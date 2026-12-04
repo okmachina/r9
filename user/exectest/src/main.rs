@@ -5,7 +5,8 @@
 //! some of its FP/SIMD registers, and execs this program as "x", with the
 //! argument "child", and it waits for the child, whose exit must name the
 //! file.
-//! Last, it execs /bin/echo, so it exits as echo does.  Run as the child, it
+//! It also checks pipe I/O across the syscall boundary. Last, it execs
+//! /bin/echo, so it exits as echo does. Run as the child, it
 //! checks its FP/SIMD registers are zero, and that the OCEXEC descriptor is
 //! closed and the other open, and exits with "child".  Anything else exits
 //! with what failed.
@@ -20,6 +21,8 @@ use core::mem::MaybeUninit;
 use core::ptr;
 use libc::{OCEXEC, OWRITE, close, exec, exits, fork, open, rerrstr, wait};
 use sys::EXEC;
+
+mod pipe;
 
 /// exec(name, argv), having first set d1, d31 and FPCR's rounding mode, so
 /// the program it starts would see them if exec kept them, as libc's exec
@@ -162,6 +165,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
     }
     the_failures();
     the_child();
+    pipe::smoke();
     exec(c"/bin/echo", &[c"echo", c"exec", c"ok"]);
     exits("exectest: exec of echo");
 }
