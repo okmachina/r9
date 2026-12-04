@@ -51,8 +51,10 @@ pub struct Chan {
     /// COPEN: set by opened, clear by new. A device's close uses it to
     /// tell a channel that was attached and walked, but never opened,
     /// from one that was opened and so has state to tear down, as the
-    /// pipe device does with its open ends.
-    opened: bool,
+    /// pipe device does with its open ends. An atomic, like cexec:
+    /// it's set once, at construction, but it's a primitive shared by
+    /// the descriptors dup'd from the channel.
+    opened: AtomicBool,
 }
 
 impl Chan {
@@ -60,16 +62,18 @@ impl Chan {
     /// 0, and its offset at the start, until the device's open returns the
     /// opened channel.
     pub(crate) fn new(dev: &'static dyn Dev, qid: Qid) -> Arc<Self> {
-        let (offset, cexec) = (AtomicU64::new(0), AtomicBool::new(false));
-        Arc::new(Chan { dev, qid, mode: 0, length: 0, offset, cexec, opened: false })
+        let (offset, cexec, opened) =
+            (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(false));
+        Arc::new(Chan { dev, qid, mode: 0, length: 0, offset, cexec, opened })
     }
 
     /// The opened channel on `dev`'s file `qid`: the device's open has
     /// recorded the access, and the file's length, on it, as Plan 9's
     /// devopen does on the channel it opens.
     pub(crate) fn opened(dev: &'static dyn Dev, qid: Qid, mode: u32, length: u64) -> Arc<Self> {
-        let (offset, cexec) = (AtomicU64::new(0), AtomicBool::new(false));
-        Arc::new(Chan { dev, qid, mode, length, offset, cexec, opened: true })
+        let (offset, cexec, opened) =
+            (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(true));
+        Arc::new(Chan { dev, qid, mode, length, offset, cexec, opened })
     }
 
     /// The file's device.
@@ -102,7 +106,7 @@ impl Chan {
 
     /// Whether the device's open has run on this channel, as Plan 9's COPEN.
     pub(crate) fn is_open(&self) -> bool {
-        self.opened
+        self.opened.load(Ordering::Relaxed)
     }
 
     /// Whether exec closes the channel.
