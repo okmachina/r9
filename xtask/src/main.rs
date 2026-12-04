@@ -643,8 +643,12 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// return ending a line, as a terminal sends it: factor 21; cat, a line for
 /// it, and ^D, cat's end of file; a missing command; two- and three-stage
 /// pipelines, including a literal pipe inside quotes; then a pipeline whose
-/// first command fails. End with an echo after the next prompt and ^D.
-const SHELL_INPUT: [&[u8]; 8] = [
+/// first command fails; echo, so the last command succeeds; then the bind
+/// round-trip: cat a file that isn't there, bind /dev over /bin, cat the
+/// time through the mount, unmount /bin, and cat the time again, which must
+/// fail now; and echo, so the last command succeeds and so does the shell,
+/// which exits with its status; and ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 14] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -655,16 +659,26 @@ const SHELL_INPUT: [&[u8]; 8] = [
     b"echo 'through three | literally' | cat | cat\r",
     b"nosuch | cat\r",
     b"echo typed at the shell\r",
+    b"cat /bin/time\r",
+    b"bind /dev /bin\r",
+    b"cat /bin/time\r",
+    b"unmount /bin\r",
+    b"cat /bin/time\r",
+    b"echo bind ok\r",
     b"\x04",
 ];
 
-/// What the shell's session prints, prompts and the console's echo of what's
-/// typed included, ^D's echo dropped: factor's number, its factors and a
-/// blank line; the line typed for cat, echoed, then printed; rc's error for
-/// the missing command; pipeline output on its own line (not command echo);
-/// and a failed stage followed by a new prompt. The last echo succeeds, so
-/// the kernel reports a clean shell exit.
-const SHELL_OUTPUT: [&str; 19] = [
+/// What the shell's session prints up to the bind round-trip's time read,
+/// prompts and the console's echo of what's typed included, ^D's echo
+/// dropped: factor's number, its factors and a blank line; the line typed
+/// for cat, echoed, then printed; rc's error for the missing command;
+/// pipeline output on its own line (not command echo); a failed stage
+/// followed by a new prompt; echo's words; cat failing on /bin/time, which
+/// isn't there yet; and the bind and the second cat's echo.  The time the
+/// second cat prints has no newline, so it shares its line with the
+/// unmount's prompt and echo, and its numbers change, so that line is
+/// checked by `bind_time_line`, not here; what follows it is BIND_OUTPUT.
+const SHELL_OUTPUT: [&str; 22] = [
     "% factor 21",
     "21",
     "     3",
@@ -683,6 +697,20 @@ const SHELL_OUTPUT: [&str; 19] = [
     "nosuch: '/bin/nosuch' file does not exist",
     "% echo typed at the shell",
     "typed at the shell",
+    "% cat /bin/time",
+    "cat: can't open /bin/time: '/bin/time' file does not exist",
+    "% bind /dev /bin",
+    "% cat /bin/time",
+];
+
+/// What the shell's session prints after the bind round-trip's time read,
+/// the third cat failing on /bin/time, which the unmount took away, echo's
+/// words, and the kernel's report of the shell's exit after its last prompt.
+const BIND_OUTPUT: [&str; 5] = [
+    "% cat /bin/time",
+    "cat: can't open /bin/time: '/bin/time' file does not exist",
+    "% echo bind ok",
+    "bind ok",
     "% sh: exited",
 ];
 
@@ -710,14 +738,28 @@ fn time_line(line: &str) -> Option<Vec<u64>> {
         .then_some(fields)
 }
 
+/// The four numbers of `line`, if it's the time read through the bind:
+/// the same time text, but here the shell's next prompt and the unmount's
+/// echo follow it on its line, since the time has no newline.
+fn bind_time_line(line: &str) -> Option<Vec<u64>> {
+    let text = line.strip_suffix("% unmount /bin")?;
+    let fields: Vec<u64> = text.split_whitespace().filter_map(|f| f.parse().ok()).collect();
+    (text.len() == 78
+        && [11, 33, 55, 77].iter().all(|&i| text.as_bytes()[i] == b' ')
+        && fields.len() == 4)
+        .then_some(fields)
+}
+
 /// Boot r9 under QEMU, and check that the user programs run: factor's output
 /// must be exactly right, sleep and factor must both exit, cat must print the
 /// time, echo must run after, and the shell last, printing exactly what
-/// SHELL_OUTPUT says for what's typed at it, all with no panic.  QEMU doesn't
-/// exit by itself, so it's killed once the shell has exited, a program has
-/// failed, the kernel has panicked, or SMOKE_TIMEOUT has passed.  With
-/// semihosting, the kernel makes QEMU exit, with status 0 only if all
-/// succeeded, and that status must be 0 too.
+/// SHELL_OUTPUT says for what's typed at it, then the bind round-trip: cat
+/// failing on /bin/time, bind putting /dev over /bin, cat reading the time
+/// through the mount, unmount taking it away, and cat failing again, all
+/// with no panic.  QEMU doesn't exit by itself, so it's killed once the
+/// shell has exited, a program has failed, the kernel has panicked, or
+/// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
+/// with status 0 only if all succeeded, and that status must be 0 too.
 struct SmokeStep {
     qemu: QemuStep,
 }
@@ -844,8 +886,21 @@ impl SmokeStep {
             l.strip_prefix("Counter frequency: ")?.strip_suffix(" Hz")?.parse::<u64>().ok()
         });
         let time_at = lines.iter().position(|l| time_line(l).is_some_and(|f| Some(f[3]) == hz));
-        // Then the shell's session, exactly.
+        // Then the shell's session, exactly, and the bind round-trip
+        // after it: the time read through the mount is the line right
+        // after SHELL_OUTPUT, its numbers checked against the counter's
+        // frequency, and BIND_OUTPUT starts right after that line.
         let shell_at = lines.windows(SHELL_OUTPUT.len()).position(|w| w == SHELL_OUTPUT);
+        let bind_at = shell_at.and_then(|s| {
+            let t = s + SHELL_OUTPUT.len();
+            let time_ok =
+                lines.get(t).is_some_and(|l| bind_time_line(l).is_some_and(|f| Some(f[3]) == hz));
+            let b = t + 1;
+            (time_ok
+                && lines.len() >= b + BIND_OUTPUT.len()
+                && lines[b..b + BIND_OUTPUT.len()] == BIND_OUTPUT)
+                .then_some(b)
+        });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
             Err(e) => format!("QEMU exited: {e}"),
@@ -883,6 +938,12 @@ impl SmokeStep {
                 "timed out before the shell exited".to_string()
             } else {
                 "the shell's session isn't exactly right".to_string()
+            })
+        } else if bind_at.is_none() {
+            Some(if timed_out {
+                "timed out before the bind round-trip finished".to_string()
+            } else {
+                "the bind round-trip isn't exactly right".to_string()
             })
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
