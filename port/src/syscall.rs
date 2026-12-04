@@ -7,13 +7,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, OREAD, OWRITE, QTDIR};
+use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
 use crate::dat::{Access, ProcArch};
-use crate::dev::open_name;
+use crate::dev::{Dev, open_name};
+use crate::devpipe;
 use crate::exec;
 use crate::error::{EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOVMEM, Error};
 use crate::println;
 use crate::proc::{pexit, pwait, rfork, tsleep, yield_now};
+use crate::qio::MAXATOMIC;
 use crate::segment::ibrk;
 use crate::timer;
 use crate::uaccess::{
@@ -22,8 +24,8 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, OPEN, PREAD, PWRITE, RFORK, SEEK, SLEEP,
-    SYSR1,
+    AWAIT, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, OPEN, PIPE, PREAD, PWRITE, RFORK, SEEK,
+    SLEEP, SYSR1,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -49,6 +51,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         PWRITE => syspwrite::<A>(&args),
         SLEEP => syssleep::<A>(&args),
         RFORK => sysrfork::<A>(&args),
+        PIPE => syspipe::<A>(&args),
         _ => {
             println!("bad sys call number {nr}");
             pexit::<A>(b"sys: bad sys call")
@@ -213,6 +216,46 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     })
 }
 
+/// pipe(fd): create a pipe and put its two ends on two descriptors, as
+/// Plan 9's syspipe: attach to #| once, so both ends are one pipe, walk
+/// to data and data1, open both read-write, install them, and write the
+/// two descriptors back to the user's array, as two ints.
+fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let fds = args[0] as usize;
+    // Two ints, as Plan 9's syspipe writes fd[2] to the user's address:
+    // checked first, so a bad address kills the process before a pipe
+    // is made.
+    validate_user_range::<A>(fds, 8, Access::Write);
+    let dir = devpipe::PIPE.attach("")?;
+    let d0 = devpipe::PIPE.walk(&dir, &["data"])?;
+    let d1 = devpipe::PIPE.walk(&dir, &["data1"])?;
+    drop(dir);
+    let c0 = devpipe::PIPE.open(&d0, ORDWR)?;
+    let c1 = devpipe::PIPE.open(&d1, ORDWR)?;
+    // Install both, as Plan 9's newfd2: if the second descriptor can't
+    // be had, the first is taken back, and both channels are dropped,
+    // so the pipe is freed.
+    let (fd0, fd1) = with_fds::<A, _>(|fds| {
+        let fd0 = freefd(fds)?;
+        fds[fd0] = Some(c0);
+        match freefd(fds) {
+            Ok(fd1) => {
+                fds[fd1] = Some(c1);
+                Ok((fd0, fd1))
+            }
+            Err(e) => {
+                fds[fd0] = None;
+                Err(e)
+            }
+        }
+    })?;
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(&(fd0 as u32).to_le_bytes());
+    buf[4..].copy_from_slice(&(fd1 as u32).to_le_bytes());
+    copy_to_user::<A>(fds, &buf);
+    Ok(0)
+}
+
 /// The longest name, with its NUL, as the 64 KiB Plan 9's validname0 scans.
 const NAMEMAX: usize = 1 << 16;
 
@@ -309,7 +352,10 @@ fn syspread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// the channel for OWRITE, a directory refused, the offset resolved, and the
 /// bytes copied through the kernel chunk.  At the -1 offset, the channel's
 /// offset advances by the bytes requested before the write, and a short write
-/// or a device error rewinds it, as Plan 9's write does.
+/// or a device error rewinds it, as Plan 9's write does.  A pipe write goes
+/// in units up to MAXATOMIC, one device write each, so a write up to
+/// MAXATOMIC is atomic, as Plan 9's qwrite is; other devices keep the
+/// 256-byte chunk, so the console lock is never held over user memory.
 fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, buf, len) = (args[0], args[1] as usize, args[2] as usize);
     validate_user_range::<A>(buf, len, Access::Read);
@@ -321,13 +367,25 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     if maintain {
         c.set_offset(off + len as u64);
     }
+    // A pipe unit can be 64 KiB, too big for the stack, so it's allocated;
+    // the console's 256-byte chunk stays on the stack.
+    let pipe = c.dev().dc() == '|';
+    let unit = if pipe { MAXATOMIC } else { CHUNK };
     let mut total = 0;
     let mut err = None;
-    let mut chunk = [0u8; CHUNK];
-    for pos in (0..len).step_by(CHUNK) {
-        let n = CHUNK.min(len - pos);
-        copy_from_user::<A>(&mut chunk[..n], buf + pos);
-        match c.dev().write(&c, &chunk[..n], off + pos as u64) {
+    let mut heap = Vec::new();
+    let mut stack = [0u8; CHUNK];
+    for pos in (0..len).step_by(unit) {
+        let n = unit.min(len - pos);
+        let chunk: &mut [u8] = if pipe {
+            heap.try_reserve_exact(n).map_err(|_| ENOVMEM)?;
+            heap.resize(n, 0);
+            &mut heap
+        } else {
+            &mut stack[..n]
+        };
+        copy_from_user::<A>(chunk, buf + pos);
+        match c.dev().write(&c, chunk, off + pos as u64) {
             Ok(m) => {
                 total += m as usize;
                 // A short write is where the device stopped, as one call of
@@ -419,7 +477,7 @@ mod tests {
     use super::*;
     use crate::dat::ProcArch;
     use crate::chan::ORDWR;
-    use crate::error::{ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP};
+    use crate::error::{EHUNGUP, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP};
     use crate::fake::{Fake, cons_output, fake_cons, user_mem};
     use crate::mcslock::LockNode;
     use crate::mem::PAGE_SIZE_4K;
@@ -968,5 +1026,136 @@ mod tests {
 
         mem.0[..ERRMAX + 1].fill(b'a');
         assert_eq!(exits_status::<Fake>(base), [b'a'; ERRMAX - 1], "truncated");
+    }
+
+    #[test]
+    fn pipe_makes_a_pair() {
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // The fd array at base, a Write page; the write buffer at
+            // base + 4K, a Read page; the read buffer at base + 16.
+            let fd_array = base;
+            let wbuf = base + 4096;
+            let rbuf = base + 16;
+            assert_eq!(syscall::<Fake>(PIPE, [fd_array as u64, 0, 0, 0, 0, 0]), 0);
+            let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as u64;
+            let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as u64;
+            assert_eq!((fd0, fd1), (3, 4), "the first free fds");
+            // Write to one end, read from the other, both ways.
+            mem.0[4096..4101].copy_from_slice(b"hello");
+            assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 5, u64::MAX, 0, 0]), 5);
+            assert_eq!(syscall::<Fake>(PREAD, [fd1, rbuf as u64, 8, u64::MAX, 0, 0]), 5);
+            assert_eq!(&mem.0[16..21], b"hello");
+            mem.0[4096..4100].copy_from_slice(b"back");
+            assert_eq!(syscall::<Fake>(PWRITE, [fd1, wbuf as u64, 4, u64::MAX, 0, 0]), 4);
+            assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 4);
+            assert_eq!(&mem.0[16..20], b"back");
+            // Closing one end hangs up the other: a write errors, and a
+            // read is EOF.
+            assert_eq!(syscall::<Fake>(CLOSE, [fd1, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 1, u64::MAX, 0, 0]), u64::MAX);
+            assert_eq!(current_errstr(), EHUNGUP.as_bytes());
+            assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 0, "EOF");
+        });
+    }
+
+    // A Current for a writer thread that may briefly contend on a queue's
+    // writer lock: its qlock spins until the lock is free. Its sleep
+    // polls, and its wakeup is a no-op; a pipe write that fits the queue
+    // never sleeps on a Rendez.
+    fn test_sleep(_r: &crate::dat::Rendez, cond: &dyn Fn() -> bool) {
+        while !cond() {
+            std::thread::yield_now();
+        }
+    }
+
+    fn test_wakeup(_r: &crate::dat::Rendez) -> bool {
+        true
+    }
+
+    fn test_qlock(q: &crate::dat::QLock) {
+        while !q.canqlock() {
+            std::thread::yield_now();
+        }
+    }
+
+    fn test_qunlock(q: &crate::dat::QLock) {
+        q.qunlock();
+    }
+
+    #[test]
+    fn pipe_writes_are_atomic() {
+        use crate::proc::{Current, init_current};
+        use std::sync::{Arc, Barrier};
+
+        // Two writers race on one pipe: each writes a distinct byte, and
+        // the reader must see whole writes, not interleaved chunks. Each
+        // write is 2048 bytes, 8 chunks of 256 in the old syspwrite, so
+        // without the fix the two writers' chunks interleave.
+        const N: usize = 2048;
+        const ITERS: usize = 10;
+
+        fake_cons();
+        for _ in 0..ITERS {
+            let dir = devpipe::PIPE.attach("").expect("attach");
+            let d0 = devpipe::PIPE.walk(&dir, &["data"]).expect("data");
+            let d1 = devpipe::PIPE.walk(&dir, &["data1"]).expect("data1");
+            drop(dir);
+            let write_end = devpipe::PIPE.open(&d0, ORDWR).expect("open data");
+            let read_end = devpipe::PIPE.open(&d1, ORDWR).expect("open data1");
+
+            let barrier = Arc::new(Barrier::new(2));
+            let write = |byte: u8, barrier: Arc<Barrier>| {
+                let we = write_end.clone();
+                std::thread::spawn(move || {
+                    as_proc(|| {
+                        static CURRENT: Current = Current {
+                            pid: || Some(1),
+                            sleep: test_sleep,
+                            wakeup: test_wakeup,
+                            qlock: test_qlock,
+                            qunlock: test_qunlock,
+                        };
+                        init_current(&CURRENT);
+                        with_fds::<Fake, _>(|fds| {
+                            fds[3] = Some(we);
+                        });
+                        let mut mem = user_mem();
+                        let base = mem.base();
+                        mem.0[..N].fill(byte);
+                        // Start both writers together, so their writes race.
+                        barrier.wait();
+                        let n = syscall::<Fake>(PWRITE, [3, base as u64, N as u64, u64::MAX, 0, 0]);
+                        assert_eq!(n, N as u64, "wrote all");
+                    })
+                })
+            };
+
+            let w1 = write(b'A', barrier.clone());
+            let w2 = write(b'B', barrier.clone());
+            w1.join().unwrap();
+            w2.join().unwrap();
+
+            // Read all 2*N bytes and count the runs: whole writes give
+            // two runs, interleaved chunks give more.
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while out.len() < 2 * N {
+                let n = devpipe::PIPE.read(&read_end, &mut buf, 0).expect("read");
+                assert!(n > 0, "read some");
+                out.extend_from_slice(&buf[..n as usize]);
+            }
+            assert_eq!(out.len(), 2 * N);
+            let mut runs = 1;
+            for w in out.windows(2) {
+                if w[0] != w[1] {
+                    runs += 1;
+                }
+            }
+            assert_eq!(runs, 2, "writes interleaved: {runs} runs");
+            drop(read_end);
+            drop(write_end);
+        }
     }
 }

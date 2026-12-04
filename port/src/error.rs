@@ -11,6 +11,10 @@ pub const EBADEXEC: &str = "exec header invalid";
 pub const EEMPTYNAME: &str = "empty file name";
 pub const EEXECDIR: &str = "cannot exec directory";
 pub const EGREG: &str = "jmk added reentrancy for threads";
+/// The named pipe was closed on the other side: Plan 9's Ehungup,
+/// "i/o on hungup channel" (error.h). A read past a hung-up queue's EOFs,
+/// and a write on a closed pipe, report this.
+pub const EHUNGUP: &str = "i/o on hungup channel";
 pub const EINUSE: &str = "device or object already in use";
 pub const EISDIR: &str = "file is a directory";
 pub const ENAMETOOLONG: &str = "name too long";
