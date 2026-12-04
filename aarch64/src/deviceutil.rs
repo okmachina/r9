@@ -39,7 +39,7 @@ pub fn alloc_device_page(
     id: &'static str,
     page_size: vm::PageSize,
 ) -> Result<(VirtRange, PhysRange)> {
-    let page_pa = port::pagealloc::allocate_physpage().expect("couldn't allocate page");
+    let page_pa = port::pagealloc::allocate_physpage().map_err(|_| "couldn't allocate page")?;
     let page_physrange = PhysRange::with_pa_len(page_pa, page_size.size());
 
     let mut physpage_allocator = PhysPageAllocator {};

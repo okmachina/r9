@@ -25,6 +25,9 @@ pub const AUX_MU_LSR: usize = 0x14; // Mini Uart line status register
 pub const AUX_MU_CNTL: usize = 0x20; // Mini Uart control register
 pub const AUX_MU_BAUD: usize = 0x28; // Mini Uart baudrate register
 
+/// Value for `AUX_MU_BAUD` giving roughly 115200 baud at the assumed core clock.
+const BAUD_115200_DIVISOR: u32 = 545;
+
 /// MiniUart is assigned to UART1 on the Raspberry Pi.  It is easier to use with
 /// real hardware, as it requires no additional configuration.  Conversely, it's
 /// harded to use with QEMU, as it can't be used with the `nographic` switch.
@@ -144,14 +147,11 @@ impl MiniUart {
         // Clear receive/transmit FIFOs
         write_reg(&self.miniuart_virtrange, AUX_MU_IIR, 0xc6);
 
-        // We want 115200 baud.  This is calculated as:
+        // We want 115200 baud, calculated as:
         //   system_clock_freq / (8 * (baudrate_reg + 1))
-        // For now we're making assumptions about the clock frequency
+        // The divisor below assumes a fixed core clock.
         // TODO Get the clock freq via the mailbox, and update if it changes.
-        // let arm_clock_rate = 500000000.0;
-        // let baud_rate_reg = arm_clock_rate / (8.0 * 115200.0) - 1.0;
-        //write_reg(self.miniuart_reg, AUX_MU_BAUD, baud_rate_reg as u32);
-        write_reg(&self.miniuart_virtrange, AUX_MU_BAUD, 545);
+        write_reg(&self.miniuart_virtrange, AUX_MU_BAUD, BAUD_115200_DIVISOR);
 
         // Finally enable transmit
         write_reg(&self.miniuart_virtrange, AUX_MU_CNTL, 3);
