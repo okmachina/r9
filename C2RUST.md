@@ -55,6 +55,55 @@ translation would be parsed against the guess.
 Either way, the translation is a starting point, not a result.
 The next section is the real work.
 
+### Anonymous members (`Ref;`, `Lock;`, ...)
+
+Plan 9 embeds a struct as an anonymous member by writing just
+the typedef name, e.g. `Ref;` inside `struct Chan`. That is a
+Plan 9 compiler extension: clang rejects it ("declaration does
+not declare anything") and c2rust fails on it ("Type conversion
+not implemented for TagTypeUnknown"). Whole files fail to
+translate because of it (`pgrp.c` failed this way; only
+`pgrpinsert` alone transpiled).
+
+Fix it before running c2rust, with the libclang tool in
+`tools/libclang-fix/fix-anon-refs.py` (the approach Sevki
+pointed to: libclang, as in bldy/fix's `clang.go`, which uses
+the compiler to locate the problem). The tool parses the .c
+file with libclang, takes the "declaration does not declare
+anything" diagnostics as the list of anonymous members, and
+rewrites each one into the standard C11 form — an inline
+anonymous struct definition holding that type's fields,
+expanding nested anonymous members recursively. The result
+is valid C11, clang accepts it, and c2rust translates it
+(into a `C2RustUnnamed` struct plus a `c2rust_unnamed` field,
+with accesses rewritten). `x->ref` and `lock(x)` keep working
+in the C source, because the fields are still promoted.
+
+Two wrinkles the tool handles:
+
+- Array fields: libclang spells the type as `uchar[480]`, so
+  the tool writes `uchar xregs[480];`, brackets after the name.
+- Collisions: if the promoted field names would collide with
+  the enclosing struct's own fields (C11 forbids it; Plan 9
+  lets the enclosing field shadow the anonymous one), the tool
+  names the member instead (`Lock lock_;`, `QLock qlock_;`) so
+  its fields are not promoted. The enclosing struct's field
+  keeps its meaning. This only fires where the fields actually
+  collide (`Rendez`'s `Lock`, `Alarms`'s `QLock`); a `Ref;`
+  member is inlined, so `p->ref` still works.
+
+It needs the libclang Python bindings (`pip install libclang`,
+matching the clang version c2rust uses) and the same include
+paths as the translation. Run it on the .c file, not the
+header alone — the header does not stand on its own. It writes
+fixed copies of the affected headers to `--out-dir`; lay them
+out in a scratch tree mirroring the original (so relative
+includes like `../port/portdat.h` resolve to the fixed copy)
+and run c2rust there. Verified on `pgrp.c`: the whole file
+translates (1,346 lines, all of `newpgrp`, `closepgrp`,
+`pgrpcpy`, `newmount`, ...), where before only `pgrpinsert`
+survived.
+
 ## What c2rust produces
 
 For a function like `int add(int a, int b) { return a + b; }`,
