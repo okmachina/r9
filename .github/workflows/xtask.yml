@@ -31,6 +31,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: Run tests
         run: cargo xtask test --verbose
+      - name: Test the smoke runner
+        run: cargo test --locked -p xtask
 
   build-x86_64:
     runs-on: ubuntu-latest
@@ -63,3 +65,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - name: Smoke test
         run: cargo xtask smoke --arch aarch64 --semihosting --verbose
+
+  smoke-x86_64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
+      - name: Boot smoke test
+        run: cargo xtask smoke --arch x86-64 --verbose
