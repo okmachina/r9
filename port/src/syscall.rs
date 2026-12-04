@@ -7,9 +7,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, OREAD, OWRITE, QTDIR};
+use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
 use crate::dat::{Access, ProcArch};
-use crate::dev::open_name;
+use crate::dev::{Dev, open_name};
+use crate::devpipe;
 use crate::exec;
 use crate::error::{EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOVMEM, Error};
 use crate::println;
@@ -22,8 +23,8 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, OPEN, PREAD, PWRITE, RFORK, SEEK, SLEEP,
-    SYSR1,
+    AWAIT, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, OPEN, PIPE, PREAD, PWRITE, RFORK, SEEK,
+    SLEEP, SYSR1,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -49,6 +50,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         PWRITE => syspwrite::<A>(&args),
         SLEEP => syssleep::<A>(&args),
         RFORK => sysrfork::<A>(&args),
+        PIPE => syspipe::<A>(&args),
         _ => {
             println!("bad sys call number {nr}");
             pexit::<A>(b"sys: bad sys call")
@@ -211,6 +213,46 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         fds[fd] = Some(c);
         Ok(fd as u64)
     })
+}
+
+/// pipe(fd): create a pipe and put its two ends on two descriptors, as
+/// Plan 9's syspipe: attach to #| once, so both ends are one pipe, walk
+/// to data and data1, open both read-write, install them, and write the
+/// two descriptors back to the user's array, as two ints.
+fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let fds = args[0] as usize;
+    // Two ints, as Plan 9's syspipe writes fd[2] to the user's address:
+    // checked first, so a bad address kills the process before a pipe
+    // is made.
+    validate_user_range::<A>(fds, 8, Access::Write);
+    let dir = devpipe::PIPE.attach("")?;
+    let d0 = devpipe::PIPE.walk(&dir, &["data"])?;
+    let d1 = devpipe::PIPE.walk(&dir, &["data1"])?;
+    drop(dir);
+    let c0 = devpipe::PIPE.open(&d0, ORDWR)?;
+    let c1 = devpipe::PIPE.open(&d1, ORDWR)?;
+    // Install both, as Plan 9's newfd2: if the second descriptor can't
+    // be had, the first is taken back, and both channels are dropped,
+    // so the pipe is freed.
+    let (fd0, fd1) = with_fds::<A, _>(|fds| {
+        let fd0 = freefd(fds)?;
+        fds[fd0] = Some(c0);
+        match freefd(fds) {
+            Ok(fd1) => {
+                fds[fd1] = Some(c1);
+                Ok((fd0, fd1))
+            }
+            Err(e) => {
+                fds[fd0] = None;
+                Err(e)
+            }
+        }
+    })?;
+    let mut buf = [0u8; 8];
+    buf[..4].copy_from_slice(&(fd0 as u32).to_le_bytes());
+    buf[4..].copy_from_slice(&(fd1 as u32).to_le_bytes());
+    copy_to_user::<A>(fds, &buf);
+    Ok(0)
 }
 
 /// The longest name, with its NUL, as the 64 KiB Plan 9's validname0 scans.
@@ -419,7 +461,7 @@ mod tests {
     use super::*;
     use crate::dat::ProcArch;
     use crate::chan::ORDWR;
-    use crate::error::{ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP};
+    use crate::error::{EHUNGUP, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP};
     use crate::fake::{Fake, cons_output, fake_cons, user_mem};
     use crate::mcslock::LockNode;
     use crate::mem::PAGE_SIZE_4K;
@@ -968,5 +1010,37 @@ mod tests {
 
         mem.0[..ERRMAX + 1].fill(b'a');
         assert_eq!(exits_status::<Fake>(base), [b'a'; ERRMAX - 1], "truncated");
+    }
+
+    #[test]
+    fn pipe_makes_a_pair() {
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // The fd array at base, a Write page; the write buffer at
+            // base + 4K, a Read page; the read buffer at base + 16.
+            let fd_array = base;
+            let wbuf = base + 4096;
+            let rbuf = base + 16;
+            assert_eq!(syscall::<Fake>(PIPE, [fd_array as u64, 0, 0, 0, 0, 0]), 0);
+            let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as u64;
+            let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as u64;
+            assert_eq!((fd0, fd1), (3, 4), "the first free fds");
+            // Write to one end, read from the other, both ways.
+            mem.0[4096..4101].copy_from_slice(b"hello");
+            assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 5, u64::MAX, 0, 0]), 5);
+            assert_eq!(syscall::<Fake>(PREAD, [fd1, rbuf as u64, 8, u64::MAX, 0, 0]), 5);
+            assert_eq!(&mem.0[16..21], b"hello");
+            mem.0[4096..4100].copy_from_slice(b"back");
+            assert_eq!(syscall::<Fake>(PWRITE, [fd1, wbuf as u64, 4, u64::MAX, 0, 0]), 4);
+            assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 4);
+            assert_eq!(&mem.0[16..20], b"back");
+            // Closing one end hangs up the other: a write errors, and a
+            // read is EOF.
+            assert_eq!(syscall::<Fake>(CLOSE, [fd1, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 1, u64::MAX, 0, 0]), u64::MAX);
+            assert_eq!(current_errstr(), EHUNGUP.as_bytes());
+            assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 0, "EOF");
+        });
     }
 }

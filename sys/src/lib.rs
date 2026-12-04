@@ -12,6 +12,7 @@ pub const EXITS: u64 = 8;
 pub const OPEN: u64 = 14;
 pub const SLEEP: u64 = 17;
 pub const RFORK: u64 = 19;
+pub const PIPE: u64 = 21;
 pub const BRK_: u64 = 24;
 pub const SEEK: u64 = 39;
 pub const ERRSTR: u64 = 41;

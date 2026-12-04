@@ -47,6 +47,12 @@ pub struct Chan {
     /// Whether exec closes it, as Plan 9's CCEXEC: set when it's opened
     /// with OCEXEC, and so shared by the descriptors dup'd from it.
     cexec: AtomicBool,
+    /// Whether the device's open has run on this channel, as Plan 9's
+    /// COPEN: set by opened, clear by new. A device's close uses it to
+    /// tell a channel that was attached and walked, but never opened,
+    /// from one that was opened and so has state to tear down, as the
+    /// pipe device does with its open ends.
+    opened: bool,
 }
 
 impl Chan {
@@ -54,7 +60,8 @@ impl Chan {
     /// 0, and its offset at the start, until the device's open returns the
     /// opened channel.
     pub(crate) fn new(dev: &'static dyn Dev, qid: Qid) -> Arc<Self> {
-        Chan::opened(dev, qid, 0, 0)
+        let (offset, cexec) = (AtomicU64::new(0), AtomicBool::new(false));
+        Arc::new(Chan { dev, qid, mode: 0, length: 0, offset, cexec, opened: false })
     }
 
     /// The opened channel on `dev`'s file `qid`: the device's open has
@@ -62,7 +69,7 @@ impl Chan {
     /// devopen does on the channel it opens.
     pub(crate) fn opened(dev: &'static dyn Dev, qid: Qid, mode: u32, length: u64) -> Arc<Self> {
         let (offset, cexec) = (AtomicU64::new(0), AtomicBool::new(false));
-        Arc::new(Chan { dev, qid, mode, length, offset, cexec })
+        Arc::new(Chan { dev, qid, mode, length, offset, cexec, opened: true })
     }
 
     /// The file's device.
@@ -91,6 +98,11 @@ impl Chan {
 
     pub(crate) fn set_offset(&self, off: u64) {
         self.offset.store(off, Ordering::Relaxed)
+    }
+
+    /// Whether the device's open has run on this channel, as Plan 9's COPEN.
+    pub(crate) fn is_open(&self) -> bool {
+        self.opened
     }
 
     /// Whether exec closes the channel.
