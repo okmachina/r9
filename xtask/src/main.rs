@@ -123,6 +123,7 @@ impl RustupState {
     }
 }
 
+mod riscv_smoke;
 mod x86_smoke;
 
 fn main() {
@@ -562,6 +563,19 @@ impl QemuStep {
             Arch::Riscv64 => {
                 let mut cmd = Command::new(qemu_system);
                 cmd.arg("-nographic");
+                if boot_smoke {
+                    // r9 parks nonzero harts at entry; only hart 0 may boot.
+                    cmd.args([
+                        "-machine", "virt", "-cpu", "rv64", "-smp", "1", "-m", "256", "-nic",
+                        "none", "-monitor", "none",
+                    ]);
+                    cmd.arg("-kernel").arg(format!("target/{target}/{dir}/riscv64"));
+                    cmd.current_dir(workspace());
+                    if self.verbose {
+                        println!("Executing {cmd:?}");
+                    }
+                    return Ok(cmd);
+                }
                 //cmd.arg("-curses");
                 // cmd.arg("-bios").arg("none");
                 let dump_dtb = &self.dump_dtb;
@@ -796,15 +810,17 @@ impl SmokeStep {
     fn validate(&self) -> Result<()> {
         match self.qemu.arch {
             Arch::Aarch64 => Ok(()),
-            Arch::X86_64 if !self.qemu.semihosting => Ok(()),
+            Arch::X86_64 | Arch::Riscv64 if !self.qemu.semihosting => Ok(()),
             Arch::X86_64 => Err("smoke test: x86-64 does not use semihosting".into()),
-            Arch::Riscv64 => Err("smoke test: RISC-V is not supported".into()),
+            Arch::Riscv64 => Err("smoke test: RISC-V does not use semihosting".into()),
         }
     }
 
     fn run(self) -> Result<()> {
-        if self.qemu.arch == Arch::X86_64 {
-            return x86_smoke::run(self.qemu.command(true)?);
+        match self.qemu.arch {
+            Arch::X86_64 => return x86_smoke::run(self.qemu.command(true)?),
+            Arch::Riscv64 => return riscv_smoke::run(self.qemu.command(true)?),
+            Arch::Aarch64 => {}
         }
         let mut cmd = self.qemu.command(false)?;
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());

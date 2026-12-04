@@ -75,3 +75,13 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
       - name: Boot smoke test
         run: cargo xtask smoke --arch x86-64 --verbose
+
+  smoke-riscv64:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install QEMU and OpenSBI
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-riscv opensbi
+      - name: Boot smoke test
+        run: cargo xtask smoke --arch riscv64 --verbose
