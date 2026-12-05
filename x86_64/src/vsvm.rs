@@ -229,6 +229,9 @@ impl Gdt {
     pub const fn utextsel() -> u16 {
         core::mem::offset_of!(GdtData, utext) as u16
     }
+    pub const fn udatasel() -> u16 {
+        core::mem::offset_of!(GdtData, udata) as u16
+    }
     pub const fn tasksel() -> u16 {
         core::mem::offset_of!(GdtData, task) as u16
     }
@@ -384,7 +387,7 @@ pub unsafe fn init(mach: &mut Mach) {
     unsafe {
         mach.init();
         let ptr = mach as *mut Mach;
-        let me = ptr.addr() + 0x002_0000;
+        let me = ptr.addr() + Mach::GS_BASE_OFFSET;
         cpu::wrgsbase(me as u64);
         cpu::wrmsr(MSR_KERNEL_GS_BASE, 0);
     }

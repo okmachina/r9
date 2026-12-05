@@ -570,6 +570,7 @@ dependencies = [
  "bit_field",
  "bitstruct",
  "port",
+ "r9-sys",
  "seq-macro",
  "static_assertions",
  "zerocopy",

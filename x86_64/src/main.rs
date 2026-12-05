@@ -6,6 +6,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod boot_probe;
 mod console;
 mod cpu;
 mod dat;
@@ -61,9 +62,9 @@ pub extern "C" fn main(mach: &mut dat::Mach, _mbdata: u64) {
     trap::splx(x);
     unsafe { core::arch::asm!("int3") };
     println!("returned from breakpoint trap");
-    loop {
-        trap::spllo();
-    }
+    // SAFETY: node0 installed the probe mappings, and we initialised
+    // the Mach state and SYSCALL entry before running the boot checks.
+    unsafe { boot_probe::run() }
 }
 
 mod runtime;

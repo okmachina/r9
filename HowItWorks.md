@@ -182,6 +182,15 @@ Future Improvements:
 
 ## x86_64
 
+After the kernel's context-switch and breakpoint boot checks, a built-in
+probe runs at ring 3. It has a read-only executable text page and a writable,
+non-executable stack, separate from the supervisor mappings. The probe
+calls `SYSR1`, checks its result and that execution resumed in ring 3
+with its stack and saved register intact, then calls `EXITS(nil)`.
+`cargo xtask smoke --arch x86-64` requires that final checkpoint in QEMU.
+These are the only two x86-64 calls wired up so far; there is no x86-64
+ELF loader or shell yet.
+
 ## riscv64
 
 ## userspace

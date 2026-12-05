@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use super::{Result, SMOKE_TIMEOUT};
 
-const CHECKPOINTS: [&str; 5] = [
+const CHECKPOINTS: [&str; 6] = [
     "r9 from the Internet",
     "in a thread",
     "came out the other side of a context switch",
     "trap BP",
     "returned from breakpoint trap",
+    "x86-64 userspace: SYSR1 round trip passed",
 ];
 const TRANSCRIPT_LINES: usize = 80;
 
@@ -95,7 +96,7 @@ pub(super) fn run(mut cmd: Command) -> Result<()> {
 
     match result {
         Ok(()) => {
-            println!("x86-64 smoke: boot, context switch and breakpoint return passed");
+            println!("x86-64 smoke: boot, context switch, breakpoint and userspace syscall passed");
             Ok(())
         }
         Err(error) => {
@@ -125,7 +126,7 @@ mod tests {
     fn final_line_alone_does_not_pass() {
         let mut check = Checkpoints::default();
         assert_eq!(check.observe(CHECKPOINTS[0]), Ok(false));
-        assert_eq!(check.observe(CHECKPOINTS[4]), Err("boot checkpoints out of order"));
+        assert_eq!(check.observe(CHECKPOINTS[5]), Err("boot checkpoints out of order"));
     }
 
     #[test]
