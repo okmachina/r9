@@ -661,8 +661,10 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// round-trip: cat a file that isn't there, bind /dev over /bin, cat the
 /// time through the mount, unmount /bin, and cat the time again, which must
 /// fail now; and echo, so the last command succeeds and so does the shell,
-/// which exits with its status; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 14] = [
+/// which exits with its status; then rc's sequence, variables and redirect:
+/// an assignment and an expansion on one line, two commands on one line,
+/// and a redirect to the console; and ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 17] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -679,6 +681,9 @@ const SHELL_INPUT: [&[u8]; 14] = [
     b"unmount /bin\r",
     b"cat /bin/time\r",
     b"echo bind ok\r",
+    b"x=hello; echo $x\r",
+    b"echo hi; echo bye\r",
+    b"echo to cons > /dev/cons\r",
     b"\x04",
 ];
 
@@ -719,12 +724,20 @@ const SHELL_OUTPUT: [&str; 22] = [
 
 /// What the shell's session prints after the bind round-trip's time read,
 /// the third cat failing on /bin/time, which the unmount took away, echo's
-/// words, and the kernel's report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 5] = [
+/// words, the sequence, variable and redirect commands' output, and the
+/// kernel's report of the shell's exit after its last prompt.
+const BIND_OUTPUT: [&str; 12] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
     "bind ok",
+    "% x=hello; echo $x",
+    "hello",
+    "% echo hi; echo bye",
+    "hi",
+    "bye",
+    "% echo to cons > /dev/cons",
+    "to cons",
     "% sh: exited",
 ];
 

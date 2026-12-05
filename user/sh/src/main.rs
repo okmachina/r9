@@ -3,8 +3,10 @@
 //! finds the program as rc's searchpath does, and forks, execs and waits.
 //! A failed exec prints the word and the error, as rc's Execute, and a
 //! command's failing status prints nothing, as in rc.  At the end of its
-//! input, it exits with the last command's status.  rc's other syntax isn't
-//! built, so it isn't called rc.
+//! input, it exits with the last command's status.  rc's `;` runs commands
+//! in sequence, `&` runs one in the background, `await` reaps a background
+//! one, `<`, `>` and `>>` redirect, and `$name` expands a variable which
+//! `name=value` sets.  rc's other syntax isn't built, so it isn't called rc.
 
 #![no_std]
 #![no_main]
@@ -13,31 +15,206 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use libc::{
-    ERRMAX, Errstr, Lines, close, dup, exec, exits, fork, fprint, pipe, read, rerrstr, wait,
-    werrstr, write,
+    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, dup, exec, exits, fork, fprint, open,
+    pipe, read, rerrstr, seek, wait, werrstr, write,
 };
-use sh::{MAXSTAGES, Parsed, Stage, file, parse, words};
+use sh::{MAXSTAGES, Parsed, ParseOut, Stage, Vars, assignment, file, parse};
 
 /// The longest command, its lines together, as a Biobuf's.
 const CMDSIZE: usize = 8 * 1024;
 
-/// Run the command whose `n` words parse left in `cmd`, as rc's Xsimple:
-/// fork, then in the child exec it, and in the parent wait for it, as rc's
-/// Waitfor, setting `status` to its exit's.  Return the status's length.
-/// Failing to fork, it's rc's "try again".
-fn run(cmd: &[u8], n: usize, status: &mut [u8]) -> usize {
+/// The most background exits the shell keeps for `await` to report: a
+/// foreground wait reaps any child, so one it wasn't waiting for is kept
+/// here rather than lost.
+const MAXREAPED: usize = 8;
+
+/// A background child's exit, as wait reports it: its pid and its status.
+#[derive(Clone, Copy)]
+struct Reaped {
+    pid: i32,
+    msg: [u8; ERRMAX],
+    len: usize,
+}
+
+/// The shell's state, kept across commands: its variables, and the
+/// background exits a foreground wait reaped that `await` hasn't reported.
+struct Shell {
+    vars: Vars,
+    reaped: [Reaped; MAXREAPED],
+    nreaped: usize,
+}
+
+impl Shell {
+    fn new() -> Self {
+        Shell { vars: Vars::new(), reaped: [Reaped { pid: 0, msg: [0; ERRMAX], len: 0 }; MAXREAPED], nreaped: 0 }
+    }
+
+    /// Keep a background child's exit for `await`, if there's room.
+    fn keep(&mut self, pid: i32, msg: &[u8]) {
+        if self.nreaped >= MAXREAPED {
+            return;
+        }
+        let r = &mut self.reaped[self.nreaped];
+        r.pid = pid;
+        let n = msg.len().min(ERRMAX);
+        r.msg[..n].copy_from_slice(&msg[..n]);
+        r.len = n;
+        self.nreaped += 1;
+    }
+
+    /// Take a kept exit for `pid` out of the reaped queue, if it's there.
+    fn take(&mut self, pid: i32) -> Option<[u8; ERRMAX]> {
+        let i = self.reaped[..self.nreaped].iter().position(|r| r.pid == pid)?;
+        let r = self.reaped[i];
+        self.nreaped -= 1;
+        self.reaped[i] = self.reaped[self.nreaped];
+        let mut msg = [0; ERRMAX];
+        msg[..r.len].copy_from_slice(&r.msg[..r.len]);
+        Some(msg)
+    }
+
+    /// Wait for a child, keeping one that isn't `pid`, as rc's Waitfor
+    /// does when it reaps a background job while waiting for another.
+    /// Return the waited-for child's exit, or none if there's no child.
+    /// One already reaped and kept is taken first, so a stage that exited
+    /// while another was waited for is found, not waited for again.
+    fn wait_for(&mut self, pid: i32) -> Option<[u8; ERRMAX]> {
+        if let Some(msg) = self.take(pid) {
+            return Some(msg);
+        }
+        while let Some(w) = wait() {
+            if w.pid == pid {
+                let mut msg = [0; ERRMAX];
+                let n = w.msg().len().min(ERRMAX);
+                msg[..n].copy_from_slice(&w.msg()[..n]);
+                return Some(msg);
+            }
+            self.keep(w.pid, w.msg());
+        }
+        None
+    }
+
+    /// Wait for any child, as `await` does: first one already reaped and
+    /// kept, else the next to exit.  Return its pid and status.
+    fn await_any(&mut self) -> Option<(i32, [u8; ERRMAX])> {
+        if self.nreaped > 0 {
+            self.nreaped -= 1;
+            let r = self.reaped[self.nreaped];
+            let mut msg = [0; ERRMAX];
+            msg[..r.len].copy_from_slice(&r.msg[..r.len]);
+            return Some((r.pid, msg));
+        }
+        wait().map(|w| {
+            let mut msg = [0; ERRMAX];
+            let n = w.msg().len().min(ERRMAX);
+            msg[..n].copy_from_slice(&w.msg()[..n]);
+            (w.pid, msg)
+        })
+    }
+}
+
+/// Copy as much of `src` as fits into `dst`, and return how much.
+fn copy(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+/// The length of the status in `status`, up to its first NUL.
+fn status_len(status: &[u8; ERRMAX]) -> usize {
+    status.iter().position(|&b| b == 0).unwrap_or(ERRMAX)
+}
+
+/// Set the shell's `status` variable to `status`, as rc's is the last
+/// command's status.
+fn set_status(sh: &mut Shell, status: &[u8]) {
+    sh.vars.set(b"status", status);
+}
+
+/// Apply one redirect in the child, as rc's does before exec: open its
+/// file and dup it onto its descriptor, `<` onto stdin, `>` and `>>` onto
+/// stdout, `>>` seeking to the end first.  Return false, having said why,
+/// if it fails, and the command doesn't run.
+fn redirect_one(words: &[u8], r: &sh::Redirect) -> bool {
+    let name = &words[r.file as usize..];
+    let name = match core::ffi::CStr::from_bytes_until_nul(name) {
+        Ok(n) => n,
+        Err(_) => {
+            fprint(2, format_args!("sh: bad redirect\n"));
+            return false;
+        }
+    };
+    let mode = match r.fd {
+        0 => OREAD,
+        _ => OWRITE | if r.append { 0 } else { OTRUNC },
+    };
+    let fd = open(name, mode);
+    if fd < 0 {
+        let mut err = [0; ERRMAX];
+        rerrstr(&mut err);
+        let err = &err[..err.iter().position(|&b| b == 0).unwrap_or(0)];
+        fprint(2, format_args!("sh: {}: ", name.to_str().unwrap_or("?")));
+        write(2, err);
+        write(2, b"\n");
+        return false;
+    }
+    if r.append && seek(fd, 0, 2) < 0 {
+        close(fd);
+        fprint(2, format_args!("sh: can't seek\n"));
+        return false;
+    }
+    if dup(fd, r.fd as i32) < 0 {
+        close(fd);
+        fprint(2, format_args!("sh: can't redirect\n"));
+        return false;
+    }
+    close(fd);
+    true
+}
+
+/// Apply a job's redirects in the child, as rc's does before exec.  Return
+/// false, having said why, if one fails, and the command doesn't run.
+fn redirect(words: &[u8], out: &ParseOut) -> bool {
+    out.redirects().iter().all(|r| redirect_one(words, r))
+}
+
+/// Run the command whose words are `stage`, as rc's Xsimple: fork, then
+/// in the child apply the job's redirects and exec it, and in the parent
+/// wait for it, as rc's Waitfor, setting `status` to its exit's.  Return
+/// the status's length.  Failing to fork, it's rc's "try again".
+fn run(sh: &mut Shell, words: &[u8], stage: &Stage, out: &ParseOut, status: &mut [u8]) -> usize {
     let pid = fork();
     if pid < 0 {
         fprint(2, format_args!("sh: try again: {Errstr}\n"));
         return copy(status, b"try again");
     }
     if pid == 0 {
-        execute(cmd, n);
-    }
-    while let Some(w) = wait() {
-        if w.pid == pid {
-            return copy(status, w.msg());
+        if !redirect(words, out) {
+            exits("can't redirect");
         }
+        execute(&words[stage.offset as usize..], stage.count as usize);
+    }
+    match sh.wait_for(pid) {
+        Some(msg) => copy(status, &msg[..status_len(&msg)]),
+        None => 0,
+    }
+}
+
+/// Run a job in the background, as rc's `&`: fork, and in the child apply
+/// the job's redirects and exec it; the parent doesn't wait, so the shell
+/// goes on to the next command at once.  Return the status's length, which
+/// is none, as a background command's exit isn't the shell's status yet.
+fn run_background(words: &[u8], stage: &Stage, out: &ParseOut, status: &mut [u8]) -> usize {
+    let pid = fork();
+    if pid < 0 {
+        fprint(2, format_args!("sh: try again: {Errstr}\n"));
+        return copy(status, b"try again");
+    }
+    if pid == 0 {
+        if !redirect(words, out) {
+            exits("can't redirect");
+        }
+        execute(&words[stage.offset as usize..], stage.count as usize);
     }
     0
 }
@@ -46,16 +223,20 @@ fn run(cmd: &[u8], n: usize, status: &mut [u8]) -> usize {
 /// process per stage, wiring the pipe ends onto stdin and stdout; and wait
 /// for all the stages, setting `status` to the last stage's exit.  Return
 /// the status's length.  The leftmost stage reads the shell's stdin, the
-/// rightmost writes its stdout.  A failing pipe or fork is rc's "try
-/// again": the pipe ends are closed and the stages already forked are left
-/// to be reaped by the next wait, rather than waited for here, since a
-/// stage reading the shell's stdin would hang the wait.
+/// rightmost writes its stdout.  A `<` redirects the first stage's stdin
+/// and a `>` or `>>` the last stage's stdout, as rc's does.  A failing pipe
+/// or fork is rc's "try again": the pipe ends are closed and the stages
+/// already forked are left to be reaped by the next wait, rather than
+/// waited for here, since a stage reading the shell's stdin would hang
+/// the wait.
 fn run_pipeline(
-    cmd: &[u8],
-    stages: [Stage; MAXSTAGES],
-    nstages: usize,
+    sh: &mut Shell,
+    words: &[u8],
+    stages: &[Stage],
+    out: &ParseOut,
     status: &mut [u8],
 ) -> usize {
+    let nstages = stages.len();
     let mut pids = [0i32; MAXSTAGES];
     // The read end of the pipe feeding this stage, or -1 for the first.
     let mut prev = -1;
@@ -91,7 +272,20 @@ fn run_pipeline(
                 close(p[0]);
                 close(p[1]);
             }
-            execute(&cmd[stages[i].offset as usize..], stages[i].count as usize);
+            // A redirect on the first stage's stdin, or the last stage's
+            // stdout, as rc's does for a pipeline.
+            let mut ok = true;
+            for r in out.redirects() {
+                let applies = (r.fd == 0 && i == 0) || (r.fd != 0 && i == nstages - 1);
+                if applies && !redirect_one(words, r) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                exits("can't redirect");
+            }
+            execute(&words[stages[i].offset as usize..], stages[i].count as usize);
         }
         pids[i] = pid;
         if prev >= 0 {
@@ -107,24 +301,15 @@ fn run_pipeline(
     if prev >= 0 {
         close(prev);
     }
-    // Wait for all the stages, not just the next child to exit: a wait
-    // reaps any child, so one from an earlier failed pipeline is ignored
-    // and the wait goes on.  The status is the last stage's.
-    let mut done = [false; MAXSTAGES];
-    let mut ndone = 0;
+    // Wait for all the stages, in order, keeping the last stage's status.
+    // A wait reaps any child, so one that exits early is kept by wait_for
+    // and taken when its turn comes.
     let mut slen = 0;
-    while ndone < nstages {
-        match wait() {
-            Some(w) => {
-                for (i, &pid) in pids[..nstages].iter().enumerate() {
-                    if pid == w.pid && !done[i] {
-                        done[i] = true;
-                        ndone += 1;
-                        if i == nstages - 1 {
-                            slen = copy(status, w.msg());
-                        }
-                        break;
-                    }
+    for (i, &pid) in pids[..nstages].iter().enumerate() {
+        match sh.wait_for(pid) {
+            Some(msg) => {
+                if i == nstages - 1 {
+                    slen = copy(status, &msg[..status_len(&msg)]);
                 }
             }
             None => break,
@@ -133,11 +318,83 @@ fn run_pipeline(
     slen
 }
 
+/// Run a pipeline in the background: fork a process per stage, wiring the
+/// pipe ends, and wait for none of them, as `&` does.
+fn run_pipeline_background(
+    words: &[u8],
+    stages: &[Stage],
+    out: &ParseOut,
+    status: &mut [u8],
+) -> usize {
+    let nstages = stages.len();
+    let mut prev = -1;
+    for i in 0..nstages {
+        let mut p = [-1; 2];
+        if i + 1 < nstages && pipe(&mut p) < 0 {
+            if prev >= 0 {
+                close(prev);
+            }
+            fprint(2, format_args!("sh: try again: {Errstr}\n"));
+            return copy(status, b"try again");
+        }
+        let pid = fork();
+        if pid < 0 {
+            if i + 1 < nstages {
+                close(p[0]);
+                close(p[1]);
+            }
+            if prev >= 0 {
+                close(prev);
+            }
+            fprint(2, format_args!("sh: try again: {Errstr}\n"));
+            return copy(status, b"try again");
+        }
+        if pid == 0 {
+            if prev >= 0 {
+                dup(prev, 0);
+                close(prev);
+            }
+            if i + 1 < nstages {
+                dup(p[1], 1);
+                close(p[0]);
+                close(p[1]);
+            }
+            // A redirect on the first stage's stdin, or the last stage's
+            // stdout, as rc's does for a pipeline.
+            let mut ok = true;
+            for r in out.redirects() {
+                let applies = (r.fd == 0 && i == 0) || (r.fd != 0 && i == nstages - 1);
+                if applies && !redirect_one(words, r) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                exits("can't redirect");
+            }
+            execute(&words[stages[i].offset as usize..], stages[i].count as usize);
+        }
+        if prev >= 0 {
+            close(prev);
+        }
+        if i + 1 < nstages {
+            close(p[1]);
+            prev = p[0];
+        } else {
+            prev = -1;
+        }
+    }
+    if prev >= 0 {
+        close(prev);
+    }
+    0
+}
+
 /// Exec the command, in the child, as rc's Execute, then, if that fails, say
 /// why and exit, as rc's execforkexec does.  The heap the words' array uses
 /// is the child's, so it goes when the child does.
-fn execute(cmd: &[u8], n: usize) -> ! {
-    let argv: Vec<_> = words(cmd, n).collect();
+fn execute(words: &[u8], n: usize) -> ! {
+    let argv: Vec<_> = sh::words(words, n).collect();
     let word = argv[0].to_bytes();
     let mut buf = [0; 1024];
     match file(word, &mut buf) {
@@ -158,17 +415,95 @@ fn execute(cmd: &[u8], n: usize) -> ! {
     exits(core::str::from_utf8(&msg[..n]).unwrap_or("can't exec"))
 }
 
-/// Copy as much of `src` as fits into `dst`, and return how much.
-fn copy(dst: &mut [u8], src: &[u8]) -> usize {
-    let n = src.len().min(dst.len());
-    dst[..n].copy_from_slice(&src[..n]);
-    n
+/// The words of a stage after its leading assignments, if any: a command
+/// of only assignments has none, and a command with none has them all.
+/// Return the words, and how many leading ones were assignments.
+fn after_assignments<'a>(words: &'a [u8], stage: &Stage) -> (Vec<&'a core::ffi::CStr>, usize) {
+    let all: Vec<_> = sh::words(&words[stage.offset as usize..], stage.count as usize).collect();
+    let mut n = 0;
+    while n < all.len() && assignment(all[n].to_bytes()).is_some() {
+        n += 1;
+    }
+    (all, n)
+}
+
+/// Run one job of a parsed command line, as rc does: an assignment sets
+/// the variables, `await` reaps a background child, and anything else
+/// runs, in the background if it has `&`, else in the foreground, with
+/// the shell's status set to its exit's.  Return the status's length.
+fn run_job(sh: &mut Shell, words: &[u8], out: &ParseOut, status: &mut [u8]) -> usize {
+    let stages = out.stages();
+    if stages.is_empty() {
+        return 0;
+    }
+    // Assignments leading the first stage set the variables, as rc's do:
+    // a command of only assignments sets them and runs nothing.
+    let (first_words, nassign) = after_assignments(words, &stages[0]);
+    if nassign > 0 {
+        for w in &first_words[..nassign] {
+            if let Some((name, vstart)) = assignment(w.to_bytes()) {
+                sh.vars.set(name, &w.to_bytes()[vstart..]);
+            }
+        }
+        if nassign == first_words.len() && stages.len() == 1 {
+            return 0;
+        }
+    }
+    // `await`, rc's builtin: reap a background child and say how it
+    // exited, `pid status`, as rc's does.
+    if stages.len() == 1
+        && first_words.len() - nassign == 1
+        && first_words[nassign].to_bytes() == b"await"
+    {
+        match sh.await_any() {
+            Some((pid, msg)) => {
+                let m = &msg[..status_len(&msg)];
+                fprint(2, format_args!("{pid} "));
+                write(2, m);
+                write(2, b"\n");
+                return copy(status, m);
+            }
+            None => return 0,
+        }
+    }
+    // Run the command without its leading assignment words: the first
+    // stage's words start after them.
+    let mut stages_buf = [Stage { offset: 0, count: 0 }; MAXSTAGES];
+    stages_buf[..stages.len()].copy_from_slice(stages);
+    if nassign > 0 {
+        let mut off = stages_buf[0].offset as usize;
+        for w in &first_words[..nassign] {
+            off += w.to_bytes().len() + 1;
+        }
+        stages_buf[0].offset = off as u16;
+        stages_buf[0].count -= nassign as u16;
+    }
+    let stages = &stages_buf[..stages.len()];
+    let slen = if stages.len() > 1 {
+        if out.background {
+            // A background pipeline: fork each stage as run_pipeline does
+            // but wait for none of them.
+            run_pipeline_background(words, stages, out, status)
+        } else {
+            run_pipeline(sh, words, stages, out, status)
+        }
+    } else if out.background {
+        run_background(words, &stages[0], out, status)
+    } else {
+        run(sh, words, &stages[0], out, status)
+    };
+    set_status(sh, &status[..slen]);
+    slen
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: usize, _argv: *const *const u8) {
+    let mut sh = Shell::new();
     let mut lines = Lines::default();
     let mut cmd = [0u8; CMDSIZE];
+    // The words parse packs, in a buffer of their own: an expansion can
+    // make them longer than the input they came from.
+    let mut words = [0u8; CMDSIZE];
     let mut status = [0u8; ERRMAX];
     let mut slen = 0;
     let mut len = 0;
@@ -184,21 +519,44 @@ extern "C" fn main(_argc: usize, _argv: *const *const u8) {
         }
         cmd[len..len + line.len()].copy_from_slice(line);
         len += line.len();
-        match parse(&mut cmd[..len]) {
-            Parsed::More => continue,
-            Parsed::Words(0) => {}
-            Parsed::Words(n) => slen = run(&cmd[..len], n, &mut status),
-            Parsed::Pipeline(stages, nstages) => {
-                slen = run_pipeline(&cmd[..len], stages, nstages, &mut status)
-            }
-            Parsed::Unbuilt(c) => {
-                fprint(2, format_args!("sh: rc's {} isn't built\n", c as char));
-            }
-            Parsed::EmptyStage => {
-                fprint(2, format_args!("sh: empty stage in pipeline\n"));
-            }
-            Parsed::TooManyStages => {
-                fprint(2, format_args!("sh: too many stages in pipeline\n"));
+        // A command that goes on to another line is read whole before any
+        // of it runs, so a variable it sets isn't read before it's set.
+        if matches!(parse(&cmd[..len], &sh.vars, &mut words, 0, 0), Parsed::More) {
+            continue;
+        }
+        // Parse and run one job at a time, as rc does: a variable a job
+        // sets is visible to the next job on the same line, since the next
+        // job is only parsed once this one has run.
+        let (mut pos, mut wpos) = (0, 0);
+        loop {
+            match parse(&cmd[..len], &sh.vars, &mut words, pos, wpos) {
+                Parsed::More => break,
+                Parsed::Commands(out) => {
+                    if out.is_job {
+                        slen = run_job(&mut sh, &words, &out, &mut status);
+                    }
+                    pos = out.next;
+                    wpos = out.next_w;
+                    if pos >= len {
+                        break;
+                    }
+                }
+                Parsed::Unbuilt(c) => {
+                    fprint(2, format_args!("sh: rc's {} isn't built\n", c as char));
+                    break;
+                }
+                Parsed::EmptyStage => {
+                    fprint(2, format_args!("sh: empty stage in pipeline\n"));
+                    break;
+                }
+                Parsed::TooManyStages => {
+                    fprint(2, format_args!("sh: too many stages in pipeline\n"));
+                    break;
+                }
+                Parsed::TooManyRedirects => {
+                    fprint(2, format_args!("sh: too many redirects\n"));
+                    break;
+                }
             }
         }
         len = 0;
