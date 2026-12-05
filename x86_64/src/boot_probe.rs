@@ -1,9 +1,12 @@
 //! One built-in ring-3 task, until x86-64 can load a normal user program.
 
-use crate::dat::{Gdt, PTable, Page};
+use crate::dat::{Gdt, Mach, PTable};
 use core::arch::{asm, global_asm};
+use core::ptr;
 use port::dat::Perm;
 use port::elf::{self, Elf, Machine};
+use port::mem::PhysAddr;
+use port::pagealloc::allocate_physpage;
 
 const PAGE_SIZE: usize = 4096;
 const TEXT: usize = 0x10000;
@@ -85,19 +88,47 @@ fn image() -> Elf<'static> {
     elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe")
 }
 
-/// Install two user leaves in a new low-half branch, before switching
-/// away from the early identity mapping. The kernel half is unchanged.
+const P: u64 = 1;
+const RW: u64 = 1 << 1;
+const U: u64 = 1 << 2;
+const NX: u64 = 1 << 63;
+const USER_TABLE: u64 = P | RW | U;
+// node0 wires the mapping region through entries [509, 511, 511].
+// Use only leaf zero, and leave the rest of the region untouched.
+const BOOT_SLOT: usize = 0xffff_0000_0000_0000 | 509 << 39 | 511 << 30 | 511 << 21;
+
+/// Initialize one owned frame using the private BSP bootstrap slot.
+/// The initializer must not keep the temporary pointer after it returns.
 ///
 /// # Safety
-/// `frames` points to five consecutive zeroed pages reserved for this
-/// probe. They and `pml4` are currently identity-mapped.
-pub(crate) unsafe fn map(frames: *mut Page, pml4: &mut PTable) {
-    const P: u64 = 1;
-    const RW: u64 = 1 << 1;
-    const U: u64 = 1 << 2;
-    const NX: u64 = 1 << 63;
-    const USER_TABLE: u64 = P | RW | U;
+/// Only the BSP may use the active node0 tables, with IRQs masked and no
+/// other code using the slot. `frame` is an allocated, unpublished page.
+unsafe fn init_frame(mach: &mut Mach, frame: PhysAddr, init: impl FnOnce(*mut u8)) {
+    assert!(frame.is_multiple_of(PAGE_SIZE as u64));
+    let entry = mach.boot_mapping_leaf() as *mut u64;
+    let dest = ptr::with_exposed_provenance_mut::<u8>(BOOT_SLOT);
 
+    // SAFETY: entry is the active root's reserved slot, used only by
+    // this boot path. The new leaf is supervisor-only, writable and NX.
+    unsafe {
+        assert_eq!(entry.read_volatile(), 0);
+        entry.write_volatile(frame.addr() | P | RW | NX);
+        asm!("invlpg [{0}]", in(reg) dest, options(nostack, preserves_flags));
+        dest.write_bytes(0, PAGE_SIZE);
+    }
+    init(dest);
+    // SAFETY: the initializer has returned with no outstanding alias.
+    unsafe {
+        entry.write_volatile(0);
+        asm!("invlpg [{0}]", in(reg) dest, options(nostack, preserves_flags));
+    }
+}
+
+/// Install the probe after the boot identity map has been removed.
+/// # Safety
+/// `mach` must describe the active BSP tables, with interrupts masked,
+/// and the temporary mapping region and lower half must be unused.
+pub(crate) unsafe fn install(mach: &mut Mach) {
     let elf = image();
     let mut segments = elf.segments();
     let segment = segments.next().expect("ELF probe has no load segment");
@@ -105,24 +136,34 @@ pub(crate) unsafe fn map(frames: *mut Page, pml4: &mut PTable) {
     assert_eq!(segment.vaddr, TEXT);
     assert_eq!(segment.perm, Perm::Text);
     assert!(segment.memsz <= PAGE_SIZE);
-    assert_eq!(pml4.array_mut()[0], 0);
+    assert_eq!(*mach.boot_user_root(), 0);
 
-    // SAFETY: the bootstrap reserved and zeroed these five identity-mapped
-    // pages. Their pointer addresses are the physical frame addresses.
+    let [l3, l2, l1, text, stack] =
+        core::array::from_fn(|_| allocate_physpage().expect("allocate probe frame"));
+
+    // SAFETY: all frames are owned by this boot probe and none is published.
+    // Populate from the leaves up; the kernel half is never modified.
     unsafe {
-        let l3 = &mut *frames.cast::<PTable>();
-        let l2 = &mut *frames.add(1).cast::<PTable>();
-        let l1 = &mut *frames.add(2).cast::<PTable>();
-        let text = frames.add(3).cast::<u8>();
-        let stack = frames.add(4);
+        init_frame(mach, text, |dst| {
+            ptr::copy_nonoverlapping(segment.file.as_ptr(), dst, segment.file.len());
+        });
+        init_frame(mach, stack, |_| {});
+        init_frame(mach, l1, |dst| {
+            let table = &mut *dst.cast::<PTable>();
+            table.array_mut()[segment.vaddr / PAGE_SIZE] = text.addr() | P | U;
+            table.array_mut()[STACK / PAGE_SIZE] = stack.addr() | NX | P | RW | U;
+        });
+        init_frame(mach, l2, |dst| {
+            (&mut *dst.cast::<PTable>()).array_mut()[0] = l1.addr() | USER_TABLE;
+        });
+        init_frame(mach, l3, |dst| {
+            (&mut *dst.cast::<PTable>()).array_mut()[0] = l2.addr() | USER_TABLE;
+        });
 
-        core::ptr::copy_nonoverlapping(segment.file.as_ptr(), text, segment.file.len());
-        l1.array_mut()[segment.vaddr / PAGE_SIZE] = text.addr() as u64 | P | U;
-        l1.array_mut()[STACK / PAGE_SIZE] = stack.addr() as u64 | NX | P | RW | U;
-        l2.array_mut()[0] = l1 as *mut PTable as u64 | USER_TABLE;
-        l3.array_mut()[0] = l2 as *mut PTable as u64 | USER_TABLE;
-        pml4.array_mut()[0] = l3 as *mut PTable as u64 | USER_TABLE;
+        assert_eq!(ptr::read_volatile(mach.boot_mapping_leaf()), 0);
+        ptr::write_volatile(mach.boot_user_root(), l3.addr() | USER_TABLE);
     }
+    crate::println!("x86-64 userspace: installed allocated ELF mappings");
 }
 
 /// # Safety
@@ -131,7 +172,7 @@ pub(crate) unsafe fn map(frames: *mut Page, pml4: &mut PTable) {
 pub(crate) unsafe fn run() -> ! {
     let entry = image().entry();
     crate::println!("x86-64 userspace: entering ELF");
-    // SAFETY: node0 mapped the two user pages above, and Mach::init
+    // SAFETY: install mapped the two user pages above, and Mach::init
     // installed the selectors, TSS and per-CPU syscall stack. Keep
     // interrupts disabled until x86-64 has a userspace scheduler.
     unsafe {

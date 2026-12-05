@@ -248,6 +248,14 @@ impl Mach {
     pub const GS_SYSCALL_STACK: usize =
         core::mem::offset_of!(Self, syscall_stack) - Self::GS_BASE_OFFSET;
 
+    pub(crate) fn boot_mapping_leaf(&mut self) -> &mut u64 {
+        &mut self.mpml1.array_mut()[0]
+    }
+
+    pub(crate) fn boot_user_root(&mut self) -> &mut u64 {
+        &mut self.pml4.array_mut()[0]
+    }
+
     pub unsafe fn init(&mut self) {
         use crate::trap;
         self.me = self;
