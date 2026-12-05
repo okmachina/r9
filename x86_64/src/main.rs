@@ -33,8 +33,8 @@ static mut THR: u64 = 0;
 fn jumpback() {
     println!("in a thread");
     unsafe {
-        let thr = &mut *(THR as *mut Label);
-        let ctx = &mut *(CTX as *mut Label);
+        let thr = THR as *mut Label;
+        let ctx = CTX as *const Label;
         swtch(thr, ctx);
     }
 }
@@ -58,9 +58,9 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     thr.pc = jumpback as *const () as usize as u64;
     unsafe {
         thr.sp = &mut THRSTACK[1023] as *mut _ as u64;
-        CTX = &mut ctx as *mut _ as u64;
-        THR = &mut thr as *mut _ as u64;
-        swtch(&mut ctx, &mut thr);
+        CTX = (&raw mut ctx).expose_provenance() as u64;
+        THR = (&raw mut thr).expose_provenance() as u64;
+        swtch(&raw mut ctx, &raw const thr);
     }
     println!("came out the other side of a context switch");
     trap::splx(x);
@@ -68,7 +68,12 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     println!("returned from breakpoint trap");
     // SAFETY: install prepared this root, and we initialised
     // the Mach state and SYSCALL entry before running the boot checks.
-    unsafe { boot_probe::run(probe_space) }
+    unsafe { boot_probe::run(mach, probe_space) };
+    println!("x86-64 userspace: resumed original kernel context");
+    loop {
+        // SAFETY: the BSP has completed its boot checks and can idle.
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    }
 }
 
 mod runtime;
