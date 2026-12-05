@@ -252,8 +252,13 @@ impl Mach {
         &mut self.mpml1.array_mut()[0]
     }
 
-    pub(crate) fn boot_user_root(&mut self) -> &mut u64 {
-        &mut self.pml4.array_mut()[0]
+    pub(crate) fn boot_shared_entries(&mut self) -> [u64; 3] {
+        let root = self.pml4.array_mut();
+        assert!(root[..256].iter().all(|entry| *entry == 0));
+        // The three shared branches are the temporary mapping region,
+        // the CPU/node region, and the kernel image. Slot 508 is specific
+        // to the kernel root and must not be copied.
+        [root[509], root[510], root[511]]
     }
 
     pub unsafe fn init(&mut self) {

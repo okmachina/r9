@@ -51,7 +51,7 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     println!("r9 from the Internet");
     boot_memory::check_allocator();
     // SAFETY: this is the bootstrap CPU on the node0 tables, with IRQs masked.
-    unsafe { boot_probe::install(mach) };
+    let probe_root = unsafe { boot_probe::install(mach) };
     println!("looping now");
     let mut ctx = Label::new();
     let mut thr = Label::new();
@@ -66,9 +66,9 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     trap::splx(x);
     unsafe { core::arch::asm!("int3") };
     println!("returned from breakpoint trap");
-    // SAFETY: install published the probe mappings, and we initialised
+    // SAFETY: install prepared this root, and we initialised
     // the Mach state and SYSCALL entry before running the boot checks.
-    unsafe { boot_probe::run() }
+    unsafe { boot_probe::run(probe_root) }
 }
 
 mod runtime;

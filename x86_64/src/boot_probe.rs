@@ -124,11 +124,11 @@ unsafe fn init_frame(mach: &mut Mach, frame: PhysAddr, init: impl FnOnce(*mut u8
     }
 }
 
-/// Install the probe after the boot identity map has been removed.
+/// Prepare an independent probe root after the boot identity map is gone.
 /// # Safety
 /// `mach` must describe the active BSP tables, with interrupts masked,
 /// and the temporary mapping region and lower half must be unused.
-pub(crate) unsafe fn install(mach: &mut Mach) {
+pub(crate) unsafe fn install(mach: &mut Mach) -> PhysAddr {
     let elf = image();
     let mut segments = elf.segments();
     let segment = segments.next().expect("ELF probe has no load segment");
@@ -136,9 +136,9 @@ pub(crate) unsafe fn install(mach: &mut Mach) {
     assert_eq!(segment.vaddr, TEXT);
     assert_eq!(segment.perm, Perm::Text);
     assert!(segment.memsz <= PAGE_SIZE);
-    assert_eq!(*mach.boot_user_root(), 0);
+    let shared = mach.boot_shared_entries();
 
-    let [l3, l2, l1, text, stack] =
+    let [root, l3, l2, l1, text, stack] =
         core::array::from_fn(|_| allocate_physpage().expect("allocate probe frame"));
 
     // SAFETY: all frames are owned by this boot probe and none is published.
@@ -160,17 +160,43 @@ pub(crate) unsafe fn install(mach: &mut Mach) {
             (&mut *dst.cast::<PTable>()).array_mut()[0] = l2.addr() | USER_TABLE;
         });
 
+        init_frame(mach, root, |dst| {
+            let table = (&mut *dst.cast::<PTable>()).array_mut();
+            table[0] = l3.addr() | USER_TABLE;
+            table[509..].copy_from_slice(&shared);
+        });
         assert_eq!(ptr::read_volatile(mach.boot_mapping_leaf()), 0);
-        ptr::write_volatile(mach.boot_user_root(), l3.addr() | USER_TABLE);
     }
     crate::println!("x86-64 userspace: installed allocated ELF mappings");
+    root
 }
 
 /// # Safety
-/// The boot probe pages, per-CPU state and SYSCALL MSRs must be installed.
+/// The boot probe root must be the one from `install`. The per-CPU state
+/// and SYSCALL MSRs must be initialized on the BSP.
 /// This abandons the bootstrap stack and never returns to the caller.
-pub(crate) unsafe fn run() -> ! {
+pub(crate) unsafe fn run(root: PhysAddr) -> ! {
     let entry = image().entry();
+    let old: u64;
+    let current: u64;
+    // SAFETY: install cloned all mappings needed by the currently running
+    // supervisor code, the kernel stacks and syscall/trap handlers. The
+    // new root and all its references remain allocated through the probe.
+    unsafe {
+        asm!(
+            "cli",
+            "mov {old}, cr3",
+            "mov cr3, {new}",
+            "mov {current}, cr3",
+            old = out(reg) old,
+            current = out(reg) current,
+            new = in(reg) root.addr(),
+            options(nostack)
+        );
+    }
+    assert_ne!(current, old);
+    assert_eq!(current, root.addr());
+    crate::println!("x86-64 userspace: selected independent page-table root");
     crate::println!("x86-64 userspace: entering ELF");
     // SAFETY: install mapped the two user pages above, and Mach::init
     // installed the selectors, TSS and per-CPU syscall stack. Keep
