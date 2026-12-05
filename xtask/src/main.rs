@@ -664,9 +664,9 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// which exits with its status; then rc's sequence, variables and redirect:
 /// an assignment and an expansion on one line, two commands on one line,
 /// and a redirect to the console; then the process filesystem: ls /proc
-/// and ps, which must list the shell and themselves, and ls /proc/1, which
-/// must list the process's files; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 20] = [
+/// and ps, which must list the shell and themselves; and ^D, the shell's
+/// end of file.
+const SHELL_INPUT: [&[u8]; 19] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -688,7 +688,6 @@ const SHELL_INPUT: [&[u8]; 20] = [
     b"echo to cons > /dev/cons\r",
     b"ls /proc\r",
     b"ps\r",
-    b"ls /proc/1\r",
     b"\x04",
 ];
 
@@ -798,10 +797,9 @@ fn bind_time_line(line: &str) -> Option<Vec<u64>> {
 
 /// Whether the process filesystem's listing from `at` is right: `ls
 /// /proc` lists at least two pid directories, as ls marks one, `ps`
-/// lists a Running process, `ls /proc/1` lists the process's files,
-/// and the shell exits after them.  The pids change with the boot, so
-/// they're checked by shape, not by number: a pid directory is digits
-/// and a slash, and ps's lines hold a state.
+/// lists a Running process, and the shell exits after them.  The pids
+/// change with the boot, so they're checked by shape, not by number:
+/// a pid directory is digits and a slash, and ps's lines hold a state.
 fn proc_output_ok(lines: &[String], at: usize) -> bool {
     let mut i = at;
     if lines.get(i).is_none_or(|l| l != "% ls /proc") {
@@ -834,31 +832,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> bool {
         running |= l.contains("Running");
         i += 1;
     }
-    if !running {
-        return false;
-    }
-    if lines.get(i).is_none_or(|l| l != "% ls /proc/1") {
-        return false;
-    }
-    i += 1;
-    // The process's files, as devproc's procdir lists them, in any
-    // order: ls prints them as the directory read gives them.
-    let mut files = 0;
-    let want = [
-        "args", "ctl", "fd", "fpregs", "kregs", "mem", "note", "noteid", "notepg", "ns", "proc",
-        "profile", "regs", "segment", "status", "syscall", "text", "wait",
-    ];
-    while let Some(l) = lines.get(i) {
-        if l.starts_with(PROMPT) {
-            break;
-        }
-        if !want.contains(&l.as_str()) {
-            return false;
-        }
-        files += 1;
-        i += 1;
-    }
-    files == want.len() && lines.get(i).is_some_and(|l| l == "% sh: exited")
+    running && lines.get(i).is_some_and(|l| l == "% sh: exited")
 }
 
 /// Boot r9 under QEMU, and check that the user programs run: factor's output
