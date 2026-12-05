@@ -1,12 +1,12 @@
 [package]
 name = "jetstream_wireformat"
 version = "16.3.1"
-edition = { workspace = true }
-description = { workspace = true }
-license = { workspace = true }
-repository = { workspace = true }
-readme = { workspace = true }
-documentation.workspace = true
+edition = "2021"
+description = "Jetstream is a RPC framework for Rust, based on the 9P protocol and QUIC."
+license = "BSD-3-Clause"
+repository = "https://github.com/sevki/jetstream"
+readme = "README.md"
+documentation = "https://jetstream.rs"
 
 
 [lib]
@@ -16,7 +16,13 @@ crate-type = ["rlib"]
 [features]
 default = ["async", "std" ]
 all = ["std", "async", "testing", "serde", "tokio" ]
-std = ["dep:bytes", "dep:url", "dep:hashbrown", "dep:libc", "dep:time", "dep:mio"]
+# `alloc` is the middle layer: `String`, `Vec`, `Data` and `Box` wire
+# formats, using the `alloc` crate, without `std`. `std` implies it, so
+# a std build keeps every impl it had; a bare-metal consumer enables
+# just `alloc` (with `default-features = false`) and gets the owned
+# message types without an OS.
+alloc = []
+std = ["alloc", "dep:bytes", "dep:url", "dep:hashbrown", "dep:libc", "dep:time", "dep:mio"]
 async = ["std", "dep:futures"]
 testing = ["serde"]
 serde = ["dep:serde"]
@@ -27,7 +33,7 @@ zerocopy = "0.8.48"
 paste = "1.0.15"
 bytes = { version = "1.11.1", features = ["serde"], optional = true }
 jetstream_macros = { version = "16.3.1", path = "../jetstream_macros" }
-url = { workspace = true, optional = true }
+url = { version = "2.5.7", optional = true }
 hashbrown = { version = "0.17.0", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

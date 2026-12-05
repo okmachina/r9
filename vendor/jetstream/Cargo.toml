@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "components/jetstream_wireformat",
+    "components/jetstream_9p",
     "components/jetstream_macros",
     "components/jetstream_codegen",
     "checks",
