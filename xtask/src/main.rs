@@ -796,16 +796,22 @@ fn bind_time_line(line: &str) -> Option<Vec<u64>> {
 }
 
 /// Whether the process filesystem's listing from `at` is right: `ls
-/// /proc` lists at least two pid directories, as ls marks one, `ps`
-/// lists a Running process, and the shell exits after them.  The pids
-/// change with the boot, so they're checked by shape, not by number:
-/// a pid directory is digits and a slash, and ps's lines hold a state.
+/// /proc` lists the trace file first and then at least two pid
+/// directories, as ls marks one, `ps` lists a Running process, and
+/// the shell exits after them.  The pids change with the boot, so
+/// they're checked by shape, not by number: a pid directory is
+/// digits and a slash, and ps's lines hold a state.
 fn proc_output_ok(lines: &[String], at: usize) -> bool {
     let mut i = at;
     if lines.get(i).is_none_or(|l| l != "% ls /proc") {
         return false;
     }
     i += 1;
+    // The trace file first, then the pid directories, as procgen
+    // lists them.
+    if lines.get(i).is_some_and(|l| l == "trace") {
+        i += 1;
+    }
     let mut pids = 0;
     while let Some(l) = lines.get(i) {
         if l.starts_with(PROMPT) {
