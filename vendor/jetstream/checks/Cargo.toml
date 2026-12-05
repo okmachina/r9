@@ -6,7 +6,12 @@ publish = false
 
 [dependencies]
 jetstream_wireformat = { path = "../components/jetstream_wireformat", default-features = false }
+jetstream_9p = { path = "../components/jetstream_9p", default-features = false, features = ["alloc"] }
 
 [[test]]
 name = "core_no_alloc"
 path = "../components/jetstream_wireformat/tests/core_no_alloc.rs"
+
+[[test]]
+name = "ninep_no_alloc"
+path = "tests/ninep_no_alloc.rs"

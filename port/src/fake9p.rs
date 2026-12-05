@@ -3,16 +3,22 @@
 //! and queues its R-message, and whose read hands the queued reply
 //! back in small pieces.  It serves a fixed tree, and nothing else, and
 //! is a test double, not a server: it does not serve directory
-//! listings, and its auth accepts anything.
+//! listings, and its auth accepts anything.  It speaks the same core
+//! as the client, so a test that passes here proves the client's
+//! frames, not the core's wire format: that is the vendored core's own
+//! tests, and the byte-exact frame test in `fcall`.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{Chan, OREAD, Qid, QTDIR, QTFILE};
+use jetstream_9p::core as p9;
+use jetstream_wireformat::{Data, WireFormat};
+
+use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid};
 use crate::dev::Dev;
 use crate::error::ENOTSUP;
-use crate::fcall::{Fcall, MAXRPC, VERSION9P};
+use crate::fcall::{MAXRPC, VERSION9P, qid_to_core};
 use crate::mcslock::{Lock, LockNode};
 
 /// The most bytes the fake server hands back in one read, so the reply
@@ -49,12 +55,14 @@ fn tree() -> Vec<FakeFile> {
     ]
 }
 
-/// The fake server's state: its tree, the fids the client has open, and
-/// the reply bytes waiting for the client to read.
+/// The fake server's state: its tree, the fids the client has open, the
+/// reply bytes waiting for the client to read, and whether it refuses
+/// the version handshake, so the client's version error is testable.
 struct Fake9p {
     files: Vec<FakeFile>,
     fids: Vec<(u32, Qid)>,
     out: Vec<u8>,
+    bad_version: bool,
 }
 
 /// The fake server, as a device.  Each test leaks its own, so the tests
@@ -66,76 +74,91 @@ pub(crate) struct Fake9pDev {
 impl Fake9pDev {
     pub(crate) fn new() -> Fake9pDev {
         Fake9pDev {
-            state: Lock::new("fake9p", Fake9p { files: tree(), fids: Vec::new(), out: Vec::new() }),
+            state: Lock::new(
+                "fake9p",
+                Fake9p { files: tree(), fids: Vec::new(), out: Vec::new(), bad_version: false },
+            ),
         }
     }
 
+    /// A fake server that refuses the version handshake, so a test can
+    /// see the client's version error.
+    pub(crate) fn new_bad_version() -> Fake9pDev {
+        let dev = Self::new();
+        let node = LockNode::new();
+        dev.state.lock(&node).bad_version = true;
+        dev
+    }
+
     /// The reply to `req`, and the fid it leaves open, if any.
-    fn reply(req: &Fcall, state: &mut Fake9p) -> Fcall {
+    fn reply(req: &p9::Tmessage, state: &mut Fake9p) -> p9::Rmessage {
         match req {
-            Fcall::Tversion { msize, version } => {
-                if version != VERSION9P {
-                    return Fcall::Rerror { ename: "unknown version".into() };
+            p9::Tmessage::Version { msize, version } => {
+                if state.bad_version || version != VERSION9P {
+                    return p9::Rmessage::Error { ename: "unknown version".into() };
                 }
-                Fcall::Rversion { msize: (*msize).min(MAXRPC as u32), version: VERSION9P.into() }
+                p9::Rmessage::Version {
+                    msize: (*msize).min(MAXRPC as u32),
+                    version: VERSION9P.into(),
+                }
             }
-            Fcall::Tauth { afid, .. } => {
+            p9::Tmessage::Auth { afid, .. } => {
                 state.fids.push((*afid, Qid { path: 0, kind: QTDIR }));
-                Fcall::Rauth { aqid: Qid { path: 0, kind: QTDIR } }
+                p9::Rmessage::Auth { aqid: qid_to_core(&Qid { path: 0, kind: QTDIR }) }
             }
-            Fcall::Tattach { fid, .. } => {
+            p9::Tmessage::Attach { fid, .. } => {
                 state.fids.push((*fid, Qid { path: 0, kind: QTDIR }));
-                Fcall::Rattach { qid: Qid { path: 0, kind: QTDIR } }
+                p9::Rmessage::Attach { qid: qid_to_core(&Qid { path: 0, kind: QTDIR }) }
             }
-            Fcall::Twalk { fid, newfid, wnames } => {
+            p9::Tmessage::Walk { fid, newfid, wname } => {
                 let Some((_, mut qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
-                    return Fcall::Rerror { ename: "unknown fid".into() };
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
                 };
                 let mut qids = Vec::new();
-                for name in wnames {
+                for name in wname {
                     let Some(file) =
                         state.files.iter().find(|f| f.parent == qid.path && f.name == name)
                     else {
-                        return Fcall::Rerror { ename: "file does not exist".into() };
+                        return p9::Rmessage::Error { ename: "file does not exist".into() };
                     };
                     qid = file.qid;
-                    qids.push(qid);
+                    qids.push(qid_to_core(&qid));
                 }
                 state.fids.push((*newfid, qid));
-                Fcall::Rwalk { qids }
+                p9::Rmessage::Walk { qid: qids }
             }
-            Fcall::Topen { fid, mode } => {
+            p9::Tmessage::Open { fid, mode } => {
                 let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
-                    return Fcall::Rerror { ename: "unknown fid".into() };
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
                 };
                 if qid.kind == QTDIR && *mode != OREAD as u8 {
-                    return Fcall::Rerror { ename: "file is a directory".into() };
+                    return p9::Rmessage::Error { ename: "file is a directory".into() };
                 }
-                Fcall::Ropen { qid, iounit: 8192 }
+                p9::Rmessage::Open { qid: qid_to_core(&qid), iounit: 8192 }
             }
-            Fcall::Tread { fid, offset, count } => {
+            p9::Tmessage::Read { fid, offset, count } => {
                 let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
-                    return Fcall::Rerror { ename: "unknown fid".into() };
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
                 };
                 if qid.kind == QTDIR {
-                    return Fcall::Rread { data: Vec::new() };
+                    return p9::Rmessage::Read { data: Data(Vec::new()) };
                 }
                 let Some(file) = state.files.iter().find(|f| f.qid == qid) else {
-                    return Fcall::Rerror { ename: "file does not exist".into() };
+                    return p9::Rmessage::Error { ename: "file does not exist".into() };
                 };
                 let off = (*offset as usize).min(file.contents.len());
                 let end = (off + *count as usize).min(file.contents.len());
-                Fcall::Rread { data: file.contents[off..end].to_vec() }
+                p9::Rmessage::Read { data: Data(file.contents[off..end].to_vec()) }
             }
-            Fcall::Twrite { fid, offset, data } => {
+            p9::Tmessage::Write { fid, offset, data } => {
                 let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
-                    return Fcall::Rerror { ename: "unknown fid".into() };
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
                 };
                 if qid.kind == QTDIR {
-                    return Fcall::Rerror { ename: "file is a directory".into() };
+                    return p9::Rmessage::Error { ename: "file is a directory".into() };
                 }
                 let Some(file) = state.files.iter_mut().find(|f| f.qid == qid) else {
-                    return Fcall::Rerror { ename: "file does not exist".into() };
+                    return p9::Rmessage::Error { ename: "file does not exist".into() };
                 };
                 let off = *offset as usize;
                 if file.contents.len() < off {
@@ -145,14 +168,14 @@ impl Fake9pDev {
                 if file.contents.len() < end {
                     file.contents.resize(end, 0);
                 }
-                file.contents[off..end].copy_from_slice(data);
-                Fcall::Rwrite { count: data.len() as u32 }
+                file.contents[off..end].copy_from_slice(&data[..]);
+                p9::Rmessage::Write { count: data.len() as u32 }
             }
-            Fcall::Tclunk { fid } => {
+            p9::Tmessage::Clunk { fid } => {
                 state.fids.retain(|(f, _)| f != fid);
-                Fcall::Rclunk
+                p9::Rmessage::Clunk
             }
-            _ => Fcall::Rerror { ename: "not supported".into() },
+            _ => p9::Rmessage::Error { ename: "not supported".into() },
         }
     }
 
@@ -196,9 +219,12 @@ impl Dev for Fake9pDev {
     fn write(&self, _c: &Arc<Chan>, buf: &[u8], _offset: u64) -> crate::Result<u64> {
         let node = LockNode::new();
         let mut state = self.state.lock(&node);
-        let (tag, req) = Fcall::decode(buf)?;
-        let reply = Self::reply(&req, &mut state);
-        state.out.extend_from_slice(&reply.encode(tag));
+        let (frame, _) = p9::decode_tframe(buf).map_err(|_| "bad 9P message")?;
+        let reply = Self::reply(&frame.msg, &mut state);
+        let rframe = p9::Rframe { tag: frame.tag, msg: reply };
+        let mut out = alloc::vec![0u8; rframe.byte_size() as usize];
+        p9::encode_rframe(&rframe, &mut out).map_err(|_| "bad 9P message")?;
+        state.out.extend_from_slice(&out);
         Ok(buf.len() as u64)
     }
 
@@ -209,6 +235,12 @@ impl Dev for Fake9pDev {
 /// test that made it.
 pub(crate) fn server() -> &'static Fake9pDev {
     Box::leak(Box::new(Fake9pDev::new()))
+}
+
+/// A fresh fake server that refuses the version handshake, leaked, so
+/// a connection's device outlives the test that made it.
+pub(crate) fn server_bad_version() -> &'static Fake9pDev {
+    Box::leak(Box::new(Fake9pDev::new_bad_version()))
 }
 
 /// A connection to `server`: a channel on it, opened read-write, as
