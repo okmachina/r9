@@ -221,6 +221,8 @@ pub struct Mach {
     mmuflushes: u64,
 
     sched: Label,
+    // Top of the trusted stack for SYSCALL, before there is a current Proc.
+    syscall_stack: usize,
 
     // All preceding data after the stack fits within a single 4KiB page.
     // Paging structures that follow are sized in page multiples and aligned.
@@ -241,9 +243,15 @@ static_assertions::const_assert_eq!(core::mem::offset_of!(Mach, pml4), 65536 * 2
 static_assertions::const_assert_eq!(core::mem::offset_of!(Mach, stack), 65536);
 
 impl Mach {
+    pub const GS_BASE_OFFSET: usize = core::mem::offset_of!(Self, me);
+    pub const GS_SCRATCH: usize = core::mem::offset_of!(Self, scratch) - Self::GS_BASE_OFFSET;
+    pub const GS_SYSCALL_STACK: usize =
+        core::mem::offset_of!(Self, syscall_stack) - Self::GS_BASE_OFFSET;
+
     pub unsafe fn init(&mut self) {
         use crate::trap;
         self.me = self;
+        self.syscall_stack = self.stack.top().addr();
         self.tss.init(&mut [
             (0, &mut self.stack),
             (trap::NMI_TRAPNO, &mut self.nmi_stack),

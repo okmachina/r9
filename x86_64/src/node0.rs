@@ -231,5 +231,8 @@ pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
     pml2.array_mut()[511] = NX | ptr2hpa(kpml2_rpml1).0 | RW | P;
     kpml2_rpml1.array_mut()[0] = NX | ptr2hpa(kpml2).0 | RW | P;
 
+    // Pages 50..55 are reserved for the temporary userspace boot probe.
+    // They are inside the zeroed bootstrap area below the kernel image.
+    unsafe { crate::boot_probe::map(lomem.add(50), pml4) };
     ptr2hpa(pml4)
 }
