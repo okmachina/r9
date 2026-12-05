@@ -313,6 +313,10 @@ static UNMOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/unmount"))
 /// mount, built by xtask (user/mount).
 static MOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/mount"));
 
+/// ls and ps, built by xtask (user/ls and user/ps).
+static LS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ls"));
+static PS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ps"));
+
 /// sleep and factor, built by xtask (user/sleep and user/factor).
 static SLEEP: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sleep"));
 static FACTOR: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/factor"));
@@ -326,7 +330,9 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "cat", data: CAT },
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "factor", data: FACTOR },
+    BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
+    BootFile { name: "ps", data: PS },
     BootFile { name: "sh", data: SH },
     BootFile { name: "sleep", data: SLEEP },
     BootFile { name: "unmount", data: UNMOUNT },

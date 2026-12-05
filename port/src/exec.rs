@@ -42,7 +42,6 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let pgrp = unsafe { (*up).pgrp.clone() };
     let c = open_name(&name, OEXEC, &pgrp)?;
     let image = read_image(&c, A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO)?;
-    drop(c);
     layout::<A>(&elf::parse(&image).map_err(|_| EBADEXEC)?)?;
     let Some(args) = copy_argv::<A>(argv) else {
         drop((image, name));
@@ -52,6 +51,15 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let pmmu = A::newpmmu().map_err(|_| ENOVMEM)?;
     close_cexec::<A>();
     replace_pmmu::<A>(pmmu);
+    // The executable it was loaded from, for its text file, as Plan 9's
+    // p->seg[TSEG].image->c: the channel opened OEXEC, kept past the
+    // point of no return, so a failure before it leaves the old image's
+    // channel in place, and a failure after it exits the process.  The
+    // channel's mode is OREAD (openmode folds OEXEC to it), as Plan 9's
+    // proctext expects.
+    // SAFETY: up is the running process, and only its own syscalls, one
+    // at a time, use its table entry.
+    unsafe { (*up).info.set_text_chan(Some(c)) };
     // What's left in the kernel is freed before a failure exits.
     let r = {
         let argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
@@ -150,6 +158,8 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
         let old = core::mem::replace(&mut (*up).pmmu, pmmu);
         (*up).segments.clear();
         (*up).bss = None;
+        (*up).info.set_segments(Vec::new());
+        (*up).info.set_bss(None);
         A::switch(&(*up).pmmu);
         A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
     }
@@ -172,18 +182,29 @@ pub fn exec<A: ProcArch>(image: &[u8], name: &str, argv: &[&[u8]]) -> crate::Res
     segments.push(UserSegment { range: stack::<A>(), perm: Perm::Data });
     set_segments::<A>(segments);
     set_text::<A>(name);
+    // The arguments, as the process was exec'd with, so its args file
+    // can show them.
+    let up = A::up();
+    assert!(!up.is_null(), "exec: no current process");
+    // SAFETY: up is the running process, which is setting itself up.
+    unsafe {
+        (*up).info.set_args(argv.iter().map(|a| a.to_vec()).collect());
+    }
     Ok(regs)
 }
 
 /// Set the current process's text to the last element of `name`, as Plan
-/// 9's sysexec sets up->text to elem.
+/// 9's sysexec sets up->text to elem.  Mirrored in its table entry.
 fn set_text<A: ProcArch>(name: &str) {
     let elem = name.rsplit('/').next().unwrap_or_default();
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
     // SAFETY: up is the running process, and only its own syscalls, one at a
     // time, change its text.
-    unsafe { kstrcpy(&mut (*up).text, elem) };
+    unsafe {
+        kstrcpy(&mut (*up).text, elem);
+        (*up).info.set_text((*up).text);
+    };
 }
 
 /// Check that `argv` can be pushed onto a stack, and return the size of its

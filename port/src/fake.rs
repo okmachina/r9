@@ -4,7 +4,7 @@
 //! parallel threads, so its state is per thread.
 
 use crate::dat::RunQueue;
-use crate::dat::{Access, MMU, Perm, Proc, ProcArch, PutError, UserRegs};
+use crate::dat::{Access, MMU, Perm, Proc, ProcArch, ProcMem, PutError, UserRegs};
 use crate::console::{self, Uart};
 use crate::mcslock::Lock;
 use crate::mem::{PAGE_SIZE_4K, PhysAddr};
@@ -123,6 +123,54 @@ pub(crate) fn user_mem() -> Box<Mem> {
     mem
 }
 
+/// A `ProcMem` for the Fake, copying directly between the host memory at
+/// the VA and the buffer: the Fake's user memory is host memory whose
+/// address is the VA, and its kmap is unreachable, so the default
+/// `MemAccess` (translate + kmap) would panic in host tests.  The `pmmu`
+/// is a `&u32` id for the Fake, ignored here: the Fake's PAGES map is
+/// global, not per-pmmu, so this reaches the same pages whatever process
+/// the id names.
+struct FakeProcMem;
+
+impl ProcMem for FakeProcMem {
+    fn read_mem(&self, addr: usize, buf: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done;
+            if !Fake::user_page_ok(va, Access::Read) {
+                return false;
+            }
+            let off = va & (PAGE_SIZE_4K - 1);
+            let n = (PAGE_SIZE_4K - off).min(buf.len() - done);
+            // SAFETY: the page is in the Fake's user memory, which is host
+            // memory at the VA, and off + n stays within the page.
+            unsafe {
+                core::ptr::copy_nonoverlapping(va as *const u8, buf.as_mut_ptr().add(done), n)
+            };
+            done += n;
+        }
+        true
+    }
+
+    fn write_mem(&self, addr: usize, buf: &[u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done;
+            if !Fake::user_page_ok(va, Access::Write) {
+                return false;
+            }
+            let off = va & (PAGE_SIZE_4K - 1);
+            let n = (PAGE_SIZE_4K - off).min(buf.len() - done);
+            // SAFETY: as in read_mem, the write stays within the page.  No
+            // icache flush: this is host memory, and the Fake's flushva is
+            // a no-op.
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr().add(done), va as *mut u8, n) };
+            done += n;
+        }
+        true
+    }
+}
+
 impl MMU for Fake {
     type Pmmu = u32;
 
@@ -163,6 +211,18 @@ impl MMU for Fake {
             let i = m.iter().position(|&(v, _, _)| v == va)?;
             Some(m.remove(i).1)
         })
+    }
+
+    fn translate(_pmmu: &u32, va: usize) -> Option<PhysAddr> {
+        // The Fake's user memory is host memory whose address is the VA, so
+        // the pa is only a placeholder: what matters is whether the page is
+        // mapped at all.
+        let base = va & !(PAGE_SIZE_4K - 1);
+        MAPPED.with(|m| m.borrow().iter().find(|&&(v, _, _)| v == base).map(|&(_, pa, _)| pa))
+    }
+
+    fn proc_mem(_pmmu: &u32) -> alloc::sync::Arc<dyn ProcMem> {
+        alloc::sync::Arc::new(FakeProcMem)
     }
 
     fn kmap<R>(_pa: PhysAddr, _f: impl FnOnce(*mut u8) -> R) -> R {
@@ -232,5 +292,55 @@ impl ProcArch for Fake {
 
     fn run_queue() -> &'static Lock<RunQueue<Fake>> {
         RUN_QUEUE.with(|q| *q)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_mem_copies_page_by_page() {
+        // Three pages: read-write, read-only, then unmapped.
+        let mem = user_mem();
+        let base = mem.base();
+        let pmmu = 1u32;
+        let pm = Fake::proc_mem(&pmmu);
+
+        assert!(pm.write_mem(base, b"hello"));
+        let mut buf = [0; 5];
+        assert!(pm.read_mem(base, &mut buf));
+        assert_eq!(&buf, b"hello");
+
+        // A write that crosses into the read-only page fails.
+        assert!(!pm.write_mem(base + PAGE_SIZE_4K - 2, b"abcd"));
+        // The read-only page itself can't be written, but can be read.
+        assert!(!pm.write_mem(base + PAGE_SIZE_4K, b"no"));
+        assert!(pm.read_mem(base + PAGE_SIZE_4K, &mut buf));
+        assert_eq!(buf, [0; 5]);
+        // A read that crosses into the unmapped page fails, as does any
+        // access to the unmapped page.
+        assert!(!pm.read_mem(base + 2 * PAGE_SIZE_4K - 2, &mut [0; 4]));
+        assert!(!pm.read_mem(base + 2 * PAGE_SIZE_4K, &mut buf));
+        assert!(!pm.write_mem(base + 2 * PAGE_SIZE_4K, b"no"));
+        // An empty copy is within mapped memory, vacuously.
+        assert!(pm.read_mem(base, &mut []));
+        assert!(pm.write_mem(base, &[]));
+    }
+
+    #[test]
+    fn translate_reports_mapped_pages() {
+        let mem = user_mem();
+        let base = mem.base();
+        let pmmu = 1u32;
+        let pa = PhysAddr::new(0x1234_0000);
+
+        assert_eq!(Fake::translate(&pmmu, base), None);
+        Fake::put(base, pa, Perm::Data).expect("couldn't map");
+        assert_eq!(Fake::translate(&pmmu, base), Some(pa));
+        assert_eq!(Fake::translate(&pmmu, base + 0x123), Some(pa));
+        assert_eq!(Fake::translate(&pmmu, base + PAGE_SIZE_4K), None);
+        assert_eq!(Fake::unput(base), Some(pa));
+        assert_eq!(Fake::translate(&pmmu, base), None);
     }
 }

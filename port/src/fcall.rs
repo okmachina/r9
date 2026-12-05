@@ -308,6 +308,81 @@ impl Fcall {
     }
 }
 
+/// A file's stat, as Plan 9's Dir in a 9P stat record (convS2M's
+/// convD2M): the size, the type and device, the qid, the mode, the
+/// times, the length, and the names.  A directory read returns one
+/// record per entry, each prefixed by its size, as Plan 9's
+/// devdirread does.  The version is kept apart from the qid, since
+/// r9's Qid carries none: 0, except for a /proc file, where it's the
+/// pid, as Plan 9's devproc puts it in the qid's version.  The type
+/// is the device's letter, and the device 0, as r9 numbers no devices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stat {
+    pub qid: Qid,
+    pub vers: u32,
+    pub mode: u32,
+    pub atime: u32,
+    pub mtime: u32,
+    pub length: u64,
+    pub name: String,
+    pub uid: String,
+    pub gid: String,
+    pub muid: String,
+}
+
+impl Stat {
+    /// Encode the record, as Plan 9's convD2M: the size first, then the
+    /// fields, the size filled in last.
+    pub fn encode(&self, dc: char) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.put_u16(0);
+        w.put_u16(dc as u16);
+        w.put_u32(0);
+        w.put_u8(self.qid.kind);
+        w.put_u32(self.vers);
+        w.put_u64(self.qid.path);
+        w.put_u32(self.mode);
+        w.put_u32(self.atime);
+        w.put_u32(self.mtime);
+        w.put_u64(self.length);
+        w.put_str(&self.name);
+        w.put_str(&self.uid);
+        w.put_str(&self.gid);
+        w.put_str(&self.muid);
+        let size = (w.buf.len() - 2) as u16;
+        w.buf[..2].copy_from_slice(&size.to_le_bytes());
+        w.buf
+    }
+
+    /// Decode one record, as Plan 9's convM2D: its size must be the
+    /// buffer's.  The type comes back as the device's letter.
+    pub fn decode(buf: &[u8]) -> crate::Result<(char, Stat)> {
+        let mut r = Reader::new(buf);
+        let size = r.get_u16()? as usize;
+        if size + 2 != buf.len() || size < 39 {
+            return Err("bad 9P stat size");
+        }
+        let dc = r.get_u16()?;
+        let _dev = r.get_u32()?;
+        let (qid, vers) = r.get_qid_vers()?;
+        let mode = r.get_u32()?;
+        let atime = r.get_u32()?;
+        let mtime = r.get_u32()?;
+        let length = r.get_u64()?;
+        let name = r.get_str()?;
+        let uid = r.get_str()?;
+        let gid = r.get_str()?;
+        let muid = r.get_str()?;
+        if !r.done() {
+            return Err("trailing bytes in 9P stat");
+        }
+        Ok((
+            char::from_u32(dc as u32).ok_or("bad 9P stat device")?,
+            Stat { qid, vers, mode, atime, mtime, length, name, uid, gid, muid },
+        ))
+    }
+}
+
 /// A 9P message being written, as Plan 9's convS2M writes one.
 struct Writer {
     buf: Vec<u8>,
@@ -414,10 +489,16 @@ impl<'a> Reader<'a> {
     /// dropped: r9's Qid carries none, and the kind is the type, a dir
     /// for QTDIR and a file for anything else, as Plan 9's qid type.
     fn get_qid(&mut self) -> crate::Result<Qid> {
+        Ok(self.get_qid_vers()?.0)
+    }
+
+    /// A qid and its version, as the stat record needs the version a
+    /// plain qid drops.
+    fn get_qid_vers(&mut self) -> crate::Result<(Qid, u32)> {
         let kind = self.get_u8()?;
-        let _vers = self.get_u32()?;
+        let vers = self.get_u32()?;
         let path = self.get_u64()?;
-        Ok(Qid { path, kind: if kind & QTDIR != 0 { QTDIR } else { QTFILE } })
+        Ok((Qid { path, kind: if kind & QTDIR != 0 { QTDIR } else { QTFILE } }, vers))
     }
 }
 
@@ -472,6 +553,84 @@ mod tests {
                 b'0'
             ]
         );
+    }
+
+    #[test]
+    fn stat_roundtrips() {
+        let stat = Stat {
+            qid: Qid { path: 42, kind: QTDIR },
+            vers: 7,
+            mode: 0o555 | sys::DMDIR,
+            atime: 0,
+            mtime: 0,
+            length: 0,
+            name: "42".into(),
+            uid: "eve".into(),
+            gid: "eve".into(),
+            muid: "eve".into(),
+        };
+        let buf = stat.encode('p');
+        assert_eq!(Stat::decode(&buf).expect("decode"), ('p', stat));
+    }
+
+    #[test]
+    fn stat_encodes_as_plan9_writes_it() {
+        // size[2] type[2] dev[4] qid type[1] vers[4] path[8] mode[4]
+        // atime[4] mtime[4] length[8] name[2] uid[2] gid[2] muid[2]:
+        // the bytes convD2M writes for a stat of "42", a directory.
+        let stat = Stat {
+            qid: Qid { path: 42, kind: QTDIR },
+            vers: 7,
+            mode: 0o555 | sys::DMDIR,
+            atime: 0,
+            mtime: 0,
+            length: 0,
+            name: "42".into(),
+            uid: "eve".into(),
+            gid: "eve".into(),
+            muid: "eve".into(),
+        };
+        let buf = stat.encode('p');
+        // 39 fixed bytes after the size, plus 2 per string header, plus
+        // the strings' 2 + 3 + 3 + 3 bytes.
+        assert_eq!(buf.len(), 2 + 39 + 8 + 11);
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]) as usize, buf.len() - 2);
+        assert_eq!(u16::from_le_bytes([buf[2], buf[3]]), b'p' as u16, "the type");
+        assert_eq!(buf[8], QTDIR, "the qid's type");
+        assert_eq!(u32::from_le_bytes(buf[9..13].try_into().unwrap()), 7, "the version");
+        assert_eq!(u64::from_le_bytes(buf[13..21].try_into().unwrap()), 42, "the path");
+        assert_eq!(
+            u32::from_le_bytes(buf[21..25].try_into().unwrap()),
+            0o555 | sys::DMDIR,
+            "the mode"
+        );
+        assert_eq!(&buf[43..45], b"42", "the name, after its length");
+    }
+
+    #[test]
+    fn stat_decode_rejects_bad_records() {
+        let stat = Stat {
+            qid: Qid { path: 1, kind: QTFILE },
+            vers: 0,
+            mode: 0o444,
+            atime: 0,
+            mtime: 0,
+            length: 0,
+            name: "status".into(),
+            uid: "eve".into(),
+            gid: "eve".into(),
+            muid: "eve".into(),
+        };
+        let buf = stat.encode('p');
+        assert_eq!(Stat::decode(&[]).err(), Some("short 9P message"), "empty");
+        assert_eq!(
+            Stat::decode(&buf[..buf.len() - 1]).err(),
+            Some("bad 9P stat size"),
+            "a short buffer"
+        );
+        let mut long = buf.clone();
+        long.push(0);
+        assert_eq!(Stat::decode(&long).err(), Some("bad 9P stat size"), "a long buffer");
     }
 
     #[test]

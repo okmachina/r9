@@ -66,6 +66,12 @@ pub struct Chan {
     /// mount holds the connection channel, which is on another device,
     /// so this is not a cycle.
     mnt: Option<Arc<Mnt>>,
+    /// The note group id remembered at open, as Plan 9's Chan.pgrpid:
+    /// devproc sets it to a process's noteid when its notepg file is
+    /// opened, so a write posts to that group.  It is the noteid itself
+    /// (Plan 9 keeps it in pgrpid.vers; r9's Qid has no vers), and 0
+    /// until a notepg open sets it.
+    pgrpid: AtomicU64,
 }
 
 impl Chan {
@@ -85,6 +91,7 @@ impl Chan {
             opened,
             fid: NOFID,
             mnt: None,
+            pgrpid: AtomicU64::new(0),
         })
     }
 
@@ -104,6 +111,7 @@ impl Chan {
             opened,
             fid,
             mnt: Some(mnt),
+            pgrpid: AtomicU64::new(0),
         })
     }
 
@@ -124,6 +132,7 @@ impl Chan {
             opened,
             fid: NOFID,
             mnt: None,
+            pgrpid: AtomicU64::new(0),
         })
     }
 
@@ -150,6 +159,7 @@ impl Chan {
             opened,
             fid,
             mnt: Some(mnt),
+            pgrpid: AtomicU64::new(0),
         })
     }
 
@@ -173,6 +183,16 @@ impl Chan {
     /// mounted tree, None on any other device.
     pub(crate) fn mnt(&self) -> Option<&Arc<Mnt>> {
         self.mnt.as_ref()
+    }
+
+    /// The note group id remembered at open, as Plan 9's Chan.pgrpid.
+    pub(crate) fn pgrpid(&self) -> u64 {
+        self.pgrpid.load(Ordering::Relaxed)
+    }
+
+    /// Remember a note group id on this channel, as a notepg open does.
+    pub(crate) fn set_pgrpid(&self, id: u64) {
+        self.pgrpid.store(id, Ordering::Relaxed)
     }
 
     /// The access the file was opened with.

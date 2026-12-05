@@ -663,8 +663,10 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// fail now; and echo, so the last command succeeds and so does the shell,
 /// which exits with its status; then rc's sequence, variables and redirect:
 /// an assignment and an expansion on one line, two commands on one line,
-/// and a redirect to the console; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 17] = [
+/// and a redirect to the console; then the process filesystem: ls /proc
+/// and ps, which must list the shell and themselves; and ^D, the shell's
+/// end of file.
+const SHELL_INPUT: [&[u8]; 19] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -684,6 +686,8 @@ const SHELL_INPUT: [&[u8]; 17] = [
     b"x=hello; echo $x\r",
     b"echo hi; echo bye\r",
     b"echo to cons > /dev/cons\r",
+    b"ls /proc\r",
+    b"ps\r",
     b"\x04",
 ];
 
@@ -724,9 +728,11 @@ const SHELL_OUTPUT: [&str; 22] = [
 
 /// What the shell's session prints after the bind round-trip's time read,
 /// the third cat failing on /bin/time, which the unmount took away, echo's
-/// words, the sequence, variable and redirect commands' output, and the
-/// kernel's report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 12] = [
+/// words, and the sequence, variable and redirect commands' output.  The
+/// process filesystem's listing follows it, checked by `proc_output_ok`,
+/// not here, as the pids change, and then the kernel's report of the
+/// shell's exit after its last prompt.
+const BIND_OUTPUT: [&str; 11] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -738,7 +744,6 @@ const BIND_OUTPUT: [&str; 12] = [
     "bye",
     "% echo to cons > /dev/cons",
     "to cons",
-    "% sh: exited",
 ];
 
 /// The shell's prompt, at the start of a line.
@@ -788,6 +793,52 @@ fn bind_time_line(line: &str) -> Option<Vec<u64>> {
         && [11, 33, 55, 77].iter().all(|&i| text.as_bytes()[i] == b' ')
         && fields.len() == 4)
         .then_some(fields)
+}
+
+/// Whether the process filesystem's listing from `at` is right: `ls
+/// /proc` lists the trace file first and then at least two pid
+/// directories, as ls marks one, `ps` lists a Running process, and
+/// the shell exits after them.  The pids change with the boot, so
+/// they're checked by shape, not by number: a pid directory is
+/// digits and a slash, and ps's lines hold a state.
+fn proc_output_ok(lines: &[String], at: usize) -> bool {
+    let mut i = at;
+    if lines.get(i).is_none_or(|l| l != "% ls /proc") {
+        return false;
+    }
+    i += 1;
+    // The trace file first, then the pid directories, as procgen
+    // lists them.
+    if lines.get(i).is_some_and(|l| l == "trace") {
+        i += 1;
+    }
+    let mut pids = 0;
+    while let Some(l) = lines.get(i) {
+        if l.starts_with(PROMPT) {
+            break;
+        }
+        if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/') {
+            return false;
+        }
+        pids += 1;
+        i += 1;
+    }
+    if pids < 2 {
+        return false;
+    }
+    if lines.get(i).is_none_or(|l| l != "% ps") {
+        return false;
+    }
+    i += 1;
+    let mut running = false;
+    while let Some(l) = lines.get(i) {
+        if l.starts_with(PROMPT) {
+            break;
+        }
+        running |= l.contains("Running");
+        i += 1;
+    }
+    running && lines.get(i).is_some_and(|l| l == "% sh: exited")
 }
 
 /// Boot r9 under QEMU, and check that the user programs run: factor's output
@@ -942,6 +993,9 @@ impl SmokeStep {
                 && lines[b..b + BIND_OUTPUT.len()] == BIND_OUTPUT)
                 .then_some(b)
         });
+        // Then the process filesystem's listing, right after
+        // BIND_OUTPUT: ls /proc, ps, and the shell's exit.
+        let proc_ok = bind_at.is_some_and(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
             Err(e) => format!("QEMU exited: {e}"),
@@ -985,6 +1039,12 @@ impl SmokeStep {
                 "timed out before the bind round-trip finished".to_string()
             } else {
                 "the bind round-trip isn't exactly right".to_string()
+            })
+        } else if !proc_ok {
+            Some(if timed_out {
+                "timed out before the /proc listing finished".to_string()
+            } else {
+                "the /proc listing isn't right".to_string()
             })
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
@@ -1422,8 +1482,8 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 10] =
-    ["bind", "cat", "echo", "elftest", "exectest", "factor", "mount", "sh", "sleep", "unmount"];
+const USER_PROGRAMS: [&str; 12] =
+    ["bind", "cat", "echo", "elftest", "exectest", "factor", "ls", "mount", "ps", "sh", "sleep", "unmount"];
 
 /// The target user programs are built for.
 const USER_TARGET: &str = "aarch64-unknown-none";

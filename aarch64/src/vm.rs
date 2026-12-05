@@ -790,6 +790,50 @@ fn free_tables<B: VmTrait>(
     free_table(table_pa);
 }
 
+/// The physical address of the page containing `va` in `space`'s address
+/// space, or None if nothing is mapped there, as Plan 9's getpa does for a
+/// process's address space.  A block mapping counts: the returned address is
+/// the page's base, and the offset within the page is the caller's to add.
+/// The walk is read-only: it maps no tables and changes no entries.
+pub fn translate(space: &AddressSpace, va: usize) -> Option<PhysAddr> {
+    translate_with(&VmTraitImpl {}, space, va)
+}
+
+/// The walk behind translate, over the tables `vmtrait` reaches: the
+/// kernel's, through kmap, or a test's, through the physical address.
+fn translate_with<B: VmTrait>(vmtrait: &B, space: &AddressSpace, va: usize) -> Option<PhysAddr> {
+    // The root's entry 511 is its recursive entry, pointing at the root
+    // itself: following it would walk the root again, so it's not a mapping.
+    if va_index(va, Level::Level0) == 511 {
+        return None;
+    }
+    let mut table_pa = space.root;
+    for level in [Level::Level0, Level::Level1, Level::Level2] {
+        let entry = vmtrait.with_table(table_pa, |table| table.entries[va_index(va, level)]);
+        if !entry.valid() {
+            return None;
+        }
+        if entry.is_table(level) {
+            table_pa = entry.phys_addr();
+            continue;
+        }
+        // A block mapping: L1 maps 1 GiB, L2 maps 2 MiB.  A block at L0
+        // isn't a mapping with a 4 KiB granule.
+        let block_size = match level {
+            Level::Level1 => PAGE_SIZE_1G,
+            Level::Level2 => PAGE_SIZE_2M,
+            _ => return None,
+        };
+        let off = va & (block_size - 1) & !(PAGE_SIZE_4K - 1);
+        return Some(entry.phys_addr() + off as u64);
+    }
+    let entry = vmtrait.with_table(table_pa, |table| table.entries[va_index(va, Level::Level3)]);
+    if !entry.valid() || !entry.page_or_table() {
+        return None;
+    }
+    Some(entry.phys_addr())
+}
+
 /// Load `space` into ttbr0_el1, making it the user address space that
 /// map_phys_range edits.
 ///
@@ -1357,5 +1401,78 @@ mod tests {
         assert_eq!(test_page_allocator.next_page_idx, 3);
         assert_eq!(tables[..3], allocated[..]);
         assert_eq!(tables[3], root_pa);
+    }
+
+    #[test]
+    fn translate_finds_pages_and_blocks() {
+        let mut root = RootPageTable::empty();
+        let root_pa = PhysAddr::new(&raw const root as u64);
+        let space = AddressSpace { root: root_pa };
+        let mut test_page_allocator = TestPageAllocator::new();
+        let mut test_vmtrait_impl = TestVmTrait::new(&mut root);
+
+        // Two 4 KiB pages that share their level 1, 2 and 3 tables.
+        for (i, pa) in [0x20_0000, 0x40_0000].into_iter().enumerate() {
+            map_phys_range(
+                &mut test_page_allocator,
+                &mut test_vmtrait_impl,
+                "translate",
+                &PhysRange::with_len(pa, PAGE_SIZE_4K),
+                VaMapping::Addr(UTZERO + i * PAGE_SIZE_4K),
+                Entry::rw_user_data(),
+                PageSize::Page4K,
+                RootPageTableType::User,
+            )
+            .expect("couldn't map");
+        }
+        // A 2 MiB block, and a 1 GiB block.
+        map_phys_range(
+            &mut test_page_allocator,
+            &mut test_vmtrait_impl,
+            "translate-2m",
+            &PhysRange::with_len(0x20_0000, PAGE_SIZE_2M),
+            VaMapping::Addr(0x20_0000),
+            Entry::rw_user_data(),
+            PageSize::Page2M,
+            RootPageTableType::User,
+        )
+        .expect("couldn't map the 2 MiB block");
+        map_phys_range(
+            &mut test_page_allocator,
+            &mut test_vmtrait_impl,
+            "translate-1g",
+            &PhysRange::with_len(0x4000_0000, PAGE_SIZE_1G),
+            VaMapping::Addr(0x4000_0000),
+            Entry::rw_user_data(),
+            PageSize::Page1G,
+            RootPageTableType::User,
+        )
+        .expect("couldn't map the 1 GiB block");
+
+        let t = |va| translate_with(&test_vmtrait_impl, &space, va);
+        // The pages themselves, and an address inside a page, give the page.
+        assert_eq!(t(UTZERO), Some(PhysAddr::new(0x20_0000)));
+        assert_eq!(t(UTZERO + 0x123), Some(PhysAddr::new(0x20_0000)));
+        assert_eq!(t(UTZERO + PAGE_SIZE_4K), Some(PhysAddr::new(0x40_0000)));
+        // An unmapped page, and one past the mapped pages, give None.
+        assert_eq!(t(UTZERO - PAGE_SIZE_4K), None);
+        assert_eq!(t(UTZERO + 2 * PAGE_SIZE_4K), None);
+        // Inside the 2 MiB block: the page's base within the block.
+        assert_eq!(t(0x20_0000), Some(PhysAddr::new(0x20_0000)));
+        assert_eq!(t(0x20_0000 + 0x12345), Some(PhysAddr::new(0x20_0000 + 0x12000)));
+        assert_eq!(
+            t(0x20_0000 + PAGE_SIZE_2M - 1),
+            Some(PhysAddr::new(0x20_0000 + PAGE_SIZE_2M - PAGE_SIZE_4K))
+        );
+        assert_eq!(t(0x20_0000 + PAGE_SIZE_2M), None);
+        // Inside the 1 GiB block.
+        assert_eq!(t(0x4000_0000), Some(PhysAddr::new(0x4000_0000)));
+        assert_eq!(t(0x4000_0000 + 0x1234567), Some(PhysAddr::new(0x4000_0000 + 0x1234000)));
+        assert_eq!(t(0x4000_0000 + PAGE_SIZE_1G), None);
+
+        // The root's recursive entry isn't a mapping: an address in its
+        // range gives None even though the entry is a valid table entry.
+        root.entries[511] = Entry::table(root_pa);
+        assert_eq!(t(UVA_END - PAGE_SIZE_4K), None);
     }
 }

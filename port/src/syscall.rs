@@ -15,7 +15,7 @@ use crate::error::{EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, EN
 use crate::exec;
 use crate::pgrp::Pgrp;
 use crate::println;
-use crate::proc::{pexit, pwait, rfork, tsleep, yield_now};
+use crate::proc::{deliver, pexit, pwait, rfork, tsleep, yield_now};
 use crate::qio::MAXATOMIC;
 use crate::segment::ibrk;
 use crate::timer;
@@ -61,6 +61,11 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
             pexit::<A>(b"sys: bad sys call")
         }
     };
+    // What a debugger, a kill, or a note asked of this process is
+    // delivered here, on its syscall return, as Plan 9 delivers a note
+    // there: a stop parks it until its debugger starts it, and a kill
+    // or a note exits it, so it never returns to user mode.
+    deliver::<A>(nr, args);
     r.unwrap_or_else(|err| {
         set_errstr::<A>(&err);
         u64::MAX
@@ -159,7 +164,7 @@ fn sysawait<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// Append `s` to `out` as Plan 9's %q quotes it: in single quotes, with each
 /// quote doubled, if it's empty or holds a quote or a byte at or below a
 /// space, else as it is.
-fn quote(s: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn quote(s: &[u8], out: &mut Vec<u8>) {
     if !s.is_empty() && !s.iter().any(|&b| b <= b' ' || b == b'\'') {
         out.extend_from_slice(s);
         return;
@@ -187,7 +192,10 @@ fn sysbrk_<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     assert!(!up.is_null(), "sysbrk_: no current process");
     // SAFETY: up is the running process, and nothing else refers to its bss
     // while it's in a syscall.
-    Ok(ibrk::<A>(unsafe { &mut (*up).bss }, args[0] as usize)?)
+    let r = ibrk::<A>(unsafe { &mut (*up).bss }, args[0] as usize)?;
+    // SAFETY: as above.
+    unsafe { (*up).info.set_bss((*up).bss) };
+    Ok(r)
 }
 
 /// The kernel chunk a pwrite copies the user buffer through, as the 256-byte
