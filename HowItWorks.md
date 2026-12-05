@@ -183,13 +183,15 @@ Future Improvements:
 ## x86_64
 
 After the kernel's context-switch and breakpoint boot checks, a built-in
-probe runs at ring 3. It has a read-only executable text page and a writable,
+probe runs at ring 3. Bootstrap validates a static x86-64 ELF with the
+shared `port::elf` parser, loads its one read-only executable segment, and
+enters userspace at the ELF entry point. The probe has a writable,
 non-executable stack, separate from the supervisor mappings. The probe
 calls `SYSR1`, checks its result and that execution resumed in ring 3
 with its stack and saved register intact, then calls `EXITS(nil)`.
 `cargo xtask smoke --arch x86-64` requires that final checkpoint in QEMU.
-These are the only two x86-64 calls wired up so far; there is no x86-64
-ELF loader or shell yet.
+These are the only two x86-64 calls wired up so far. This is not general
+x86-64 `exec`: only the built-in image is loaded, and there is no shell yet.
 
 ## riscv64
 

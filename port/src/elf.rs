@@ -1,4 +1,4 @@
-//! ELF64 executables: validating a static aarch64 ET_EXEC image and reading
+//! ELF64 executables: validating a static ET_EXEC image and reading
 //! its loadable segments, without allocating.  Offsets and values are from the
 //! System V gABI's ELF-64 object file format.  The image is untrusted, so every
 //! read is bounds-checked and every sum overflow-checked.  Where segments may
@@ -13,11 +13,27 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
-const EM_AARCH64: u16 = 183;
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
+
+/// The target ELF machine, not the architecture of the code parsing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum Machine {
+    X86_64 = 62,
+    Aarch64 = 183,
+}
+
+impl Machine {
+    const fn entry_alignment(self) -> usize {
+        match self {
+            Self::X86_64 => 1,
+            Self::Aarch64 => 4,
+        }
+    }
+}
 
 /// Why an image isn't a loadable executable.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,7 +46,7 @@ pub enum ElfError {
     BadVersion,
     /// Not ET_EXEC: shared objects and PIEs aren't supported.
     NotExecutable,
-    NotAarch64,
+    WrongMachine,
     BadPhentsize,
     /// The program headers aren't all within the image.
     PhdrsOutOfRange,
@@ -81,8 +97,13 @@ impl<'a> Elf<'a> {
     }
 }
 
-/// Validate `image` as a static aarch64 executable.
+/// Validate `image` for the current aarch64 process loader.
 pub fn parse(image: &[u8]) -> Result<Elf<'_>, ElfError> {
+    parse_for(image, Machine::Aarch64)
+}
+
+/// Validate `image` for the explicitly selected machine.
+pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
     let h = image.first_chunk::<EHDR_SIZE>().ok_or(ElfError::Truncated)?;
     if h[..4] != *b"\x7fELF" {
         return Err(ElfError::BadMagic);
@@ -99,15 +120,14 @@ pub fn parse(image: &[u8]) -> Result<Elf<'_>, ElfError> {
     if u16_at(h, 16) != ET_EXEC {
         return Err(ElfError::NotExecutable);
     }
-    if u16_at(h, 18) != EM_AARCH64 {
-        return Err(ElfError::NotAarch64);
+    if u16_at(h, 18) != machine as u16 {
+        return Err(ElfError::WrongMachine);
     }
     if u16_at(h, 54) as usize != PHDR_SIZE {
         return Err(ElfError::BadPhentsize);
     }
     let entry = u64_at(h, 24) as usize;
-    // A64 instructions are 4 bytes, and a misaligned pc faults.
-    if !entry.is_multiple_of(4) {
+    if !entry.is_multiple_of(machine.entry_alignment()) {
         return Err(ElfError::MisalignedEntry);
     }
     let phoff = u64_at(h, 32) as usize;
@@ -242,7 +262,7 @@ mod tests {
         assert_eq!(err(&patched(6, &[0])), ElfError::BadVersion);
         assert_eq!(err(&patched(20, &[2])), ElfError::BadVersion);
         assert_eq!(err(&patched(16, &3u16.to_le_bytes())), ElfError::NotExecutable, "ET_DYN");
-        assert_eq!(err(&patched(18, &62u16.to_le_bytes())), ElfError::NotAarch64, "x86-64");
+        assert_eq!(err(&patched(18, &62u16.to_le_bytes())), ElfError::WrongMachine, "x86-64");
         assert_eq!(err(&patched(54, &55u16.to_le_bytes())), ElfError::BadPhentsize);
         assert_eq!(err(&patched(32, &u64::MAX.to_le_bytes())), ElfError::PhdrsOutOfRange);
         assert_eq!(err(&ELFTEST[..ph(2, 0)]), ElfError::PhdrsOutOfRange, "truncated phdrs");
@@ -250,6 +270,21 @@ mod tests {
         assert_eq!(err(&patched(24, &rodata)), ElfError::EntryNotInText, "entry in rodata");
         let entry = (u64_at(ELFTEST, 24) + 2).to_le_bytes();
         assert_eq!(err(&patched(24, &entry)), ElfError::MisalignedEntry);
+    }
+
+    #[test]
+    fn machine_selection_and_entry_alignment() {
+        assert_eq!(parse_for(ELFTEST, Machine::X86_64).err(), Some(ElfError::WrongMachine));
+
+        // The validator checks ELF layout, not the instruction stream.
+        // Use the existing fixture to exercise the x86-64 header policy;
+        // the QEMU boot probe executes an actual x86-64 ELF image.
+        let entry = u64_at(ELFTEST, 24) + 1;
+        let mut image = patched(24, &entry.to_le_bytes());
+        assert_eq!(err(&image), ElfError::MisalignedEntry);
+        image[18..20].copy_from_slice(&(Machine::X86_64 as u16).to_le_bytes());
+        assert_eq!(err(&image), ElfError::WrongMachine);
+        assert_eq!(parse_for(&image, Machine::X86_64).unwrap().entry(), entry as usize);
     }
 
     #[test]

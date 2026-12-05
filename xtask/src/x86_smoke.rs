@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use super::{Result, SMOKE_TIMEOUT};
 
-const CHECKPOINTS: [&str; 6] = [
+const CHECKPOINTS: [&str; 7] = [
     "r9 from the Internet",
     "in a thread",
     "came out the other side of a context switch",
     "trap BP",
     "returned from breakpoint trap",
+    "x86-64 userspace: entering ELF",
     "x86-64 userspace: SYSR1 round trip passed",
 ];
 const TRANSCRIPT_LINES: usize = 80;
@@ -126,7 +127,7 @@ mod tests {
     fn final_line_alone_does_not_pass() {
         let mut check = Checkpoints::default();
         assert_eq!(check.observe(CHECKPOINTS[0]), Ok(false));
-        assert_eq!(check.observe(CHECKPOINTS[5]), Err("boot checkpoints out of order"));
+        assert_eq!(check.observe(CHECKPOINTS[6]), Err("boot checkpoints out of order"));
     }
 
     #[test]
