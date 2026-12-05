@@ -14,6 +14,7 @@ pub mod console;
 pub mod dat;
 pub mod dev;
 pub mod devcons;
+pub mod devmnt;
 pub mod devpipe;
 pub mod devroot;
 pub mod elf;
@@ -21,6 +22,9 @@ pub mod error;
 pub mod exec;
 #[cfg(test)]
 mod fake;
+#[cfg(test)]
+mod fake9p;
+pub mod fcall;
 pub mod fdt;
 pub mod irq;
 pub mod maths;

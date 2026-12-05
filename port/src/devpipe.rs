@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::chan::{Chan, OREAD, Qid, QTDIR, QTFILE, openmode};
 use crate::dev::{Dev, perm_ok};
-use crate::error::{EBADSHARP, ENONEXIST, ENOTDIR, ENOTSUP, EPERM, Error};
+use crate::error::{EBADSHARP, EMOUNT, ENONEXIST, ENOTDIR, ENOTSUP, EPERM, Error};
 use crate::mcslock::{Lock, LockNode};
 use crate::qio;
 
@@ -93,11 +93,13 @@ impl PipeDev {
     }
 }
 
-/// The error string of a queue error, as the device's error.
+/// The error string of a queue error, as the device's error.  A queue
+/// error is never a server's string, so the Msg arm cannot be reached.
 fn qerr(e: Error) -> &'static str {
     match e {
         Error::Str(s) => s,
         Error::Name(_, s) => s,
+        Error::Msg(_) => EMOUNT,
     }
 }
 

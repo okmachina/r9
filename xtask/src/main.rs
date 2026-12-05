@@ -1140,6 +1140,15 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // mount's argument parsing is a library, tested on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "mount".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // sleep's argument parsing is a library, tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
@@ -1400,8 +1409,8 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 9] =
-    ["bind", "cat", "echo", "elftest", "exectest", "factor", "sh", "sleep", "unmount"];
+const USER_PROGRAMS: [&str; 10] =
+    ["bind", "cat", "echo", "elftest", "exectest", "factor", "mount", "sh", "sleep", "unmount"];
 
 /// The target user programs are built for.
 const USER_TARGET: &str = "aarch64-unknown-none";
