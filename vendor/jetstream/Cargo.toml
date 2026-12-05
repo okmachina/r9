@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "components/jetstream_wireformat",
+    "components/jetstream_macros",
+    "components/jetstream_codegen",
+    "checks",
+]
+default-members = ["checks"]
+
+[workspace.package]
+edition = "2021"
+description = "Jetstream is a RPC framework for Rust, based on the 9P protocol and QUIC."
+documentation = "https://jetstream.rs"
+readme = "README.md"
+repository = "https://github.com/sevki/jetstream"
+license = "BSD-3-Clause"
+
+[workspace.dependencies]
+url = "2.5.7"

@@ -1,0 +1,12 @@
+[package]
+name = "jetstream-r9-check"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[dependencies]
+jetstream_wireformat = { path = "../components/jetstream_wireformat", default-features = false }
+
+[[test]]
+name = "core_no_alloc"
+path = "../components/jetstream_wireformat/tests/core_no_alloc.rs"

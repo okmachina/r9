@@ -1,0 +1,28 @@
+name: JetStream vendor
+
+on:
+  push:
+    branches: [main]
+    paths: ['vendor/jetstream/**', '.github/workflows/jetstream-vendor.yml', 'rust-toolchain.toml']
+  pull_request:
+    branches: [main]
+    paths: ['vendor/jetstream/**', '.github/workflows/jetstream-vendor.yml', 'rust-toolchain.toml']
+
+jobs:
+  wireformat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: vendor/jetstream
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test no-alloc wire format on the host
+        run: cargo test --locked -p jetstream-r9-check --test core_no_alloc
+      - name: Test the default-feature wire format separately
+        run: cargo test --locked -p jetstream_wireformat --test core_no_alloc
+      - name: Cross-build without std
+        run: |
+          for target in aarch64-unknown-none riscv64gc-unknown-none-elf x86_64-unknown-none; do
+            cargo build --locked -p jetstream-r9-check --target "$target"
+          done
