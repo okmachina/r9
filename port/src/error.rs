@@ -31,6 +31,9 @@ pub const ENOATTACH: &str = "mount/attach disallowed";
 pub const ENOCHILD: &str = "no living children";
 pub const ENOFD: &str = "no free file descriptors";
 pub const ENONEXIST: &str = "file does not exist";
+pub const ENOMEM: &str = "kernel allocate failed";
+/// The process has no saved registers, as Plan 9's Enoreg.
+pub const ENOREG: &str = "process has no saved registers";
 pub const ENOTSUP: &str = "not supported";
 pub const ENOTDIR: &str = "not a directory";
 pub const ENOVMEM: &str = "virtual memory allocation failed";
@@ -41,6 +44,9 @@ pub const EPROCDIED: &str = "process died";
 pub const ESOVERLAP: &str = "segments overlap";
 /// The name is not mounted, as Plan 9's Eunmount, "not mounted"
 /// (error.h).
+pub const ETOOBIG: &str = "read or write too large";
+/// A read or write too small, as Plan 9's Etoosmall.
+pub const ETOOSMALL: &str = "read or write too small";
 pub const EUNMOUNT: &str = "not mounted";
 /// The mount is not in the union, as Plan 9's Eunion, "not in union"
 /// (error.h).

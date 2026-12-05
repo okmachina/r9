@@ -16,12 +16,12 @@ use crate::dat::{
     KNAMELEN, MAXWAIT, Proc, ProcArch, QLock, QState, Rendez, State, WaitQueue, Waitmsg,
 };
 use crate::dev::open_name;
-use crate::error::{EBADARG, EINUSE, ENOCHILD, ENOVMEM};
+use crate::error::{EBADARG, EINUSE, ENOCHILD, ENOVMEM, EPROCDIED};
 use crate::irq;
 use crate::mcslock::LockNode;
 use crate::pagealloc::{PageAllocError, free_physpage};
 use crate::pgrp::Pgrp;
-use crate::proctab::ProcInfo;
+use crate::proctab::{ProcCtl, ProcInfo};
 use crate::segment::copy_segments;
 use crate::timer::{self, Mode, Timer};
 use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOWAIT, RFPROC};
@@ -220,7 +220,7 @@ fn alloc<A: ProcArch>(
     let info = ProcInfo::new(pid, fds.clone(), pgrp.clone(), Arc::new(WaitQueue::new()));
     crate::proctab::register(info.clone());
     let waitq = info.waitq.clone();
-    Ok(Box::new(Proc {
+    let p = Box::new(Proc {
         pid,
         start,
         pmmu,
@@ -244,7 +244,12 @@ fn alloc<A: ProcArch>(
         waitq,
         parent: None,
         info,
-    }))
+    });
+    // Its memory handle, for a device reaching it (its mem file), as
+    // Plan 9's proc gives devproc the process's address space.  It
+    // points at the process's pmmu field, so it tracks an exec.
+    p.info.set_address_space(A::proc_mem(&p.pmmu));
+    Ok(p)
 }
 
 /// Make `child` a child of `parent`: its exit goes to `parent`'s wait queue,
@@ -425,9 +430,10 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
     }
     match p.state {
         State::Running => ready(p),
-        State::Sleeping | State::Queueing => {
-            // The Rendez it sleeps on, or the QLock it waits for, already
-            // holds its pointer, and owns it from here.
+        State::Sleeping | State::Queueing | State::Stopped => {
+            // The Rendez it sleeps on, or the QLock it waits for, or
+            // the stop it is held on, already holds its pointer, and
+            // owns it from here.
             let node = LockNode::new();
             A::run_queue().ilock(&node).asleep += 1;
             Box::leak(p);
@@ -465,6 +471,13 @@ pub fn yield_now<A: ProcArch>() {
 /// is back in the scheduler, which takes ownership of it before anything can
 /// wake it.
 pub fn sleep<A: ProcArch>(r: &Rendez, cond: impl Fn() -> bool) {
+    sleep_as::<A>(r, State::Sleeping, cond)
+}
+
+/// Sleep on `r` until `cond` holds, in `state`, as `sleep` does in
+/// Sleeping.  A stopped process sleeps in Stopped, as Plan 9's
+/// procstop puts it in Stopped while its debugger holds it.
+fn sleep_as<A: ProcArch>(r: &Rendez, state: State, cond: impl Fn() -> bool) {
     assert!(!irq::in_interrupt(), "sleep in interrupt context");
     irq::masked(|| {
         loop {
@@ -479,7 +492,7 @@ pub fn sleep<A: ProcArch>(r: &Rendez, cond: impl Fn() -> bool) {
             // SAFETY: up is the running process, set by schedule, which
             // resumes it here once it's woken.  It's marked asleep before
             // it's published on r, so a wakeup never sees it running.
-            unsafe { (*up).set_state(State::Sleeping) };
+            unsafe { (*up).set_state(state) };
             *sleeper = up.cast();
             drop(sleeper);
             // SAFETY: as above.
@@ -648,6 +661,13 @@ pub fn pexit<A: ProcArch>(status: &[u8]) -> ! {
     assert!(!up.is_null(), "pexit: no current process");
     // SAFETY: up is the running process, set by schedule.
     unsafe {
+        // Release a debugger waiting for it to stop, as Plan 9's pexit
+        // does: wake it from the stop wait, so its procstopwait returns
+        // Eprocdied instead of hanging, and clear the debugger.
+        if (*up).info.pdbg().is_some() {
+            (*up).info.stop_wait_rendez().wakeup();
+            (*up).info.set_pdbg(None);
+        }
         (*up).fds = None;
         tell_parent::<A>(&*up, status);
         (*up).exit_status = status.to_vec();
@@ -750,13 +770,133 @@ pub(crate) fn wait_on(q: &WaitQueue) -> crate::Result<Waitmsg> {
     Ok(w)
 }
 
-/// Whether the current process has been asked to die, as a ctl kill
-/// asks: checked by the syscall layer at its return, so the process
-/// exits there, as Plan 9's note is delivered on a syscall return.
-pub(crate) fn kill_requested<A: ProcArch>() -> bool {
+/// Stop the current process until its debugger starts it, as Plan 9's
+/// procstop does when a process's procctl is Stop, Trace or
+/// TraceSyscall.  The state is set to Stopped before its debugger is
+/// woken, so the debugger, which waits for the state, can't miss it;
+/// then the process sleeps on its stop until its debugger sets resume.
+/// Its debugger is woken and released here, as Plan 9's procstop
+/// wakes p->pdbg and clears it: the debugger is no longer waiting.
+/// On waking it clears resume and returns, and its caller re-checks
+/// what it was asked to do.
+pub(crate) fn stop_self<A: ProcArch>() {
     let up = A::up();
-    // SAFETY: up is null, or the running process, set by schedule.
-    unsafe { up.as_ref() }.is_some_and(|p| p.info.kill_requested())
+    assert!(!up.is_null(), "stop_self: no current process");
+    // SAFETY: up is the running process, set by schedule.
+    let info = unsafe { (*up).info.clone() };
+    unsafe { (*up).set_state(State::Stopped) };
+    info.stop_wait_rendez().wakeup();
+    info.set_pdbg(None);
+    sleep_as::<A>(info.stop_rendez(), State::Stopped, || info.resume());
+    info.set_resume(false);
+}
+
+/// Wait for `target` to stop, as Plan 9's procstopwait does.  `ctl` is
+/// the procctl to set on it (Stop, Trace or TraceSyscall), or None to
+/// only wait for it to stop.  The debugger is `dbg`, the process
+/// waiting: it is recorded as the target's pdbg, and only one debugger
+/// may wait at a time, so a second returns Einuse.  A target that is
+/// already stopped returns at once, without setting pdbg or procctl.
+/// Returns Eprocdied if the target died or was reaped while waiting.
+/// The debugger's debug lock on the target is the caller's to hold
+/// across this, and to drop before sleeping, as Plan 9 drops p->debug
+/// in procstopwait: this takes and releases no lock itself.  The
+/// target's pdbg is released when it stops (by stop_self) or dies (by
+/// pexit), so a later stop can wait again.  While waiting, the
+/// debugger's status reads "Stopwait", as Plan 9's does.
+pub(crate) fn procstopwait(
+    dbg: &Arc<ProcInfo>,
+    target: &Arc<ProcInfo>,
+    ctl: Option<ProcCtl>,
+) -> Result<(), &'static str> {
+    if target.pdbg().is_some() {
+        return Err(EINUSE);
+    }
+    if target.state() == State::Stopped {
+        return Ok(());
+    }
+    if target.state() == State::Exited || crate::proctab::by_pid(target.pid).is_none() {
+        return Err(EPROCDIED);
+    }
+    if let Some(ctl) = ctl {
+        target.set_procctl(Some(ctl));
+    }
+    target.set_pdbg(Some(dbg.clone()));
+    dbg.set_psstate(Some("Stopwait".into()));
+    target.stop_wait_rendez().sleep(|| {
+        target.state() == State::Stopped
+            || target.state() == State::Exited
+            || crate::proctab::by_pid(target.pid).is_none()
+    });
+    dbg.set_psstate(None);
+    if target.state() == State::Stopped {
+        return Ok(());
+    }
+    target.set_pdbg(None);
+    Err(EPROCDIED)
+}
+
+/// Start a stopped `target`, as Plan 9's ready does for a stopped
+/// process: set resume, then wake it from its stop, so it continues
+/// from where it stopped.  Resume is set before the wakeup, so a
+/// process that hasn't slept yet sees it and returns at once.  The
+/// target's pdbg is cleared: the debugger is done with it.
+pub(crate) fn start_stopped(target: &Arc<ProcInfo>) {
+    target.set_resume(true);
+    target.stop_rendez().wakeup();
+    target.set_pdbg(None);
+}
+
+/// Deliver what a debugger, a kill, or a note asked of the current
+/// process, at its syscall return, as Plan 9's noted does.  A procctl
+/// Stop, Trace or TraceSyscall stops it until its debugger starts it;
+/// a procctl Exit, a kill, or a pending note exits it, with the note's
+/// text as its status (or "sys: killed"); anything else returns, and
+/// the syscall's result is returned to user mode.  `nr` and `args` are
+/// the syscall just made, recorded as its syscall trace when it stops
+/// for TraceSyscall.  A stop is re-checked on waking, so a kill or a
+/// note that arrived while it was stopped is delivered then.
+pub(crate) fn deliver<A: ProcArch>(nr: u64, args: [u64; 6]) {
+    loop {
+        let up = A::up();
+        // SAFETY: up is null, or the running process, set by schedule.
+        let Some(p) = (unsafe { up.as_ref() }) else {
+            return;
+        };
+        match p.info.take_procctl() {
+            Some(ProcCtl::Stop) | Some(ProcCtl::Trace) => {
+                stop_self::<A>();
+                continue;
+            }
+            Some(ProcCtl::TraceSyscall) => {
+                p.info.set_syscalltrace(
+                    alloc::format!(
+                        "{nr} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+                        args[0],
+                        args[1],
+                        args[2],
+                        args[3],
+                        args[4],
+                        args[5]
+                    )
+                    .into_bytes(),
+                );
+                stop_self::<A>();
+                continue;
+            }
+            Some(ProcCtl::Exit) => {
+                pexit::<A>(b"sys: killed");
+            }
+            None => {}
+        }
+        if p.info.kill_requested() {
+            pexit::<A>(b"sys: killed");
+        }
+        if let Some(note) = p.info.take_note() {
+            pexit::<A>(&note);
+        }
+        return;
+    }
 }
 
 /// The first context of every process, in its address space: run its start

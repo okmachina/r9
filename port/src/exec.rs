@@ -42,7 +42,6 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let pgrp = unsafe { (*up).pgrp.clone() };
     let c = open_name(&name, OEXEC, &pgrp)?;
     let image = read_image(&c, A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO)?;
-    drop(c);
     layout::<A>(&elf::parse(&image).map_err(|_| EBADEXEC)?)?;
     let Some(args) = copy_argv::<A>(argv) else {
         drop((image, name));
@@ -52,6 +51,15 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let pmmu = A::newpmmu().map_err(|_| ENOVMEM)?;
     close_cexec::<A>();
     replace_pmmu::<A>(pmmu);
+    // The executable it was loaded from, for its text file, as Plan 9's
+    // p->seg[TSEG].image->c: the channel opened OEXEC, kept past the
+    // point of no return, so a failure before it leaves the old image's
+    // channel in place, and a failure after it exits the process.  The
+    // channel's mode is OREAD (openmode folds OEXEC to it), as Plan 9's
+    // proctext expects.
+    // SAFETY: up is the running process, and only its own syscalls, one
+    // at a time, use its table entry.
+    unsafe { (*up).info.set_text_chan(Some(c)) };
     // What's left in the kernel is freed before a failure exits.
     let r = {
         let argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();

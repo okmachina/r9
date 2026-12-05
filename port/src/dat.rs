@@ -45,7 +45,10 @@ pub enum PutError {
 /// per-process MMU state, rather than a Proc, so that the trait and Proc don't
 /// depend on each other.  flush and flushva are placeholders, with no callers
 /// yet.
-pub trait MMU {
+pub trait MMU
+where
+    Self: 'static,
+{
     /// Per-process MMU state (Plan 9's PMMU): a user address space.
     type Pmmu;
 
@@ -75,6 +78,26 @@ pub trait MMU {
     /// return it, or None if nothing was mapped there.  The caller now owns
     /// the page.
     fn unput(va: usize) -> Option<PhysAddr>;
+
+    /// The physical address of the page containing `va` in `pmmu`'s address
+    /// space, or None if nothing is mapped there, as Plan 9's getpa does for
+    /// a process's address space.  A block mapping counts: the returned
+    /// address is the page's base, and the offset within the page is the
+    /// caller's to add.  This is how a device reaches another process's
+    /// memory (its mem file) without switching to that process.
+    fn translate(pmmu: &Self::Pmmu, va: usize) -> Option<PhysAddr>;
+
+    /// A handle to `pmmu`'s memory, as a device reaches another process's
+    /// address space.  The default is the generic `MemAccess`, which reads
+    /// and writes page by page through `translate` and `kmap`; an
+    /// architecture whose `kmap` can't reach another address space's pages
+    /// (the host test one) overrides it with a direct copy.
+    fn proc_mem(pmmu: &Self::Pmmu) -> alloc::sync::Arc<dyn ProcMem>
+    where
+        Self: Sized,
+    {
+        alloc::sync::Arc::new(MemAccess::<Self>::new(pmmu))
+    }
 
     /// Run `f` with the 4KiB page at `pa` mapped at the address it's given.
     fn kmap<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R;
@@ -186,8 +209,105 @@ pub enum State {
     Sleeping,
     /// Waiting for a QLock, until it's handed over, as Plan 9's Queueing.
     Queueing,
+    /// Stopped by a debugger, as Plan 9's Stopped: it stays off the run
+    /// queue until its debugger starts it.
+    Stopped,
     /// Exited, to be reaped.
     Exited,
+}
+
+/// A process's memory, as a device reaches another process's address space
+/// (its mem file), without switching to that process.  Reading or writing
+/// outside the process's segments is the caller's to refuse.
+pub trait ProcMem: Send + Sync {
+    /// Copy from `addr` in the process's address space into `buf`, returning
+    /// whether the whole read was within mapped memory.
+    fn read_mem(&self, addr: usize, buf: &mut [u8]) -> bool;
+    /// Copy `buf` into the process's address space at `addr`, returning
+    /// whether the whole write was within mapped memory.  A write flushes
+    /// the instruction cache for the pages it touches, so text stays
+    /// coherent; see `MemAccess`.
+    fn write_mem(&self, addr: usize, buf: &[u8]) -> bool;
+}
+
+/// A `ProcMem` for an MMU, reading and writing page by page through
+/// `translate` and `kmap`, as Plan 9's procctlmemio does through fixfault.
+///
+/// It holds a pointer to the process's `pmmu` field, not a copy of the
+/// address space, so it tracks an exec (which replaces the `pmmu`) and a
+/// reap (which frees it).  That is safe only while the target process is
+/// alive and can't be reaped or exec'd: it is used within one non-blocking
+/// syscall, and on one CPU a syscall runs to completion before another
+/// process runs, so the target can't change mid-use.  It must never be
+/// held across a sleep, and it must never outlive the target.
+pub struct MemAccess<M: MMU> {
+    pmmu: *const M::Pmmu,
+}
+
+impl<M: MMU> MemAccess<M> {
+    /// A handle to the address space at `pmmu`.  See the struct's doc for
+    /// the safety rule.
+    pub fn new(pmmu: *const M::Pmmu) -> Self {
+        MemAccess { pmmu }
+    }
+
+    fn translate(&self, va: usize) -> Option<PhysAddr> {
+        // SAFETY: the caller upholds the struct's rule, so the address
+        // space is alive and can't be replaced while this runs.
+        M::translate(unsafe { &*self.pmmu }, va)
+    }
+}
+
+unsafe impl<M: MMU> Send for MemAccess<M> {}
+unsafe impl<M: MMU> Sync for MemAccess<M> {}
+
+impl<M: MMU> ProcMem for MemAccess<M> {
+    fn read_mem(&self, addr: usize, buf: &mut [u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done;
+            let Some(pa) = self.translate(va) else {
+                return false;
+            };
+            let off = va & 0xfff;
+            let n = (crate::mem::PAGE_SIZE_4K - off).min(buf.len() - done);
+            M::kmap(pa, |base| {
+                // SAFETY: kmap maps the page at base, and n stays within
+                // it (off + n <= PAGE_SIZE_4K).
+                let src = unsafe { base.add(off) };
+                unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(done), n) };
+            });
+            done += n;
+        }
+        true
+    }
+
+    fn write_mem(&self, addr: usize, buf: &[u8]) -> bool {
+        let mut done = 0;
+        while done < buf.len() {
+            let va = addr + done;
+            let Some(pa) = self.translate(va) else {
+                return false;
+            };
+            let off = va & 0xfff;
+            let n = (crate::mem::PAGE_SIZE_4K - off).min(buf.len() - done);
+            M::kmap(pa, |base| {
+                // SAFETY: as in read_mem, the write stays within the page.
+                let dst = unsafe { base.add(off) };
+                unsafe { ptr::copy_nonoverlapping(buf.as_ptr().add(done), dst, n) };
+                // The write doesn't know the page's permission, and a text
+                // page must stay coherent for instruction fetch, as Plan 9's
+                // procctlmemio flushes the icache after a write (it converts
+                // text to data first; r9 never shares text pages, so no
+                // conversion is needed, only the flush).  Flush through the
+                // kmap address, which is valid in the current address space;
+                // the target's user address is not.
+                M::flushva(dst as *const ());
+            });
+            done += n;
+        }
+        true
+    }
 }
 
 /// A process.  See port::proc for its lifecycle.

@@ -87,6 +87,10 @@ impl MMU for Aarch64 {
         vm::unmap_user_page(va)
     }
 
+    fn translate(pmmu: &AddressSpace, va: usize) -> Option<PhysAddr> {
+        vm::translate(pmmu, va)
+    }
+
     fn kmap<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
         let k = kmap(pa);
         f(k.va() as *mut u8)
@@ -96,8 +100,11 @@ impl MMU for Aarch64 {
         unimplemented!("MMU::flush")
     }
 
-    fn flushva(_ptr: *const ()) {
-        unimplemented!("MMU::flushva")
+    fn flushva(ptr: *const ()) {
+        // The pointer is a kmap address, valid in the current address space:
+        // sync the whole 4 KiB page containing it, so instructions written
+        // there are visible to instruction fetch, as put does for Text pages.
+        vm::sync_icache((ptr as usize) & !(PAGE_SIZE_4K - 1), PAGE_SIZE_4K);
     }
 
     unsafe fn switch(pmmu: &AddressSpace) {

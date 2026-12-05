@@ -15,7 +15,7 @@ use crate::error::{EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, EN
 use crate::exec;
 use crate::pgrp::Pgrp;
 use crate::println;
-use crate::proc::{kill_requested, pexit, pwait, rfork, tsleep, yield_now};
+use crate::proc::{deliver, pexit, pwait, rfork, tsleep, yield_now};
 use crate::qio::MAXATOMIC;
 use crate::segment::ibrk;
 use crate::timer;
@@ -61,12 +61,11 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
             pexit::<A>(b"sys: bad sys call")
         }
     };
-    // A kill asked of this process, as a ctl kill asks, is delivered
-    // here, on its syscall return, as Plan 9 delivers a note there:
-    // the process exits, and never returns to user mode.
-    if kill_requested::<A>() {
-        pexit::<A>(b"sys: killed")
-    }
+    // What a debugger, a kill, or a note asked of this process is
+    // delivered here, on its syscall return, as Plan 9 delivers a note
+    // there: a stop parks it until its debugger starts it, and a kill
+    // or a note exits it, so it never returns to user mode.
+    deliver::<A>(nr, args);
     r.unwrap_or_else(|err| {
         set_errstr::<A>(&err);
         u64::MAX
