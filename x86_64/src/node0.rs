@@ -93,7 +93,9 @@ fn ptr2hpa<T>(ptr: *const T) -> HPA {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn init0(lomem: *mut Page) -> HPA {
+pub unsafe extern "C" fn init0(lomem: *mut Page, mb_info: u32, mb_magic: u32) -> HPA {
+    // SAFETY: the initial page tables still identity-map physical boot data.
+    unsafe { crate::boot_memory::seed(mb_info, mb_magic) };
     let debug_stack = ptr2hpa(lomem.wrapping_add(0));
     let kpml3 = unsafe { &mut *lomem.add(1).cast::<PTable>() };
     let bp_stack = ptr2hpa(lomem.wrapping_add(2));

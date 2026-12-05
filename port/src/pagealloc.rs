@@ -55,11 +55,17 @@ pub fn init_page_allocator(
         panic!("error:pagealloc:free_unused_ranges: can't get memory from dtb\n");
     };
 
-    let node = LockNode::new();
-    let mut lock = page_alloc(&node);
-    let page_alloc = &mut *lock;
+    init_page_allocator_from_range(available_mem, used_ranges)
+}
 
-    page_alloc.free_unused_ranges(available_mem, used_ranges)
+/// Seed the allocator at boot with a verified contiguous RAM range.
+/// Only call once, before any physical pages are allocated.
+pub fn init_page_allocator_from_range(
+    available_mem: PhysRange,
+    used_ranges: impl Iterator<Item = PhysRange>,
+) -> Result<(), PageAllocError> {
+    let node = LockNode::new();
+    page_alloc(&node).free_unused_ranges(available_mem, used_ranges)
 }
 
 /// Try to allocate a physical page.  Note that this is NOT mapped.

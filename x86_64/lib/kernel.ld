@@ -40,6 +40,7 @@ SECTIONS {
 		. = ALIGN(2097152);
 	}
 	PROVIDE(end = .);
+	ASSERT(. <= KZERO + 0x800000, "x86-64 kernel exceeds its bootstrap reservation")
 
 	/DISCARD/ : {
 		*(.eh_frame* .note* .got*)

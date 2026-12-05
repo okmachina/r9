@@ -6,6 +6,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod boot_memory;
 mod boot_probe;
 mod console;
 mod cpu;
@@ -39,7 +40,7 @@ fn jumpback() {
 }
 
 #[cfg_attr(not(test), unsafe(no_mangle))]
-pub extern "C" fn main(mach: &mut dat::Mach, _mbdata: u64) {
+pub extern "C" fn main(mach: &mut dat::Mach) {
     unsafe {
         vsvm::init(mach);
     }
@@ -48,6 +49,7 @@ pub extern "C" fn main(mach: &mut dat::Mach, _mbdata: u64) {
     console::init();
     println!();
     println!("r9 from the Internet");
+    boot_memory::check_allocator();
     println!("looping now");
     let mut ctx = Label::new();
     let mut thr = Label::new();
