@@ -67,23 +67,30 @@ pub(crate) fn copy_segments<A: ProcArch>(
 }
 
 /// Set the current process's segments, but for its bss, whose pages the
-/// caller has mapped, each as its segment says.
+/// caller has mapped, each as its segment says.  Mirrored in its table
+/// entry, so a device can list them.
 pub fn set_segments<A: ProcArch>(segments: Vec<UserSegment>) {
     let up = A::up();
     assert!(!up.is_null(), "set_segments: no current process");
     // SAFETY: up is the running process, which is setting itself up.
-    unsafe { (*up).segments = segments };
+    unsafe {
+        (*up).info.set_segments(segments.clone());
+        (*up).segments = segments
+    };
 }
 
 /// Set the current process's bss to `bss`, whose pages, from its start rounded
-/// up to its end, the caller has mapped.
+/// up to its end, the caller has mapped.  Mirrored in its table entry.
 pub fn set_bss<A: ProcArch>(bss: VirtRange) {
     assert!(bss.start <= bss.end, "set_bss: {bss} is reversed");
     assert!(bss.end.is_multiple_of(PAGE_SIZE_4K), "set_bss: {bss} doesn't end on a page");
     let up = A::up();
     assert!(!up.is_null(), "set_bss: no current process");
     // SAFETY: up is the running process, which is setting itself up.
-    unsafe { (*up).bss = Some(bss) };
+    unsafe {
+        (*up).info.set_bss(Some(bss));
+        (*up).bss = Some(bss)
+    };
 }
 
 /// Move the end of `bss` to `addr`, rounded up to a page, as Plan 9's ibrk.

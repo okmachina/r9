@@ -223,6 +223,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7943c866cc5cd64cbc25b2e01621d07fa8eb2a1a23160ee81ce38704e97b8ecf"
 
 [[package]]
+name = "ls"
+version = "0.1.0"
+dependencies = [
+ "r9-libc",
+]
+
+[[package]]
 name = "mount"
 version = "0.1.0"
 dependencies = [
@@ -271,6 +278,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "89ae43fd86e4158d6db51ad8e2b80f313af9cc74f5c0e03ccb87de09998732de"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "ps"
+version = "0.1.0"
+dependencies = [
+ "r9-libc",
 ]
 
 [[package]]

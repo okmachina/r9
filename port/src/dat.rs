@@ -12,6 +12,7 @@ use crate::mcslock::Lock;
 use crate::mem::{PhysAddr, VirtRange};
 use crate::pagealloc::PageAllocError;
 use crate::pgrp::Pgrp;
+use crate::proctab::ProcInfo;
 use crate::timer::Timer;
 
 /// A kind of access to memory.
@@ -243,6 +244,9 @@ pub struct Proc<A: ProcArch> {
     /// Its parent's wait queue, which its exit goes to, or None for a
     /// process the kernel started.
     pub(crate) parent: Option<Arc<WaitQueue>>,
+    /// Its entry in the process table, as Plan 9's proctab holds it:
+    /// what a device needs of it, mirrored as it changes.
+    pub(crate) info: Arc<ProcInfo>,
 }
 
 /// The longest name the kernel holds in a fixed array, with its NUL, as
@@ -315,6 +319,13 @@ impl<A: ProcArch> Proc<A> {
     /// The process's file descriptors.
     pub(crate) fn fds(&self) -> &Arc<Fds> {
         self.fds.as_ref().expect("a process that has exited has no descriptors")
+    }
+
+    /// Set where it is in its life, and mirror it in its table entry,
+    /// as the scheduler does whenever it moves a process.
+    pub(crate) fn set_state(&mut self, state: State) {
+        self.state = state;
+        self.info.set_state(state);
     }
 }
 

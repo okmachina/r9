@@ -139,6 +139,24 @@ impl Pgrp {
             .unwrap_or_default()
     }
 
+    /// Every (source, mount) pair in the table, in mount-id order, as
+    /// Plan 9's devproc walks the mount table for the ns file: the
+    /// source is the directory the mount is on, the mount the tree
+    /// mounted there.  Mount ids are handed out in insertion order, so
+    /// sorting by id is the order the mounts were made.
+    pub(crate) fn mounts(&self) -> Vec<(Arc<Chan>, Mount)> {
+        let node = LockNode::new();
+        let heads = self.heads.lock(&node);
+        let mut pairs: Vec<(Arc<Chan>, Mount)> = Vec::new();
+        for head in heads.values() {
+            for mount in &head.mounts {
+                pairs.push((head._source.clone(), mount.clone()));
+            }
+        }
+        pairs.sort_by_key(|(_, mount)| mount.id);
+        pairs
+    }
+
     /// Insert a target at an already-resolved source, returning its new ID.
     pub fn insert(
         &self,

@@ -150,6 +150,8 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
         let old = core::mem::replace(&mut (*up).pmmu, pmmu);
         (*up).segments.clear();
         (*up).bss = None;
+        (*up).info.set_segments(Vec::new());
+        (*up).info.set_bss(None);
         A::switch(&(*up).pmmu);
         A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
     }
@@ -172,18 +174,29 @@ pub fn exec<A: ProcArch>(image: &[u8], name: &str, argv: &[&[u8]]) -> crate::Res
     segments.push(UserSegment { range: stack::<A>(), perm: Perm::Data });
     set_segments::<A>(segments);
     set_text::<A>(name);
+    // The arguments, as the process was exec'd with, so its args file
+    // can show them.
+    let up = A::up();
+    assert!(!up.is_null(), "exec: no current process");
+    // SAFETY: up is the running process, which is setting itself up.
+    unsafe {
+        (*up).info.set_args(argv.iter().map(|a| a.to_vec()).collect());
+    }
     Ok(regs)
 }
 
 /// Set the current process's text to the last element of `name`, as Plan
-/// 9's sysexec sets up->text to elem.
+/// 9's sysexec sets up->text to elem.  Mirrored in its table entry.
 fn set_text<A: ProcArch>(name: &str) {
     let elem = name.rsplit('/').next().unwrap_or_default();
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
     // SAFETY: up is the running process, and only its own syscalls, one at a
     // time, change its text.
-    unsafe { kstrcpy(&mut (*up).text, elem) };
+    unsafe {
+        kstrcpy(&mut (*up).text, elem);
+        (*up).info.set_text((*up).text);
+    };
 }
 
 /// Check that `argv` can be pushed onto a stack, and return the size of its

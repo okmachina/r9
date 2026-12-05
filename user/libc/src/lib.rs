@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+mod dir;
 mod lines;
 mod math;
 mod parse;
@@ -20,6 +21,7 @@ mod parse;
 mod runtime;
 mod wait;
 
+pub use dir::{Entry, entries};
 pub use lines::Lines;
 pub use math::{modf, sqrt};
 pub use parse::{atof, strtol};

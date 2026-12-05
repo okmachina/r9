@@ -12,16 +12,19 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use core::time::Duration;
 
 use crate::chan::{Fds, NOPEN, OREAD, OWRITE};
-use crate::dat::{KNAMELEN, MAXWAIT, Proc, ProcArch, QLock, QState, Rendez, State, WaitQueue, Waitmsg};
+use crate::dat::{
+    KNAMELEN, MAXWAIT, Proc, ProcArch, QLock, QState, Rendez, State, WaitQueue, Waitmsg,
+};
 use crate::dev::open_name;
 use crate::error::{EBADARG, EINUSE, ENOCHILD, ENOVMEM};
-use crate::segment::copy_segments;
-use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOWAIT, RFPROC};
 use crate::irq;
 use crate::mcslock::LockNode;
 use crate::pagealloc::{PageAllocError, free_physpage};
 use crate::pgrp::Pgrp;
+use crate::proctab::ProcInfo;
+use crate::segment::copy_segments;
 use crate::timer::{self, Mode, Timer};
+use sys::{RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOWAIT, RFPROC};
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
@@ -211,6 +214,12 @@ fn alloc<A: ProcArch>(
     };
     let label = context(&kstack);
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    // Its table entry, with the descriptors, name space and wait
+    // queue it was made with, and the state it starts in, so a device
+    // can find it from here on.
+    let info = ProcInfo::new(pid, fds.clone(), pgrp.clone(), Arc::new(WaitQueue::new()));
+    crate::proctab::register(info.clone());
+    let waitq = info.waitq.clone();
     Ok(Box::new(Proc {
         pid,
         start,
@@ -232,8 +241,9 @@ fn alloc<A: ProcArch>(
         timer: Timer::new(Mode::Relative(Duration::from_millis(1)), |_| {}),
         trend: ptr::null(),
         text: [0; KNAMELEN],
-        waitq: Arc::new(WaitQueue::new()),
+        waitq,
         parent: None,
+        info,
     }))
 }
 
@@ -343,7 +353,7 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
 
 /// Queue `p` to run.
 pub fn ready<A: ProcArch>(mut p: Box<Proc<A>>) {
-    p.state = State::Ready;
+    p.set_state(State::Ready);
     let node = LockNode::new();
     A::run_queue().ilock(&node).push(p);
 }
@@ -391,7 +401,7 @@ pub fn schedule<A: ProcArch>() -> Vec<(u64, Vec<u8>)> {
 /// Run `p` until it switches back, then re-queue it, or hand it to the
 /// Rendez it sleeps on, or return it if it exited.
 fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
-    p.state = State::Running;
+    p.set_state(State::Running);
     p.quantum_end = timer::ticks() + QUANTUM;
     // SAFETY: nothing here refers to memory through the address space being
     // replaced.
@@ -469,7 +479,7 @@ pub fn sleep<A: ProcArch>(r: &Rendez, cond: impl Fn() -> bool) {
             // SAFETY: up is the running process, set by schedule, which
             // resumes it here once it's woken.  It's marked asleep before
             // it's published on r, so a wakeup never sees it running.
-            unsafe { (*up).state = State::Sleeping };
+            unsafe { (*up).set_state(State::Sleeping) };
             *sleeper = up.cast();
             drop(sleeper);
             // SAFETY: as above.
@@ -502,7 +512,7 @@ pub fn wakeup<A: ProcArch>(r: &Rendez) -> bool {
 unsafe fn awaken<A: ProcArch>(p: *mut Proc<A>) {
     // SAFETY: the caller's guarantee.
     let mut p = unsafe { Box::from_raw(p) };
-    p.state = State::Ready;
+    p.set_state(State::Ready);
     let node = LockNode::new();
     let mut q = A::run_queue().ilock(&node);
     // The scheduler counted p before it unmasked IRQs, and on one CPU nothing
@@ -532,7 +542,7 @@ pub(crate) fn qlock<A: ProcArch>(q: &QLock) {
         // it here once it's handed the lock.  It's marked waiting before
         // it's published on q, so a qunlock never sees it running.
         unsafe {
-            (*up).state = State::Queueing;
+            (*up).set_state(State::Queueing);
             enqueue(&mut s, up);
         }
         drop(s);
@@ -641,7 +651,7 @@ pub fn pexit<A: ProcArch>(status: &[u8]) -> ! {
         (*up).fds = None;
         tell_parent::<A>(&*up, status);
         (*up).exit_status = status.to_vec();
-        (*up).state = State::Exited;
+        (*up).set_state(State::Exited);
         A::swtch(&mut (*up).label, A::sched());
     }
     unreachable!("pexit: an exited process was resumed")
@@ -698,6 +708,17 @@ pub fn pwait<A: ProcArch>() -> crate::Result<Waitmsg> {
     // SAFETY: up is the running process, set by schedule, and its wait queue
     // lives as long as it does.
     let q = unsafe { &*(*up).waitq };
+    wait_on(q)
+}
+
+/// Wait for one of the children whose exits `q` holds, and return its
+/// exit, as pwait does for the current process's own: the newest first.
+/// A second waiter is Einuse, and no living children and no exits queued
+/// is Enochild.  It sleeps through the registered Current, so a device
+/// can wait on another process's children too, as devproc's wait file
+/// does.  The waiter is the current process, whatever process's
+/// children it waits for.
+pub(crate) fn wait_on(q: &WaitQueue) -> crate::Result<Waitmsg> {
     if !q.qwaitr.canqlock() {
         return Err(EINUSE);
     }
@@ -710,14 +731,32 @@ pub fn pwait<A: ProcArch>() -> crate::Result<Waitmsg> {
             return Err(ENOCHILD);
         }
     }
-    sleep::<A>(&q.waitr, || {
+    // An exit already queued is taken without sleeping, as sleep does
+    // when its condition holds, so no current process need be
+    // registered.  Otherwise the sleep re-checks the condition before
+    // it publishes the sleeper, so an exit queued in between is seen.
+    let node = LockNode::new();
+    if let Some(w) = q.state.ilock(&node).exits.pop_front() {
+        q.qwaitr.qunlock();
+        return Ok(w);
+    }
+    q.waitr.sleep(|| {
         let node = LockNode::new();
         !q.state.ilock(&node).exits.is_empty()
     });
     let node = LockNode::new();
-    let w = q.state.ilock(&node).exits.pop_front().expect("pwait: woken with no exit queued");
+    let w = q.state.ilock(&node).exits.pop_front().expect("wait_on: woken with no exit queued");
     q.qwaitr.qunlock();
     Ok(w)
+}
+
+/// Whether the current process has been asked to die, as a ctl kill
+/// asks: checked by the syscall layer at its return, so the process
+/// exits there, as Plan 9's note is delivered on a syscall return.
+pub(crate) fn kill_requested<A: ProcArch>() -> bool {
+    let up = A::up();
+    // SAFETY: up is null, or the running process, set by schedule.
+    unsafe { up.as_ref() }.is_some_and(|p| p.info.kill_requested())
 }
 
 /// The first context of every process, in its address space: run its start
@@ -731,14 +770,16 @@ extern "C" fn proc_start<A: ProcArch>() -> ! {
 
 /// Free everything an exited process holds, and return its exit status.  A
 /// process owns every page mapped in its address space, as nothing shares a
-/// segment yet, so they're all freed.
+/// segment yet, so they're all freed.  It leaves the process table, so its
+/// pid names nothing from here on.
 ///
 /// # Safety
 ///
 /// Nothing may still run on `p`'s kernel stack, or refer to memory through its
 /// address space.
 pub(crate) unsafe fn reap<A: ProcArch>(p: Proc<A>) -> Vec<u8> {
-    let Proc { pmmu, kstack, exit_status, .. } = p;
+    let Proc { pid, pmmu, kstack, exit_status, .. } = p;
+    crate::proctab::unregister(pid);
     // SAFETY: the caller guarantees nothing uses the address space or the
     // stack.
     unsafe {
@@ -1019,7 +1060,7 @@ mod tests {
     /// asleep as the scheduler does once it has switched back.
     fn queue(q: &QLock, mut p: Box<Proc<Fake>>) -> u64 {
         let pid = p.pid;
-        p.state = State::Queueing;
+        p.set_state(State::Queueing);
         let node = LockNode::new();
         // SAFETY: p is from Box::into_raw, on no other queue.
         unsafe { enqueue(&mut q.state.ilock(&node), Box::into_raw(p)) };

@@ -58,3 +58,7 @@ pub const MAFTER: u32 = 0x0002;
 pub const MCREATE: u32 = 0x0004;
 pub const MCACHE: u32 = 0x0010;
 pub const MMASK: u32 = 0x0017;
+
+/// The directory bit of a file mode, as Plan 9's DMDIR: set on a
+/// directory's mode in a stat record, as its qid's type is QTDIR.
+pub const DMDIR: u32 = 0x8000_0000;

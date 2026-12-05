@@ -8,6 +8,9 @@ pub const EBADSHARP: &str = "unknown device in # filename";
 pub const EBADTIMECTL: &str = "bad time control";
 pub const EBADUSEFD: &str = "inappropriate use of fd";
 pub const EBADEXEC: &str = "exec header invalid";
+/// A bad ctl message, as Plan 9's Ebadctl: a ctl write whose command
+/// devproc doesn't know, or whose command the process can't take.
+pub const EBADCTL: &str = "bad control message";
 pub const EEMPTYNAME: &str = "empty file name";
 pub const EEXECDIR: &str = "cannot exec directory";
 pub const EGREG: &str = "jmk added reentrancy for threads";
@@ -32,6 +35,9 @@ pub const ENOTSUP: &str = "not supported";
 pub const ENOTDIR: &str = "not a directory";
 pub const ENOVMEM: &str = "virtual memory allocation failed";
 pub const EPERM: &str = "permission denied";
+/// The process died, as Plan 9's Eprocdied: a /proc file's process
+/// exited, or its slot was taken by another.
+pub const EPROCDIED: &str = "process died";
 pub const ESOVERLAP: &str = "segments overlap";
 /// The name is not mounted, as Plan 9's Eunmount, "not mounted"
 /// (error.h).
