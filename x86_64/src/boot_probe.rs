@@ -5,8 +5,9 @@ use core::arch::{asm, global_asm};
 use core::ptr;
 use port::dat::Perm;
 use port::elf::{self, Elf, Machine};
+use port::mcslock::{Lock, LockNode};
 use port::mem::PhysAddr;
-use port::pagealloc::allocate_physpage;
+use port::pagealloc::{allocate_physpage, free_physpage, usage_bytes};
 
 const PAGE_SIZE: usize = 4096;
 const TEXT: usize = 0x10000;
@@ -124,11 +125,44 @@ unsafe fn init_frame(mach: &mut Mach, frame: PhysAddr, init: impl FnOnce(*mut u8
     }
 }
 
+pub(crate) struct ProbeSpace {
+    frames: [PhysAddr; 6],
+    usage_before: usize,
+}
+
+impl ProbeSpace {
+    fn root(&self) -> PhysAddr {
+        self.frames[0]
+    }
+}
+
+struct ActiveProbe {
+    space: ProbeSpace,
+    kernel_cr3: u64,
+}
+
+// The one-shot BSP probe is published in run and consumed by EXITS.
+static ACTIVE: Lock<Option<ActiveProbe>> = Lock::new("boot probe", None);
+
+fn read_cr3() -> u64 {
+    let value: u64;
+    // SAFETY: the probe runs in the kernel with paging enabled.
+    unsafe { asm!("mov {}, cr3", out(reg) value, options(nostack, preserves_flags)) };
+    value
+}
+
+/// # Safety
+/// The root must map the currently executing kernel, data and stack.
+unsafe fn write_cr3(value: u64) {
+    // SAFETY: callers keep the relevant supervisor mappings in both roots.
+    unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
+}
+
 /// Prepare an independent probe root after the boot identity map is gone.
 /// # Safety
 /// `mach` must describe the active BSP tables, with interrupts masked,
 /// and the temporary mapping region and lower half must be unused.
-pub(crate) unsafe fn install(mach: &mut Mach) -> PhysAddr {
+pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
     let elf = image();
     let mut segments = elf.segments();
     let segment = segments.next().expect("ELF probe has no load segment");
@@ -138,8 +172,9 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> PhysAddr {
     assert!(segment.memsz <= PAGE_SIZE);
     let shared = mach.boot_shared_entries();
 
-    let [root, l3, l2, l1, text, stack] =
-        core::array::from_fn(|_| allocate_physpage().expect("allocate probe frame"));
+    let usage_before = usage_bytes().0;
+    let frames = core::array::from_fn(|_| allocate_physpage().expect("allocate probe frame"));
+    let [root, l3, l2, l1, text, stack] = frames;
 
     // SAFETY: all frames are owned by this boot probe and none is published.
     // Populate from the leaves up; the kernel half is never modified.
@@ -168,34 +203,28 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> PhysAddr {
         assert_eq!(ptr::read_volatile(mach.boot_mapping_leaf()), 0);
     }
     crate::println!("x86-64 userspace: installed allocated ELF mappings");
-    root
+    ProbeSpace { frames, usage_before }
 }
 
 /// # Safety
-/// The boot probe root must be the one from `install`. The per-CPU state
-/// and SYSCALL MSRs must be initialized on the BSP.
+/// The per-CPU state and SYSCALL MSRs must be initialized on the BSP.
 /// This abandons the bootstrap stack and never returns to the caller.
-pub(crate) unsafe fn run(root: PhysAddr) -> ! {
+pub(crate) unsafe fn run(space: ProbeSpace) -> ! {
     let entry = image().entry();
-    let old: u64;
-    let current: u64;
-    // SAFETY: install cloned all mappings needed by the currently running
-    // supervisor code, the kernel stacks and syscall/trap handlers. The
-    // new root and all its references remain allocated through the probe.
-    unsafe {
-        asm!(
-            "cli",
-            "mov {old}, cr3",
-            "mov cr3, {new}",
-            "mov {current}, cr3",
-            old = out(reg) old,
-            current = out(reg) current,
-            new = in(reg) root.addr(),
-            options(nostack)
-        );
+    crate::trap::splhi();
+    let kernel_cr3 = read_cr3();
+    let root = space.root().addr();
+    assert_ne!(kernel_cr3, root);
+    {
+        let node = LockNode::new();
+        let mut active = ACTIVE.lock(&node);
+        assert!(active.is_none());
+        *active = Some(ActiveProbe { space, kernel_cr3 });
     }
-    assert_ne!(current, old);
-    assert_eq!(current, root.addr());
+    // SAFETY: install kept the current supervisor code, data and stack
+    // mapped; ACTIVE retains ownership until EXITS restores the old root.
+    unsafe { write_cr3(root) };
+    assert_eq!(read_cr3(), root);
     crate::println!("x86-64 userspace: selected independent page-table root");
     crate::println!("x86-64 userspace: entering ELF");
     // SAFETY: install mapped the two user pages above, and Mach::init
@@ -203,7 +232,6 @@ pub(crate) unsafe fn run(root: PhysAddr) -> ! {
     // interrupts disabled until x86-64 has a userspace scheduler.
     unsafe {
         asm!(
-            "cli",
             "push {ss}",
             "push {sp}",
             "push 2",
@@ -222,6 +250,21 @@ pub(crate) unsafe fn run(root: PhysAddr) -> ! {
 
 pub(crate) fn finish() -> ! {
     crate::println!("x86-64 userspace: SYSR1 round trip passed");
+    let active = {
+        let node = LockNode::new();
+        ACTIVE.lock(&node).take().expect("no active boot probe")
+    };
+    assert_eq!(read_cr3(), active.space.root().addr());
+    // SAFETY: SYSCALL already switched onto the trusted supervisor
+    // stack. The saved root maps it, the kernel code and the Mach.
+    unsafe { write_cr3(active.kernel_cr3) };
+    assert_eq!(read_cr3(), active.kernel_cr3);
+    for frame in active.space.frames {
+        free_physpage(frame).expect("free inactive probe frame");
+    }
+    // There are no other physical allocation users on this boot path.
+    assert_eq!(usage_bytes().0, active.space.usage_before);
+    crate::println!("x86-64 userspace: restored kernel root and reclaimed probe frames");
     loop {
         // SAFETY: SYSCALL masked interrupts. This one-shot boot task
         // has exited and there is no scheduler to return to yet.
