@@ -244,15 +244,17 @@ fn sysbind<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     Ok(pgrp.bind(&from, to, flag, None)?)
 }
 
-/// mount(fd, afd, name, flag, spec): mount the file tree the channel
-/// on `fd` names on the directory `name` names, as Plan 9's
-/// sysmount, and return the new binding's mount id.  A process that
-/// may not attach or mount is refused.  The tree is the channel on
-/// `fd` itself: r9 has no devmnt, so there is no 9P attach to a file
-/// server, and `afd` is only taken and closed, as Plan 9's bindmount
-/// closes it.  The descriptors are closed once the tree is mounted,
-/// as Plan 9's bindmount closes them, the mount holding its own
-/// reference to the tree; on a failure they stay open.
+/// mount(fd, afd, name, flag, spec): mount the file tree the 9P server
+/// on `fd` serves on the directory `name` names, as Plan 9's sysmount,
+/// and return the new binding's mount id.  A process that may not attach
+/// or mount is refused.  The connection on `fd` must be open read-write,
+/// as the 9P is two-way, and so must the auth channel on `afd`, if one
+/// is given.  The attach is devmnt's: the version handshake and the
+/// attach over the connection, which returns the tree's root, and the
+/// mount point is then resolved and the root bound on it.  The
+/// descriptors are closed once the attach has taken the connection, as
+/// Plan 9's bindmount closes them, the mount holding its own reference
+/// to the tree; on a failure of the attach they stay open.
 fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, afd, name, flag, spec) =
         (args[0], args[1] as i64, args[2] as usize, args[3] as u32, args[4] as usize);
@@ -262,19 +264,22 @@ fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     }
     let name = user_name::<A>(name)?;
     let spec = if spec == 0 { None } else { Some(user_name::<A>(spec)?) };
-    let to = with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, fd, None))?;
-    if afd >= 0 {
-        with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, afd as u64, None))?;
-    }
-    let from = open_name_nomount(&name, OREAD, &pgrp)?;
-    let id = pgrp.bind(&from, to, flag, spec)?;
+    let conn = with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, fd, Some(ORDWR)))?;
+    let auth = if afd >= 0 {
+        Some(with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, afd as u64, Some(ORDWR)))?)
+    } else {
+        None
+    };
+    let aname = spec.as_deref().unwrap_or("");
+    let root = crate::devmnt::mount(conn, auth, aname)?;
     with_fds::<A, _>(|fds| {
         fds[fd as usize] = None;
         if afd >= 0 {
             fds[afd as usize] = None;
         }
     });
-    Ok(id)
+    let from = open_name_nomount(&name, OREAD, &pgrp)?;
+    Ok(pgrp.bind(&from, root, flag, spec)?)
 }
 
 /// unmount(name0, name1): remove the binding for the tree `name0`
@@ -840,22 +845,37 @@ mod tests {
                 mem.0[off..off + s.len()].copy_from_slice(s);
                 mem.0[off + s.len()] = 0;
             };
-            put(&mut mem, 0, b"#c");
-            put(&mut mem, 16, b"/dev");
+            put(&mut mem, 0, b"/dev");
+            put(&mut mem, 16, b"/dev/hello");
             put(&mut mem, 32, b"/dev/cons");
             let at = |off: usize| base as u64 + off as u64;
             let open = |name, mode| syscall::<Fake>(OPEN, [name, mode, 0, 0, 0, 0]);
+            // The read buffer is in the first page, clear of the names
+            // above, so the file's contents do not overwrite them.
+            let pread =
+                |fd, len, off| syscall::<Fake>(PREAD, [fd, base as u64 + 1024, len, off, 0, 0]);
             let close = |fd| syscall::<Fake>(CLOSE, [fd, 0, 0, 0, 0, 0]);
-            // The console's root, on a descriptor, mounted over /dev.
-            let fd = open(at(0), OREAD as u64);
-            assert_ne!(fd, u64::MAX, "#c");
-            let mount = syscall::<Fake>(MOUNT, [fd, u64::MAX, at(16), MBEFORE as u64, 0, 0]);
+            // A 9P connection, on a descriptor, mounted over /dev: the
+            // fake server's tree, so /dev/hello is the server's file.
+            let conn = crate::fake9p::conn();
+            // SAFETY: as_proc set up the current process.
+            unsafe {
+                (*Fake::up()).fds().with(|fds| fds[3] = Some(conn));
+            }
+            let mount = syscall::<Fake>(MOUNT, [3, u64::MAX, at(0), MBEFORE as u64, 0, 0]);
             assert_ne!(mount, u64::MAX, "mount");
             // The descriptor is closed by the mount, and the tree shows.
-            assert_eq!(close(fd), u64::MAX, "the descriptor, closed");
+            assert_eq!(close(3), u64::MAX, "the descriptor, closed");
             assert_eq!(current_errstr(), EBADFD.as_bytes(), "the descriptor, closed");
+            // The server's file, through the mount.
+            let fd = open(at(16), OREAD as u64);
+            assert_ne!(fd, u64::MAX, "/dev/hello");
+            assert_eq!(pread(fd, 600, u64::MAX), 10, "the file's length");
+            assert_eq!(&mem.0[1024..1034], b"hello, 9P\n", "the file's contents");
+            assert_eq!(pread(fd, 600, u64::MAX), 0, "the end");
+            // And the console, through the union, is still there.
             assert_ne!(open(at(32), OREAD as u64), u64::MAX, "/dev/cons");
-            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(16), 0, 0, 0, 0]), 0, "unmount");
+            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(0), 0, 0, 0, 0]), 0, "unmount");
         });
     }
 

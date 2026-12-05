@@ -7,7 +7,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::dev::Dev;
+use crate::devmnt::Mnt;
 use crate::error::{EBADARG, EBADFD, EBADUSEFD, ENOFD};
+use crate::fcall::NOFID;
 use crate::mcslock::{Lock, LockNode};
 
 /// The number of file descriptors a process has.  Plan 9's table grows, as
@@ -55,25 +57,100 @@ pub struct Chan {
     /// it's set once, at construction, but it's a primitive shared by
     /// the descriptors dup'd from the channel.
     opened: AtomicBool,
+    /// The 9P fid, as Plan 9's Chan.fid: the handle the server knows
+    /// this channel by, on a mounted tree, and NOFID on any other
+    /// device, which has no server and no fid.
+    fid: u32,
+    /// The mount this channel is on, as Plan 9's Chan.mchan: the 9P
+    /// session, on a mounted tree, and None on any other device.  The
+    /// mount holds the connection channel, which is on another device,
+    /// so this is not a cycle.
+    mnt: Option<Arc<Mnt>>,
 }
 
 impl Chan {
     /// A new channel on `dev`'s file `qid`, unopened: its mode and length are
     /// 0, and its offset at the start, until the device's open returns the
-    /// opened channel.
+    /// opened channel.  It is on no mount, and has no fid.
     pub(crate) fn new(dev: &'static dyn Dev, qid: Qid) -> Arc<Self> {
         let (offset, cexec, opened) =
             (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(false));
-        Arc::new(Chan { dev, qid, mode: 0, length: 0, offset, cexec, opened })
+        Arc::new(Chan {
+            dev,
+            qid,
+            mode: 0,
+            length: 0,
+            offset,
+            cexec,
+            opened,
+            fid: NOFID,
+            mnt: None,
+        })
+    }
+
+    /// A new channel on a mounted tree, unopened: on `mnt`'s file `qid`,
+    /// with the fid the server knows it by, as Plan 9's mntchan gives a
+    /// channel its fid.
+    pub(crate) fn new_mnt(dev: &'static dyn Dev, qid: Qid, mnt: Arc<Mnt>, fid: u32) -> Arc<Self> {
+        let (offset, cexec, opened) =
+            (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(false));
+        Arc::new(Chan {
+            dev,
+            qid,
+            mode: 0,
+            length: 0,
+            offset,
+            cexec,
+            opened,
+            fid,
+            mnt: Some(mnt),
+        })
     }
 
     /// The opened channel on `dev`'s file `qid`: the device's open has
     /// recorded the access, and the file's length, on it, as Plan 9's
-    /// devopen does on the channel it opens.
+    /// devopen does on the channel it opens.  It is on no mount, and has
+    /// no fid.
     pub(crate) fn opened(dev: &'static dyn Dev, qid: Qid, mode: u32, length: u64) -> Arc<Self> {
         let (offset, cexec, opened) =
             (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(true));
-        Arc::new(Chan { dev, qid, mode, length, offset, cexec, opened })
+        Arc::new(Chan {
+            dev,
+            qid,
+            mode,
+            length,
+            offset,
+            cexec,
+            opened,
+            fid: NOFID,
+            mnt: None,
+        })
+    }
+
+    /// The opened channel on a mounted tree: on `mnt`'s file `qid`, with
+    /// the access and the length the device's open recorded, and the fid
+    /// the server knows it by.
+    pub(crate) fn opened_mnt(
+        dev: &'static dyn Dev,
+        qid: Qid,
+        mode: u32,
+        length: u64,
+        mnt: Arc<Mnt>,
+        fid: u32,
+    ) -> Arc<Self> {
+        let (offset, cexec, opened) =
+            (AtomicU64::new(0), AtomicBool::new(false), AtomicBool::new(true));
+        Arc::new(Chan {
+            dev,
+            qid,
+            mode,
+            length,
+            offset,
+            cexec,
+            opened,
+            fid,
+            mnt: Some(mnt),
+        })
     }
 
     /// The file's device.
@@ -84,6 +161,18 @@ impl Chan {
     /// The file's identity within its device.
     pub(crate) fn qid(&self) -> &Qid {
         &self.qid
+    }
+
+    /// The 9P fid the server knows this channel by, as Plan 9's
+    /// Chan.fid: a fid on a mounted tree, NOFID on any other device.
+    pub(crate) fn fid(&self) -> u32 {
+        self.fid
+    }
+
+    /// The mount this channel is on, as Plan 9's Chan.mchan: Some on a
+    /// mounted tree, None on any other device.
+    pub(crate) fn mnt(&self) -> Option<&Arc<Mnt>> {
+        self.mnt.as_ref()
     }
 
     /// The access the file was opened with.

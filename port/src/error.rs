@@ -41,12 +41,15 @@ pub const EUNMOUNT: &str = "not mounted";
 pub const EUNION: &str = "not in union";
 
 /// An error as a syscall reports it: one of the strings above, or one from
-/// resolving a name, which shows the name, as Plan 9's namelenerror does.
+/// resolving a name, which shows the name, as Plan 9's namelenerror does,
+/// or a string of the caller's own, as a 9P server's Rerror is.
 #[derive(Debug, PartialEq)]
 pub enum Error {
     Str(&'static str),
     /// The part of the name to show, shortened to fit, and the error.
     Name(String, &'static str),
+    /// A string of the caller's own, written as it stands.
+    Msg(String),
 }
 
 impl From<&'static str> for Error {
@@ -64,6 +67,7 @@ impl Error {
         let mut t = Text { buf, n: 0, full: false };
         match self {
             Error::Str(err) => t.put(err),
+            Error::Msg(err) => t.put(err),
             Error::Name(name, err) => {
                 t.put("'");
                 for (i, part) in name.split('\'').enumerate() {
