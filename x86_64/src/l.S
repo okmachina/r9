@@ -116,7 +116,8 @@ start:
 	cli
 	cld
 
-	// Save the multiboot information pointer.
+	// Save the Multiboot entry magic and information pointer.
+	movl	%eax, %esi
 	movl	%ebx, %ebp
 
 	// Mask off the PIC.  We never use it.
@@ -210,6 +211,8 @@ start:
 	// identity map, sets the SP to the scheduler stack, and
 	// jumps into `main` in Rust.
 	leaq	KMACH, %rdi
+	movl	%esi, %edx			// boot magic
+	movl	%ebp, %esi			// boot info physical address
 	leaq	KLOSTK, %rsp
 	movabsq	$warp64, %rax
 	pushq	%rax
@@ -228,10 +231,7 @@ warp64:
 	// that entry.
 	movq	%rax, %cr3			// Also flushes TLB.
 
-	// A pointer to the Mach is already in %rdi, and is the
-	// first argument to `main`.  We also pass the multiboot info
-	// pointer.
-	movq	%rbp, %rsi
+	// A pointer to the Mach is already in %rdi, the argument to `main`.
 
 	// Push a dummy stack frame and jump to `main`.
 	pushq	$0

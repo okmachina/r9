@@ -30,6 +30,7 @@ pub mod irq;
 pub mod maths;
 pub mod mcslock;
 pub mod mem;
+pub mod multiboot;
 pub mod pagealloc;
 pub mod pgrp;
 pub mod proc;
