@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["aarch64", "x86_64", "port", "riscv64", "sys", "user/bind", "user/cat", "user/echo", "user/elftest", "user/exectest", "user/factor", "user/libc", "user/ls", "user/mount", "user/ps", "user/sh", "user/sleep", "user/unmount", "xtask"]
+members = ["aarch64", "x86_64", "port", "riscv64", "sys", "user/bind", "user/cat", "user/echo", "user/elftest", "user/exectest", "user/factor", "user/libc", "user/ls", "user/mount", "user/ps", "user/rm", "user/sh", "user/sleep", "user/unmount", "xtask"]
+# The vendored JetStream crates live under vendor/jetstream, which is its
+# own workspace: without this, Cargo adds them to this workspace as path
+# dependencies of port, and `cargo build --workspace` builds them as
+# roots — including jetstream_codegen's binary for the target, which
+# pulls serde (and std) into a bare-metal build that cannot have it.
+exclude = ["vendor/jetstream"]
 
 [profile.dev]
 panic = "abort"

@@ -663,10 +663,11 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// fail now; and echo, so the last command succeeds and so does the shell,
 /// which exits with its status; then rc's sequence, variables and redirect:
 /// an assignment and an expansion on one line, two commands on one line,
-/// and a redirect to the console; then the process filesystem: ls /proc
-/// and ps, which must list the shell and themselves; and ^D, the shell's
-/// end of file.
-const SHELL_INPUT: [&[u8]; 19] = [
+/// and a redirect to the console; then a redirect that would create a
+/// file where nothing creates one, and rm of a file no device removes,
+/// both refused; then the process filesystem: ls /proc and ps, which
+/// must list the shell and themselves; and ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 21] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -686,6 +687,8 @@ const SHELL_INPUT: [&[u8]; 19] = [
     b"x=hello; echo $x\r",
     b"echo hi; echo bye\r",
     b"echo to cons > /dev/cons\r",
+    b"echo x > /bin/new\r",
+    b"rm /bin/echo\r",
     b"ls /proc\r",
     b"ps\r",
     b"\x04",
@@ -728,11 +731,13 @@ const SHELL_OUTPUT: [&str; 22] = [
 
 /// What the shell's session prints after the bind round-trip's time read,
 /// the third cat failing on /bin/time, which the unmount took away, echo's
-/// words, and the sequence, variable and redirect commands' output.  The
-/// process filesystem's listing follows it, checked by `proc_output_ok`,
-/// not here, as the pids change, and then the kernel's report of the
-/// shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 11] = [
+/// words, and the sequence, variable and redirect commands' output, and
+/// the refused create and remove: the redirect's create fails on the
+/// root device, which creates nothing, and rm of a boot file fails the
+/// same way.  The process filesystem's listing follows it, checked by
+/// `proc_output_ok`, not here, as the pids change, and then the kernel's
+/// report of the shell's exit after its last prompt.
+const BIND_OUTPUT: [&str; 15] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -744,6 +749,10 @@ const BIND_OUTPUT: [&str; 11] = [
     "bye",
     "% echo to cons > /dev/cons",
     "to cons",
+    "% echo x > /bin/new",
+    "sh: /bin/new: '/bin/new' not supported",
+    "% rm /bin/echo",
+    "rm: '/bin/echo' not supported",
 ];
 
 /// The shell's prompt, at the start of a line.
@@ -1213,6 +1222,15 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // rm's argument parsing is a library, tested on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "rm".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // mount's argument parsing is a library, tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
@@ -1482,8 +1500,10 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 12] =
-    ["bind", "cat", "echo", "elftest", "exectest", "factor", "ls", "mount", "ps", "sh", "sleep", "unmount"];
+const USER_PROGRAMS: [&str; 13] = [
+    "bind", "cat", "echo", "elftest", "exectest", "factor", "ls", "mount", "ps", "rm", "sh",
+    "sleep", "unmount",
+];
 
 /// The target user programs are built for.
 const USER_TARGET: &str = "aarch64-unknown-none";

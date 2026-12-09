@@ -15,8 +15,8 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use libc::{
-    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, dup, exec, exits, fork, fprint, open,
-    pipe, read, rerrstr, seek, wait, werrstr, write,
+    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, create, dup, exec, exits, fork, fprint,
+    open, pipe, read, rerrstr, seek, wait, werrstr, write,
 };
 use sh::{MAXSTAGES, Parsed, ParseOut, Stage, Vars, assignment, file, parse};
 
@@ -133,8 +133,10 @@ fn set_status(sh: &mut Shell, status: &[u8]) {
 
 /// Apply one redirect in the child, as rc's does before exec: open its
 /// file and dup it onto its descriptor, `<` onto stdin, `>` and `>>` onto
-/// stdout, `>>` seeking to the end first.  Return false, having said why,
-/// if it fails, and the command doesn't run.
+/// stdout, `>>` seeking to the end first.  An output redirect creates
+/// the file when it isn't there, as rc's does, and only then, so any
+/// other failure keeps the open's error.  Return false, having said
+/// why, if it fails, and the command doesn't run.
 fn redirect_one(words: &[u8], r: &sh::Redirect) -> bool {
     let name = &words[r.file as usize..];
     let name = match core::ffi::CStr::from_bytes_until_nul(name) {
@@ -148,7 +150,17 @@ fn redirect_one(words: &[u8], r: &sh::Redirect) -> bool {
         0 => OREAD,
         _ => OWRITE | if r.append { 0 } else { OTRUNC },
     };
-    let fd = open(name, mode);
+    let mut fd = open(name, mode);
+    if fd < 0 && r.fd != 0 {
+        // The error carries the name, quoted, ahead of the string:
+        // "'/bin/new' file does not exist", or the bare string.
+        let mut err = [0; ERRMAX];
+        rerrstr(&mut err);
+        let err = &err[..err.iter().position(|&b| b == 0).unwrap_or(0)];
+        if err.ends_with(b"file does not exist") {
+            fd = create(name, OWRITE, 0o666);
+        }
+    }
     if fd < 0 {
         let mut err = [0; ERRMAX];
         rerrstr(&mut err);

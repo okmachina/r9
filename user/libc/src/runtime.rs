@@ -8,8 +8,8 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, DUP, ERRSTR, EXEC, EXITS, MOUNT, OPEN, PIPE, PREAD, PWRITE, RFORK,
-    SEEK, SLEEP, UNMOUNT,
+    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE, PREAD,
+    PWRITE, REMOVE, RFORK, SEEK, SLEEP, STAT, UNMOUNT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -85,6 +85,37 @@ pub fn open(file: &CStr, mode: u32) -> i32 {
 /// Close `fd`, as Plan 9's close.  Return 0, or -1.
 pub fn close(fd: i32) -> i32 {
     syscall(CLOSE, fd as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Create `name` in `mode` with `perm`, and open it, as Plan 9's
+/// create.  Return the lowest free fd, or -1.
+pub fn create(name: &CStr, mode: u32, perm: u32) -> i32 {
+    syscall(CREATE, name.as_ptr().addr() as u64, mode.into(), perm.into(), 0, 0, 0) as i32
+}
+
+/// Remove `name`, as Plan 9's remove.  Return 0, or -1.
+pub fn remove(name: &CStr) -> i32 {
+    syscall(REMOVE, name.as_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Stat `name` into `edir`, as Plan 9's stat.  Return the record's
+/// length, or -1.
+pub fn stat(name: &CStr, edir: &mut [u8]) -> i32 {
+    syscall(
+        STAT,
+        name.as_ptr().addr() as u64,
+        edir.as_mut_ptr().addr() as u64,
+        edir.len() as u64,
+        0,
+        0,
+        0,
+    ) as i32
+}
+
+/// Stat the file on `fd` into `edir`, as Plan 9's fstat.  Return the
+/// record's length, or -1.
+pub fn fstat(fd: i32, edir: &mut [u8]) -> i32 {
+    syscall(FSTAT, fd as u64, edir.as_mut_ptr().addr() as u64, edir.len() as u64, 0, 0, 0) as i32
 }
 
 /// Bind the tree `name0` names on the directory `name1` names, as Plan 9's

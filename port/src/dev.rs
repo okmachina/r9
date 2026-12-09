@@ -6,13 +6,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
-use crate::error::{EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, Error};
+use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, ENOTSUP, Error};
+use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
 use crate::{devcons, devmnt, devpipe, devproc, devroot};
-use sys::ERRMAX;
+use sys::{DMDIR, ERRMAX};
 
 /// A device's operations for the files it holds, as Plan 9's Device, with
-/// the six this kernel needs; Plan 9's other eleven have no caller until the
+/// the nine this kernel needs; Plan 9's other eight have no caller until the
 /// plan reaches them.  The read and write slices are kernel-resident: the
 /// copy to and from user memory is the syscall layer's, and it's generic over
 /// the architecture, so a device never touches user memory.
@@ -50,6 +51,29 @@ pub trait Dev: Sync {
     /// Close the file, as Plan 9's close, when the channel's last reference
     /// is being dropped, from Chan's Drop, as cclose does at a zero count.
     fn close(&self, c: &Chan);
+
+    /// Stat the file, as Plan 9's devstat: the file's stat record, and
+    /// its device's letter, as Stat::decode returns them.  A device
+    /// with no stat to give refuses, as a directory's read does.
+    fn stat(&self, c: &Arc<Chan>) -> crate::Result<(char, Stat)> {
+        let _ = c;
+        Err(ENOTSUP)
+    }
+
+    /// Create the file `name` in the directory `c`, and open it in
+    /// `mode` with `perm`, as Plan 9's devcreate: the opened channel,
+    /// or the error.  A device that creates nothing refuses.
+    fn create(&self, c: &Arc<Chan>, name: &str, mode: u32, perm: u32) -> crate::Result<Arc<Chan>> {
+        let _ = (c, name, mode, perm);
+        Err(ENOTSUP)
+    }
+
+    /// Remove the file, as Plan 9's devremove: nothing, or the error.
+    /// A device that removes nothing refuses.
+    fn remove(&self, c: &Arc<Chan>) -> crate::Result<()> {
+        let _ = c;
+        Err(ENOTSUP)
+    }
 }
 
 /// The devices, as Plan 9's devtab: one static each, looked up by dc, as
@@ -172,36 +196,8 @@ fn open_name_cross(name: &str, omode: u32, pgrp: &Pgrp, cross: bool) -> Result<A
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
-    let Start { mut c, elems, mustbedir, mut walked } = resolve(name)?;
-    // The mount points crossed into, as Plan 9's namec keeps a Path:
-    // each entry is the directory mounted on, and the tree mounted
-    // there, so `..` can step back out of a mounted tree.  Only a
-    // crossing into a different tree is kept: mounting a directory
-    // on itself is no step at all.
-    let mut crossed: Vec<(Arc<Chan>, Arc<Chan>)> = Vec::new();
-    for elem in elems {
-        if c.qid().kind != QTDIR {
-            return Err(nameerror(name, walked, ENOTDIR));
-        }
-        walked = end(name, elem);
-        if elem == ".." {
-            // `..` is never domounted, as Plan 9's walk skips it: from
-            // a mounted tree's root it steps back to the directory it
-            // is mounted on, and from anywhere else it walks in the
-            // device.
-            if let Some((from, to)) = crossed.last()
-                && same_dir(&c, to)
-            {
-                c = from.clone();
-                crossed.pop();
-                continue;
-            }
-            c = c.dev().walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
-            continue;
-        }
-        c = walk_in(&c, elem, pgrp, cross, &mut crossed)
-            .map_err(|err| nameerror(name, walked, err))?;
-    }
+    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross)?;
     // The final channel, as Plan 9's namec domounts it for Aopen:
     // opening a mount point opens what is mounted on it.
     if cross && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
@@ -220,6 +216,118 @@ fn open_name_cross(name: &str, omode: u32, pgrp: &Pgrp, cross: bool) -> Result<A
         c.set_cexec();
     }
     Ok(c)
+}
+
+/// Walk `elems` from `c`, one element at a time, as open_name_cross
+/// does: `..` steps back out of a crossed mount, and any other element
+/// walks in, crossing into a mount that has it.  A failure shows the
+/// name up to the element that failed, or up to the file walked past,
+/// and the walk returns the channel walked to and the bytes walked.
+/// The mount points crossed into are kept, as Plan 9's namec keeps a
+/// Path: each entry is the directory mounted on, and the tree mounted
+/// there, so `..` can step back out of a mounted tree.  Only a
+/// crossing into a different tree is kept: mounting a directory on
+/// itself is no step at all.
+fn walk_elems(
+    name: &str,
+    mut c: Arc<Chan>,
+    elems: &[&str],
+    walked: usize,
+    pgrp: &Pgrp,
+    cross: bool,
+) -> Result<(Arc<Chan>, usize), Error> {
+    let mut crossed: Vec<(Arc<Chan>, Arc<Chan>)> = Vec::new();
+    let mut walked = walked;
+    for elem in elems {
+        if c.qid().kind != QTDIR {
+            return Err(nameerror(name, walked, ENOTDIR));
+        }
+        walked = end(name, elem);
+        if *elem == ".." {
+            // `..` is never domounted, as Plan 9's walk skips it: from
+            // a mounted tree's root it steps back to the directory it
+            // is mounted on, and from anywhere else it walks in the
+            // device.
+            if let Some((from, to)) = crossed.last()
+                && same_dir(&c, to)
+            {
+                c = from.clone();
+                crossed.pop();
+                continue;
+            }
+            c = c.dev().walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
+            continue;
+        }
+        c = walk_in(&c, elem, pgrp, cross, &mut crossed)
+            .map_err(|err| nameerror(name, walked, err))?;
+    }
+    Ok((c, walked))
+}
+
+/// The channel `name` names, walked but not opened, as Plan 9's namec
+/// with Aaccess: the name resolved and walked, crossing into a mount
+/// that has an element, and the final channel domounted when `domount`
+/// is set, as an open domounts it, and not when it isn't, as a remove
+/// removes a mount point itself rather than what is mounted on it.  A
+/// name that isn't there, or past a file, fails as an open's walk does.
+pub(crate) fn walk_name(name: &str, pgrp: &Pgrp, domount: bool) -> Result<Arc<Chan>, Error> {
+    if name.is_empty() {
+        return Err(EEMPTYNAME.into());
+    }
+    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, true)?;
+    if domount && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        c = mount.target;
+    }
+    let whole = if walked == 0 { 0 } else { name.len() };
+    if mustbedir && c.qid().kind != QTDIR {
+        return Err(nameerror(name, whole, ENOTDIR));
+    }
+    Ok(c)
+}
+
+/// Create the file `name` names in `mode` with `perm`, and open it, as
+/// Plan 9's syscreate through namec with Acreate: the parent walked as
+/// an open walks it, domounted as an open domounts it, and the last
+/// element created in it, or the error the walk or the create gives.  A
+/// failure past the walk shows the whole name, as an open's does.  A
+/// trailing slash must name a directory, so its perm must carry DMDIR,
+/// and `..` is no file to create.
+pub(crate) fn create_name(
+    name: &str,
+    mode: u32,
+    perm: u32,
+    pgrp: &Pgrp,
+) -> Result<Arc<Chan>, Error> {
+    if name.is_empty() {
+        return Err(EEMPTYNAME.into());
+    }
+    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let Some(&last) = elems.last() else {
+        return Err(ENOTDIR.into());
+    };
+    if last == ".." {
+        return Err(EBADARG.into());
+    }
+    let (mut c, _) = walk_elems(name, c, &elems[..elems.len() - 1], walked, pgrp, true)?;
+    if let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        c = mount.target;
+    }
+    if mustbedir && perm & DMDIR == 0 {
+        return Err(nameerror(name, name.len(), ENOTDIR));
+    }
+    let dev = c.dev();
+    dev.create(&c, last, mode, perm).map_err(|err| nameerror(name, name.len(), err))
+}
+
+/// Remove the file `name` names, as Plan 9's sysremove through namec
+/// with Aremove: the name resolved to its file without domounting it,
+/// and the file removed, or the error the walk or the remove gives.  A
+/// failure past the walk shows the whole name, as an open's does, and a
+/// mount point is removed itself, not what is mounted on it.
+pub(crate) fn remove_name(name: &str, pgrp: &Pgrp) -> Result<(), Error> {
+    let c = walk_name(name, pgrp, false)?;
+    c.dev().remove(&c).map_err(|err| nameerror(name, name.len(), err))
 }
 
 /// Walk `elem` in `c`, as Plan 9's walk: if `c` is a mount point, try
