@@ -20,17 +20,19 @@ use crate::dev::Dev;
 use crate::error::ENOTSUP;
 use crate::fcall::{MAXRPC, VERSION9P, qid_to_core};
 use crate::mcslock::{Lock, LockNode};
+use sys::DMDIR;
 
 /// The most bytes the fake server hands back in one read, so the reply
 /// is read in pieces and the read loop is exercised.
 const CHUNK: usize = 3;
 
 /// A file in the fake server's tree: its qid, its name, its parent's
-/// qid path, and its contents, which a write may change.
+/// qid path, its mode, and its contents, which a write may change.
 struct FakeFile {
     qid: Qid,
     name: &'static str,
     parent: u64,
+    mode: u32,
     contents: Vec<u8>,
 }
 
@@ -38,18 +40,32 @@ struct FakeFile {
 /// file in the directory.
 fn tree() -> Vec<FakeFile> {
     vec![
-        FakeFile { qid: Qid { path: 0, kind: QTDIR }, name: "", parent: 0, contents: vec![] },
+        FakeFile {
+            qid: Qid { path: 0, kind: QTDIR },
+            name: "",
+            parent: 0,
+            mode: DMDIR | 0o555,
+            contents: vec![],
+        },
         FakeFile {
             qid: Qid { path: 1, kind: QTFILE },
             name: "hello",
             parent: 0,
+            mode: 0o666,
             contents: b"hello, 9P\n".to_vec(),
         },
-        FakeFile { qid: Qid { path: 2, kind: QTDIR }, name: "sub", parent: 0, contents: vec![] },
+        FakeFile {
+            qid: Qid { path: 2, kind: QTDIR },
+            name: "sub",
+            parent: 0,
+            mode: DMDIR | 0o555,
+            contents: vec![],
+        },
         FakeFile {
             qid: Qid { path: 3, kind: QTFILE },
             name: "world",
             parent: 2,
+            mode: 0o666,
             contents: b"world\n".to_vec(),
         },
     ]
@@ -58,11 +74,13 @@ fn tree() -> Vec<FakeFile> {
 /// The fake server's state: its tree, the fids the client has open, the
 /// reply bytes waiting for the client to read, and whether it refuses
 /// the version handshake, so the client's version error is testable.
+/// `next_qid` is the qid path a create hands out, past the tree's.
 struct Fake9p {
     files: Vec<FakeFile>,
     fids: Vec<(u32, Qid)>,
     out: Vec<u8>,
     bad_version: bool,
+    next_qid: u64,
 }
 
 /// The fake server, as a device.  Each test leaks its own, so the tests
@@ -76,7 +94,13 @@ impl Fake9pDev {
         Fake9pDev {
             state: Lock::new(
                 "fake9p",
-                Fake9p { files: tree(), fids: Vec::new(), out: Vec::new(), bad_version: false },
+                Fake9p {
+                    files: tree(),
+                    fids: Vec::new(),
+                    out: Vec::new(),
+                    bad_version: false,
+                    next_qid: 4,
+                },
             ),
         }
     }
@@ -174,6 +198,72 @@ impl Fake9pDev {
             p9::Tmessage::Clunk { fid } => {
                 state.fids.retain(|(f, _)| f != fid);
                 p9::Rmessage::Clunk
+            }
+            p9::Tmessage::Stat { fid } => {
+                let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
+                };
+                let Some(file) = state.files.iter().find(|f| f.qid == qid) else {
+                    return p9::Rmessage::Error { ename: "file does not exist".into() };
+                };
+                p9::Rmessage::Stat {
+                    stat: p9::Stat {
+                        ty: b'M' as u16,
+                        dev: 0,
+                        qid: qid_to_core(&file.qid),
+                        mode: file.mode,
+                        atime: 0,
+                        mtime: 0,
+                        length: file.contents.len() as u64,
+                        name: file.name.into(),
+                        uid: "root".into(),
+                        gid: "root".into(),
+                        muid: "root".into(),
+                    },
+                }
+            }
+            p9::Tmessage::Create { fid, name, perm, mode } => {
+                let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
+                };
+                if qid.kind != QTDIR {
+                    return p9::Rmessage::Error { ename: "not a directory".into() };
+                }
+                if state.files.iter().any(|f| f.parent == qid.path && f.name == name) {
+                    return p9::Rmessage::Error { ename: "file exists".into() };
+                }
+                // A create leaves the fid on the created file, opened
+                // in the mode, as 9P has it.  The mode is not checked:
+                // the client already refused a directory for write.
+                let _ = mode;
+                let kind = if perm & DMDIR != 0 { QTDIR } else { QTFILE };
+                let new_qid = Qid { path: state.next_qid, kind };
+                state.next_qid += 1;
+                let parent = qid.path;
+                state.files.push(FakeFile {
+                    qid: new_qid,
+                    name: Box::leak(name.clone().into_boxed_str()),
+                    parent,
+                    mode: *perm,
+                    contents: Vec::new(),
+                });
+                let Some(entry) = state.fids.iter_mut().find(|(f, _)| f == fid) else {
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
+                };
+                entry.1 = new_qid;
+                p9::Rmessage::Create { qid: qid_to_core(&new_qid), iounit: 8192 }
+            }
+            p9::Tmessage::Remove { fid } => {
+                let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
+                };
+                if qid.kind == QTDIR && state.files.iter().any(|f| f.parent == qid.path) {
+                    return p9::Rmessage::Error { ename: "directory not empty".into() };
+                }
+                state.files.retain(|f| f.qid != qid);
+                // A remove clunks the fid, as 9P has it.
+                state.fids.retain(|(f, _)| f != fid);
+                p9::Rmessage::Remove
             }
             _ => p9::Rmessage::Error { ename: "not supported".into() },
         }

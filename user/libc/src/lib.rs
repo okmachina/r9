@@ -29,8 +29,8 @@ pub use parse::{atof, strtol};
 pub use runtime::{
     ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
-    RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, close, dup, errstr, exec, exits,
-    fork, fprint, mount, open, pipe, pread, pwrite, read, rerrstr, rfork, sbrk, seek, sleep,
-    unmount, wait, werrstr, write,
+    RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, close, create, dup, errstr, exec,
+    exits, fork, fprint, fstat, mount, open, pipe, pread, pwrite, read, remove, rerrstr, rfork,
+    sbrk, seek, sleep, stat, unmount, wait, werrstr, write,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

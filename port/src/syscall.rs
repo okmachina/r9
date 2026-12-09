@@ -9,9 +9,11 @@ use core::time::Duration;
 
 use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
 use crate::dat::{Access, ProcArch};
-use crate::dev::{Dev, open_name, open_name_nomount};
+use crate::dev::{Dev, create_name, open_name, open_name_nomount, remove_name, walk_name};
 use crate::devpipe;
-use crate::error::{EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, ENOVMEM, Error};
+use crate::error::{
+    EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, ENOVMEM, ETOOSMALL, Error,
+};
 use crate::exec;
 use crate::pgrp::Pgrp;
 use crate::println;
@@ -25,8 +27,8 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, MOUNT, OPEN, PIPE, PREAD, PWRITE,
-    RFORK, SEEK, SLEEP, SYSR1, UNMOUNT,
+    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE,
+    PREAD, PWRITE, REMOVE, RFORK, SEEK, SLEEP, STAT, SYSR1, UNMOUNT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -45,6 +47,10 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         EXEC => sysexec::<A>(&args),
         EXITS => sysexits::<A>(&args),
         OPEN => sysopen::<A>(&args),
+        CREATE => syscreate::<A>(&args),
+        REMOVE => sysremove::<A>(&args),
+        STAT => sysstat::<A>(&args),
+        FSTAT => sysfstat::<A>(&args),
         BRK_ => sysbrk_::<A>(&args),
         UNMOUNT => sysunmount::<A>(&args),
         SEEK => sysseek::<A>(&args),
@@ -235,6 +241,68 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         fds[fd] = Some(c);
         Ok(fd as u64)
     })
+}
+
+/// create(name, mode, perm): the mode checked, as openmode, the name
+/// copied out of user memory, its parent resolved and the last element
+/// created in it, and the lowest free descriptor for the opened file,
+/// else Enofd, as Plan 9's syscreate.
+fn syscreate<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (name, mode, perm) = (args[0] as usize, args[1] as u32, args[2] as u32);
+    openmode(mode)?;
+    let name = user_name::<A>(name)?;
+    let c = create_name(&name, mode, perm, &pgrp::<A>())?;
+    with_fds::<A, _>(|fds| {
+        let fd = freefd(fds)?;
+        fds[fd] = Some(c);
+        Ok(fd as u64)
+    })
+}
+
+/// remove(name): the name copied out of user memory, and the file it
+/// names removed, as Plan 9's sysremove.
+fn sysremove<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let name = user_name::<A>(args[0] as usize)?;
+    remove_name(&name, &pgrp::<A>())?;
+    Ok(0)
+}
+
+/// The file's stat record into the caller's buffer, as Plan 9's
+/// sysstat and sysfstat do: the record is the device's stat encoded,
+/// and a buffer too small for it is Etoosmall, as a short read or
+/// write is.  The count returned is the record's length.
+fn copy_stat<A: ProcArch>(
+    dc: char,
+    stat: crate::fcall::Stat,
+    edir: usize,
+    nedir: u64,
+) -> Result<u64, Error> {
+    let buf = stat.encode(dc);
+    if buf.len() as u64 > nedir {
+        return Err(ETOOSMALL.into());
+    }
+    copy_to_user::<A>(edir, &buf);
+    Ok(buf.len() as u64)
+}
+
+/// stat(name, edir, nedir): the name copied out of user memory,
+/// resolved to its file and domounted, as an open domounts it, and its
+/// stat record copied out, as Plan 9's sysstat.
+fn sysstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (name, edir, nedir) = (args[0] as usize, args[1] as usize, args[2]);
+    let name = user_name::<A>(name)?;
+    let c = walk_name(&name, &pgrp::<A>(), true)?;
+    let (dc, stat) = c.dev().stat(&c)?;
+    copy_stat::<A>(dc, stat, edir, nedir)
+}
+
+/// fstat(fd, edir, nedir): the descriptor's channel, and its stat
+/// record copied out, as Plan 9's sysfstat.
+fn sysfstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (fd, edir, nedir) = (args[0], args[1] as usize, args[2]);
+    let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
+    let (dc, stat) = c.dev().stat(&c)?;
+    copy_stat::<A>(dc, stat, edir, nedir)
 }
 
 /// bind(name0, name1, flag): mount the tree `name0` names on the
@@ -567,7 +635,10 @@ mod tests {
     use super::*;
     use crate::dat::ProcArch;
     use crate::chan::ORDWR;
-    use crate::error::{EBADARG, EBADFD, EHUNGUP, ENOATTACH, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP, EUNION, EUNMOUNT};
+    use crate::error::{
+        EBADARG, EBADFD, EHUNGUP, ENOATTACH, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP, ETOOSMALL,
+        EUNION, EUNMOUNT,
+    };
     use crate::fake::{Fake, Mem, cons_output, fake_cons, user_mem};
     use crate::mcslock::LockNode;
     use crate::mem::PAGE_SIZE_4K;
@@ -884,6 +955,118 @@ mod tests {
             // And the console, through the union, is still there.
             assert_ne!(open(at(32), OREAD as u64), u64::MAX, "/dev/cons");
             assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(0), 0, 0, 0, 0]), 0, "unmount");
+        });
+    }
+
+    #[test]
+    fn create_stat_remove_through_a_mount() {
+        use sys::{DMDIR, MBEFORE};
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"/dev");
+            put(&mut mem, 16, b"/dev/hello");
+            put(&mut mem, 32, b"/dev/new");
+            put(&mut mem, 48, b"/dev/newdir");
+            put(&mut mem, 2048, b"hi\n");
+            let at = |off: usize| base as u64 + off as u64;
+            let close = |fd| syscall::<Fake>(CLOSE, [fd, 0, 0, 0, 0, 0]);
+            // The stat buffer is in the first page, clear of the names.
+            let stat = |name| syscall::<Fake>(STAT, [name, base as u64 + 1024, 512, 0, 0, 0]);
+            let fstat = |fd| syscall::<Fake>(FSTAT, [fd, base as u64 + 1024, 512, 0, 0, 0]);
+            let create = |name, mode: u32, perm: u32| {
+                syscall::<Fake>(CREATE, [name, mode as u64, perm as u64, 0, 0, 0])
+            };
+            let remove = |name| syscall::<Fake>(REMOVE, [name, 0, 0, 0, 0, 0]);
+            let pwrite =
+                |fd, len, off| syscall::<Fake>(PWRITE, [fd, base as u64 + 2048, len, off, 0, 0]);
+            let record = |n: u64| {
+                crate::fcall::Stat::decode(&mem.0[1024..1024 + n as usize]).expect("a stat record")
+            };
+
+            // A 9P connection, on a descriptor, mounted over /dev.
+            let conn = crate::fake9p::conn();
+            // SAFETY: as_proc set up the current process.
+            unsafe {
+                (*Fake::up()).fds().with(|fds| fds[3] = Some(conn));
+            }
+            assert_ne!(
+                syscall::<Fake>(MOUNT, [3, u64::MAX, at(0), MBEFORE as u64, 0, 0]),
+                u64::MAX,
+                "mount"
+            );
+            // Stat of the server's file, by name.
+            let n = stat(at(16));
+            assert_ne!(n, u64::MAX, "stat");
+            assert_eq!(
+                record(n),
+                (
+                    'M',
+                    crate::fcall::Stat {
+                        qid: crate::chan::Qid { path: 1, kind: crate::chan::QTFILE },
+                        vers: 0,
+                        mode: 0o666,
+                        atime: 0,
+                        mtime: 0,
+                        length: 10,
+                        name: "hello".into(),
+                        uid: "root".into(),
+                        gid: "root".into(),
+                        muid: "root".into(),
+                    }
+                )
+            );
+            // A buffer too small for the record is refused.
+            assert_eq!(
+                syscall::<Fake>(STAT, [at(16), base as u64 + 1024, 10, 0, 0, 0]),
+                u64::MAX,
+                "a small buffer"
+            );
+            assert_eq!(current_errstr(), ETOOSMALL.as_bytes(), "a small buffer");
+            // Create a file, write to it, and stat it by descriptor: the
+            // length follows the write.
+            let fd = create(at(32), ORDWR, 0o666);
+            assert_ne!(fd, u64::MAX, "create");
+            assert_eq!(pwrite(fd, 3, 0), 3, "the write");
+            let n = fstat(fd);
+            assert_ne!(n, u64::MAX, "fstat");
+            assert_eq!(record(n).1.length, 3, "the length, after the write");
+            assert_eq!(record(n).1.name, "new", "its name");
+            assert_eq!(close(fd), 0, "close");
+            // Creating it again fails, and the error names the collision.
+            assert_eq!(create(at(32), ORDWR, 0o666), u64::MAX, "a file that is already there");
+            assert_eq!(current_errstr(), b"'/dev/new' file exists", "a file that is already there");
+            // Remove it, and it is gone, by name and by a second remove.
+            assert_eq!(remove(at(32)), 0, "remove");
+            assert_eq!(stat(at(32)), u64::MAX, "stat, after the remove");
+            assert_eq!(
+                current_errstr(),
+                b"'/dev/new' file does not exist",
+                "stat, after the remove"
+            );
+            assert_eq!(remove(at(32)), u64::MAX, "a second remove");
+            // A directory, created and removed the same way.
+            let fd = create(at(48), OREAD, DMDIR | 0o555);
+            assert_ne!(fd, u64::MAX, "create a directory");
+            let n = fstat(fd);
+            assert_ne!(n, u64::MAX, "fstat the directory");
+            assert_ne!(record(n).1.mode & DMDIR, 0, "its mode carries DMDIR");
+            assert_eq!(close(fd), 0, "close the directory");
+            assert_eq!(remove(at(48)), 0, "remove the directory");
+            // Off the mount, a device that creates nothing refuses.
+            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(0), 0, 0, 0, 0]), 0, "unmount");
+            assert_eq!(create(at(32), ORDWR, 0o666), u64::MAX, "create, off the mount");
+            assert_eq!(current_errstr(), b"'/dev/new' not supported", "create, off the mount");
+            assert_eq!(
+                syscall::<Fake>(REMOVE, [at(0), 0, 0, 0, 0, 0]),
+                u64::MAX,
+                "remove, off the mount"
+            );
+            assert_eq!(current_errstr(), b"'/dev' not supported", "remove, off the mount");
         });
     }
 

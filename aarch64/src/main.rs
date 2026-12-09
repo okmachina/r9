@@ -321,6 +321,9 @@ static PS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ps"));
 static SLEEP: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sleep"));
 static FACTOR: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/factor"));
 
+/// rm, built by xtask (user/rm).
+static RM: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/rm"));
+
 /// The shell, built by xtask (user/sh).
 static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 
@@ -333,6 +336,7 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
     BootFile { name: "ps", data: PS },
+    BootFile { name: "rm", data: RM },
     BootFile { name: "sh", data: SH },
     BootFile { name: "sleep", data: SLEEP },
     BootFile { name: "unmount", data: UNMOUNT },
