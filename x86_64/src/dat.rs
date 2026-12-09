@@ -261,6 +261,16 @@ impl Mach {
         [root[509], root[510], root[511]]
     }
 
+    pub(crate) fn set_user_entry_stack(&mut self, stack: &mut KStack) {
+        self.syscall_stack = stack.top().addr();
+        self.tss.set_rsp0(stack);
+    }
+
+    pub(crate) fn restore_boot_entry_stack(&mut self) {
+        self.syscall_stack = self.stack.top().addr();
+        self.tss.set_rsp0(&mut self.stack);
+    }
+
     pub unsafe fn init(&mut self) {
         use crate::trap;
         self.me = self;
@@ -421,6 +431,12 @@ impl Stack for ExStack {
 #[derive(FromZeros)]
 #[repr(C, align(65536))]
 pub struct KStack([Page; 16]);
+
+impl KStack {
+    pub(crate) const fn empty() -> Self {
+        Self([const { Page::empty() }; 16])
+    }
+}
 
 impl Stack for KStack {
     fn top_mut(&mut self) -> *mut u8 {

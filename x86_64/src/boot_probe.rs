@@ -1,6 +1,7 @@
 //! One built-in ring-3 task, until x86-64 can load a normal user program.
 
-use crate::dat::{Gdt, Mach, PTable};
+use crate::dat::{Gdt, KStack, Mach, PTable, Stack};
+use crate::proc::{Label, swtch};
 use core::arch::{asm, global_asm};
 use core::ptr;
 use port::dat::Perm;
@@ -139,10 +140,13 @@ impl ProbeSpace {
 struct ActiveProbe {
     space: ProbeSpace,
     kernel_cr3: u64,
+    resume: *const Label,
 }
 
 // The one-shot BSP probe is published in run and consumed by EXITS.
 static ACTIVE: Lock<Option<ActiveProbe>> = Lock::new("boot probe", None);
+// Entry code and SYSCALL share this stack, never the suspended kernel stack.
+static mut PROBE_STACK: KStack = KStack::empty();
 
 fn read_cr3() -> u64 {
     let value: u64;
@@ -208,20 +212,44 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
 
 /// # Safety
 /// The per-CPU state and SYSCALL MSRs must be initialized on the BSP.
-/// This abandons the bootstrap stack and never returns to the caller.
-pub(crate) unsafe fn run(space: ProbeSpace) -> ! {
-    let entry = image().entry();
-    crate::trap::splhi();
+/// Only the BSP may use this one-shot probe stack.
+pub(crate) unsafe fn run(mach: &mut Mach, space: ProbeSpace) {
+    let saved_flags = crate::trap::splhi();
     let kernel_cr3 = read_cr3();
-    let root = space.root().addr();
-    assert_ne!(kernel_cr3, root);
+    let mut resume_label = Label::new();
+    let resume = &raw mut resume_label;
+    let mut probe = Label::new();
+    // SAFETY: this stack is used by this BSP probe only. This reference
+    // is released before execution switches onto the stack.
+    let stack = &raw mut PROBE_STACK;
+    let stack = unsafe { &mut *stack };
+    mach.set_user_entry_stack(stack);
+    probe.pc = enter as *const () as u64;
+    // swtch writes a return PC at sp; RET leaves RSP at top-8 for SysV.
+    probe.sp = stack.top().addr() as u64 - 16;
     {
         let node = LockNode::new();
         let mut active = ACTIVE.lock(&node);
         assert!(active.is_none());
-        *active = Some(ActiveProbe { space, kernel_cr3 });
+        *active = Some(ActiveProbe { space, kernel_cr3, resume: resume.cast_const() });
     }
-    // SAFETY: install kept the current supervisor code, data and stack
+    // SAFETY: resume and its original stack live until this call returns.
+    // probe contains a fresh, aligned stack and a non-returning entry.
+    unsafe { swtch(resume, &raw const probe) };
+    assert_eq!(read_cr3(), kernel_cr3);
+    mach.restore_boot_entry_stack();
+    crate::trap::splx(saved_flags);
+}
+
+extern "C" fn enter() -> ! {
+    let entry = image().entry();
+    let (kernel_cr3, root) = {
+        let node = LockNode::new();
+        let active = ACTIVE.lock(&node);
+        let probe = active.as_ref().expect("no active boot probe");
+        (probe.kernel_cr3, probe.space.root().addr())
+    };
+    assert_ne!(kernel_cr3, root); // SAFETY: install kept the current supervisor code, data and stack
     // mapped; ACTIVE retains ownership until EXITS restores the old root.
     unsafe { write_cr3(root) };
     assert_eq!(read_cr3(), root);
@@ -265,9 +293,9 @@ pub(crate) fn finish() -> ! {
     // There are no other physical allocation users on this boot path.
     assert_eq!(usage_bytes().0, active.space.usage_before);
     crate::println!("x86-64 userspace: restored kernel root and reclaimed probe frames");
-    loop {
-        // SAFETY: SYSCALL masked interrupts. This one-shot boot task
-        // has exited and there is no scheduler to return to yet.
-        unsafe { asm!("hlt", options(nomem, nostack)) };
-    }
+    let mut discarded = Label::new();
+    // SAFETY: the original kernel stack and label are still live in run,
+    // and the kernel CR3 has been restored. The probe stack is never resumed.
+    unsafe { swtch(&raw mut discarded, active.resume) };
+    unreachable!("exited boot probe resumed");
 }

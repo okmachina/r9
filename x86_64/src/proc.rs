@@ -1,8 +1,14 @@
 pub use crate::dat::Label;
 use core::arch::naked_asm;
 
+/// Switch between trusted kernel stacks without borrowing the saved label
+/// across the suspension.
+///
+/// # Safety
+/// `save` must be writable and `next` readable. Both must remain alive while
+/// used by their contexts. The next stack must have space for its return PC.
 #[unsafe(naked)]
-pub unsafe extern "C" fn swtch(save: &mut Label, next: &mut Label) {
+pub unsafe extern "C" fn swtch(save: *mut Label, next: *const Label) {
     naked_asm!(
         r#"
             movq (%rsp), %rax
