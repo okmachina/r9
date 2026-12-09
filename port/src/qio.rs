@@ -1099,136 +1099,18 @@ mod tests {
         assert_eq!(qlen(&q), 16 * 1024);
     }
 
-    // A wakeup-driven Current for a thread that blocks in a queue: its
-    // sleep parks on a condition variable until a wakeup signals it, as
-    // a real scheduler's sleep does, and its wakeup signals the parked
-    // thread. Waiters are keyed by the Rendez being slept on, so the
-    // waking thread, which must register a Current too, signals the
-    // sleeper on the same Rendez. A 5-second timeout keeps a stuck test
-    // from hanging the suite.
-    use std::collections::HashMap;
-    use std::sync::{Arc, Condvar, LazyLock, Mutex};
-
-    struct TestWaiter {
-        state: Mutex<WaiterState>,
-        condvar: Condvar,
-    }
-
-    struct WaiterState {
-        signaled: bool,
-        parked: bool,
-    }
-
-    // Keyed by the Rendez's address, as a usize: a raw pointer to a
-    // Rendez is not Send, so it can't be a key in a shared map.
-    static WAITERS: LazyLock<Mutex<HashMap<usize, Arc<TestWaiter>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-
-    fn waiter_for(r: &Rendez) -> Arc<TestWaiter> {
-        let mut map = WAITERS.lock().unwrap();
-        map.entry(r as *const Rendez as usize)
-            .or_insert_with(|| {
-                Arc::new(TestWaiter {
-                    state: Mutex::new(WaiterState { signaled: false, parked: false }),
-                    condvar: Condvar::new(),
-                })
-            })
-            .clone()
-    }
-
-    fn test_sleep(r: &Rendez, cond: &dyn Fn() -> bool) {
-        let waiter = waiter_for(r);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut state = waiter.state.lock().unwrap();
-        // A wakeup that arrived before parking, or a condition that
-        // already holds, means there is nothing to wait for.
-        if state.signaled || cond() {
-            state.signaled = false;
-            return;
-        }
-        state.parked = true;
-        // Tell a thread waiting for this sleeper to park that it has.
-        waiter.condvar.notify_all();
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let (new_state, timeout) = waiter.condvar.wait_timeout(state, remaining).unwrap();
-            state = new_state;
-            if state.signaled {
-                state.signaled = false;
-                state.parked = false;
-                return;
-            }
-            // A timeout is a failure, not a chance to re-check the
-            // condition: the wakeup never fired, and returning here
-            // would let the test pass without one.
-            assert!(!timeout.timed_out(), "sleep timed out: the queue never woke the sleeper");
-            if cond() {
-                state.parked = false;
-                return;
-            }
-            // A spurious wakeup: loop and park again.
-        }
-    }
-
-    fn test_wakeup(r: &Rendez) -> bool {
-        let waiter = waiter_for(r);
-        let mut state = waiter.state.lock().unwrap();
-        let was_parked = state.parked;
-        state.signaled = true;
-        waiter.condvar.notify_all();
-        was_parked
-    }
-
-    fn test_qlock(q: &QLock) {
-        while !q.canqlock() {
-            std::thread::yield_now();
-        }
-    }
-
-    fn test_qunlock(q: &QLock) {
-        q.qunlock();
-    }
-
-    /// Wait until a thread has parked on `r`, so the test can act
-    /// knowing the other thread is blocked. A 5-second timeout keeps a
-    /// stuck test from hanging the suite.
-    fn wait_parked(r: &Rendez) {
-        let waiter = waiter_for(r);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut state = waiter.state.lock().unwrap();
-        while !state.parked {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let (new_state, timeout) = waiter.condvar.wait_timeout(state, remaining).unwrap();
-            state = new_state;
-            assert!(!timeout.timed_out(), "wait_parked timed out: the thread never parked");
-        }
-    }
-
     #[test]
     fn reader_blocks_until_writer() {
-        use crate::proc::{Current, init_current};
+        use crate::fake::{TEST_CURRENT, wait_parked};
+        use crate::proc::init_current;
         use alloc::sync::Arc;
         // The waking thread, this one, registers a Current too, so the
         // write's wakeup signals the reader.
-        static CURRENT: Current = Current {
-            pid: || Some(1),
-            sleep: test_sleep,
-            wakeup: test_wakeup,
-            qlock: test_qlock,
-            qunlock: test_qunlock,
-        };
-        init_current(&CURRENT);
+        init_current(&TEST_CURRENT);
         let q = Arc::new(qopen(64, 0));
         let qr = q.clone();
         let reader = std::thread::spawn(move || {
-            static CURRENT: Current = Current {
-                pid: || Some(1),
-                sleep: test_sleep,
-                wakeup: test_wakeup,
-                qlock: test_qlock,
-                qunlock: test_qunlock,
-            };
-            init_current(&CURRENT);
+            init_current(&TEST_CURRENT);
             let mut buf = [0u8; 8];
             let n = qread(&qr, &mut buf).expect("read");
             assert_eq!(n, 5);
@@ -1249,30 +1131,17 @@ mod tests {
         // has no Current to sleep through. The writer writes "mo", two
         // bytes, so after the first read of eight the queue holds two,
         // below half of eight, and the read's below-half wakeup fires.
-        use crate::proc::{Current, init_current};
+        use crate::fake::{TEST_CURRENT, wait_parked};
+        use crate::proc::init_current;
         use alloc::sync::Arc;
         // The waking thread, this one, registers a Current too, so the
         // read's wakeup signals the writer.
-        static CURRENT: Current = Current {
-            pid: || Some(1),
-            sleep: test_sleep,
-            wakeup: test_wakeup,
-            qlock: test_qlock,
-            qunlock: test_qunlock,
-        };
-        init_current(&CURRENT);
+        init_current(&TEST_CURRENT);
         let q = Arc::new(qopen(8, 0));
         assert_eq!(qproduce(&q, b"12345678"), 8);
         let qw = q.clone();
         let writer = std::thread::spawn(move || {
-            static CURRENT: Current = Current {
-                pid: || Some(1),
-                sleep: test_sleep,
-                wakeup: test_wakeup,
-                qlock: test_qlock,
-                qunlock: test_qunlock,
-            };
-            init_current(&CURRENT);
+            init_current(&TEST_CURRENT);
             qwrite(&qw, b"mo").unwrap();
         });
         // Wait until the writer is parked on the full queue, then read.

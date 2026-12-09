@@ -721,7 +721,7 @@ fn test_console_readers() {
     port::proc::ready(a);
     port::proc::ready(b);
     timer::add(&TYPE);
-    let exits = port::proc::schedule::<Aarch64>();
+    let exits = port::proc::schedule::<Aarch64>(None);
     assert_eq!(exits, want, "console readers test");
     assert_eq!(port::pagealloc::usage_bytes().0, used_before, "console readers test: leaked");
     println!("console readers test: ok");
@@ -741,7 +741,7 @@ fn test_preemption() {
     let start = now();
     port::proc::ready(spin);
     port::proc::ready(bye);
-    let exits = port::proc::schedule::<Aarch64>();
+    let exits = port::proc::schedule::<Aarch64>(None);
     let took = port::clock::to_duration(now() - start, port::clock::frequency().unwrap());
     let order: alloc::vec::Vec<_> = exits.iter().map(|&(pid, _)| pid).collect();
     assert_eq!(order, [bye_pid, spin_pid], "preemption test: wrong exit order");
@@ -766,7 +766,7 @@ fn test_fp_state() {
     .expect("couldn't create process");
     port::proc::ready(a);
     port::proc::ready(b);
-    let exits = port::proc::schedule::<Aarch64>();
+    let exits = port::proc::schedule::<Aarch64>(None);
     let lost: alloc::vec::Vec<_> = exits
         .iter()
         .filter(|(_, s)| !s.is_empty())
@@ -819,7 +819,7 @@ fn test_sleep_with_another_running() {
     let sleeper_pid = sleeper.pid;
     port::proc::ready(spin);
     port::proc::ready(sleeper);
-    let exits = port::proc::schedule::<Aarch64>();
+    let exits = port::proc::schedule::<Aarch64>(None);
     assert_eq!(exits.len(), 2, "sleep test: {} exits", exits.len());
     let status =
         &exits.iter().find(|(pid, _)| *pid == sleeper_pid).expect("sleep test: sleeper exited").1;

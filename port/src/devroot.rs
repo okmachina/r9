@@ -3,12 +3,16 @@
 //! config puts its bootdir's files there.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
+
+use sys::DMDIR;
 
 use crate::chan::{Chan, OREAD, Qid, QTDIR, QTFILE, openmode};
 use crate::dev::{self, Dev};
 use crate::error::{EGREG, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
+use crate::fcall::Stat;
 
 /// The root device, reached as #/.
 pub struct Root;
@@ -66,6 +70,60 @@ fn file(path: u64) -> Option<&'static BootFile> {
     boot().get(usize::try_from(i).ok()?)
 }
 
+/// The mode of a directory and of a boot file, as Plan 9's devroot
+/// gives them: both 0555, the directory's with DMDIR, as addbootfile
+/// and addrootdir give them.
+const DIR_MODE: u32 = DMDIR | 0o555;
+const FILE_MODE: u32 = 0o555;
+
+/// The owner of the tree, as Plan 9's devroot gives it: eve, as
+/// devproc's is.
+const USER: &str = "eve";
+
+/// A stat record for the file with `qid`, as Plan 9's rootgen gives
+/// it: the root's name is "#/", boot's "boot", a file's its name.
+fn stat_for(qid: &Qid) -> crate::Result<Stat> {
+    let (name, mode, length) = match qid.path {
+        QDIR => ("#/".into(), DIR_MODE, 0),
+        QBOOT => ("boot".into(), DIR_MODE, 0),
+        path => {
+            let f = file(path).ok_or(ENONEXIST)?;
+            (f.name.into(), FILE_MODE, f.data.len() as u64)
+        }
+    };
+    Ok(Stat {
+        qid: *qid,
+        vers: 0,
+        mode,
+        atime: 0,
+        mtime: 0,
+        length,
+        name,
+        uid: USER.into(),
+        gid: USER.into(),
+        muid: USER.into(),
+    })
+}
+
+/// Read a directory as 9P stat records, as devproc's read_dir does:
+/// the root lists boot, boot lists its files, the whole list sliced
+/// by the offset.
+fn read_dir(c: &Chan, buf: &mut [u8], offset: u64) -> crate::Result<u64> {
+    let mut bytes = Vec::new();
+    match c.qid().path {
+        QDIR => bytes.extend_from_slice(&stat_for(&Qid { path: QBOOT, kind: QTDIR })?.encode('/')),
+        QBOOT => {
+            for (i, _) in boot().iter().enumerate() {
+                bytes.extend_from_slice(
+                    &stat_for(&Qid { path: QFILE0 + i as u64, kind: QTFILE })?.encode('/'),
+                );
+            }
+        }
+        _ => return Err(ENOTDIR),
+    }
+    Ok(dev::readstr(offset, buf, &bytes))
+}
+
 impl Dev for Root {
     fn dc(&self) -> char {
         '/'
@@ -106,7 +164,15 @@ impl Dev for Root {
         Ok(Chan::opened(&ROOT, *c.qid(), openmode(omode)?, length))
     }
 
+    /// Stat the file on `c`, as Plan 9's rootstat does.
+    fn stat(&self, c: &Arc<Chan>) -> crate::Result<(char, Stat)> {
+        Ok(('/', stat_for(c.qid())?))
+    }
+
     fn read(&self, c: &Arc<Chan>, buf: &mut [u8], offset: u64) -> crate::Result<u64> {
+        if c.qid().kind == QTDIR {
+            return read_dir(c, buf, offset);
+        }
         let f = file(c.qid().path).ok_or(ENOTSUP)?;
         Ok(dev::readstr(offset, buf, f.data))
     }
@@ -187,5 +253,58 @@ mod tests {
             open_name("/bin/echo", OREAD, &Pgrp::new()).err(),
             Some(Error::Name("/bin/echo".into(), ENONEXIST))
         );
+    }
+
+    /// The names in a directory read, decoded one record at a time.
+    fn names(buf: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let size = u16::from_le_bytes([rest[0], rest[1]]) as usize + 2;
+            let (_, s) = Stat::decode(&rest[..size]).expect("a record");
+            names.push(s.name);
+            rest = &rest[size..];
+        }
+        names
+    }
+
+    #[test]
+    fn stat_and_dir_read_follow_plan9() {
+        init(&FILES);
+        let pgrp = Pgrp::new();
+        let (dc, s) = ROOT.stat(&open_name("#/", OREAD, &pgrp).expect("#/")).expect("stat #/");
+        assert_eq!(dc, '/', "the device's letter");
+        assert_eq!(s.name, "#/", "the root's name");
+        assert_eq!(s.mode, DMDIR | 0o555, "the root's mode");
+        assert_eq!(s.uid, "eve", "the root's owner");
+        let (_, s) = ROOT.stat(&open_name("/bin", OREAD, &pgrp).expect("/bin")).expect("stat /bin");
+        assert_eq!(s.name, "boot", "boot's name");
+        assert_eq!(s.mode, DMDIR | 0o555, "boot's mode");
+        let (_, s) = ROOT
+            .stat(&open_name("/bin/echo", OREAD, &pgrp).expect("/bin/echo"))
+            .expect("stat /bin/echo");
+        assert_eq!(s.name, "echo", "the file's name");
+        assert_eq!(s.mode, 0o555, "a boot file is executable");
+        assert_eq!(s.length, 12, "the file's length");
+        assert_eq!(
+            ROOT.stat(&Chan::new(&ROOT, Qid { path: QFILE0 + 99, kind: QTFILE })).err(),
+            Some(ENONEXIST),
+            "no file, no stat"
+        );
+
+        // A directory read is its entries' stat records, sliced by the
+        // offset, as a directory read is.
+        let c = open_name("#/", OREAD, &pgrp).expect("#/");
+        assert_eq!(names(&read(&c, 0, 4096).expect("a dir read")), ["boot"]);
+        let c = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        let buf = read(&c, 0, 4096).expect("a dir read");
+        assert_eq!(names(&buf), ["echo", "cat"], "boot's files, in order");
+        let first = u16::from_le_bytes([buf[0], buf[1]]) as usize + 2;
+        assert_eq!(
+            names(&read(&c, first as u64, 4096).expect("a read from an offset")),
+            ["cat"],
+            "the offset skips the first record"
+        );
+        assert_eq!(read(&c, buf.len() as u64, 4096).expect("the end"), b"");
     }
 }

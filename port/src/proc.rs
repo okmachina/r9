@@ -363,11 +363,15 @@ pub fn ready<A: ProcArch>(mut p: Box<Proc<A>>) {
     A::run_queue().ilock(&node).push(p);
 }
 
-/// Run ready processes until none is ready or asleep, in the caller's
-/// context, which becomes this CPU's scheduler context, and return each one's
-/// pid and exit status, in the order they exited.  With nothing ready but
-/// something asleep, wait for the interrupt that wakes it.
-pub fn schedule<A: ProcArch>() -> Vec<(u64, Vec<u8>)> {
+/// Run ready processes until none is ready or asleep, or until the process
+/// `stop` exits, in the caller's context, which becomes this CPU's scheduler
+/// context, and return each one's pid and exit status, in the order they
+/// exited.  With nothing ready but something asleep, wait for the interrupt
+/// that wakes it.  A process that outlives the one waited for — a server a
+/// shell started in the background — doesn't hold the wait up: stopping at
+/// its exit is how a program is run to completion without waiting for
+/// every process in the system.
+pub fn schedule<A: ProcArch>(stop: Option<u64>) -> Vec<(u64, Vec<u8>)> {
     let mut exits = Vec::new();
     loop {
         // A process switches back from inside an exception, which masks
@@ -399,6 +403,9 @@ pub fn schedule<A: ProcArch>() -> Vec<(u64, Vec<u8>)> {
             // SAFETY: p has exited, so nothing runs on its stack or in its
             // address space.
             exits.push((pid, unsafe { reap(*p) }));
+            if stop == Some(pid) {
+                return exits;
+            }
         }
     }
 }
@@ -445,13 +452,14 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
 }
 
 /// Run `p` until it exits, and return its exit status.  Nothing else may be
-/// ready, so only `p` runs.
+/// ready, so only `p` runs; a process it leaves behind asleep — a server it
+/// started in the background — doesn't hold the return up.
 pub fn run<A: ProcArch>(p: Box<Proc<A>>) -> Vec<u8> {
     let node = LockNode::new();
     assert!(A::run_queue().ilock(&node).is_empty(), "run: other processes are ready");
     let pid = p.pid;
     ready(p);
-    let exits = schedule::<A>();
+    let exits = schedule::<A>(Some(pid));
     exits.into_iter().find(|&(p, _)| p == pid).map(|(_, status)| status).expect("run: no exit")
 }
 
@@ -653,6 +661,32 @@ pub fn preempt_due<A: ProcArch>() -> bool {
     timer::ticks() >= up.quantum_end && !A::run_queue().ilock(&node).is_empty()
 }
 
+/// Close the current process's files and its text channel, as Plan 9's
+/// pexit closes the fd group and the text image.  A device close may
+/// block — a mount's clunk is an RPC — so it has to happen here, in the
+/// exiting process's context: the table and the text channel are dropped
+/// with the process in reap, where there is no current process to sleep
+/// as, and the first program exec'd from a mount and exited panics the
+/// kernel there.
+fn close_on_exit<A: ProcArch>(up: &mut Proc<A>) {
+    // Its text channel: the executable it was loaded from, kept for its
+    // text file.  Drop it outside the lock that guards it, so a blocking
+    // close doesn't run with it held.
+    drop(up.info.take_text_chan());
+    // Its descriptors: the table is shared through an Arc when one
+    // rforks without RFFDG, and the last to let it go closes its files.
+    // This process and its table entry are the only holders when the
+    // count is at most 2 — one, when it replaced its table without
+    // forking — so this is the last let-go; otherwise the table lives
+    // on for the process that shares it, and that process closes it
+    // when it exits.
+    if let Some(fds) = up.fds.take()
+        && Arc::strong_count(&fds) <= 2
+    {
+        fds.close();
+    }
+}
+
 /// Exit the current process with `status`, switching back to the scheduler
 /// context, which reaps it.  As Plan 9's pexit does, its files are closed,
 /// then its parent, if it has one, is told.
@@ -668,7 +702,7 @@ pub fn pexit<A: ProcArch>(status: &[u8]) -> ! {
             (*up).info.stop_wait_rendez().wakeup();
             (*up).info.set_pdbg(None);
         }
-        (*up).fds = None;
+        close_on_exit::<A>(&mut *up);
         tell_parent::<A>(&*up, status);
         (*up).exit_status = status.to_vec();
         (*up).set_state(State::Exited);
@@ -984,6 +1018,31 @@ mod tests {
         unsafe { reap(*p) };
         assert_eq!(Arc::strong_count(&keep), 1);
         assert_eq!(held(), (0, 0));
+    }
+
+    /// Exiting closes the files it holds, in its own context, and reaping
+    /// it then closes nothing more: the files and the text channel are
+    /// dropped with the process in reap, where there is no current process
+    /// to sleep as, so a program exec'd from a mount — whose text channel
+    /// is a mount channel, and whose close is a clunk RPC — panicked the
+    /// kernel there.
+    #[test]
+    fn exit_closes_its_files_and_text() {
+        let mut p = newproc::<Fake>(start).expect("newproc failed");
+        // A channel on fd 0 and as its text, kept across the exit so its
+        // references can be counted.
+        let keep = p.fds().with(|fds| fds[0].clone()).expect("fd 0");
+        p.info.set_text_chan(Some(keep.clone()));
+        assert_eq!(Arc::strong_count(&keep), 3, "fd 0, the text, and the keeper");
+        close_on_exit(&mut *p);
+        // The exit path closed them: only the keeper is left, and the
+        // text channel is gone.
+        assert_eq!(Arc::strong_count(&keep), 1, "only the keeper is left");
+        assert!(p.info.text_chan().is_none(), "the text channel is gone");
+        // Reaping it then closes nothing more.
+        // SAFETY: nothing runs in the fake process.
+        unsafe { reap(*p) };
+        assert_eq!(Arc::strong_count(&keep), 1, "reap closed nothing");
     }
 
     /// Take the next ready process.

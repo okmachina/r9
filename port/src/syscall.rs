@@ -12,7 +12,7 @@ use crate::dat::{Access, ProcArch};
 use crate::dev::{Dev, create_name, open_name, open_name_nomount, remove_name, walk_name};
 use crate::devpipe;
 use crate::error::{
-    EBADARG, EBADFD, EISDIR, ENOATTACH, ENAMETOOLONG, ENEGOFF, ENOVMEM, ETOOSMALL, Error,
+    EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOATTACH, ENOTDIR, ENOVMEM, ETOOSMALL, Error,
 };
 use crate::exec;
 use crate::pgrp::Pgrp;
@@ -28,7 +28,7 @@ use crate::uaccess::{
 
 use sys::{
     AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE,
-    PREAD, PWRITE, REMOVE, RFORK, SEEK, SLEEP, STAT, SYSR1, UNMOUNT,
+    PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -59,6 +59,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         AWAIT => sysawait::<A>(&args),
         PREAD => syspread::<A>(&args),
         PWRITE => syspwrite::<A>(&args),
+        SERVE => sysserve::<A>(&args),
         SLEEP => syssleep::<A>(&args),
         RFORK => sysrfork::<A>(&args),
         PIPE => syspipe::<A>(&args),
@@ -356,6 +357,23 @@ fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     });
     let from = open_name_nomount(&name, OREAD, &pgrp)?;
     Ok(pgrp.bind(&from, root, flag, spec)?)
+}
+
+/// Serve the tree behind the directory `rootfd` names on the
+/// connection `connfd` names, as exportfs's main loop does: read
+/// T-messages, dispatch them, write the R-messages back, until the
+/// connection closes, when it returns 0.  The connection must be
+/// ORDWR, as the server reads and writes it, and the root a
+/// directory, as the tree served is one.
+fn sysserve<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (connfd, rootfd) = (args[0], args[1]);
+    let conn = with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, connfd, Some(ORDWR)))?;
+    let root = with_fds::<A, crate::Result<_>>(|fds| fdtochan(fds, rootfd, Some(OREAD)))?;
+    if root.qid().kind != QTDIR {
+        return Err(ENOTDIR.into());
+    }
+    crate::serve::serve(&conn, root).map_err(Error::from)?;
+    Ok(0)
 }
 
 /// unmount(name0, name1): remove the binding for the tree `name0`

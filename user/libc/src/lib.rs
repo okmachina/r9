@@ -31,6 +31,6 @@ pub use runtime::{
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
     RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, close, create, dup, errstr, exec,
     exits, fork, fprint, fstat, mount, open, pipe, pread, pwrite, read, remove, rerrstr, rfork,
-    sbrk, seek, sleep, stat, unmount, wait, werrstr, write,
+    sbrk, seek, serve, sleep, stat, unmount, wait, werrstr, write,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

@@ -4,6 +4,7 @@
 //! shares its offset, and dropping the last reference closes the file.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::dev::Dev;
@@ -264,6 +265,15 @@ impl Fds {
     pub(crate) fn with<R>(&self, f: impl FnOnce(&mut [Option<Arc<Chan>>; NOPEN]) -> R) -> R {
         let node = LockNode::new();
         f(&mut self.0.lock(&node))
+    }
+
+    /// Close every descriptor, as Plan 9's closefgrp does for the last
+    /// holder of an fd group: take the channels out of the table, then
+    /// drop them, so a device's close doesn't run with the table locked.
+    pub(crate) fn close(&self) {
+        let chans =
+            self.with(|table| table.iter_mut().map(|slot| slot.take()).collect::<Vec<_>>());
+        drop(chans);
     }
 }
 
