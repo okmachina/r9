@@ -379,7 +379,7 @@ fn run_user() -> bool {
     port::proc::ready(sleep);
     port::proc::ready(factor);
     let mut ok = true;
-    for (pid, status) in port::proc::schedule::<Aarch64>() {
+    for (pid, status) in port::proc::schedule::<Aarch64>(None) {
         let name = if pid == sleep_pid { "sleep" } else { "factor" };
         if status.is_empty() {
             println!("{name}: exited");

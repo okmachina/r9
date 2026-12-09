@@ -363,11 +363,15 @@ pub fn ready<A: ProcArch>(mut p: Box<Proc<A>>) {
     A::run_queue().ilock(&node).push(p);
 }
 
-/// Run ready processes until none is ready or asleep, in the caller's
-/// context, which becomes this CPU's scheduler context, and return each one's
-/// pid and exit status, in the order they exited.  With nothing ready but
-/// something asleep, wait for the interrupt that wakes it.
-pub fn schedule<A: ProcArch>() -> Vec<(u64, Vec<u8>)> {
+/// Run ready processes until none is ready or asleep, or until the process
+/// `stop` exits, in the caller's context, which becomes this CPU's scheduler
+/// context, and return each one's pid and exit status, in the order they
+/// exited.  With nothing ready but something asleep, wait for the interrupt
+/// that wakes it.  A process that outlives the one waited for — a server a
+/// shell started in the background — doesn't hold the wait up: stopping at
+/// its exit is how a program is run to completion without waiting for
+/// every process in the system.
+pub fn schedule<A: ProcArch>(stop: Option<u64>) -> Vec<(u64, Vec<u8>)> {
     let mut exits = Vec::new();
     loop {
         // A process switches back from inside an exception, which masks
@@ -399,6 +403,9 @@ pub fn schedule<A: ProcArch>() -> Vec<(u64, Vec<u8>)> {
             // SAFETY: p has exited, so nothing runs on its stack or in its
             // address space.
             exits.push((pid, unsafe { reap(*p) }));
+            if stop == Some(pid) {
+                return exits;
+            }
         }
     }
 }
@@ -445,13 +452,14 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
 }
 
 /// Run `p` until it exits, and return its exit status.  Nothing else may be
-/// ready, so only `p` runs.
+/// ready, so only `p` runs; a process it leaves behind asleep — a server it
+/// started in the background — doesn't hold the return up.
 pub fn run<A: ProcArch>(p: Box<Proc<A>>) -> Vec<u8> {
     let node = LockNode::new();
     assert!(A::run_queue().ilock(&node).is_empty(), "run: other processes are ready");
     let pid = p.pid;
     ready(p);
-    let exits = schedule::<A>();
+    let exits = schedule::<A>(Some(pid));
     exits.into_iter().find(|&(p, _)| p == pid).map(|(_, status)| status).expect("run: no exit")
 }
 
