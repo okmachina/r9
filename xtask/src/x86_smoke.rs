@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use super::{Result, SMOKE_TIMEOUT};
 
-const CHECKPOINTS: [&str; 12] = [
+const CHECKPOINTS: [&str; 13] = [
     "r9 from the Internet",
     "x86-64 boot memory: allocation round trip passed",
     "x86-64 userspace: installed allocated ELF mappings",
@@ -17,6 +17,7 @@ const CHECKPOINTS: [&str; 12] = [
     "came out the other side of a context switch",
     "trap BP",
     "returned from breakpoint trap",
+    "x86-64 userspace: active leaf remap passed",
     "x86-64 userspace: selected independent page-table root",
     "x86-64 userspace: entering ELF",
     "x86-64 userspace: SYSR1 round trip passed",
@@ -103,7 +104,7 @@ pub(super) fn run(mut cmd: Command) -> Result<()> {
     match result {
         Ok(()) => {
             println!(
-                "x86-64 smoke: boot, page allocation, context switch, breakpoint, userspace syscall, teardown and kernel resume passed"
+                "x86-64 smoke: boot, page allocation, context switch, breakpoint, active leaf remap, userspace syscall, teardown and kernel resume passed"
             );
             Ok(())
         }
@@ -134,7 +135,10 @@ mod tests {
     fn final_line_alone_does_not_pass() {
         let mut check = Checkpoints::default();
         assert_eq!(check.observe(CHECKPOINTS[0]), Ok(false));
-        assert_eq!(check.observe(CHECKPOINTS[11]), Err("boot checkpoints out of order"));
+        assert_eq!(
+            check.observe(CHECKPOINTS[CHECKPOINTS.len() - 1]),
+            Err("boot checkpoints out of order")
+        );
     }
 
     #[test]
