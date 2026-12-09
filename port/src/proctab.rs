@@ -523,6 +523,15 @@ impl ProcInfo {
         *self.text_chan.ilock(&node) = chan;
     }
 
+    /// Take its text channel, leaving None, as pexit does when it closes
+    /// the executable's channel in the exiting process's context: the
+    /// channel is dropped by the caller, outside this lock, so a device's
+    /// close doesn't run with it held.
+    pub(crate) fn take_text_chan(&self) -> Option<Arc<Chan>> {
+        let node = LockNode::new();
+        core::mem::take(&mut *self.text_chan.ilock(&node))
+    }
+
     /// Its profile counters, as Plan 9's p->profile.
     pub(crate) fn profile(&self) -> Vec<u64> {
         let node = LockNode::new();
