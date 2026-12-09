@@ -6,6 +6,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 mod allocator;
+mod boot_mapping;
 mod boot_memory;
 mod boot_probe;
 mod console;
@@ -17,6 +18,7 @@ mod proc;
 mod syscall;
 mod trap;
 mod uart16550;
+mod user_tables;
 mod vsvm;
 
 use proc::{Label, swtch};

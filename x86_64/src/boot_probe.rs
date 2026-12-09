@@ -1,16 +1,17 @@
 //! One built-in ring-3 task, until x86-64 can load a normal user program.
 
+use crate::boot_mapping::with_frame;
 use crate::dat::{Gdt, KStack, Mach, PTable, Stack};
 use crate::proc::{Label, swtch};
+use crate::user_tables::{self, NX, P, RW, U, UserPage};
 use core::arch::{asm, global_asm};
 use core::ptr;
 use port::dat::Perm;
 use port::elf::{self, Elf, Machine};
 use port::mcslock::{Lock, LockNode};
-use port::mem::PhysAddr;
+use port::mem::{PAGE_SIZE_4K as PAGE_SIZE, PhysAddr};
 use port::pagealloc::{allocate_physpage, free_physpage, usage_bytes};
 
-const PAGE_SIZE: usize = 4096;
 const TEXT: usize = 0x10000;
 const STACK: usize = 0x20000;
 
@@ -90,39 +91,18 @@ fn image() -> Elf<'static> {
     elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe")
 }
 
-const P: u64 = 1;
-const RW: u64 = 1 << 1;
-const U: u64 = 1 << 2;
-const NX: u64 = 1 << 63;
 const USER_TABLE: u64 = P | RW | U;
-// node0 wires the mapping region through entries [509, 511, 511].
-// Use only leaf zero, and leave the rest of the region untouched.
-const BOOT_SLOT: usize = 0xffff_0000_0000_0000 | 509 << 39 | 511 << 30 | 511 << 21;
-
-/// Initialize one owned frame using the private BSP bootstrap slot.
-/// The initializer must not keep the temporary pointer after it returns.
+/// Initialize an unpublished frame before installing it in the probe root.
 ///
 /// # Safety
-/// Only the BSP may use the active node0 tables, with IRQs masked and no
-/// other code using the slot. `frame` is an allocated, unpublished page.
+/// The caller owns the frame and satisfies the BSP mapping contract.
 unsafe fn init_frame(mach: &mut Mach, frame: PhysAddr, init: impl FnOnce(*mut u8)) {
-    assert!(frame.is_multiple_of(PAGE_SIZE as u64));
-    let entry = mach.boot_mapping_leaf() as *mut u64;
-    let dest = ptr::with_exposed_provenance_mut::<u8>(BOOT_SLOT);
-
-    // SAFETY: entry is the active root's reserved slot, used only by
-    // this boot path. The new leaf is supervisor-only, writable and NX.
+    // SAFETY: the caller owns the unpublished frame and the slot is exclusive.
     unsafe {
-        assert_eq!(entry.read_volatile(), 0);
-        entry.write_volatile(frame.addr() | P | RW | NX);
-        asm!("invlpg [{0}]", in(reg) dest, options(nostack, preserves_flags));
-        dest.write_bytes(0, PAGE_SIZE);
-    }
-    init(dest);
-    // SAFETY: the initializer has returned with no outstanding alias.
-    unsafe {
-        entry.write_volatile(0);
-        asm!("invlpg [{0}]", in(reg) dest, options(nostack, preserves_flags));
+        with_frame(mach, frame, |dst| {
+            dst.write_bytes(0, PAGE_SIZE);
+            init(dst);
+        });
     }
 }
 
@@ -204,6 +184,30 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
             table[0] = l3.addr() | USER_TABLE;
             table[509..].copy_from_slice(&shared);
         });
+        // Revisit the inactive root after the initialization mapping was
+        // removed. Looking up a frame must not zero it or see a prior slot.
+        with_frame(mach, root, |src| {
+            let table = (&mut *src.cast::<PTable>()).array_mut();
+            assert_eq!(table[0], l3.addr() | USER_TABLE);
+            assert_eq!(table[508], 0);
+            assert_eq!(&table[509..], &shared);
+        });
+        // Resolve the same VA in two different roots without switching
+        // CR3. The active kernel root has no lower-half mappings.
+        let kernel_root = PhysAddr::new(read_cr3());
+        assert_eq!(user_tables::lookup(mach, kernel_root, TEXT), None);
+        assert_eq!(
+            user_tables::lookup(mach, root, TEXT + 1),
+            Some(UserPage { frame: text, writable: false, executable: true })
+        );
+        assert_eq!(
+            user_tables::lookup(mach, root, STACK),
+            Some(UserPage { frame: stack, writable: true, executable: false })
+        );
+        assert_eq!(user_tables::lookup(mach, root, STACK + PAGE_SIZE), None);
+        assert_eq!(user_tables::lookup(mach, root, (1 << 48) | TEXT), None);
+        assert_eq!(user_tables::lookup(mach, root, 0xffff_ffff_8000_0000), None);
+        assert_eq!(read_cr3(), kernel_root.addr());
         assert_eq!(ptr::read_volatile(mach.boot_mapping_leaf()), 0);
     }
     crate::println!("x86-64 userspace: installed allocated ELF mappings");
