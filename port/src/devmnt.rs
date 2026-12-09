@@ -37,9 +37,10 @@ use jetstream_wireformat::{
 
 use crate::chan::{Chan, OREAD, QTDIR, openmode};
 use crate::dev::Dev;
-use crate::error::{EHUNGUP, EMOUNT, ENOATTACH, ENONEXIST, ENOTDIR, EPERM, Error};
-use crate::fcall::{IOHDRSZ, MAXRPC, MAXWELEM, NOFID, NOTAG, qid_from_core};
+use crate::error::{EEXIST, EHUNGUP, EMOUNT, ENOATTACH, ENONEXIST, ENOTDIR, EPERM, Error};
+use crate::fcall::{IOHDRSZ, MAXRPC, MAXWELEM, NOFID, NOTAG, Stat, qid_from_core, stat_from_core};
 use crate::mcslock::{Lock, LockNode};
+use sys::DMDIR;
 
 /// The mount device, as Plan 9's mntdevtab, reached as #M.
 pub struct MntDev;
@@ -157,6 +158,79 @@ pub fn attach(mnt: &Arc<Mnt>, afid: u32, aname: &str) -> Result<Arc<Chan>, Error
             mnt.free_fid(fid);
             Err(EMOUNT.into())
         }
+    }
+}
+
+/// Stat the file `c` is on, as Plan 9's mntstat: a Tstat, and the
+/// server's stat record with its device's letter, or the server's
+/// error.
+pub fn stat(c: &Arc<Chan>) -> Result<(char, Stat), Error> {
+    let Some(mnt) = c.mnt() else {
+        return Err(EMOUNT.into());
+    };
+    let reply = rpc(mnt, p9::Tmessage::Stat { fid: c.fid() })?;
+    match reply {
+        p9::Rmessage::Stat { stat } => stat_from_core(stat).map_err(|_| EMOUNT.into()),
+        _ => Err(EMOUNT.into()),
+    }
+}
+
+/// Create `name` in the directory `dir`, and open it in `mode` with
+/// `perm`, as Plan 9's mntcreate: a Twalk with no names clones the
+/// directory's fid, and a Tcreate on the clone creates and opens the
+/// file, or the server's error.  The clone is clunked on a failure,
+/// so it does not leak on the server.  A created file is empty, so
+/// its length is 0, as a new file's is.
+pub fn create(dir: &Arc<Chan>, name: &str, mode: u32, perm: u32) -> Result<Arc<Chan>, Error> {
+    let Some(mnt) = dir.mnt() else {
+        return Err(EMOUNT.into());
+    };
+    // The mode as openmode reduces it, as open sends the server: the
+    // access, without the flags the channel records separately.
+    let mode = openmode(mode)?;
+    let fid = mnt.alloc_fid();
+    let reply = rpc(mnt, p9::Tmessage::Walk { fid: dir.fid(), newfid: fid, wname: Vec::new() })
+        .inspect_err(|_| {
+            mnt.free_fid(fid);
+        })?;
+    match reply {
+        p9::Rmessage::Walk { qid } if qid.is_empty() => {}
+        _ => {
+            mnt.free_fid(fid);
+            return Err(EMOUNT.into());
+        }
+    }
+    let reply = rpc(mnt, p9::Tmessage::Create { fid, name: name.into(), perm, mode: mode as u8 })
+        .inspect_err(|_| {
+        let _ = rpc(mnt, p9::Tmessage::Clunk { fid });
+        mnt.free_fid(fid);
+    })?;
+    match reply {
+        p9::Rmessage::Create { qid, .. } => {
+            Ok(Chan::opened_mnt(&MNT, qid_from_core(qid), mode, 0, mnt.clone(), fid))
+        }
+        _ => {
+            let _ = rpc(mnt, p9::Tmessage::Clunk { fid });
+            mnt.free_fid(fid);
+            Err(EMOUNT.into())
+        }
+    }
+}
+
+/// Remove the file `c` is on, as Plan 9's mntremove: a Tremove, or the
+/// server's error.  A Tremove clunks the fid on the server, so it is
+/// no longer live here either: a later close must not clunk it again.
+pub fn remove(c: &Arc<Chan>) -> Result<(), Error> {
+    let Some(mnt) = c.mnt() else {
+        return Err(EMOUNT.into());
+    };
+    let reply = rpc(mnt, p9::Tmessage::Remove { fid: c.fid() })?;
+    match reply {
+        p9::Rmessage::Remove => {
+            mnt.free_fid(c.fid());
+            Ok(())
+        }
+        _ => Err(EMOUNT.into()),
     }
 }
 
@@ -283,6 +357,7 @@ fn dev_err(e: Error) -> &'static str {
         Error::Name(_, s) => s,
         Error::Msg(s) => match s.as_str() {
             "file does not exist" => ENONEXIST,
+            "file exists" => EEXIST,
             "permission denied" => EPERM,
             "not a directory" => ENOTDIR,
             "file is a directory" => crate::error::EISDIR,
@@ -353,9 +428,12 @@ impl Dev for MntDev {
     }
 
     /// Open `c`, as Plan 9's mntopen: a Topen, and the opened channel.
-    /// The length is 0, as the pipe's is: the length comes from a stat,
-    /// and r9 has no stat.  The server checks the permission, as there
-    /// is no local mode to check against, but a directory opened for
+    /// The length comes from a stat of the opened file, so a seek to
+    /// its end lands where its bytes end, and a `>>` redirect appends
+    /// after them.  A stat that fails leaves the length 0, as it was:
+    /// the open already succeeded, and a missing length is not a
+    /// failed open.  The server checks the permission, as there is no
+    /// local mode to check against, but a directory opened for
     /// anything but read is refused here, as the other devices refuse
     /// it.  The Ropen's qid is the walked qid, already known, and its
     /// iounit is the connection's, so neither is kept: the reads and
@@ -398,7 +476,36 @@ impl Dev for MntDev {
                 return Err(EMOUNT);
             }
         }
-        Ok(Chan::opened_mnt(&MNT, *c.qid(), mode, 0, mnt.clone(), fid))
+        let length = match rpc(mnt, p9::Tmessage::Stat { fid }) {
+            Ok(p9::Rmessage::Stat { stat }) => {
+                stat_from_core(stat).map(|(_, s)| s.length).unwrap_or(0)
+            }
+            _ => 0,
+        };
+        Ok(Chan::opened_mnt(&MNT, *c.qid(), mode, length, mnt.clone(), fid))
+    }
+
+    /// Stat the file `c` is on, as Plan 9's mntstat, and create `name`
+    /// in the directory `c` and remove the file `c` is on, as Plan 9's
+    /// mntcreate and mntremove: the client ops above, with the server's
+    /// error carried as the device's.  A directory is created only for
+    /// read, as an open of one is.
+    fn stat(&self, c: &Arc<Chan>) -> crate::Result<(char, Stat)> {
+        stat(c).map_err(dev_err)
+    }
+
+    fn create(&self, c: &Arc<Chan>, name: &str, mode: u32, perm: u32) -> crate::Result<Arc<Chan>> {
+        if c.qid().kind != QTDIR {
+            return Err(ENOTDIR);
+        }
+        if perm & DMDIR != 0 && openmode(mode)? != OREAD {
+            return Err(EPERM);
+        }
+        create(c, name, mode, perm).map_err(dev_err)
+    }
+
+    fn remove(&self, c: &Arc<Chan>) -> crate::Result<()> {
+        remove(c).map_err(dev_err)
     }
 
     /// Read from `c`, as Plan 9's mntread through mntrdwr: Treads at the
@@ -470,11 +577,18 @@ impl Dev for MntDev {
 
     /// Close `c`, as Plan 9's mntclose: a Tclunk for its fid, so the
     /// server lets the fid go.  The error is dropped, as the channel is
-    /// going away anyway, and the connection may already be gone.
+    /// going away anyway, and the connection may already be gone.  Only
+    /// a fid the session still holds is clunked: a remove clunks its
+    /// fid on the server and drops it from the session, so a channel
+    /// dropped after its file was removed has nothing left to clunk.
     fn close(&self, c: &Chan) {
         if let Some(mnt) = c.mnt()
             && c.fid() != NOFID
         {
+            let node = LockNode::new();
+            if !mnt.rpc.lock(&node).has_fid(c.fid()) {
+                return;
+            }
             let _ = rpc(mnt, p9::Tmessage::Clunk { fid: c.fid() });
             mnt.free_fid(c.fid());
         }
@@ -542,6 +656,91 @@ mod tests {
         let mut buf = [0u8; 32];
         assert_eq!(MNT.read(&hello, &mut buf, 0).expect("read back"), 10, "the new length");
         assert_eq!(&buf[..10], b"goodbye\nP\n", "the overwritten head");
+    }
+
+    #[test]
+    fn stat_a_file_and_a_directory() {
+        let (_server, root) = mounted();
+        let (dc, stat) = MNT.stat(&root).expect("stat the root");
+        assert_eq!(dc, 'M', "the mount's device");
+        assert_eq!(stat.qid.kind, QTDIR, "the root is a directory");
+        assert_eq!(stat.name, "", "the root's name");
+        assert_eq!(stat.length, 0, "a directory's length");
+        let hello = MNT.walk(&root, &["hello"]).expect("walk");
+        let (dc, stat) = MNT.stat(&hello).expect("stat the file");
+        assert_eq!(dc, 'M', "the mount's device");
+        assert_eq!(stat.qid.path, 1, "the file");
+        assert_eq!(stat.name, "hello", "its name");
+        assert_eq!(stat.length, 10, "its length");
+        assert_eq!(stat.mode, 0o666, "its mode");
+        assert_eq!(stat.uid, "root", "its owner");
+    }
+
+    #[test]
+    fn open_records_the_length() {
+        let (_server, root) = mounted();
+        let hello = open_file(&root, "hello", OREAD);
+        assert_eq!(hello.length(), 10, "the file's length, from its stat");
+        let sub = open_file(&root, "sub", OREAD);
+        assert_eq!(sub.length(), 0, "a directory's length");
+    }
+
+    #[test]
+    fn create_write_read_and_stat() {
+        let (_server, root) = mounted();
+        let new = MNT.create(&root, "new", ORDWR, 0o666).expect("create");
+        assert_eq!(new.length(), 0, "a new file is empty");
+        assert_eq!(MNT.write(&new, b"hi\n", 0).expect("write"), 3, "the write");
+        let mut buf = [0u8; 32];
+        assert_eq!(MNT.read(&new, &mut buf, 0).expect("read back"), 3, "the new length");
+        assert_eq!(&buf[..3], b"hi\n", "the written bytes");
+        let (dc, stat) = MNT.stat(&new).expect("stat the created file");
+        assert_eq!((dc, stat.length), ('M', 3), "the stat follows the write");
+        // Creating it again fails, and the error names the collision.
+        assert_eq!(
+            MNT.create(&root, "new", ORDWR, 0o666).err(),
+            Some(EEXIST),
+            "a file that is already there"
+        );
+    }
+
+    #[test]
+    fn create_a_directory_and_a_file_in_it() {
+        let (_server, root) = mounted();
+        let dir = MNT.create(&root, "newdir", OREAD, DMDIR | 0o555).expect("create a directory");
+        assert_eq!(dir.qid().kind, QTDIR, "a directory");
+        let (_dc, stat) = MNT.stat(&dir).expect("stat the directory");
+        assert_ne!(stat.mode & DMDIR, 0, "its mode carries DMDIR");
+        // A directory opened for write is refused, as an open of one is.
+        assert_eq!(
+            MNT.create(&root, "otherdir", OWRITE, DMDIR | 0o555).err(),
+            Some(EPERM),
+            "a directory for write"
+        );
+        // A file in the new directory, through the created channel.
+        let inner = MNT.create(&dir, "inner", OREAD, 0o666).expect("create inside");
+        assert_eq!(inner.qid().kind, QTFILE, "a file");
+        assert!(MNT.walk(&root, &["newdir", "inner"]).is_ok(), "the file, by walk");
+    }
+
+    #[test]
+    fn remove_a_file() {
+        let (server, root) = mounted();
+        let new = MNT.create(&root, "gone", ORDWR, 0o666).expect("create");
+        let gone = MNT.walk(&root, &["gone"]).expect("walk");
+        let fid = gone.fid();
+        assert!(server.has_fid(fid), "the fid is open");
+        MNT.remove(&gone).expect("remove");
+        assert!(!server.has_fid(fid), "the fid is gone with the file");
+        assert_eq!(MNT.walk(&root, &["gone"]).err(), Some(ENONEXIST), "the file is gone");
+        assert!(MNT.stat(&gone).is_err(), "no stat of a removed file");
+        // Dropping the removed channel does not clunk anything: the
+        // remove already took its fid.
+        drop(gone);
+        drop(new);
+        // A directory with a file in it is not removed.
+        let sub = MNT.walk(&root, &["sub"]).expect("walk");
+        assert!(MNT.remove(&sub).is_err(), "a directory that is not empty");
     }
 
     #[test]

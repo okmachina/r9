@@ -116,22 +116,29 @@ impl Stat {
         if !input.is_empty() {
             return Err("trailing bytes in 9P stat");
         }
-        Ok((
-            char::from_u32(core_stat.ty as u32).ok_or("bad 9P stat device")?,
-            Stat {
-                qid: qid_from_core(core_stat.qid),
-                vers: core_stat.qid.version,
-                mode: core_stat.mode,
-                atime: core_stat.atime,
-                mtime: core_stat.mtime,
-                length: core_stat.length,
-                name: core_stat.name,
-                uid: core_stat.uid,
-                gid: core_stat.gid,
-                muid: core_stat.muid,
-            },
-        ))
+        stat_from_core(core_stat)
     }
+}
+
+/// r9's Stat for the core's, as Stat::decode does from its bytes: the
+/// type comes back as the device's letter, and the version apart from
+/// the qid, as r9's Qid carries none.
+pub fn stat_from_core(stat: p9::Stat) -> crate::Result<(char, Stat)> {
+    Ok((
+        char::from_u32(stat.ty as u32).ok_or("bad 9P stat device")?,
+        Stat {
+            qid: qid_from_core(stat.qid),
+            vers: stat.qid.version,
+            mode: stat.mode,
+            atime: stat.atime,
+            mtime: stat.mtime,
+            length: stat.length,
+            name: stat.name,
+            uid: stat.uid,
+            gid: stat.gid,
+            muid: stat.muid,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -170,18 +177,41 @@ mod tests {
         );
         troundtrip(&Tmessage::Walk { fid: 1, newfid: 2, wname: vec!["a".into(), "b".into()] }, 3);
         troundtrip(&Tmessage::Open { fid: 2, mode: 0 }, 4);
-        troundtrip(&Tmessage::Read { fid: 2, offset: 0, count: 8192 }, 5);
-        troundtrip(&Tmessage::Write { fid: 2, offset: 0, data: Data(b"hello".to_vec()) }, 6);
-        troundtrip(&Tmessage::Clunk { fid: 2 }, 7);
+        troundtrip(&Tmessage::Create { fid: 2, name: "new".into(), perm: 0o666, mode: 0 }, 5);
+        troundtrip(&Tmessage::Read { fid: 2, offset: 0, count: 8192 }, 6);
+        troundtrip(&Tmessage::Write { fid: 2, offset: 0, data: Data(b"hello".to_vec()) }, 7);
+        troundtrip(&Tmessage::Clunk { fid: 2 }, 8);
+        troundtrip(&Tmessage::Remove { fid: 2 }, 9);
+        troundtrip(&Tmessage::Stat { fid: 2 }, 10);
         rroundtrip(&Rmessage::Version { msize: 4096, version: VERSION9P.into() }, NOTAG);
         rroundtrip(&Rmessage::Auth { aqid: p9::Qid::file(7) }, 1);
         rroundtrip(&Rmessage::Attach { qid: p9::Qid::dir(0) }, 2);
         rroundtrip(&Rmessage::Error { ename: "file does not exist".into() }, 2);
         rroundtrip(&Rmessage::Walk { qid: vec![p9::Qid::dir(1), p9::Qid::file(2)] }, 3);
         rroundtrip(&Rmessage::Open { qid: p9::Qid::file(2), iounit: 8192 }, 4);
-        rroundtrip(&Rmessage::Read { data: Data(b"hello".to_vec()) }, 5);
-        rroundtrip(&Rmessage::Write { count: 5 }, 6);
-        rroundtrip(&Rmessage::Clunk, 7);
+        rroundtrip(&Rmessage::Create { qid: p9::Qid::file(2), iounit: 8192 }, 5);
+        rroundtrip(&Rmessage::Read { data: Data(b"hello".to_vec()) }, 6);
+        rroundtrip(&Rmessage::Write { count: 5 }, 7);
+        rroundtrip(&Rmessage::Clunk, 8);
+        rroundtrip(&Rmessage::Remove, 9);
+        rroundtrip(
+            &Rmessage::Stat {
+                stat: p9::Stat {
+                    ty: b'M' as u16,
+                    dev: 0,
+                    qid: p9::Qid::file(2),
+                    mode: 0o666,
+                    atime: 0,
+                    mtime: 0,
+                    length: 5,
+                    name: "hello".into(),
+                    uid: "root".into(),
+                    gid: "root".into(),
+                    muid: "root".into(),
+                },
+            },
+            10,
+        );
     }
 
     #[test]

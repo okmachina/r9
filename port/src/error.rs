@@ -13,6 +13,8 @@ pub const EBADEXEC: &str = "exec header invalid";
 pub const EBADCTL: &str = "bad control message";
 pub const EEMPTYNAME: &str = "empty file name";
 pub const EEXECDIR: &str = "cannot exec directory";
+/// A file already exists, as Plan 9's Eexist.
+pub const EEXIST: &str = "file exists";
 pub const EGREG: &str = "jmk added reentrancy for threads";
 /// The named pipe was closed on the other side: Plan 9's Ehungup,
 /// "i/o on hungup channel" (error.h). A read past a hung-up queue's EOFs,
