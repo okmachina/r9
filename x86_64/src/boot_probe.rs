@@ -3,7 +3,7 @@
 use crate::boot_mapping::with_frame;
 use crate::dat::{Gdt, KStack, Mach, PTable, Stack};
 use crate::proc::{Label, swtch};
-use crate::user_tables::{self, NX, P, RW, U, UserPage};
+use crate::user_tables::{self, MapError, UserPage, UserRoot, read_cr3};
 use core::arch::{asm, global_asm};
 use core::ptr;
 use port::dat::Perm;
@@ -13,7 +13,8 @@ use port::mem::{PAGE_SIZE_4K as PAGE_SIZE, PhysAddr};
 use port::pagealloc::{allocate_physpage, free_physpage, usage_bytes};
 
 const TEXT: usize = 0x10000;
-const STACK: usize = 0x20000;
+// Force the stack to use a different level-1 table from the ELF text.
+const STACK: usize = 0x20_0000;
 
 pub(crate) const USER_CS: u16 = Gdt::utextsel() | 3;
 pub(crate) const USER_SS: u16 = Gdt::udatasel() | 3;
@@ -91,7 +92,6 @@ fn image() -> Elf<'static> {
     elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe")
 }
 
-const USER_TABLE: u64 = P | RW | U;
 /// Initialize an unpublished frame before installing it in the probe root.
 ///
 /// # Safety
@@ -107,14 +107,9 @@ unsafe fn init_frame(mach: &mut Mach, frame: PhysAddr, init: impl FnOnce(*mut u8
 }
 
 pub(crate) struct ProbeSpace {
-    frames: [PhysAddr; 6],
+    root: UserRoot,
+    leaves: [PhysAddr; 2],
     usage_before: usize,
-}
-
-impl ProbeSpace {
-    fn root(&self) -> PhysAddr {
-        self.frames[0]
-    }
 }
 
 struct ActiveProbe {
@@ -123,17 +118,10 @@ struct ActiveProbe {
     resume: *const Label,
 }
 
-// The one-shot BSP probe is published in run and consumed by EXITS.
+// EXITS restores the kernel root; the resumed kernel consumes this probe.
 static ACTIVE: Lock<Option<ActiveProbe>> = Lock::new("boot probe", None);
 // Entry code and SYSCALL share this stack, never the suspended kernel stack.
 static mut PROBE_STACK: KStack = KStack::empty();
-
-fn read_cr3() -> u64 {
-    let value: u64;
-    // SAFETY: the probe runs in the kernel with paging enabled.
-    unsafe { asm!("mov {}, cr3", out(reg) value, options(nostack, preserves_flags)) };
-    value
-}
 
 /// # Safety
 /// The root must map the currently executing kernel, data and stack.
@@ -157,61 +145,50 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
     let shared = mach.boot_shared_entries();
 
     let usage_before = usage_bytes().0;
-    let frames = core::array::from_fn(|_| allocate_physpage().expect("allocate probe frame"));
-    let [root, l3, l2, l1, text, stack] = frames;
+    // SAFETY: install runs on the BSP with IRQs masked and the slot unused.
+    let mut root = unsafe { UserRoot::new(mach) }.expect("allocate user root");
+    let leaves = core::array::from_fn(|_| allocate_physpage().expect("allocate probe leaf"));
+    let [text, stack] = leaves;
 
-    // SAFETY: all frames are owned by this boot probe and none is published.
-    // Populate from the leaves up; the kernel half is never modified.
+    // SAFETY: these leaves and this inactive root belong to the boot probe.
     unsafe {
+        with_frame(mach, root.frame(), |src| {
+            let table = (&mut *src.cast::<PTable>()).array_mut();
+            assert!(table[..509].iter().all(|&entry| entry == 0));
+            assert_eq!(&table[509..], &shared);
+        });
         init_frame(mach, text, |dst| {
             ptr::copy_nonoverlapping(segment.file.as_ptr(), dst, segment.file.len());
         });
         init_frame(mach, stack, |_| {});
-        init_frame(mach, l1, |dst| {
-            let table = &mut *dst.cast::<PTable>();
-            table.array_mut()[segment.vaddr / PAGE_SIZE] = text.addr() | P | U;
-            table.array_mut()[STACK / PAGE_SIZE] = stack.addr() | NX | P | RW | U;
-        });
-        init_frame(mach, l2, |dst| {
-            (&mut *dst.cast::<PTable>()).array_mut()[0] = l1.addr() | USER_TABLE;
-        });
-        init_frame(mach, l3, |dst| {
-            (&mut *dst.cast::<PTable>()).array_mut()[0] = l2.addr() | USER_TABLE;
-        });
-
-        init_frame(mach, root, |dst| {
-            let table = (&mut *dst.cast::<PTable>()).array_mut();
-            table[0] = l3.addr() | USER_TABLE;
-            table[509..].copy_from_slice(&shared);
-        });
-        // Revisit the inactive root after the initialization mapping was
-        // removed. Looking up a frame must not zero it or see a prior slot.
-        with_frame(mach, root, |src| {
-            let table = (&mut *src.cast::<PTable>()).array_mut();
-            assert_eq!(table[0], l3.addr() | USER_TABLE);
-            assert_eq!(table[508], 0);
-            assert_eq!(&table[509..], &shared);
-        });
+        root.map(mach, TEXT, text, Perm::Text).expect("map probe text");
+        root.map(mach, STACK, stack, Perm::Data).expect("map probe stack");
+        // Root + three tables for text + one more table for stack + two leaves.
+        assert_eq!(usage_bytes().0, usage_before + 7 * PAGE_SIZE);
+        assert_eq!(root.map(mach, TEXT, stack, Perm::Data), Err(MapError::AlreadyMapped));
+        assert_eq!(root.map(mach, TEXT + 1, text, Perm::Text), Err(MapError::InvalidAddress));
+        assert_eq!(root.map(mach, 1 << 47, text, Perm::Text), Err(MapError::InvalidAddress));
+        assert_eq!(usage_bytes().0, usage_before + 7 * PAGE_SIZE);
         // Resolve the same VA in two different roots without switching
         // CR3. The active kernel root has no lower-half mappings.
         let kernel_root = PhysAddr::new(read_cr3());
         assert_eq!(user_tables::lookup(mach, kernel_root, TEXT), None);
         assert_eq!(
-            user_tables::lookup(mach, root, TEXT + 1),
+            user_tables::lookup(mach, root.frame(), TEXT + 1),
             Some(UserPage { frame: text, writable: false, executable: true })
         );
         assert_eq!(
-            user_tables::lookup(mach, root, STACK),
+            user_tables::lookup(mach, root.frame(), STACK),
             Some(UserPage { frame: stack, writable: true, executable: false })
         );
-        assert_eq!(user_tables::lookup(mach, root, STACK + PAGE_SIZE), None);
-        assert_eq!(user_tables::lookup(mach, root, (1 << 48) | TEXT), None);
-        assert_eq!(user_tables::lookup(mach, root, 0xffff_ffff_8000_0000), None);
+        assert_eq!(user_tables::lookup(mach, root.frame(), STACK + PAGE_SIZE), None);
+        assert_eq!(user_tables::lookup(mach, root.frame(), (1 << 48) | TEXT), None);
+        assert_eq!(user_tables::lookup(mach, root.frame(), 0xffff_ffff_8000_0000), None);
         assert_eq!(read_cr3(), kernel_root.addr());
         assert_eq!(ptr::read_volatile(mach.boot_mapping_leaf()), 0);
     }
     crate::println!("x86-64 userspace: installed allocated ELF mappings");
-    ProbeSpace { frames, usage_before }
+    ProbeSpace { root, leaves, usage_before }
 }
 
 /// # Safety
@@ -242,6 +219,25 @@ pub(crate) unsafe fn run(mach: &mut Mach, space: ProbeSpace) {
     unsafe { swtch(resume, &raw const probe) };
     assert_eq!(read_cr3(), kernel_cr3);
     mach.restore_boot_entry_stack();
+    let ProbeSpace { root, leaves, usage_before } = {
+        let node = LockNode::new();
+        ACTIVE.lock(&node).take().expect("no exited boot probe").space
+    };
+    let mut returned = [false; 2];
+    // SAFETY: EXITS restored the original root before resuming this stack.
+    // This is the only CPU and it can no longer visit the probe's mappings.
+    unsafe {
+        root.release(mach, |page| {
+            let index = leaves.iter().position(|&leaf| leaf == page).expect("unknown probe leaf");
+            assert!(!returned[index]);
+            returned[index] = true;
+            free_physpage(page).expect("free inactive probe leaf");
+        });
+    }
+    assert!(returned.into_iter().all(|seen| seen));
+    assert_eq!(usage_bytes().0, usage_before);
+    assert_eq!(*mach.boot_mapping_leaf(), 0);
+    crate::println!("x86-64 userspace: restored kernel root and reclaimed probe frames");
     crate::trap::splx(saved_flags);
 }
 
@@ -251,10 +247,11 @@ extern "C" fn enter() -> ! {
         let node = LockNode::new();
         let active = ACTIVE.lock(&node);
         let probe = active.as_ref().expect("no active boot probe");
-        (probe.kernel_cr3, probe.space.root().addr())
+        (probe.kernel_cr3, probe.space.root.frame().addr())
     };
-    assert_ne!(kernel_cr3, root); // SAFETY: install kept the current supervisor code, data and stack
-    // mapped; ACTIVE retains ownership until EXITS restores the old root.
+    assert_ne!(kernel_cr3, root);
+    // SAFETY: the root preserves the current supervisor mappings and is
+    // still owned by ACTIVE until the original kernel context resumes.
     unsafe { write_cr3(root) };
     assert_eq!(read_cr3(), root);
     crate::println!("x86-64 userspace: selected independent page-table root");
@@ -282,24 +279,19 @@ extern "C" fn enter() -> ! {
 
 pub(crate) fn finish() -> ! {
     crate::println!("x86-64 userspace: SYSR1 round trip passed");
-    let active = {
+    let (kernel_cr3, root, resume) = {
         let node = LockNode::new();
-        ACTIVE.lock(&node).take().expect("no active boot probe")
+        let active = ACTIVE.lock(&node);
+        let probe = active.as_ref().expect("no active boot probe");
+        (probe.kernel_cr3, probe.space.root.frame().addr(), probe.resume)
     };
-    assert_eq!(read_cr3(), active.space.root().addr());
-    // SAFETY: SYSCALL already switched onto the trusted supervisor
-    // stack. The saved root maps it, the kernel code and the Mach.
-    unsafe { write_cr3(active.kernel_cr3) };
-    assert_eq!(read_cr3(), active.kernel_cr3);
-    for frame in active.space.frames {
-        free_physpage(frame).expect("free inactive probe frame");
-    }
-    // There are no other physical allocation users on this boot path.
-    assert_eq!(usage_bytes().0, active.space.usage_before);
-    crate::println!("x86-64 userspace: restored kernel root and reclaimed probe frames");
+    assert_eq!(read_cr3(), root);
+    // SAFETY: the trusted stack and kernel are mapped in the saved root.
+    // The original continuation takes ownership of the inactive space.
+    unsafe { write_cr3(kernel_cr3) };
     let mut discarded = Label::new();
     // SAFETY: the original kernel stack and label are still live in run,
     // and the kernel CR3 has been restored. The probe stack is never resumed.
-    unsafe { swtch(&raw mut discarded, active.resume) };
+    unsafe { swtch(&raw mut discarded, resume) };
     unreachable!("exited boot probe resumed");
 }
