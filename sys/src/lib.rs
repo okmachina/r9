@@ -26,6 +26,9 @@ pub const MOUNT: u64 = 46;
 pub const AWAIT: u64 = 47;
 pub const PREAD: u64 = 50;
 pub const PWRITE: u64 = 51;
+/// Serve a 9P tree on a connection: the next number, as Plan 9's
+/// sys.h numbers its calls, and r9's are sparse.
+pub const SERVE: u64 = 52;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

@@ -9,7 +9,7 @@ use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devmnt, devpipe, devproc, devroot};
+use crate::{devcons, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A device's operations for the files it holds, as Plan 9's Device, with
@@ -79,7 +79,7 @@ pub trait Dev: Sync {
 /// The devices, as Plan 9's devtab: one static each, looked up by dc, as
 /// devno does.
 static DEVS: &[&dyn Dev] =
-    &[&devroot::ROOT, &devcons::CONS, &devpipe::PIPE, &devmnt::MNT, &devproc::PROC];
+    &[&devroot::ROOT, &devcons::CONS, &devpipe::PIPE, &devmnt::MNT, &devproc::PROC, &devsrv::SRV];
 
 /// The device with dc `dc`, as Plan 9's devno scans its table.
 fn devno(dc: char) -> Option<&'static dyn Dev> {

@@ -394,6 +394,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "exportfs"
+version = "0.1.0"
+dependencies = [
+ "r9-libc",
+ "r9-sys",
+]
+
+[[package]]
 name = "factor"
 version = "0.1.0"
 dependencies = [

@@ -76,12 +76,12 @@ pub struct Stat {
 }
 
 impl Stat {
-    /// Encode the record, as Plan 9's convD2M: the size first, then the
-    /// fields, the size filled in last.  The core's `Stat` is the wire
-    /// form: the type is the device's letter, the device 0, and the
-    /// version rides in the qid.
-    pub fn encode(&self, dc: char) -> Vec<u8> {
-        let core_stat = p9::Stat {
+    /// The core's wire form of the record, as Plan 9's convD2M: the
+    /// type is the device's letter, the device 0, and the version
+    /// rides in the qid.  The server answers a Tstat with this, where
+    /// `encode` answers a directory read with its bytes.
+    pub fn to_core(&self, dc: char) -> p9::Stat {
+        p9::Stat {
             ty: dc as u16,
             dev: 0,
             qid: p9::Qid { ty: self.qid.kind, version: self.vers, path: self.qid.path },
@@ -93,7 +93,13 @@ impl Stat {
             uid: self.uid.clone(),
             gid: self.gid.clone(),
             muid: self.muid.clone(),
-        };
+        }
+    }
+
+    /// Encode the record, as Plan 9's convD2M: the size first, then the
+    /// fields, the size filled in last.
+    pub fn encode(&self, dc: char) -> Vec<u8> {
+        let core_stat = self.to_core(dc);
         let mut buf = alloc::vec![0u8; core_stat.byte_size() as usize];
         let mut out: &mut [u8] = &mut buf;
         core_stat.encode(&mut out).expect("a stat encodes into its own size");

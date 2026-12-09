@@ -667,7 +667,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// file where nothing creates one, and rm of a file no device removes,
 /// both refused; then the process filesystem: ls /proc and ps, which
 /// must list the shell and themselves; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 21] = [
+const SHELL_INPUT: [&[u8]; 25] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -691,6 +691,13 @@ const SHELL_INPUT: [&[u8]; 21] = [
     b"rm /bin/echo\r",
     b"ls /proc\r",
     b"ps\r",
+    // Serve /bin on #s/boot in the background, sleep a second so the
+    // service is created before mounting it, mount the served tree
+    // over /bin, and list it through the mount.
+    b"exportfs boot /bin &\r",
+    b"sleep 1\r",
+    b"mount '#s/boot' /bin\r",
+    b"ls /bin\r",
     b"\x04",
 ];
 
@@ -755,6 +762,31 @@ const BIND_OUTPUT: [&str; 15] = [
     "rm: '/bin/echo' not supported",
 ];
 
+/// What the shell's session prints after `ps`: exportfs serving /bin
+/// on #s/boot in the background, a second's sleep, the mount of the
+/// served tree over /bin, and the listing through the mount, in the
+/// boot order, and then the kernel's report of the shell's exit after
+/// its last prompt.  The server and the mount print nothing.
+const SERVE_OUTPUT: [&str; 17] = [
+    "% exportfs boot /bin &",
+    "% sleep 1",
+    "% mount '#s/boot' /bin",
+    "% ls /bin",
+    "bind",
+    "cat",
+    "echo",
+    "exportfs",
+    "factor",
+    "ls",
+    "mount",
+    "ps",
+    "rm",
+    "sh",
+    "sleep",
+    "unmount",
+    "% sh: exited",
+];
+
 /// The shell's prompt, at the start of a line.
 const PROMPT: &str = "% ";
 
@@ -804,16 +836,18 @@ fn bind_time_line(line: &str) -> Option<Vec<u64>> {
         .then_some(fields)
 }
 
-/// Whether the process filesystem's listing from `at` is right: `ls
-/// /proc` lists the trace file first and then at least two pid
-/// directories, as ls marks one, `ps` lists a Running process, and
-/// the shell exits after them.  The pids change with the boot, so
-/// they're checked by shape, not by number: a pid directory is
-/// digits and a slash, and ps's lines hold a state.
-fn proc_output_ok(lines: &[String], at: usize) -> bool {
+/// Whether the process filesystem's listing from `at` is right, and
+/// where the shell's session continues after it: `ls /proc` lists the
+/// trace file first and then at least two pid directories, as ls
+/// marks one, and `ps` lists a Running process.  The pids change with
+/// the boot, so they're checked by shape, not by number: a pid
+/// directory is digits and a slash, and ps's lines hold a state.
+/// The caller checks what follows, the serve round-trip and the
+/// shell's exit.
+fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
     let mut i = at;
     if lines.get(i).is_none_or(|l| l != "% ls /proc") {
-        return false;
+        return None;
     }
     i += 1;
     // The trace file first, then the pid directories, as procgen
@@ -827,16 +861,16 @@ fn proc_output_ok(lines: &[String], at: usize) -> bool {
             break;
         }
         if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/') {
-            return false;
+            return None;
         }
         pids += 1;
         i += 1;
     }
     if pids < 2 {
-        return false;
+        return None;
     }
     if lines.get(i).is_none_or(|l| l != "% ps") {
-        return false;
+        return None;
     }
     i += 1;
     let mut running = false;
@@ -847,7 +881,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> bool {
         running |= l.contains("Running");
         i += 1;
     }
-    running && lines.get(i).is_some_and(|l| l == "% sh: exited")
+    (running && lines.get(i).is_some_and(|l| l.starts_with(PROMPT))).then_some(i)
 }
 
 /// Boot r9 under QEMU, and check that the user programs run: factor's output
@@ -1003,8 +1037,13 @@ impl SmokeStep {
                 .then_some(b)
         });
         // Then the process filesystem's listing, right after
-        // BIND_OUTPUT: ls /proc, ps, and the shell's exit.
-        let proc_ok = bind_at.is_some_and(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
+        // BIND_OUTPUT: ls /proc and ps, and after it the serve
+        // round-trip and the shell's exit.
+        let proc_at = bind_at.and_then(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
+        let serve_ok = proc_at.is_some_and(|p| {
+            lines.len() >= p + SERVE_OUTPUT.len()
+                && lines[p..p + SERVE_OUTPUT.len()] == SERVE_OUTPUT
+        });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
             Err(e) => format!("QEMU exited: {e}"),
@@ -1049,11 +1088,17 @@ impl SmokeStep {
             } else {
                 "the bind round-trip isn't exactly right".to_string()
             })
-        } else if !proc_ok {
+        } else if proc_at.is_none() {
             Some(if timed_out {
                 "timed out before the /proc listing finished".to_string()
             } else {
                 "the /proc listing isn't right".to_string()
+            })
+        } else if !serve_ok {
+            Some(if timed_out {
+                "timed out before the serve round-trip finished".to_string()
+            } else {
+                "the serve round-trip isn't right".to_string()
             })
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
@@ -1500,9 +1545,9 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 13] = [
-    "bind", "cat", "echo", "elftest", "exectest", "factor", "ls", "mount", "ps", "rm", "sh",
-    "sleep", "unmount",
+const USER_PROGRAMS: [&str; 14] = [
+    "bind", "cat", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount", "ps", "rm",
+    "sh", "sleep", "unmount",
 ];
 
 /// The target user programs are built for.

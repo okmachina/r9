@@ -324,6 +324,9 @@ static FACTOR: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/factor"));
 /// rm, built by xtask (user/rm).
 static RM: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/rm"));
 
+/// exportfs, built by xtask (user/exportfs).
+static EXPORTFS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exportfs"));
+
 /// The shell, built by xtask (user/sh).
 static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 
@@ -332,6 +335,7 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "bind", data: BIND },
     BootFile { name: "cat", data: CAT },
     BootFile { name: "echo", data: ECHO },
+    BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },

@@ -295,6 +295,124 @@ impl ProcArch for Fake {
     }
 }
 
+// A wakeup-driven Current for a thread that blocks in a queue: its
+// sleep parks on a condition variable until a wakeup signals it, as
+// a real scheduler's sleep does, and its wakeup signals the parked
+// thread. Waiters are keyed by the Rendez being slept on, so the
+// waking thread, which must register a Current too, signals the
+// sleeper on the same Rendez. A 5-second timeout keeps a stuck test
+// from hanging the suite.
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+
+use crate::dat::{QLock, Rendez};
+use crate::proc::Current;
+
+struct TestWaiter {
+    state: Mutex<WaiterState>,
+    condvar: Condvar,
+}
+
+struct WaiterState {
+    signaled: bool,
+    parked: bool,
+}
+
+// Keyed by the Rendez's address, as a usize: a raw pointer to a
+// Rendez is not Send, so it can't be a key in a shared map.
+static WAITERS: LazyLock<Mutex<HashMap<usize, Arc<TestWaiter>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn waiter_for(r: &Rendez) -> Arc<TestWaiter> {
+    let mut map = WAITERS.lock().unwrap();
+    map.entry(r as *const Rendez as usize)
+        .or_insert_with(|| {
+            Arc::new(TestWaiter {
+                state: Mutex::new(WaiterState { signaled: false, parked: false }),
+                condvar: Condvar::new(),
+            })
+        })
+        .clone()
+}
+
+/// The Current a test thread registers when it blocks in a queue,
+/// as the qio tests do.
+pub(crate) static TEST_CURRENT: Current = Current {
+    pid: || Some(1),
+    sleep: test_sleep,
+    wakeup: test_wakeup,
+    qlock: test_qlock,
+    qunlock: test_qunlock,
+};
+
+fn test_sleep(r: &Rendez, cond: &dyn Fn() -> bool) {
+    let waiter = waiter_for(r);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut state = waiter.state.lock().unwrap();
+    // A wakeup that arrived before parking, or a condition that
+    // already holds, means there is nothing to wait for.
+    if state.signaled || cond() {
+        state.signaled = false;
+        return;
+    }
+    state.parked = true;
+    // Tell a thread waiting for this sleeper to park that it has.
+    waiter.condvar.notify_all();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (new_state, timeout) = waiter.condvar.wait_timeout(state, remaining).unwrap();
+        state = new_state;
+        if state.signaled {
+            state.signaled = false;
+            state.parked = false;
+            return;
+        }
+        // A timeout is a failure, not a chance to re-check the
+        // condition: the wakeup never fired, and returning here
+        // would let the test pass without one.
+        assert!(!timeout.timed_out(), "sleep timed out: the queue never woke the sleeper");
+        if cond() {
+            state.parked = false;
+            return;
+        }
+        // A spurious wakeup: loop and park again.
+    }
+}
+
+fn test_wakeup(r: &Rendez) -> bool {
+    let waiter = waiter_for(r);
+    let mut state = waiter.state.lock().unwrap();
+    let was_parked = state.parked;
+    state.signaled = true;
+    waiter.condvar.notify_all();
+    was_parked
+}
+
+fn test_qlock(q: &QLock) {
+    while !q.canqlock() {
+        std::thread::yield_now();
+    }
+}
+
+fn test_qunlock(q: &QLock) {
+    q.qunlock();
+}
+
+/// Wait until a thread has parked on `r`, so the test can act
+/// knowing the other thread is blocked. A 5-second timeout keeps a
+/// stuck test from hanging the suite.
+pub(crate) fn wait_parked(r: &Rendez) {
+    let waiter = waiter_for(r);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut state = waiter.state.lock().unwrap();
+    while !state.parked {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (new_state, timeout) = waiter.condvar.wait_timeout(state, remaining).unwrap();
+        state = new_state;
+        assert!(!timeout.timed_out(), "wait_parked timed out: the thread never parked");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

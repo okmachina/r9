@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
     AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE, PREAD,
-    PWRITE, REMOVE, RFORK, SEEK, SLEEP, STAT, UNMOUNT,
+    PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -186,6 +186,14 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
 /// data and data1.  Return 0, or -1.
 pub fn pipe(fds: &mut [i32; 2]) -> i32 {
     syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Serve the file tree the directory on `rootfd` names on the
+/// connection on `connfd`, as exportfs does: read 9P T-messages,
+/// dispatch them on the tree, and write the R-messages back, until
+/// the connection closes, when it returns 0, or -1.
+pub fn serve(connfd: i32, rootfd: i32) -> i64 {
+    syscall(SERVE, connfd as u64, rootfd as u64, 0, 0, 0, 0) as i64
 }
 
 /// Make a new process, or change this one's resources, as `flags` say, as
