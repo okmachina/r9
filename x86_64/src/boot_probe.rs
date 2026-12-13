@@ -115,6 +115,7 @@ pub(crate) struct ProbeSpace {
 struct ActiveProbe {
     space: ProbeSpace,
     kernel_cr3: u64,
+    mach_address: usize,
     resume: *const Label,
 }
 
@@ -212,7 +213,12 @@ pub(crate) unsafe fn run(mach: &mut Mach, space: ProbeSpace) {
         let node = LockNode::new();
         let mut active = ACTIVE.lock(&node);
         assert!(active.is_none());
-        *active = Some(ActiveProbe { space, kernel_cr3, resume: resume.cast_const() });
+        *active = Some(ActiveProbe {
+            space,
+            kernel_cr3,
+            mach_address: ptr::from_mut(mach).addr(),
+            resume: resume.cast_const(),
+        });
     }
     // SAFETY: resume and its original stack live until this call returns.
     // probe contains a fresh, aligned stack and a non-returning entry.
@@ -278,14 +284,17 @@ extern "C" fn enter() -> ! {
 }
 
 pub(crate) fn finish() -> ! {
-    crate::println!("x86-64 userspace: SYSR1 round trip passed");
-    let (kernel_cr3, root, resume) = {
+    let (kernel_cr3, root, resume, expected_mach) = {
         let node = LockNode::new();
         let active = ACTIVE.lock(&node);
         let probe = active.as_ref().expect("no active boot probe");
-        (probe.kernel_cr3, probe.space.root.frame().addr(), probe.resume)
+        (probe.kernel_cr3, probe.space.root.frame().addr(), probe.resume, probe.mach_address)
     };
     assert_eq!(read_cr3(), root);
+    // SAFETY: reached via the EXITS syscall stub after it restored kernel GS.
+    assert_eq!(unsafe { Mach::current_address() }, expected_mach);
+    crate::println!("x86-64 userspace: CPU-local Mach verified in syscall");
+    crate::println!("x86-64 userspace: SYSR1 round trip passed");
     // SAFETY: the trusted stack and kernel are mapped in the saved root.
     // The original continuation takes ownership of the inactive space.
     unsafe { write_cr3(kernel_cr3) };
