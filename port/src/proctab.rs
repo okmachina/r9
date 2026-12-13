@@ -130,9 +130,13 @@ pub struct ProcInfo {
     /// this is set.
     privatemem: Lock<bool>,
     /// Its mode, as Plan 9's p->procmode: the mode its /proc files
-    /// take when the table's is 0.  It starts 0660; a wstat changes
-    /// it, and r9 has no wstat yet, so it stays 0660.
+    /// take when the table's is 0.  It starts 0660, and a wstat of
+    /// one of its files changes it.
     procmode: Lock<u32>,
+    /// Its user, as Plan 9's p->user: the owner its /proc files
+    /// show.  It starts as eve, the system user r9's processes are,
+    /// and a wstat of one of its files changes it.
+    user: Lock<String>,
     /// Its base priority, as Plan 9's p->basepri, and its priority, as
     /// p->priority.  The scheduler doesn't use them yet, so they are
     /// stored and shown, not scheduled by.
@@ -216,6 +220,7 @@ impl ProcInfo {
             noswap: Lock::new("proctab noswap", false),
             privatemem: Lock::new("proctab privatemem", false),
             procmode: Lock::new("proctab procmode", 0o660),
+            user: Lock::new("proctab user", "eve".into()),
             basepri: Lock::new("proctab basepri", PRI_NORMAL),
             priority: Lock::new("proctab priority", PRI_NORMAL),
             fixedpri: Lock::new("proctab fixedpri", false),
@@ -403,6 +408,24 @@ impl ProcInfo {
     pub(crate) fn procmode(&self) -> u32 {
         let node = LockNode::new();
         *self.procmode.ilock(&node)
+    }
+
+    /// Set its mode, as a wstat of one of its files does.
+    pub(crate) fn set_procmode(&self, mode: u32) {
+        let node = LockNode::new();
+        *self.procmode.ilock(&node) = mode;
+    }
+
+    /// Its user, as Plan 9's p->user.
+    pub(crate) fn user(&self) -> String {
+        let node = LockNode::new();
+        self.user.ilock(&node).clone()
+    }
+
+    /// Set its user, as a wstat of one of its files does.
+    pub(crate) fn set_user(&self, user: String) {
+        let node = LockNode::new();
+        *self.user.ilock(&node) = user;
     }
 
     /// Its base priority, as Plan 9's p->basepri.

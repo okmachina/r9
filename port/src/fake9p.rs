@@ -9,6 +9,7 @@
 //! tests, and the byte-exact frame test in `fcall`.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -27,47 +28,45 @@ use sys::DMDIR;
 const CHUNK: usize = 3;
 
 /// A file in the fake server's tree: its qid, its name, its parent's
-/// qid path, its mode, and its contents, which a write may change.
+/// qid path, its mode, its owner and times, and its contents, which
+/// a write or a wstat may change.
 struct FakeFile {
     qid: Qid,
-    name: &'static str,
+    name: String,
     parent: u64,
     mode: u32,
+    atime: u32,
+    mtime: u32,
+    uid: String,
+    gid: String,
+    muid: String,
     contents: Vec<u8>,
+}
+
+/// A file of the tree as it starts: owned by root, its times zero.
+fn file(qid: Qid, name: &str, parent: u64, mode: u32, contents: Vec<u8>) -> FakeFile {
+    FakeFile {
+        qid,
+        name: name.into(),
+        parent,
+        mode,
+        atime: 0,
+        mtime: 0,
+        uid: "root".into(),
+        gid: "root".into(),
+        muid: "root".into(),
+        contents,
+    }
 }
 
 /// The fake server's tree: a root with a file and a directory, and a
 /// file in the directory.
 fn tree() -> Vec<FakeFile> {
     vec![
-        FakeFile {
-            qid: Qid { path: 0, kind: QTDIR },
-            name: "",
-            parent: 0,
-            mode: DMDIR | 0o555,
-            contents: vec![],
-        },
-        FakeFile {
-            qid: Qid { path: 1, kind: QTFILE },
-            name: "hello",
-            parent: 0,
-            mode: 0o666,
-            contents: b"hello, 9P\n".to_vec(),
-        },
-        FakeFile {
-            qid: Qid { path: 2, kind: QTDIR },
-            name: "sub",
-            parent: 0,
-            mode: DMDIR | 0o555,
-            contents: vec![],
-        },
-        FakeFile {
-            qid: Qid { path: 3, kind: QTFILE },
-            name: "world",
-            parent: 2,
-            mode: 0o666,
-            contents: b"world\n".to_vec(),
-        },
+        file(Qid { path: 0, kind: QTDIR }, "", 0, DMDIR | 0o555, vec![]),
+        file(Qid { path: 1, kind: QTFILE }, "hello", 0, 0o666, b"hello, 9P\n".to_vec()),
+        file(Qid { path: 2, kind: QTDIR }, "sub", 0, DMDIR | 0o555, vec![]),
+        file(Qid { path: 3, kind: QTFILE }, "world", 2, 0o666, b"world\n".to_vec()),
     ]
 }
 
@@ -141,7 +140,7 @@ impl Fake9pDev {
                 let mut qids = Vec::new();
                 for name in wname {
                     let Some(file) =
-                        state.files.iter().find(|f| f.parent == qid.path && f.name == name)
+                        state.files.iter().find(|f| f.parent == qid.path && f.name == *name)
                     else {
                         return p9::Rmessage::Error { ename: "file does not exist".into() };
                     };
@@ -212,13 +211,13 @@ impl Fake9pDev {
                         dev: 0,
                         qid: qid_to_core(&file.qid),
                         mode: file.mode,
-                        atime: 0,
-                        mtime: 0,
+                        atime: file.atime,
+                        mtime: file.mtime,
                         length: file.contents.len() as u64,
-                        name: file.name.into(),
-                        uid: "root".into(),
-                        gid: "root".into(),
-                        muid: "root".into(),
+                        name: file.name.clone(),
+                        uid: file.uid.clone(),
+                        gid: file.gid.clone(),
+                        muid: file.muid.clone(),
                     },
                 }
             }
@@ -229,7 +228,7 @@ impl Fake9pDev {
                 if qid.kind != QTDIR {
                     return p9::Rmessage::Error { ename: "not a directory".into() };
                 }
-                if state.files.iter().any(|f| f.parent == qid.path && f.name == name) {
+                if state.files.iter().any(|f| f.parent == qid.path && f.name == *name) {
                     return p9::Rmessage::Error { ename: "file exists".into() };
                 }
                 // A create leaves the fid on the created file, opened
@@ -240,13 +239,7 @@ impl Fake9pDev {
                 let new_qid = Qid { path: state.next_qid, kind };
                 state.next_qid += 1;
                 let parent = qid.path;
-                state.files.push(FakeFile {
-                    qid: new_qid,
-                    name: Box::leak(name.clone().into_boxed_str()),
-                    parent,
-                    mode: *perm,
-                    contents: Vec::new(),
-                });
+                state.files.push(file(new_qid, name, parent, *perm, Vec::new()));
                 let Some(entry) = state.fids.iter_mut().find(|(f, _)| f == fid) else {
                     return p9::Rmessage::Error { ename: "unknown fid".into() };
                 };
@@ -264,6 +257,54 @@ impl Fake9pDev {
                 // A remove clunks the fid, as 9P has it.
                 state.fids.retain(|(f, _)| f != fid);
                 p9::Rmessage::Remove
+            }
+            p9::Tmessage::Wstat { fid, stat } => {
+                let Some((_, qid)) = state.fids.iter().find(|(f, _)| f == fid).copied() else {
+                    return p9::Rmessage::Error { ename: "unknown fid".into() };
+                };
+                let Some(pos) = state.files.iter().position(|f| f.qid == qid) else {
+                    return p9::Rmessage::Error { ename: "file does not exist".into() };
+                };
+                // A rename onto a sibling, or to a name with a slash,
+                // is refused before anything is applied, as a real
+                // server's dirwstat refuses it.
+                if !stat.name.is_empty() && stat.name != state.files[pos].name {
+                    if stat.name.contains('/') {
+                        return p9::Rmessage::Error { ename: "bad character in file name".into() };
+                    }
+                    let parent = state.files[pos].parent;
+                    if state.files.iter().any(|f| f.parent == parent && f.name == stat.name) {
+                        return p9::Rmessage::Error { ename: "file exists".into() };
+                    }
+                }
+                let file = &mut state.files[pos];
+                if stat.mode != u32::MAX {
+                    // The directory bit is the file's kind, not a
+                    // permission a wstat changes.
+                    file.mode = (file.mode & DMDIR) | (stat.mode & 0o777);
+                }
+                if stat.atime != u32::MAX {
+                    file.atime = stat.atime;
+                }
+                if stat.mtime != u32::MAX {
+                    file.mtime = stat.mtime;
+                }
+                if stat.length != u64::MAX && file.qid.kind != QTDIR {
+                    file.contents.resize(stat.length as usize, 0);
+                }
+                if !stat.name.is_empty() {
+                    file.name = stat.name.clone();
+                }
+                if !stat.uid.is_empty() {
+                    file.uid = stat.uid.clone();
+                }
+                if !stat.gid.is_empty() {
+                    file.gid = stat.gid.clone();
+                }
+                if !stat.muid.is_empty() {
+                    file.muid = stat.muid.clone();
+                }
+                p9::Rmessage::Wstat
             }
             _ => p9::Rmessage::Error { ename: "not supported".into() },
         }

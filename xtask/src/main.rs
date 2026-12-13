@@ -667,7 +667,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// file where nothing creates one, and rm of a file no device removes,
 /// both refused; then the process filesystem: ls /proc and ps, which
 /// must list the shell and themselves; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 25] = [
+const SHELL_INPUT: [&[u8]; 27] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -693,11 +693,16 @@ const SHELL_INPUT: [&[u8]; 25] = [
     b"ps\r",
     // Serve /bin on #s/boot in the background, sleep a second so the
     // service is created before mounting it, mount the served tree
-    // over /bin, and list it through the mount.
+    // over /bin, and list it through the mount.  Then chmod a file
+    // through the mount, which the boot tree refuses, and chmod
+    // the service itself, which #s applies, so the shell's last
+    // command succeeds.
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
     b"ls /bin\r",
+    b"chmod 600 /bin/echo\r",
+    b"chmod 600 '#s/boot'\r",
     b"\x04",
 ];
 
@@ -764,16 +769,19 @@ const BIND_OUTPUT: [&str; 15] = [
 
 /// What the shell's session prints after `ps`: exportfs serving /bin
 /// on #s/boot in the background, a second's sleep, the mount of the
-/// served tree over /bin, and the listing through the mount, in the
-/// boot order, and then the kernel's report of the shell's exit after
-/// its last prompt.  The server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 17] = [
+/// served tree over /bin, the listing through the mount, in the
+/// boot order, chmod through the mount refused by the boot tree,
+/// and chmod of the service, which prints nothing, and then the
+/// kernel's report of the shell's exit after its last prompt.  The
+/// server and the mount print nothing.
+const SERVE_OUTPUT: [&str; 21] = [
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
     "% ls /bin",
     "bind",
     "cat",
+    "chmod",
     "echo",
     "exportfs",
     "factor",
@@ -784,6 +792,9 @@ const SERVE_OUTPUT: [&str; 17] = [
     "sh",
     "sleep",
     "unmount",
+    "% chmod 600 /bin/echo",
+    "chmod: '/bin/echo' not supported",
+    "% chmod 600 '#s/boot'",
     "% sh: exited",
 ];
 
@@ -1545,9 +1556,9 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs, which are aarch64-only.  The programs are
 /// what the kernel and port's tests embed.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 14] = [
-    "bind", "cat", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount", "ps", "rm",
-    "sh", "sleep", "unmount",
+const USER_PROGRAMS: [&str; 15] = [
+    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount",
+    "ps", "rm", "sh", "sleep", "unmount",
 ];
 
 /// The target user programs are built for.

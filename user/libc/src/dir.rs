@@ -78,6 +78,33 @@ fn parse_record(record: &[u8]) -> Option<Entry<'_>> {
     Some(Entry { name, is_dir: mode & DMDIR != 0 })
 }
 
+/// A stat record that changes nothing but the mode, as Plan 9's
+/// nulldir leaves a Dir for dirwstat: every other number all ones
+/// and every string empty, which a wstat reads as "leave it as it
+/// is".  The record is the size, then the fields convD2M writes.
+pub fn nulldir(mode: u32) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let put_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+    let put_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+    let put_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+    put_u16(&mut buf, 0);
+    put_u16(&mut buf, u16::MAX);
+    put_u32(&mut buf, u32::MAX);
+    buf.push(u8::MAX);
+    put_u32(&mut buf, u32::MAX);
+    put_u64(&mut buf, u64::MAX);
+    put_u32(&mut buf, mode);
+    put_u32(&mut buf, u32::MAX);
+    put_u32(&mut buf, u32::MAX);
+    put_u64(&mut buf, u64::MAX);
+    for _ in 0..4 {
+        put_u16(&mut buf, 0);
+    }
+    let size = (buf.len() - 2) as u16;
+    buf[..2].copy_from_slice(&size.to_le_bytes());
+    buf
+}
+
 /// The entries a directory read of `buf` holds, as 9P stat records:
 /// each record its size and its fields, the next after it.  A
 /// truncated record ends the list, as a short read does.
@@ -146,6 +173,20 @@ mod tests {
             ],
             "a directory, a file, and a write-only file"
         );
+    }
+
+    #[test]
+    fn nulldir_changes_only_the_mode() {
+        let buf = nulldir(0o600);
+        // The size is the rest of the record, and the mode is where
+        // convD2M puts it: after the size, type, dev and qid.
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]) as usize, buf.len() - 2, "its size");
+        let mode = u32::from_le_bytes([buf[21], buf[22], buf[23], buf[24]]);
+        assert_eq!(mode, 0o600, "the mode");
+        // Every other number is all ones and every string empty.
+        assert!(buf[2..21].iter().all(|&b| b == 0xff), "the type, dev and qid");
+        assert!(buf[25..41].iter().all(|&b| b == 0xff), "the times and length");
+        assert!(buf[41..].iter().all(|&b| b == 0), "the strings");
     }
 
     #[test]
