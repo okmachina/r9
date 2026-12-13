@@ -31,7 +31,7 @@ use sys::DMDIR;
 use crate::chan::{Chan, ORCLOSE, ORDWR, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dev::{self, Dev, perm_ok};
 use crate::devpipe;
-use crate::error::{EEXIST, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
+use crate::error::{EBADCHAR, EEXIST, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
 use crate::fcall::Stat;
 #[cfg(not(test))]
 use crate::mcslock::{Lock, LockNode};
@@ -270,6 +270,47 @@ impl Dev for SrvDev {
         })
     }
 
+    /// Change a service's properties, as Plan 9's srvwstat: the
+    /// directory is refused, and for a service the mode masked to
+    /// 0777 becomes its permission, a new user its owner, and a new
+    /// name renames it, a slash in the name refused.  Plan 9 lets
+    /// only the owner or eve wstat; r9's caller is eve, as it has
+    /// no user model.  A rename onto a service that is already
+    /// there is refused, as a create of it is, so the registry's
+    /// names stay unique; and the rename is checked before
+    /// anything is applied, where Plan 9 applies the mode and
+    /// owner first, so a refused wstat changes nothing.  The rest
+    /// of the record is ignored, as Plan 9 ignores it.
+    fn wstat(&self, c: &Arc<Chan>, stat: &Stat) -> crate::Result<()> {
+        if c.qid().kind == QTDIR {
+            return Err(EPERM);
+        }
+        with_registry(|r| {
+            let Some(pos) = r.srvs.iter().position(|s| s.path == c.qid().path) else {
+                return Err(ENONEXIST);
+            };
+            if !stat.name.is_empty() && stat.name != r.srvs[pos].name {
+                if stat.name.contains('/') {
+                    return Err(EBADCHAR);
+                }
+                if r.srvs.iter().any(|s| s.name == stat.name) {
+                    return Err(EEXIST);
+                }
+            }
+            let srv = &mut r.srvs[pos];
+            if stat.mode != u32::MAX {
+                srv.perm = stat.mode & 0o777;
+            }
+            if !stat.uid.is_empty() {
+                srv.owner = stat.uid.clone();
+            }
+            if !stat.name.is_empty() {
+                srv.name = stat.name.clone();
+            }
+            Ok(())
+        })
+    }
+
     /// Read the root directory, as srvread does: a service file has
     /// no read of its own, as its open returns the pipe's channel.
     fn read(&self, c: &Arc<Chan>, buf: &mut [u8], offset: u64) -> crate::Result<u64> {
@@ -375,6 +416,45 @@ mod tests {
         assert_eq!(names(&read(&c, 0, 4096).expect("a dir read")), Vec::<String>::new(), "empty");
         assert_eq!(server.dev().read(&server, &mut buf, 0), Ok(0), "the hung-up pipe reads EOF");
         assert_eq!(SRV.remove(&walked).err(), Some(ENONEXIST), "twice");
+    }
+
+    #[test]
+    fn wstat_changes_a_service() {
+        let root = SRV.attach("").expect("attach #s");
+        let _boot = SRV.create(&root, "boot", ORDWR, 0o666).expect("create boot");
+        let _other = SRV.create(&root, "other", ORDWR, 0o666).expect("create other");
+        let walked = SRV.walk(&root, &["boot"]).expect("walk to boot");
+        // The directory is refused, as Plan 9 refuses it.
+        assert_eq!(SRV.wstat(&root, &Stat::unchanged()).err(), Some(EPERM), "the directory");
+        // Mode, owner and name apply together.
+        let mut stat = Stat::unchanged();
+        stat.mode = DMDIR | 0o600;
+        stat.uid = "sevki".into();
+        stat.name = "root".into();
+        SRV.wstat(&walked, &stat).expect("a wstat");
+        let (_, s) = SRV.stat(&walked).expect("stat, after");
+        assert_eq!(s.name, "root", "renamed");
+        assert_eq!(s.mode, 0o600, "the permission, masked");
+        assert_eq!(s.uid, "sevki", "the owner");
+        assert_eq!(SRV.walk(&root, &["boot"]).err(), Some(ENONEXIST), "the old name is gone");
+        SRV.walk(&root, &["root"]).expect("the new name walks");
+        // An unchanged record changes nothing.
+        SRV.wstat(&walked, &Stat::unchanged()).expect("an unchanged wstat");
+        let (_, s) = SRV.stat(&walked).expect("stat, unchanged");
+        assert_eq!((s.name.as_str(), s.mode), ("root", 0o600), "unchanged");
+        // A rename with a slash, or onto a service that is there,
+        // is refused and changes nothing, the mode included.
+        let mut stat = Stat::unchanged();
+        stat.mode = 0o777;
+        stat.name = "a/b".into();
+        assert_eq!(SRV.wstat(&walked, &stat).err(), Some(EBADCHAR), "a slash");
+        stat.name = "other".into();
+        assert_eq!(SRV.wstat(&walked, &stat).err(), Some(EEXIST), "onto another service");
+        let (_, s) = SRV.stat(&walked).expect("stat, refused");
+        assert_eq!((s.name.as_str(), s.mode), ("root", 0o600), "a refused wstat changes nothing");
+        // A service that has gone is not found.
+        SRV.remove(&walked).expect("remove root");
+        assert_eq!(SRV.wstat(&walked, &Stat::unchanged()).err(), Some(ENONEXIST), "gone");
     }
 
     #[test]

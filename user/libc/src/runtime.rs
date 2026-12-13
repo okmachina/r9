@@ -8,8 +8,8 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE, PREAD,
-    PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
+    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT, MOUNT, OPEN, PIPE,
+    PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -116,6 +116,28 @@ pub fn stat(name: &CStr, edir: &mut [u8]) -> i32 {
 /// record's length, or -1.
 pub fn fstat(fd: i32, edir: &mut [u8]) -> i32 {
     syscall(FSTAT, fd as u64, edir.as_mut_ptr().addr() as u64, edir.len() as u64, 0, 0, 0) as i32
+}
+
+/// Change the properties of the file `name` names to the stat
+/// record in `edir`'s, as Plan 9's wstat: a field of all ones, or
+/// an empty string, leaves that property as it is.  Return the
+/// record's length, or -1.
+pub fn wstat(name: &CStr, edir: &[u8]) -> i32 {
+    syscall(
+        WSTAT,
+        name.as_ptr().addr() as u64,
+        edir.as_ptr().addr() as u64,
+        edir.len() as u64,
+        0,
+        0,
+        0,
+    ) as i32
+}
+
+/// Change the properties of the file on `fd` to the stat record in
+/// `edir`'s, as Plan 9's fwstat.  Return the record's length, or -1.
+pub fn fwstat(fd: i32, edir: &[u8]) -> i32 {
+    syscall(FWSTAT, fd as u64, edir.as_ptr().addr() as u64, edir.len() as u64, 0, 0, 0) as i32
 }
 
 /// Bind the tree `name0` names on the directory `name1` names, as Plan 9's

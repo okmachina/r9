@@ -6,7 +6,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
-use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, ENOTSUP, Error};
+use crate::error::{
+    EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENONEXIST, ENOTDIR, ENOTSUP, Error,
+};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
 use crate::{devcons, devmnt, devpipe, devproc, devroot, devsrv};
@@ -72,6 +74,17 @@ pub trait Dev: Sync {
     /// A device that removes nothing refuses.
     fn remove(&self, c: &Arc<Chan>) -> crate::Result<()> {
         let _ = c;
+        Err(ENOTSUP)
+    }
+
+    /// Change the file's properties to `stat`'s, as Plan 9's
+    /// devwstat: a field of all ones, or an empty string, leaves
+    /// that property as it is, as a wstat record is read, and a
+    /// device applies the fields it has and ignores the rest, as
+    /// Plan 9's devices do.  A device whose files have no
+    /// properties to change refuses.
+    fn wstat(&self, c: &Arc<Chan>, stat: &Stat) -> crate::Result<()> {
+        let _ = (c, stat);
         Err(ENOTSUP)
     }
 }
@@ -328,6 +341,35 @@ pub(crate) fn create_name(
 pub(crate) fn remove_name(name: &str, pgrp: &Pgrp) -> Result<(), Error> {
     let c = walk_name(name, pgrp, false)?;
     c.dev().remove(&c).map_err(|err| nameerror(name, name.len(), err))
+}
+
+/// Change the properties of the file `name` names to `stat`'s, as
+/// Plan 9's syswstat through namec with Aaccess, and its wstat: the
+/// name resolved without domounting it, so a mount point is seen as
+/// one, and renaming it refused, as Plan 9 refuses, since which of
+/// the mount point and what is mounted on it would be renamed is
+/// ambiguous.  Any other change domounts, as an open does, so it
+/// lands on the mounted tree's root.  A failure past the walk shows
+/// the whole name, as a remove's does.
+pub(crate) fn wstat_name(name: &str, stat: &Stat, pgrp: &Pgrp) -> Result<(), Error> {
+    let mut c = walk_name(name, pgrp, false)?;
+    if let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        if !stat.name.is_empty() {
+            return Err(nameerror(name, name.len(), EISMTPT));
+        }
+        c = mount.target;
+    }
+    c.dev().wstat(&c, stat).map_err(|err| nameerror(name, name.len(), err))
+}
+
+/// Change the properties of the file `c` is on to `stat`'s, as Plan
+/// 9's sysfwstat and its wstat: renaming a mount point is refused,
+/// as wstat_name refuses it.
+pub(crate) fn wstat_chan(c: &Arc<Chan>, stat: &Stat, pgrp: &Pgrp) -> Result<(), Error> {
+    if !stat.name.is_empty() && !pgrp.mounts_at(c).is_empty() {
+        return Err(EISMTPT.into());
+    }
+    c.dev().wstat(c, stat).map_err(Error::from)
 }
 
 /// Walk `elem` in `c`, as Plan 9's walk: if `c` is a mount point, try

@@ -76,6 +76,25 @@ pub struct Stat {
 }
 
 impl Stat {
+    /// A record that changes nothing, as Plan 9's nulldir leaves a
+    /// Dir: every number all ones and every string empty, which a
+    /// wstat reads as "leave it as it is".  A caller sets the fields
+    /// it means to change.
+    pub fn unchanged() -> Stat {
+        Stat {
+            qid: Qid { path: u64::MAX, kind: u8::MAX },
+            vers: u32::MAX,
+            mode: u32::MAX,
+            atime: u32::MAX,
+            mtime: u32::MAX,
+            length: u64::MAX,
+            name: String::new(),
+            uid: String::new(),
+            gid: String::new(),
+            muid: String::new(),
+        }
+    }
+
     /// The core's wire form of the record, as Plan 9's convD2M: the
     /// type is the device's letter, the device 0, and the version
     /// rides in the qid.  The server answers a Tstat with this, where
@@ -189,6 +208,7 @@ mod tests {
         troundtrip(&Tmessage::Clunk { fid: 2 }, 8);
         troundtrip(&Tmessage::Remove { fid: 2 }, 9);
         troundtrip(&Tmessage::Stat { fid: 2 }, 10);
+        troundtrip(&Tmessage::Wstat { fid: 2, stat: Stat::unchanged().to_core('M') }, 11);
         rroundtrip(&Rmessage::Version { msize: 4096, version: VERSION9P.into() }, NOTAG);
         rroundtrip(&Rmessage::Auth { aqid: p9::Qid::file(7) }, 1);
         rroundtrip(&Rmessage::Attach { qid: p9::Qid::dir(0) }, 2);
@@ -218,6 +238,7 @@ mod tests {
             },
             10,
         );
+        rroundtrip(&Rmessage::Wstat, 11);
     }
 
     #[test]

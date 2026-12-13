@@ -234,6 +234,22 @@ pub fn remove(c: &Arc<Chan>) -> Result<(), Error> {
     }
 }
 
+/// Change the properties of the file `c` is on to `stat`'s, as Plan
+/// 9's mntwstat: a Twstat carrying the record, or the server's
+/// error.  The record goes as it stands, its type the mount's
+/// letter, as mntwstat sends the caller's bytes unchanged: the
+/// fields a wstat does not apply are the server's to ignore.
+pub fn wstat(c: &Arc<Chan>, stat: &Stat) -> Result<(), Error> {
+    let Some(mnt) = c.mnt() else {
+        return Err(EMOUNT.into());
+    };
+    let reply = rpc(mnt, p9::Tmessage::Wstat { fid: c.fid(), stat: stat.to_core('M') })?;
+    match reply {
+        p9::Rmessage::Wstat => Ok(()),
+        _ => Err(EMOUNT.into()),
+    }
+}
+
 /// Attach to the 9P server over `conn`, as Plan 9's bindmount does
 /// through devmnt's attach: the version handshake and the attach,
 /// returning the root channel, or the server's error.  An auth channel
@@ -362,6 +378,8 @@ fn dev_err(e: Error) -> &'static str {
             "not a directory" => ENOTDIR,
             "file is a directory" => crate::error::EISDIR,
             "i/o on hungup channel" => EHUNGUP,
+            "not supported" => crate::error::ENOTSUP,
+            "bad character in file name" => crate::error::EBADCHAR,
             _ => EMOUNT,
         },
     }
@@ -506,6 +524,10 @@ impl Dev for MntDev {
 
     fn remove(&self, c: &Arc<Chan>) -> crate::Result<()> {
         remove(c).map_err(dev_err)
+    }
+
+    fn wstat(&self, c: &Arc<Chan>, stat: &Stat) -> crate::Result<()> {
+        wstat(c, stat).map_err(dev_err)
     }
 
     /// Read from `c`, as Plan 9's mntread through mntrdwr: Treads at the
@@ -741,6 +763,45 @@ mod tests {
         // A directory with a file in it is not removed.
         let sub = MNT.walk(&root, &["sub"]).expect("walk");
         assert!(MNT.remove(&sub).is_err(), "a directory that is not empty");
+    }
+
+    #[test]
+    fn wstat_a_file() {
+        let (_server, root) = mounted();
+        let hello = MNT.walk(&root, &["hello"]).expect("walk");
+        // Mode, owner, times and length apply, and stat shows them.
+        let mut stat = Stat::unchanged();
+        stat.mode = 0o600;
+        stat.uid = "sevki".into();
+        stat.mtime = 42;
+        stat.length = 5;
+        MNT.wstat(&hello, &stat).expect("a wstat");
+        let (_, s) = MNT.stat(&hello).expect("stat, after");
+        assert_eq!(s.mode, 0o600, "the mode");
+        assert_eq!(s.uid, "sevki", "the owner");
+        assert_eq!(s.mtime, 42, "the mtime");
+        assert_eq!(s.length, 5, "truncated");
+        assert_eq!(s.name, "hello", "the name, unchanged");
+        // A rename moves it: the old name is gone, the new walks,
+        // and the fid is on the renamed file.
+        let mut stat = Stat::unchanged();
+        stat.name = "greeting".into();
+        MNT.wstat(&hello, &stat).expect("a rename");
+        assert_eq!(MNT.walk(&root, &["hello"]).err(), Some(ENONEXIST), "the old name");
+        MNT.walk(&root, &["greeting"]).expect("the new name");
+        let (_, s) = MNT.stat(&hello).expect("stat, renamed");
+        assert_eq!(s.name, "greeting", "the fid follows the rename");
+        // A rename onto a sibling, or to a name with a slash, is
+        // the server's error, read back as its static string.
+        let mut stat = Stat::unchanged();
+        stat.name = "sub".into();
+        assert_eq!(MNT.wstat(&hello, &stat).err(), Some(EEXIST), "onto a sibling");
+        stat.name = "a/b".into();
+        assert_eq!(
+            MNT.wstat(&hello, &stat).err(),
+            Some(crate::error::EBADCHAR),
+            "a slash in the name"
+        );
     }
 
     #[test]

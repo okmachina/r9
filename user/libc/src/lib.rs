@@ -21,7 +21,7 @@ mod parse;
 mod runtime;
 mod wait;
 
-pub use dir::{Entry, entries};
+pub use dir::{Entry, entries, nulldir};
 pub use lines::Lines;
 pub use math::{modf, sqrt};
 pub use parse::{atof, strtol};
@@ -30,7 +30,7 @@ pub use runtime::{
     ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
     RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, close, create, dup, errstr, exec,
-    exits, fork, fprint, fstat, mount, open, pipe, pread, pwrite, read, remove, rerrstr, rfork,
-    sbrk, seek, serve, sleep, stat, unmount, wait, werrstr, write,
+    exits, fork, fprint, fstat, fwstat, mount, open, pipe, pread, pwrite, read, remove, rerrstr,
+    rfork, sbrk, seek, serve, sleep, stat, unmount, wait, werrstr, write, wstat,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

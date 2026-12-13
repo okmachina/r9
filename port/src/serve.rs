@@ -13,8 +13,10 @@
 //! Authentication: there is none, as exportfs's Xauth says
 //! "authentication not required": a Tauth is refused with that
 //! string, and an attach carries NOFID, as devmnt's mount does.
-//! Twstat is refused: r9 has no wstat, as it has no WSTAT syscall
-//! and no Dev method for it.
+//! A Twstat is applied to the served tree through its device's
+//! wstat, as exportfs's Xwstat applies it with dirwstat; a tree
+//! whose device changes nothing, as the boot tree's does, refuses
+//! it with that device's error.
 
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -24,8 +26,8 @@ use jetstream_9p::core as p9;
 use jetstream_wireformat::Data;
 
 use crate::chan::{Chan, QTDIR, openmode};
-use crate::error::{EHUNGUP, ENOTDIR, ENOTSUP};
-use crate::fcall::{IOHDRSZ, MAXRPC, MAXWELEM, qid_to_core};
+use crate::error::{EHUNGUP, ENOTDIR};
+use crate::fcall::{IOHDRSZ, MAXRPC, MAXWELEM, qid_to_core, stat_from_core};
 
 /// The errors the server raises itself, as exportfs's own strings
 /// give them: Ebadfid, Edupfid, Eopen, Eversion, and "Too many path
@@ -89,7 +91,7 @@ impl Serve {
             p9::Tmessage::Clunk { fid } => result(self.clunk(fid)),
             p9::Tmessage::Remove { fid } => result(self.remove(fid)),
             p9::Tmessage::Stat { fid } => result(self.stat(fid)),
-            p9::Tmessage::Wstat { .. } => err(ENOTSUP),
+            p9::Tmessage::Wstat { fid, stat } => result(self.wstat(fid, stat)),
         }
     }
 
@@ -267,6 +269,19 @@ impl Serve {
         let c = self.fid(fid)?;
         let (dc, stat) = c.dev().stat(c)?;
         Ok(p9::Rmessage::Stat { stat: stat.to_core(dc) })
+    }
+
+    /// Change the properties of the file `fid` is on, as exportfs's
+    /// Xwstat does through dirwstat: the record applied by the
+    /// served tree's device, or its error.  A rename needs no
+    /// cached name updated, as exportfs updates its fid's: a
+    /// channel here carries no name, so the fid is on the renamed
+    /// file already.
+    fn wstat(&mut self, fid: u32, stat: p9::Stat) -> crate::Result<p9::Rmessage> {
+        let c = self.fid(fid)?.clone();
+        let (_, stat) = stat_from_core(stat)?;
+        c.dev().wstat(&c, &stat)?;
+        Ok(p9::Rmessage::Wstat)
     }
 }
 
@@ -637,7 +652,15 @@ mod tests {
                 },
             })),
             "not supported",
-            "r9 has no wstat"
+            "devroot changes nothing"
+        );
+        assert_eq!(
+            ename(s.dispatch(p9::Tmessage::Wstat {
+                fid: 9,
+                stat: crate::fcall::Stat::unchanged().to_core('M'),
+            })),
+            "Bad fid",
+            "a wstat of no fid"
         );
         assert_eq!(
             s.dispatch(p9::Tmessage::Flush { oldtag: 7 }),
@@ -731,10 +754,61 @@ mod tests {
             Some(crate::error::Error::Msg("not supported".into())),
             "devroot creates nothing"
         );
+        // A wstat through the mount is the backend's refusal, read
+        // back as its static string.
+        let mut stat = crate::fcall::Stat::unchanged();
+        stat.mode = 0o600;
+        assert_eq!(
+            devmnt::MNT.wstat(&echo, &stat).err(),
+            Some(crate::error::ENOTSUP),
+            "devroot changes nothing"
+        );
         // Dropping the mount's channels closes the connection, so the
         // server ends cleanly.
         drop(bin);
         drop(echo);
+        drop(mounted);
+        server_thread.join().expect("the server thread");
+    }
+
+    #[test]
+    fn wstat_through_a_mount_applies_to_the_served_tree() {
+        use crate::chan::ORDWR;
+        use crate::devsrv;
+        use crate::fake::TEST_CURRENT;
+        use crate::proc::init_current;
+        init_current(&TEST_CURRENT);
+        let (server_conn, client_conn) = pipe();
+        // Serve #s, with a service posted on it: the registry is
+        // per test thread, so the service is created in the
+        // server's thread, where the served tree reads it.
+        let server_thread = std::thread::spawn(move || {
+            init_current(&TEST_CURRENT);
+            let root = devsrv::SRV.attach("").expect("attach #s");
+            let _posted = devsrv::SRV.create(&root, "boot", ORDWR, 0o666).expect("post boot");
+            serve(&server_conn, root).expect("the server")
+        });
+        let mounted = devmnt::mount(client_conn, None, "").expect("a mount");
+        let boot = devmnt::MNT.walk(&mounted, &["boot"]).expect("walk to boot");
+        // Mode, owner and rename through the mount, applied to
+        // the served tree by its device's wstat.
+        let mut stat = crate::fcall::Stat::unchanged();
+        stat.mode = 0o600;
+        stat.uid = "sevki".into();
+        stat.name = "root".into();
+        devmnt::MNT.wstat(&boot, &stat).expect("a wstat through the mount");
+        let (dc, s) = devmnt::stat(&boot).expect("stat, after");
+        assert_eq!(dc, 's', "the served device's letter");
+        assert_eq!(s.name, "root", "renamed");
+        assert_eq!(s.mode, 0o600, "the permission");
+        assert_eq!(s.uid, "sevki", "the owner");
+        assert_eq!(
+            devmnt::MNT.walk(&mounted, &["boot"]).err(),
+            Some(crate::error::ENONEXIST),
+            "the old name is gone"
+        );
+        devmnt::MNT.walk(&mounted, &["root"]).expect("the new name walks");
+        drop(boot);
         drop(mounted);
         server_thread.join().expect("the server thread");
     }

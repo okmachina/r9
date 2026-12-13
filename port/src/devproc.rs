@@ -16,9 +16,9 @@
 //! reason, not faked: the register files and `proc`, because r9 has
 //! no arch register-save primitive to read a stopped process's
 //! registers from, and no stable C layout of its Proc to copy; the
-//! EDF ctl commands, because r9 has no EDF scheduler; `procwstat`,
-//! because r9 has no wstat syscall; kernel addresses in `mem`,
-//! because r9 has no kernel memory map exposed to port code; and a
+//! EDF ctl commands, because r9 has no EDF scheduler; kernel
+//! addresses in `mem`, because r9 has no kernel memory map exposed
+//! to port code; and a
 //! note to a process asleep on a Rendez, which is not woken by it
 //! (see `post_note` in proctab: waking it needs a rendval, a
 //! scheduler change, not a device one).
@@ -393,7 +393,7 @@ fn status(info: &ProcInfo) -> [u8; STATSIZE] {
     let s = format!(
         "{text:<w$}{user:<w$}{state:<12}{t0:>11} {t1:>11} {t2:>11} {t3:>11} {t4:>11} {t5:>11} {mem:>11} {bp:>11} {pri:>11} ",
         text = cstr(&info.text()),
-        user = USER,
+        user = info.user(),
         state = state_name(info),
         t0 = 0,
         t1 = 0,
@@ -877,6 +877,23 @@ fn stat_dir(info: &ProcInfo) -> Stat {
         mtime: 0,
         length: 0,
         name: format!("{}", info.pid),
+        uid: info.user(),
+        gid: info.user(),
+        muid: info.user(),
+    }
+}
+
+/// A stat record for the root, as Plan 9's stat for it: its name
+/// "#p", its owner eve, its mode the directory's.
+fn stat_root() -> Stat {
+    Stat {
+        qid: Qid { path: QDIR, kind: QTDIR },
+        vers: 0,
+        mode: DMDIR | DIR_MODE,
+        atime: 0,
+        mtime: 0,
+        length: 0,
+        name: "#p".into(),
         uid: USER.into(),
         gid: USER.into(),
         muid: USER.into(),
@@ -912,9 +929,9 @@ fn stat_file(info: &ProcInfo, file: &File) -> Stat {
         mtime: 0,
         length,
         name: file.name.into(),
-        uid: USER.into(),
-        gid: USER.into(),
-        muid: USER.into(),
+        uid: info.user(),
+        gid: info.user(),
+        muid: info.user(),
     }
 }
 
@@ -1255,6 +1272,52 @@ impl Dev for ProcDev {
                 QREGS | QKREGS | QFPREGS => Err(ENOREG),
                 _ => Err(EGREG),
             }
+        })
+    }
+
+    /// Stat the file `c` is on, as Plan 9's procstat does through
+    /// procgen: the root, the trace file, a process's directory, or
+    /// one of its files, and a process that has gone is not found.
+    fn stat(&self, c: &Arc<Chan>) -> crate::Result<(char, Stat)> {
+        let path = c.qid().path;
+        if path == QDIR {
+            return Ok(('p', stat_root()));
+        }
+        if path == QTRACE {
+            return Ok(('p', stat_trace()));
+        }
+        let info = proc_of(path).ok_or(ENONEXIST)?;
+        if c.qid().kind == QTDIR {
+            return Ok(('p', stat_dir(&info)));
+        }
+        let file = file_of(path).ok_or(ENONEXIST)?;
+        Ok(('p', stat_file(&info, file)))
+    }
+
+    /// Change a process's properties, as Plan 9's procwstat: a
+    /// directory and the trace file are refused, and for a file of
+    /// a process the user and the mode are the fields that apply —
+    /// the mode masked to 0777 becomes the process's procmode, and
+    /// a new user becomes its user.  Plan 9 lets only eve change
+    /// the user and the owner or eve wstat at all; r9's caller is
+    /// eve, as it has no user model, so both checks pass.  The
+    /// rest of the record is ignored, as Plan 9 ignores it.
+    fn wstat(&self, c: &Arc<Chan>, stat: &Stat) -> crate::Result<()> {
+        if c.qid().kind == QTDIR || c.qid().path == QTRACE {
+            return Err(EPERM);
+        }
+        let info = proc_of(c.qid().path).ok_or(ENONEXIST)?;
+        with_debug(&info, || {
+            if info.state() == State::Exited {
+                return Err(EPROCDIED);
+            }
+            if !stat.uid.is_empty() && stat.uid != info.user() {
+                info.set_user(stat.uid.clone());
+            }
+            if stat.mode != u32::MAX {
+                info.set_procmode(stat.mode & 0o777);
+            }
+            Ok(())
         })
     }
 
@@ -1747,6 +1810,57 @@ mod tests {
         let text = read(&fd, 0, 4096).expect("a read");
         let text = core::str::from_utf8(&text).expect("utf8");
         assert!(text.contains("  0 "), "fd 0 listed");
+        proctab::unregister(info.pid);
+    }
+
+    #[test]
+    fn procwstat_changes_mode_and_user() {
+        let pid = next_pid();
+        let info = make_info(pid);
+        let root = PROC.attach("").expect("attach");
+        let walk = |path: &str| {
+            let elems: Vec<&str> = path.split('/').collect();
+            PROC.walk(&root, &elems).expect("a walk")
+        };
+        // A directory and the trace file are refused, as Plan 9
+        // refuses them.
+        let dir = walk(&format!("{pid}"));
+        assert_eq!(PROC.wstat(&dir, &Stat::unchanged()).err(), Some(EPERM), "a directory");
+        let trace = walk("trace");
+        assert_eq!(PROC.wstat(&trace, &Stat::unchanged()).err(), Some(EPERM), "the trace file");
+        // The mode becomes the procmode, masked to 0777, and the
+        // files whose table mode is 0 show it.
+        let ctl = walk(&format!("{pid}/ctl"));
+        let mut stat = Stat::unchanged();
+        stat.mode = DMDIR | 0o640;
+        PROC.wstat(&ctl, &stat).expect("a wstat");
+        assert_eq!(info.procmode(), 0o640, "the procmode");
+        let (_, s) = PROC.stat(&ctl).expect("stat ctl");
+        assert_eq!(s.mode, 0o640, "ctl's mode is the procmode");
+        assert_eq!(s.uid, "eve", "the user, before");
+        // A new user becomes the process's, in its files' records
+        // and its status; an unchanged record changes nothing.
+        let mut stat = Stat::unchanged();
+        stat.uid = "sevki".into();
+        PROC.wstat(&ctl, &stat).expect("a wstat");
+        PROC.wstat(&ctl, &Stat::unchanged()).expect("an unchanged wstat");
+        assert_eq!(info.user(), "sevki", "the user");
+        assert_eq!(info.procmode(), 0o640, "the procmode, unchanged");
+        let (_, s) = PROC.stat(&ctl).expect("stat ctl");
+        assert_eq!(s.uid, "sevki", "ctl's owner");
+        let status = open_path(&format!("{pid}/status"), OREAD).expect("status");
+        let text = read(&status, 0, 512).expect("a read");
+        let text = core::str::from_utf8(&text).expect("utf8");
+        assert!(text.contains("sevki"), "the status user");
+        // The root and the directory stat as themselves.
+        let (dc, s) = PROC.stat(&root).expect("stat root");
+        assert_eq!((dc, s.name.as_str(), s.mode), ('p', "#p", DMDIR | 0o555), "the root");
+        let (_, s) = PROC.stat(&dir).expect("stat dir");
+        assert_eq!(s.name, format!("{pid}"), "the directory's name");
+        assert_eq!(s.uid, "sevki", "the directory's owner");
+        // A dead process is refused.
+        info.set_state(State::Exited);
+        assert_eq!(PROC.wstat(&ctl, &Stat::unchanged()).err(), Some(EPROCDIED), "dead");
         proctab::unregister(info.pid);
     }
 
