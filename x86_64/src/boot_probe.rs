@@ -1,12 +1,12 @@
 //! One built-in ring-3 task, until x86-64 can load a normal user program.
 
 use crate::boot_mapping::with_frame;
-use crate::dat::{Gdt, KStack, Mach, PTable, Stack};
-use crate::proc::{Label, swtch};
+use crate::dat::{KStack, Mach, PTable, Stack};
+use crate::proc::{self, Label, swtch};
 use crate::user_tables::{self, MapError, UserPage, UserRoot, read_cr3};
 use core::arch::{asm, global_asm};
 use core::ptr;
-use port::dat::Perm;
+use port::dat::{Perm, UserRegs};
 use port::elf::{self, Elf, Machine};
 use port::mcslock::{Lock, LockNode};
 use port::mem::{PAGE_SIZE_4K as PAGE_SIZE, PhysAddr};
@@ -16,8 +16,10 @@ const TEXT: usize = 0x10000;
 // Force the stack to use a different level-1 table from the ELF text.
 const STACK: usize = 0x20_0000;
 
-pub(crate) const USER_CS: u16 = Gdt::utextsel() | 3;
-pub(crate) const USER_SS: u16 = Gdt::udatasel() | 3;
+const ARG0: &[u8; 8] = b"r9probe\0";
+const ARG0_VA: usize = STACK + PAGE_SIZE - ARG0.len();
+const ARGV: usize = ARG0_VA - 16;
+const INITIAL_SP: usize = ARGV & !15;
 
 global_asm!(
     r#"
@@ -42,6 +44,37 @@ r9_user_probe_start:
 .Lphdr_end:
 .Lentry:
     // This code has only local branches and needs no relocations.
+    // Before touching scratch registers, verify the portable entry contract.
+    orq %rbx, %rax
+    orq %rcx, %rax
+    orq %rdx, %rax
+    orq %rbp, %rax
+    orq %r8, %rax
+    orq %r9, %rax
+    orq %r10, %rax
+    orq %r11, %rax
+    orq %r12, %rax
+    orq %r13, %rax
+    orq %r14, %rax
+    orq %r15, %rax
+    jne 1f
+    cmpq ${initial_rsp}, %rsp
+    jne 1f
+    cmpq $0, (%rsp)
+    jne 1f
+    cmpq $1, %rdi
+    jne 1f
+    cmpq ${argv}, %rsi
+    jne 1f
+    cmpq $0, 8(%rsi)
+    jne 1f
+    movq (%rsi), %rax
+    cmpq ${arg0_va}, %rax
+    jne 1f
+    movabsq ${arg0_bytes}, %rdx
+    cmpq %rdx, (%rax)
+    jne 1f
+
     movw %cs, %ax
     andl $3, %eax
     cmpl $3, %eax
@@ -74,6 +107,10 @@ r9_user_probe_end:
     machine = const Machine::X86_64 as u16,
     text = const TEXT,
     page_size = const PAGE_SIZE,
+    initial_rsp = const INITIAL_SP - 8,
+    argv = const ARGV,
+    arg0_va = const ARG0_VA,
+    arg0_bytes = const u64::from_le_bytes(*ARG0),
     sysr1 = const sys::SYSR1,
     exits = const sys::EXITS,
     options(att_syntax)
@@ -161,7 +198,11 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
         init_frame(mach, text, |dst| {
             ptr::copy_nonoverlapping(segment.file.as_ptr(), dst, segment.file.len());
         });
-        init_frame(mach, stack, |_| {});
+        init_frame(mach, stack, |dst| {
+            let arg0_va = (ARG0_VA as u64).to_le_bytes();
+            ptr::copy_nonoverlapping(arg0_va.as_ptr(), dst.add(ARGV - STACK), arg0_va.len());
+            ptr::copy_nonoverlapping(ARG0.as_ptr(), dst.add(ARG0_VA - STACK), ARG0.len());
+        });
         root.map(mach, TEXT, text, Perm::Text).expect("map probe text");
         root.map(mach, STACK, stack, Perm::Data).expect("map probe stack");
         // Root + three tables for text + one more table for stack + two leaves.
@@ -315,25 +356,9 @@ extern "C" fn enter() -> ! {
     assert_eq!(read_cr3(), root);
     crate::println!("x86-64 userspace: selected independent page-table root");
     crate::println!("x86-64 userspace: entering ELF");
-    // SAFETY: install mapped the two user pages above, and Mach::init
-    // installed the selectors, TSS and per-CPU syscall stack. Keep
-    // interrupts disabled until x86-64 has a userspace scheduler.
-    unsafe {
-        asm!(
-            "push {ss}",
-            "push {sp}",
-            "push 2",
-            "push {cs}",
-            "push {ip}",
-            "swapgs",
-            "iretq",
-            ss = const USER_SS,
-            sp = const STACK + PAGE_SIZE,
-            cs = const USER_CS,
-            ip = in(reg) entry,
-            options(noreturn)
-        )
-    }
+    // SAFETY: the active probe root maps its initialized text and stack,
+    // and run installed the trusted entry stack on this CPU.
+    unsafe { proc::enter_user(UserRegs { pc: entry, sp: INITIAL_SP, argc: 1, argv: ARGV }) }
 }
 
 pub(crate) fn finish() -> ! {
@@ -347,6 +372,9 @@ pub(crate) fn finish() -> ! {
     // SAFETY: reached via the EXITS syscall stub after it restored kernel GS.
     assert_eq!(unsafe { Mach::current_address() }, expected_mach);
     crate::println!("x86-64 userspace: CPU-local Mach verified in syscall");
+    // The probe reaches EXITS only after checking the incoming registers,
+    // stack and arguments, then returning from SYSR1.
+    crate::println!("x86-64 userspace: program-entry ABI verified");
     crate::println!("x86-64 userspace: SYSR1 round trip passed");
     // SAFETY: the trusted stack and kernel are mapped in the saved root.
     // The original continuation takes ownership of the inactive space.
