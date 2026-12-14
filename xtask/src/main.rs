@@ -1216,8 +1216,10 @@ impl TestStep {
     }
 
     fn run(self) -> Result<()> {
-        // port's ELF tests, and the aarch64 kernel, embed user programs.
+        // The host ELF tests validate images emitted for both guest targets.
         let user_bin = build_user(Arch::Aarch64, Profile::Debug, self.verbose)?;
+        let x86_user_bin = build_user(Arch::X86_64, Profile::Debug, self.verbose)?
+            .ok_or("missing x86-64 user programs for ELF tests")?;
 
         let mut all_cmd_args = Vec::new();
 
@@ -1328,6 +1330,7 @@ impl TestStep {
             let mut cmd = Command::new(cargo());
             cmd.current_dir(workspace());
             set_user_bin(&mut cmd, &user_bin);
+            cmd.env("R9_USER_BIN_X86_64", &x86_user_bin);
 
             cmd.args(cmd_args);
             if self.json_output {
@@ -1542,32 +1545,35 @@ fn workspace() -> PathBuf {
     Path::new(&env!("CARGO_MANIFEST_DIR")).ancestors().nth(1).unwrap().to_path_buf()
 }
 
-/// The user libraries and programs, which are aarch64-only.  The programs are
-/// what the kernel and port's tests embed.
+/// The user libraries and programs. The kernel and port's tests embed these
+/// programs after building them for the guest.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
 const USER_PROGRAMS: [&str; 14] = [
     "bind", "cat", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount", "ps", "rm",
     "sh", "sleep", "unmount",
 ];
 
-/// The target user programs are built for.
-const USER_TARGET: &str = "aarch64-unknown-none";
-
 /// Build the user programs for `arch`, and return the directory they're in,
 /// or None if `arch` has none.  This must run before anything that embeds
 /// them is compiled, which finds them through R9_USER_BIN.
 fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<PathBuf>> {
-    if arch != Arch::Aarch64 {
-        return Ok(None);
-    }
+    let target = match arch {
+        Arch::Aarch64 => "aarch64-unknown-none",
+        Arch::X86_64 => "x86_64-unknown-none",
+        Arch::Riscv64 => return Ok(None),
+    };
     let ld = workspace().join("user/lib/user.ld");
     let mut cmd = Command::new(cargo());
     cmd.current_dir(workspace());
     cmd.arg("build");
     for p in USER_PROGRAMS {
+        // The exec regression has AArch64-specific FP/SIMD checks.
+        if p == "exectest" && arch != Arch::Aarch64 {
+            continue;
+        }
         cmd.arg("--package").arg(p);
     }
-    cmd.arg("--target").arg(USER_TARGET);
+    cmd.arg("--target").arg(target);
     if profile == Profile::Release {
         cmd.arg("--release");
     }
@@ -1585,7 +1591,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     if !status.success() {
         return Err("build user programs failed".into());
     }
-    Ok(Some(workspace().join("target").join(USER_TARGET).join(profile.dir())))
+    Ok(Some(workspace().join("target").join(target).join(profile.dir())))
 }
 
 /// Tell `cmd`'s compiles where the user programs are.

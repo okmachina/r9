@@ -239,7 +239,29 @@ mod tests {
 
     #[test]
     fn elftest_parses() {
-        let elf = parse(ELFTEST).expect("elftest didn't parse");
+        assert_elftest_layout(parse(ELFTEST).expect("elftest didn't parse"));
+    }
+
+    #[test]
+    fn x86_64_user_images_parse() {
+        let dir = std::env::var_os("R9_USER_BIN_X86_64")
+            .expect("run cargo xtask test to build the x86-64 ELF fixtures");
+        let dir = std::path::Path::new(&dir);
+        for name in ["elftest", "sh", "echo"] {
+            let path = dir.join(name);
+            let image = std::fs::read(&path)
+                .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()));
+            let elf = parse_for(&image, Machine::X86_64)
+                .unwrap_or_else(|err| panic!("{name}: invalid x86-64 ELF: {err:?}"));
+            assert_eq!(parse_for(&image, Machine::Aarch64).err(), Some(ElfError::WrongMachine));
+            assert_eq!(elf.segments().next().expect("text segment").vaddr, 0x10000);
+            if name == "elftest" {
+                assert_elftest_layout(elf);
+            }
+        }
+    }
+
+    fn assert_elftest_layout(elf: Elf<'_>) {
         let segs: Vec<_> = elf.segments().collect();
         let perms: Vec<_> = segs.iter().map(|s| s.perm).collect();
         assert_eq!(perms, [Perm::Text, Perm::Rodata, Perm::Data]);
