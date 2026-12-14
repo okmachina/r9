@@ -23,6 +23,7 @@ pub use sys::{
 
 /// Make system call `nr`: svc #0, with the number in x8, the arguments in x0
 /// to x5 and the result in x0.  The kernel preserves every other register.
+#[cfg(target_arch = "aarch64")]
 fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     let r;
     // SAFETY: the kernel only reads the arguments it's given, and only
@@ -43,13 +44,38 @@ fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
     r
 }
 
+/// The x86-64 SYSCALL ABI uses rax for the number and result, and clobbers
+/// rcx and r11 with the user return PC and flags.
+#[cfg(target_arch = "x86_64")]
+fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let r;
+    // SAFETY: the registers match the r9 x86-64 entry stub; it restores
+    // user rsp and the other argument registers on return.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") nr => r,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            in("r9") a5,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        )
+    };
+    r
+}
+
 unsafe extern "C" {
     fn main(argc: usize, argv: *const *const u8);
 }
 
-/// The program's entry.  The kernel starts it like a call, with x0 = argc,
-/// x1 = argv and sp aligned, and nothing to return to.  If main returns, the
-/// program exits with "main", as Plan 9's _main does.
+/// The program's entry. The kernel passes argc and argv using the target's
+/// C calling convention, with the expected stack alignment and nothing to
+/// return to. If main returns, exit with "main", as Plan 9's _main does.
 #[unsafe(no_mangle)]
 extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: the program defines main, and argv is what the kernel pushed.

@@ -15,7 +15,8 @@ SECTIONS {
 	. = ALIGN(4096);
 	.rodata : { *(.rodata*) } :rodata
 	. = ALIGN(4096);
-	.data : { *(.data*) } :data
+	/* Keep the GOT file-backed before the zero-fill tail. */
+	.data : { *(.data*) *(.got .got.*) } :data
 	.bss : { *(.bss*) *(COMMON) } :data
 	PROVIDE(end = .);
 	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
