@@ -334,6 +334,9 @@ pub struct Proc<A: ProcArch> {
     /// The process's name space, as Plan 9's up->pgrp, which it may
     /// share with other processes.  newproc starts with an empty one.
     pub(crate) pgrp: Arc<Pgrp>,
+    /// The process's environment, as Plan 9's up->egrp, which it may
+    /// share with other processes.  newproc starts with an empty one.
+    pub(crate) egrp: Arc<crate::devenv::Egrp>,
     /// Set by pexit.  Empty means success, as in Plan 9.
     pub(crate) exit_status: Vec<u8>,
     /// The error string of the last syscall that failed, NUL-terminated, as

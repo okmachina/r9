@@ -622,7 +622,15 @@ impl QemuStep {
                 }
                 if boot_smoke {
                     cmd.args([
-                        "-smp", "2", "-m", "1024", "-nic", "none", "-monitor", "none", "-no-reboot",
+                        "-smp",
+                        "2",
+                        "-m",
+                        "1024",
+                        "-nic",
+                        "none",
+                        "-monitor",
+                        "none",
+                        "-no-reboot",
                     ]);
                 } else {
                     cmd.args(["-smp", "8", "-s", "-m", "8192"]);
@@ -667,7 +675,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// file where nothing creates one, and rm of a file no device removes,
 /// both refused; then the process filesystem: ls /proc and ps, which
 /// must list the shell and themselves; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 25] = [
+const SHELL_INPUT: [&[u8]; 29] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -691,6 +699,14 @@ const SHELL_INPUT: [&[u8]; 25] = [
     b"rm /bin/echo\r",
     b"ls /proc\r",
     b"ps\r",
+    // The environment: x, set by assignment earlier, is in /env;
+    // a redirect creates y there from it; a command writing /env
+    // itself sets z, which the next job on the line expands; and
+    // ls lists the group, status first, as it was created first.
+    b"echo $x > /env/y\r",
+    b"cat /env/y\r",
+    b"echo -n fromenv > /env/z; echo $z\r",
+    b"ls /env\r",
     // Serve /bin on #s/boot in the background, sleep a second so the
     // service is created before mounting it, mount the served tree
     // over /bin, and list it through the mount.
@@ -760,6 +776,23 @@ const BIND_OUTPUT: [&str; 15] = [
     "sh: /bin/new: '/bin/new' not supported",
     "% rm /bin/echo",
     "rm: '/bin/echo' not supported",
+];
+
+/// What the shell's session prints for the environment, after `ps`:
+/// the redirect creating /env/y from $x, cat reading it back, a
+/// command writing /env/z and the next job expanding $z, and ls
+/// listing the group in creation order.
+const ENV_OUTPUT: [&str; 10] = [
+    "% echo $x > /env/y",
+    "% cat /env/y",
+    "hello",
+    "% echo -n fromenv > /env/z; echo $z",
+    "fromenv",
+    "% ls /env",
+    "status",
+    "x",
+    "y",
+    "z",
 ];
 
 /// What the shell's session prints after `ps`: exportfs serving /bin
@@ -860,7 +893,8 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
         if l.starts_with(PROMPT) {
             break;
         }
-        if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/') {
+        if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/')
+        {
             return None;
         }
         pids += 1;
@@ -1040,7 +1074,13 @@ impl SmokeStep {
         // BIND_OUTPUT: ls /proc and ps, and after it the serve
         // round-trip and the shell's exit.
         let proc_at = bind_at.and_then(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
-        let serve_ok = proc_at.is_some_and(|p| {
+        // Then the environment, right after the /proc listing,
+        // and the serve round-trip right after that.
+        let env_at = proc_at.and_then(|p| {
+            (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
+                .then_some(p + ENV_OUTPUT.len())
+        });
+        let serve_ok = env_at.is_some_and(|p| {
             lines.len() >= p + SERVE_OUTPUT.len()
                 && lines[p..p + SERVE_OUTPUT.len()] == SERVE_OUTPUT
         });
@@ -1093,6 +1133,12 @@ impl SmokeStep {
                 "timed out before the /proc listing finished".to_string()
             } else {
                 "the /proc listing isn't right".to_string()
+            })
+        } else if env_at.is_none() {
+            Some(if timed_out {
+                "timed out before the environment round-trip finished".to_string()
+            } else {
+                "the environment round-trip isn't right".to_string()
             })
         } else if !serve_ok {
             Some(if timed_out {
