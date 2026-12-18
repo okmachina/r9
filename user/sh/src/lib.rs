@@ -2,9 +2,10 @@
 //! on the host: splitting a command into words as rc's lexer does, and
 //! finding the file to exec as rc's searchpath does.  Neither touches the
 //! heap, which never frees, since the shell reads commands until the end of
-//! its input.  The shell's variables are here too, a table the shell owns
-//! and passes to the parser, since r9 has no environment group yet for rc's
-//! variables to live in.
+//! its input.  The shell's variables are here too, a table the parser
+//! expands from: it is a cache of the process's environment, /env, which
+//! the shell reloads before parsing each job and writes assignments
+//! through to, as rc's variables live in its environment group.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -159,10 +160,15 @@ pub struct Var {
     vlen: usize,
 }
 
-/// The shell's variables, a table the shell owns, as rc's are the
-/// process's environment, which r9 has no group for yet.  `status` is one
-/// of them, set by the shell after each command, so `$status` is the last
-/// command's status, as rc's is.
+/// The shell's variables, a cache of its environment in /env, as
+/// rc's are the process's environment group: the shell reloads it
+/// before parsing each job, so a variable a command set in /env is
+/// visible to the next, and writes assignments through to /env, so
+/// a command sees them there.  `status` is one of them, set by the
+/// shell after each command, so `$status` is the last command's
+/// status, as rc's is.  A value longer than MAXVALUE, or a name
+/// longer than MAXNAME, stays in /env but not in the cache, so it
+/// doesn't expand.
 #[derive(Debug)]
 pub struct Vars {
     vars: [Var; MAXVARS],
@@ -182,6 +188,13 @@ impl Vars {
     /// No variables.
     pub fn new() -> Self {
         Vars::default()
+    }
+
+    /// No variables again, as the shell clears the cache before
+    /// reloading it from /env, so a variable removed there stops
+    /// expanding.
+    pub fn clear(&mut self) {
+        self.nvars = 0;
     }
 
     /// The value of `name`, or none if it isn't set.

@@ -15,10 +15,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use libc::{
-    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, create, dup, exec, exits, fork, fprint,
-    open, pipe, read, rerrstr, seek, wait, werrstr, write,
+    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, create, dup, entries, exec, exits, fork,
+    fprint, open, pipe, read, rerrstr, seek, wait, werrstr, write,
 };
-use sh::{MAXSTAGES, Parsed, ParseOut, Stage, Vars, assignment, file, parse};
+use sh::{MAXSTAGES, MAXVALUE, ParseOut, Parsed, Stage, Vars, assignment, file, parse};
 
 /// The longest command, its lines together, as a Biobuf's.
 const CMDSIZE: usize = 8 * 1024;
@@ -46,7 +46,11 @@ struct Shell {
 
 impl Shell {
     fn new() -> Self {
-        Shell { vars: Vars::new(), reaped: [Reaped { pid: 0, msg: [0; ERRMAX], len: 0 }; MAXREAPED], nreaped: 0 }
+        Shell {
+            vars: Vars::new(),
+            reaped: [Reaped { pid: 0, msg: [0; ERRMAX], len: 0 }; MAXREAPED],
+            nreaped: 0,
+        }
     }
 
     /// Keep a background child's exit for `await`, if there's room.
@@ -126,9 +130,95 @@ fn status_len(status: &[u8; ERRMAX]) -> usize {
 }
 
 /// Set the shell's `status` variable to `status`, as rc's is the last
-/// command's status.
+/// command's status, in /env as in the cache.
 fn set_status(sh: &mut Shell, status: &[u8]) {
     sh.vars.set(b"status", status);
+    env_set(b"status", status);
+}
+
+/// The path of the variable `name` in /env, written into `buf`, or
+/// none if it won't fit.
+fn env_path<'a>(name: &[u8], buf: &'a mut [u8; 160]) -> Option<&'a core::ffi::CStr> {
+    let n = 5 + name.len();
+    if n >= buf.len() {
+        return None;
+    }
+    buf[..5].copy_from_slice(b"/env/");
+    buf[5..n].copy_from_slice(name);
+    buf[n] = 0;
+    core::ffi::CStr::from_bytes_with_nul(&buf[..=n]).ok()
+}
+
+/// Set the variable `name` to `value` in /env, creating it if it
+/// isn't there, as rc's assignment writes its environment group.
+/// A failure is silent: the cache still holds it for expansion,
+/// and a shell whose /env is gone still runs commands.
+fn env_set(name: &[u8], value: &[u8]) {
+    let mut buf = [0; 160];
+    let Some(path) = env_path(name, &mut buf) else {
+        return;
+    };
+    let mut fd = open(path, OWRITE | OTRUNC);
+    if fd < 0 {
+        fd = create(path, OWRITE, 0o666);
+    }
+    if fd < 0 {
+        return;
+    }
+    write(fd, value);
+    close(fd);
+}
+
+/// Reload the shell's variables from /env, as rc reads its
+/// environment group: every file there is a variable, and one
+/// removed there stops expanding.  A failure to open /env leaves
+/// the cache as it is.
+fn env_load(vars: &mut Vars) {
+    let fd = open(c"/env", OREAD);
+    if fd < 0 {
+        return;
+    }
+    let mut dir = [0u8; 8192];
+    let mut len = 0;
+    loop {
+        let n = read(fd, &mut dir[len..]);
+        if n <= 0 {
+            break;
+        }
+        len += n as usize;
+        if len == dir.len() {
+            break;
+        }
+    }
+    close(fd);
+    // The names first, as entries borrows the buffer they came in.
+    let names: Vec<Vec<u8>> =
+        entries(&dir[..len]).into_iter().filter(|e| !e.is_dir).map(|e| e.name.to_vec()).collect();
+    vars.clear();
+    for name in &names {
+        let mut buf = [0; 160];
+        let Some(path) = env_path(name, &mut buf) else {
+            continue;
+        };
+        let fd = open(path, OREAD);
+        if fd < 0 {
+            continue;
+        }
+        let mut value = [0u8; MAXVALUE];
+        let mut vlen = 0;
+        loop {
+            let n = read(fd, &mut value[vlen..]);
+            if n <= 0 {
+                break;
+            }
+            vlen += n as usize;
+            if vlen == value.len() {
+                break;
+            }
+        }
+        close(fd);
+        vars.set(name, &value[..vlen]);
+    }
 }
 
 /// Apply one redirect in the child, as rc's does before exec: open its
@@ -454,7 +544,9 @@ fn run_job(sh: &mut Shell, words: &[u8], out: &ParseOut, status: &mut [u8]) -> u
     if nassign > 0 {
         for w in &first_words[..nassign] {
             if let Some((name, vstart)) = assignment(w.to_bytes()) {
-                sh.vars.set(name, &w.to_bytes()[vstart..]);
+                let value = &w.to_bytes()[vstart..];
+                sh.vars.set(name, value);
+                env_set(name, value);
             }
         }
         if nassign == first_words.len() && stages.len() == 1 {
@@ -511,6 +603,10 @@ fn run_job(sh: &mut Shell, words: &[u8], out: &ParseOut, status: &mut [u8]) -> u
 #[unsafe(no_mangle)]
 extern "C" fn main(_argc: usize, _argv: *const *const u8) {
     let mut sh = Shell::new();
+    // The variables the shell was started with, from /env, as
+    // rc's environment is its parent's group, copied or shared
+    // as the fork that started it asked.
+    env_load(&mut sh.vars);
     let mut lines = Lines::default();
     let mut cmd = [0u8; CMDSIZE];
     // The words parse packs, in a buffer of their own: an expansion can
@@ -541,6 +637,10 @@ extern "C" fn main(_argc: usize, _argv: *const *const u8) {
         // job is only parsed once this one has run.
         let (mut pos, mut wpos) = (0, 0);
         loop {
+            // Reload /env before parsing each job, so a variable
+            // the last job set there — an assignment, or a
+            // command writing /env itself — expands in this one.
+            env_load(&mut sh.vars);
             match parse(&cmd[..len], &sh.vars, &mut words, pos, wpos) {
                 Parsed::More => break,
                 Parsed::Commands(out) => {

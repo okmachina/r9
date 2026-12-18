@@ -5,11 +5,11 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
+use crate::chan::{self, Chan, OCEXEC, OEXEC, ORCLOSE, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devmnt, devpipe, devproc, devroot, devsrv};
+use crate::{devcons, devenv, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A device's operations for the files it holds, as Plan 9's Device, with
@@ -78,8 +78,15 @@ pub trait Dev: Sync {
 
 /// The devices, as Plan 9's devtab: one static each, looked up by dc, as
 /// devno does.
-static DEVS: &[&dyn Dev] =
-    &[&devroot::ROOT, &devcons::CONS, &devpipe::PIPE, &devmnt::MNT, &devproc::PROC, &devsrv::SRV];
+static DEVS: &[&dyn Dev] = &[
+    &devroot::ROOT,
+    &devcons::CONS,
+    &devpipe::PIPE,
+    &devmnt::MNT,
+    &devproc::PROC,
+    &devsrv::SRV,
+    &devenv::ENV,
+];
 
 /// The device with dc `dc`, as Plan 9's devno scans its table.
 fn devno(dc: char) -> Option<&'static dyn Dev> {
@@ -87,11 +94,12 @@ fn devno(dc: char) -> Option<&'static dyn Dev> {
 }
 
 /// The names in the root and the # names they stand for, as Plan 9's
-/// /lib/namespace binds #c on /dev, and its boot binds /bin.  A bind
+/// /lib/namespace binds #c on /dev and #e on /env, and its boot binds
+/// /bin.  A bind
 /// over one of them hangs its tree on the directory the # name
 /// attaches, so the bound name is the mount point, and what is bound
 /// on it is what the name shows.
-static BINDS: &[(&str, &str)] = &[("bin", "#//boot"), ("dev", "#c"), ("proc", "#p")];
+static BINDS: &[(&str, &str)] = &[("bin", "#//boot"), ("dev", "#c"), ("env", "#e"), ("proc", "#p")];
 
 /// The device, attach spec and path a # name names, from what follows its
 /// #, as the # branch of Plan 9's namec: a device's letter, then the spec,
@@ -215,6 +223,9 @@ fn open_name_cross(name: &str, omode: u32, pgrp: &Pgrp, cross: bool) -> Result<A
     if omode & OCEXEC != 0 {
         c.set_cexec();
     }
+    if omode & ORCLOSE != 0 {
+        c.set_rclose();
+    }
     Ok(c)
 }
 
@@ -317,7 +328,14 @@ pub(crate) fn create_name(
         return Err(nameerror(name, name.len(), ENOTDIR));
     }
     let dev = c.dev();
-    dev.create(&c, last, mode, perm).map_err(|err| nameerror(name, name.len(), err))
+    let c = dev.create(&c, last, mode, perm).map_err(|err| nameerror(name, name.len(), err))?;
+    if mode & OCEXEC != 0 {
+        c.set_cexec();
+    }
+    if mode & ORCLOSE != 0 {
+        c.set_rclose();
+    }
+    Ok(c)
 }
 
 /// Remove the file `name` names, as Plan 9's sysremove through namec
@@ -442,7 +460,7 @@ mod tests {
     use super::*;
     use alloc::string::String;
 
-    use crate::chan::{OWRITE, ORDWR, OTRUNC, QTDIR, QTFILE};
+    use crate::chan::{ORDWR, OTRUNC, OWRITE, QTDIR, QTFILE};
     use crate::error::{ENONEXIST, ENOTSUP};
     use crate::fake::{cons_output, fake_cons};
 
@@ -615,7 +633,8 @@ mod tests {
         // shown; one with no elements shows nothing.
         let missing = |n: &str| Err(alloc::format!("'{n}' file does not exist"));
         assert_eq!(resolved("/devcons"), missing("/devcons"), "not below /dev");
-        assert_eq!(resolved("/env/x"), missing("/env"), "nothing bound there");
+        assert_eq!(resolved("/env/x"), Ok(('e', vec!["x"])), "the env device, bound on /env");
+        assert_eq!(resolved("/srv/x"), missing("/srv"), "nothing bound there");
         assert_eq!(resolved("cons"), missing("cons"), "no current directory");
         assert_eq!(resolved("/"), Err(ENONEXIST.into()), "no root");
         assert_eq!(resolved(""), Err(ENONEXIST.into()), "nothing");
@@ -646,7 +665,11 @@ mod tests {
         assert_eq!(err("/dev/pid", OWRITE), "'/dev/pid' permission denied", "pid's permissions");
         assert_eq!(err("/dev", OWRITE), "'/dev' permission denied", "the bound directory");
         assert_eq!(err("/dev/nope", OWRITE), "'/dev/nope' file does not exist", "a missing name");
-        assert_eq!(err("/dev/nope/x", OWRITE), "'/dev/nope' file does not exist", "up to the element");
+        assert_eq!(
+            err("/dev/nope/x", OWRITE),
+            "'/dev/nope' file does not exist",
+            "up to the element"
+        );
         assert_eq!(err("/dev/cons/x", OWRITE), "'/dev/cons' not a directory", "past the file");
         assert_eq!(err("cons", OWRITE), "'cons' file does not exist", "no current directory");
     }

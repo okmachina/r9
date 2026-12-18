@@ -1314,6 +1314,7 @@ mod tests {
             pid,
             Arc::new(Fds::empty()),
             Arc::new(Pgrp::new()),
+            Arc::new(crate::devenv::Egrp::new()),
             Arc::new(WaitQueue::new()),
         );
         proctab::register(info.clone());
