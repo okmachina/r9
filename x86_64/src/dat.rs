@@ -248,6 +248,23 @@ impl Mach {
     pub const GS_SYSCALL_STACK: usize =
         core::mem::offset_of!(Self, syscall_stack) - Self::GS_BASE_OFFSET;
 
+    /// Read the current CPU's Mach address without borrowing the Mach.
+    ///
+    /// # Safety
+    /// The CPU must have finished `vsvm::init` and be using kernel GS.
+    pub(crate) unsafe fn current_address() -> usize {
+        let address: usize;
+        // SAFETY: kernel GS points at `me` after initialization.
+        unsafe {
+            core::arch::asm!(
+                "mov {}, gs:[0]",
+                out(reg) address,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        address
+    }
+
     pub(crate) fn boot_mapping_leaf(&mut self) -> &mut u64 {
         &mut self.mpml1.array_mut()[0]
     }

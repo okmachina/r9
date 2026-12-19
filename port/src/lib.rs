@@ -14,6 +14,7 @@ pub mod console;
 pub mod dat;
 pub mod dev;
 pub mod devcons;
+pub mod devenv;
 pub mod devmnt;
 pub mod devpipe;
 pub mod devproc;

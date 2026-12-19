@@ -115,6 +115,7 @@ pub(crate) struct ProbeSpace {
 struct ActiveProbe {
     space: ProbeSpace,
     kernel_cr3: u64,
+    mach_address: usize,
     resume: *const Label,
 }
 
@@ -191,12 +192,65 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
     ProbeSpace { root, leaves, usage_before }
 }
 
+/// Exercise local leaf updates on an active root before entering ring 3.
+///
+/// # Safety
+/// The BSP has IRQs masked and owns the private root, stack and mapping slot.
+unsafe fn check_active_leaves(mach: &mut Mach, root: &mut UserRoot, stack: PhysAddr) {
+    // A fresh L1 child, sharing the higher tables with the stack and text.
+    const VA: usize = 2 * STACK;
+    let before = usage_bytes().0;
+    let first = allocate_physpage().expect("allocate first active-mapping test frame");
+    let second = allocate_physpage().expect("allocate second active-mapping test frame");
+    let old_cr3 = read_cr3();
+    let active_cr3 = root.frame().addr();
+    let user_byte = ptr::with_exposed_provenance::<u8>(VA);
+    // SAFETY: the probe alone uses the temporary frames and selected VA.
+    // Both roots map the same live kernel and stack. Read the byte only
+    // while an initialized frame is mapped, with no retained references.
+    unsafe {
+        init_frame(mach, first, |dst| dst.write(0x35));
+        init_frame(mach, second, |dst| dst.write(0x6a));
+        write_cr3(active_cr3);
+        assert_eq!(root.unmap(mach, VA), None);
+        root.map(mach, VA, first, Perm::Rodata).expect("map first active leaf");
+        assert_eq!(user_byte.read_volatile(), 0x35);
+        assert_eq!(root.map(mach, VA, second, Perm::Rodata), Err(MapError::AlreadyMapped));
+        assert_eq!(root.unmap(mach, VA + 1), None);
+        assert_eq!(root.unmap(mach, 1 << 47), None);
+        assert_eq!(root.unmap(mach, VA), Some(first));
+        assert_eq!(root.unmap(mach, VA), None);
+        assert_eq!(user_tables::lookup(mach, root.frame(), VA), None);
+        root.map(mach, VA, second, Perm::Rodata).expect("remap active leaf");
+        assert_eq!(user_byte.read_volatile(), 0x6a);
+        assert_eq!(
+            user_tables::lookup(mach, root.frame(), VA),
+            Some(UserPage { frame: second, writable: false, executable: false })
+        );
+        assert_eq!(root.unmap(mach, VA), Some(second));
+        assert_eq!(
+            user_tables::lookup(mach, root.frame(), STACK),
+            Some(UserPage { frame: stack, writable: true, executable: false })
+        );
+        assert_eq!(read_cr3(), active_cr3);
+        write_cr3(old_cr3);
+    }
+    free_physpage(first).expect("free first detached leaf");
+    free_physpage(second).expect("free second detached leaf");
+    // Root release later reclaims the empty L1 as well as the other tables.
+    assert_eq!(usage_bytes().0, before + PAGE_SIZE);
+    assert_eq!(*mach.boot_mapping_leaf(), 0);
+    crate::println!("x86-64 userspace: active leaf remap passed");
+}
+
 /// # Safety
 /// The per-CPU state and SYSCALL MSRs must be initialized on the BSP.
 /// Only the BSP may use this one-shot probe stack.
-pub(crate) unsafe fn run(mach: &mut Mach, space: ProbeSpace) {
+pub(crate) unsafe fn run(mach: &mut Mach, mut space: ProbeSpace) {
     let saved_flags = crate::trap::splhi();
     let kernel_cr3 = read_cr3();
+    // SAFETY: this one-shot root and its leaves are stably owned by the BSP.
+    unsafe { check_active_leaves(mach, &mut space.root, space.leaves[1]) };
     let mut resume_label = Label::new();
     let resume = &raw mut resume_label;
     let mut probe = Label::new();
@@ -212,7 +266,12 @@ pub(crate) unsafe fn run(mach: &mut Mach, space: ProbeSpace) {
         let node = LockNode::new();
         let mut active = ACTIVE.lock(&node);
         assert!(active.is_none());
-        *active = Some(ActiveProbe { space, kernel_cr3, resume: resume.cast_const() });
+        *active = Some(ActiveProbe {
+            space,
+            kernel_cr3,
+            mach_address: ptr::from_mut(mach).addr(),
+            resume: resume.cast_const(),
+        });
     }
     // SAFETY: resume and its original stack live until this call returns.
     // probe contains a fresh, aligned stack and a non-returning entry.
@@ -278,14 +337,17 @@ extern "C" fn enter() -> ! {
 }
 
 pub(crate) fn finish() -> ! {
-    crate::println!("x86-64 userspace: SYSR1 round trip passed");
-    let (kernel_cr3, root, resume) = {
+    let (kernel_cr3, root, resume, expected_mach) = {
         let node = LockNode::new();
         let active = ACTIVE.lock(&node);
         let probe = active.as_ref().expect("no active boot probe");
-        (probe.kernel_cr3, probe.space.root.frame().addr(), probe.resume)
+        (probe.kernel_cr3, probe.space.root.frame().addr(), probe.resume, probe.mach_address)
     };
     assert_eq!(read_cr3(), root);
+    // SAFETY: reached via the EXITS syscall stub after it restored kernel GS.
+    assert_eq!(unsafe { Mach::current_address() }, expected_mach);
+    crate::println!("x86-64 userspace: CPU-local Mach verified in syscall");
+    crate::println!("x86-64 userspace: SYSR1 round trip passed");
     // SAFETY: the trusted stack and kernel are mapped in the saved root.
     // The original continuation takes ownership of the inactive space.
     unsafe { write_cr3(kernel_cr3) };

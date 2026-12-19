@@ -103,6 +103,10 @@ pub struct ProcInfo {
     pub fds: Arc<Fds>,
     /// Its name space, as Plan 9's p->pgrp.
     pub pgrp: Arc<Pgrp>,
+    /// Its environment, as Plan 9's p->egrp, mirrored from the
+    /// process: rfork without RFPROC can replace it, so it is
+    /// behind a lock, where pgrp is not yet.
+    egrp: Lock<Arc<crate::devenv::Egrp>>,
     /// Its children's exits, as Plan 9's p->waitq.
     pub waitq: Arc<WaitQueue>,
     /// Its memory, as a device reaches it (its mem file), set when the
@@ -199,6 +203,7 @@ impl ProcInfo {
         pid: u64,
         fds: Arc<Fds>,
         pgrp: Arc<Pgrp>,
+        egrp: Arc<crate::devenv::Egrp>,
         waitq: Arc<WaitQueue>,
     ) -> Arc<Self> {
         Arc::new(ProcInfo {
@@ -212,6 +217,7 @@ impl ProcInfo {
             bss: Lock::new("proctab bss", None),
             fds,
             pgrp,
+            egrp: Lock::new("proctab egrp", egrp),
             waitq,
             address_space: Lock::new("proctab address space", None),
             notes: Lock::new("proctab notes", VecDeque::new()),
@@ -308,6 +314,21 @@ impl ProcInfo {
     pub(crate) fn set_bss(&self, bss: Option<VirtRange>) {
         let node = LockNode::new();
         *self.bss.ilock(&node) = bss;
+    }
+
+    /// Its environment, as the process last mirrored it: what a
+    /// plain #e attach shows, as envgrp gives the current
+    /// process's group.
+    pub(crate) fn egrp(&self) -> Arc<crate::devenv::Egrp> {
+        let node = LockNode::new();
+        self.egrp.ilock(&node).clone()
+    }
+
+    /// Mirror its environment, as rfork without RFPROC does when
+    /// it replaces the caller's group.
+    pub(crate) fn set_egrp(&self, egrp: Arc<crate::devenv::Egrp>) {
+        let node = LockNode::new();
+        *self.egrp.ilock(&node) = egrp;
     }
 
     /// Its memory handle, as a device reaches it, or None until the
@@ -683,6 +704,7 @@ mod tests {
             pid,
             Arc::new(Fds::empty()),
             Arc::new(Pgrp::new()),
+            Arc::new(crate::devenv::Egrp::new()),
             Arc::new(WaitQueue::new()),
         )
     }

@@ -28,6 +28,10 @@ fn table_index(va: usize, shift: usize) -> usize {
     (va >> shift) & 0x1ff
 }
 
+fn valid_user_page(va: usize) -> bool {
+    va < USER_TOP && va.is_multiple_of(PAGE_SIZE_4K)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MapError {
     InvalidAddress,
@@ -63,11 +67,13 @@ impl UserRoot {
         self.0
     }
 
-    /// Map a caller-owned page in this inactive root.
+    /// Map a caller-owned page in this root and invalidate a local translation
+    /// if the root is active.
     ///
     /// # Safety
-    /// Satisfy the BSP temporary mapping slot contract. No CPU may use this
-    /// root during the update. A mapped frame must remain live until release.
+    /// Satisfy the BSP temporary mapping slot contract. The root must not be
+    /// active on another CPU. A mapped frame must remain live until it is
+    /// unmapped or the root is released.
     pub(crate) unsafe fn map(
         &mut self,
         mach: &mut Mach,
@@ -75,10 +81,9 @@ impl UserRoot {
         pa: PhysAddr,
         perm: Perm,
     ) -> Result<(), MapError> {
-        if va >= USER_TOP || !va.is_multiple_of(PAGE_SIZE_4K) || pa.addr() & !FRAME != 0 {
+        if !valid_user_page(va) || pa.addr() & !FRAME != 0 {
             return Err(MapError::InvalidAddress);
         }
-        assert_ne!(read_cr3() & FRAME, self.0.addr());
         let leaf = pa.addr()
             | P
             | U
@@ -90,7 +95,7 @@ impl UserRoot {
         let mut table = self.0;
         for (depth, shift) in SHIFTS.into_iter().enumerate() {
             let index = table_index(va, shift);
-            // SAFETY: the inactive tree owns this table, and index fits in one page.
+            // SAFETY: the root owns this table, and index fits in one page.
             let entry = unsafe { read_entry(mach, table, index) };
             if entry == 0 {
                 // SAFETY: build only with fresh frames. This slot remains empty
@@ -101,6 +106,7 @@ impl UserRoot {
                         page.cast::<u64>().add(index).write_volatile(branch);
                     });
                 }
+                self.invalidate_if_active(va);
                 return Ok(());
             }
             if shift == 12 {
@@ -110,6 +116,54 @@ impl UserRoot {
             table = PhysAddr::new(entry & FRAME);
         }
         unreachable!("4 KiB mapping has a leaf")
+    }
+
+    /// Detach one 4 KiB leaf and return its frame after local invalidation.
+    /// Empty intermediate tables remain owned by this root until release.
+    ///
+    /// # Safety
+    /// Satisfy the BSP temporary mapping slot contract. The root must not be
+    /// active on another CPU, and nothing may retain access through this VA.
+    pub(crate) unsafe fn unmap(&mut self, mach: &mut Mach, va: usize) -> Option<PhysAddr> {
+        if !valid_user_page(va) {
+            return None;
+        }
+        let mut table = self.0;
+        for &shift in &SHIFTS[..3] {
+            // SAFETY: table is owned and stable, and index fits in one page.
+            let entry = unsafe { read_entry(mach, table, table_index(va, shift)) };
+            if entry == 0 {
+                return None;
+            }
+            assert_eq!(entry & (P | U | LARGE), P | U);
+            table = PhysAddr::new(entry & FRAME);
+        }
+        // SAFETY: this L1 table is exclusively owned and index fits. The
+        // returned frame stays live while we invalidate the translation.
+        let entry = unsafe {
+            with_frame(mach, table, |page| {
+                let slot = page.cast::<u64>().add(table_index(va, 12));
+                let entry = slot.read_volatile();
+                if entry != 0 {
+                    assert_eq!(entry & (P | U), P | U);
+                    slot.write_volatile(0);
+                }
+                entry
+            })
+        };
+        if entry == 0 {
+            return None;
+        }
+        self.invalidate_if_active(va);
+        Some(PhysAddr::new(entry & FRAME))
+    }
+
+    fn invalidate_if_active(&self, va: usize) {
+        if read_cr3() & FRAME == self.0.addr() {
+            // SAFETY: kernel privilege and a validated canonical page address.
+            // INVLPG does not dereference va. No other CPU uses this root.
+            unsafe { asm!("invlpg [{0}]", in(reg) va, options(nostack, preserves_flags)) };
+        }
     }
 
     /// Reclaim the owned tables and return each unmapped leaf to the caller.
