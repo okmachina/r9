@@ -1,6 +1,14 @@
 //! The root device, #/, as Plan 9's devroot: a root directory holding boot,
 //! which holds the programs the architecture registers, as Plan 9's kernel
-//! config puts its bootdir's files there.
+//! config puts its bootdir's files there.  It is also r9's name space
+//! root: bin, dev and proc stand in it for the directories Plan 9's
+//! /lib/namespace and boot binds put there (#//boot, #c and #p), so a
+//! name from the root, or a relative name from a current directory at
+//! the root, walks through them.  Walking one gives that directory's
+//! own channel, so a bind over /dev hangs on #c's root, as it did when
+//! the binds were a table in name resolution, and #/dev and #/proc
+//! work here where Plan 9's #/ holds only boot.  A directory the name
+//! space grows later, as devenv's env will, is one more entry here.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -9,10 +17,11 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use sys::DMDIR;
 
-use crate::chan::{Chan, OREAD, Qid, QTDIR, QTFILE, openmode};
+use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dev::{self, Dev};
 use crate::error::{EGREG, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
 use crate::fcall::Stat;
+use crate::{devcons, devproc};
 
 /// The root device, reached as #/.
 pub struct Root;
@@ -105,13 +114,61 @@ fn stat_for(qid: &Qid) -> crate::Result<Stat> {
     })
 }
 
+/// The entries of the root directory, in the order a read of it lists
+/// them: boot itself, then the directories that model the binds.
+const ENTRIES: &[&str] = &["boot", "bin", "dev", "proc"];
+
+/// The channel the root entry `name` walks to, or None if there is no
+/// such entry: boot and bin the boot directory, dev and proc their
+/// devices' roots, unopened, as an attach gives them.
+fn entry(name: &str) -> Option<Arc<Chan>> {
+    match name {
+        "boot" | "bin" => Some(Chan::new(&ROOT, Qid { path: QBOOT, kind: QTDIR })),
+        // An attach of #c or #p has nothing to fail it: both roots are
+        // in their devices' tables, as newproc's open of #c/cons is.
+        "dev" => Some(devcons::CONS.attach("").expect("devcons attach")),
+        "proc" => Some(devproc::PROC.attach("").expect("devproc attach")),
+        _ => None,
+    }
+}
+
+/// A stat record for the root entry `name`, and its device's letter,
+/// as a read of the root lists it: bin is the boot directory under
+/// that name, and dev and proc are their devices' roots, with their
+/// qids and modes.
+fn entry_stat(name: &str) -> (char, Stat) {
+    let (dc, qid) = match name {
+        "dev" => ('c', Qid { path: 0, kind: QTDIR }),
+        "proc" => ('p', Qid { path: 0, kind: QTDIR }),
+        _ => ('/', Qid { path: QBOOT, kind: QTDIR }),
+    };
+    let stat = Stat {
+        qid,
+        vers: 0,
+        mode: DIR_MODE,
+        atime: 0,
+        mtime: 0,
+        length: 0,
+        name: name.into(),
+        uid: USER.into(),
+        gid: USER.into(),
+        muid: USER.into(),
+    };
+    (dc, stat)
+}
+
 /// Read a directory as 9P stat records, as devproc's read_dir does:
-/// the root lists boot, boot lists its files, the whole list sliced
-/// by the offset.
+/// the root lists its entries, boot lists its files, the whole list
+/// sliced by the offset.
 fn read_dir(c: &Chan, buf: &mut [u8], offset: u64) -> crate::Result<u64> {
     let mut bytes = Vec::new();
     match c.qid().path {
-        QDIR => bytes.extend_from_slice(&stat_for(&Qid { path: QBOOT, kind: QTDIR })?.encode('/')),
+        QDIR => {
+            for name in ENTRIES {
+                let (dc, stat) = entry_stat(name);
+                bytes.extend_from_slice(&stat.encode(dc));
+            }
+        }
         QBOOT => {
             for (i, _) in boot().iter().enumerate() {
                 bytes.extend_from_slice(
@@ -136,19 +193,26 @@ impl Dev for Root {
     fn walk(&self, c: &Arc<Chan>, elems: &[&str]) -> crate::Result<Arc<Chan>> {
         let mut c = c.clone();
         for elem in elems {
-            let qid = match c.qid().path {
+            // An entry that is another device's root walks on in that
+            // device, as name resolution walks an element at a time
+            // through whichever device holds the channel.
+            if c.dev().dc() != '/' {
+                c = c.dev().walk(&c, &[elem])?;
+                continue;
+            }
+            c = match c.qid().path {
                 // .. is the root, from boot and from the root itself, as
-                // rootgen gives for DEVDOTDOT.
-                QDIR | QBOOT if *elem == ".." => Qid { path: QDIR, kind: QTDIR },
-                QDIR if *elem == "boot" => Qid { path: QBOOT, kind: QTDIR },
+                // rootgen gives for DEVDOTDOT.  From dev or proc it is
+                // that device's root, as its own walk gives: there is
+                // no path back to here, as channels hold no name.
+                QDIR | QBOOT if *elem == ".." => Chan::new(&ROOT, Qid { path: QDIR, kind: QTDIR }),
+                QDIR => entry(elem).ok_or(ENONEXIST)?,
                 QBOOT => {
                     let i = boot().iter().position(|f| f.name == *elem).ok_or(ENONEXIST)?;
-                    Qid { path: QFILE0 + i as u64, kind: QTFILE }
+                    Chan::new(&ROOT, Qid { path: QFILE0 + i as u64, kind: QTFILE })
                 }
-                QDIR => return Err(ENONEXIST),
                 _ => return Err(ENOTDIR),
             };
-            c = Chan::new(&ROOT, qid);
         }
         Ok(c)
     }
@@ -206,13 +270,15 @@ mod tests {
     #[test]
     fn bin_reads_a_registered_file() {
         init(&FILES);
-        let c = open_name("/bin/echo", OREAD, &Pgrp::new()).expect("/bin/echo");
+        let c =
+            open_name("/bin/echo", OREAD, &Pgrp::new(), &crate::dev::root()).expect("/bin/echo");
         assert_eq!(c.length(), 12, "the image's length");
         assert_eq!(read(&c, 0, 100).expect("a read"), b"echo's image");
         assert_eq!(read(&c, 7, 3).expect("a read from an offset"), b"ima");
         assert_eq!(read(&c, 12, 100).expect("the end"), b"");
 
-        let c = open_name("#//boot/cat", OREAD, &Pgrp::new()).expect("#//boot/cat");
+        let c = open_name("#//boot/cat", OREAD, &Pgrp::new(), &crate::dev::root())
+            .expect("#//boot/cat");
         assert_eq!(read(&c, 0, 100).expect("a read"), b"cat", "the same files through #/");
     }
 
@@ -220,37 +286,44 @@ mod tests {
     fn boot_is_as_plan9s() {
         init(&FILES);
         // The directories are 0555, and open OREAD only.
-        assert_eq!(open_name("/bin", OREAD, &Pgrp::new()).expect("/bin").qid().kind, QTDIR);
-        assert_eq!(open_name("#/", OREAD, &Pgrp::new()).expect("#/").qid().kind, QTDIR);
         assert_eq!(
-            open_name("/bin", OWRITE, &Pgrp::new()).err(),
+            open_name("/bin", OREAD, &Pgrp::new(), &crate::dev::root()).expect("/bin").qid().kind,
+            QTDIR
+        );
+        assert_eq!(
+            open_name("#/", OREAD, &Pgrp::new(), &crate::dev::root()).expect("#/").qid().kind,
+            QTDIR
+        );
+        assert_eq!(
+            open_name("/bin", OWRITE, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("/bin".into(), EPERM))
         );
 
         // A file's open checks no permission, as rootopen's, and its write
         // is Egreg, as rootwrite's.
-        let c = open_name("/bin/echo", OWRITE, &Pgrp::new()).expect("a write open");
+        let c = open_name("/bin/echo", OWRITE, &Pgrp::new(), &crate::dev::root())
+            .expect("a write open");
         assert_eq!(c.dev().write(&c, b"x", 0), Err(EGREG));
 
         assert_eq!(
-            open_name("/bin/nosuch", OREAD, &Pgrp::new()).err(),
+            open_name("/bin/nosuch", OREAD, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("/bin/nosuch".into(), ENONEXIST))
         );
         assert_eq!(
-            open_name("/bin/echo/x", OREAD, &Pgrp::new()).err(),
+            open_name("/bin/echo/x", OREAD, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("/bin/echo".into(), ENOTDIR))
         );
         assert_eq!(
-            open_name("#//nosuch", OREAD, &Pgrp::new()).err(),
+            open_name("#//nosuch", OREAD, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("#//nosuch".into(), ENONEXIST)),
-            "only boot is in the root"
+            "no such entry in the root"
         );
     }
 
     #[test]
     fn boot_is_empty_until_registered() {
         assert_eq!(
-            open_name("/bin/echo", OREAD, &Pgrp::new()).err(),
+            open_name("/bin/echo", OREAD, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("/bin/echo".into(), ENONEXIST))
         );
     }
@@ -269,19 +342,54 @@ mod tests {
     }
 
     #[test]
+    fn the_root_holds_the_bound_directories() {
+        init(&FILES);
+        let pgrp = Pgrp::new();
+        let root = crate::dev::root();
+        // dev and proc walk to their devices' roots, and on into
+        // them, through / and through #/ alike: r9's root models the
+        // binds, where Plan 9's #/ holds only boot.
+        for (name, dc) in [("/dev", 'c'), ("/proc", 'p'), ("#//dev", 'c'), ("#//proc", 'p')] {
+            let c = open_name(name, OREAD, &pgrp, &root).expect(name);
+            assert_eq!((c.dev().dc(), c.qid().path, c.qid().kind), (dc, 0, QTDIR), "{name}");
+        }
+        let c = open_name("/dev/cons", OWRITE, &pgrp, &root).expect("/dev/cons");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 1), "cons, through the entry");
+        let c = open_name("#//dev/time", OREAD, &pgrp, &root).expect("#//dev/time");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 2), "time, through #/");
+        // A walk of several elements crosses into the entry's device.
+        let c = ROOT.walk(&root, &["dev", "cons"]).expect("dev/cons in one walk");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 1), "walked on in #c");
+        let c = ROOT.walk(&root, &["bin", "echo"]).expect("bin/echo in one walk");
+        assert_eq!(c.qid().kind, QTFILE, "walked on in boot");
+        // / itself is the root, and opens OREAD only, as #/ does.
+        let c = open_name("/", OREAD, &pgrp, &root).expect("/");
+        assert_eq!((c.dev().dc(), c.qid().path, c.qid().kind), ('/', QDIR, QTDIR), "the root");
+        assert_eq!(
+            open_name("/", OWRITE, &pgrp, &root).err(),
+            Some(Error::Name("/".into(), EPERM)),
+            "a write of the root"
+        );
+    }
+
+    #[test]
     fn stat_and_dir_read_follow_plan9() {
         init(&FILES);
         let pgrp = Pgrp::new();
-        let (dc, s) = ROOT.stat(&open_name("#/", OREAD, &pgrp).expect("#/")).expect("stat #/");
+        let (dc, s) = ROOT
+            .stat(&open_name("#/", OREAD, &pgrp, &crate::dev::root()).expect("#/"))
+            .expect("stat #/");
         assert_eq!(dc, '/', "the device's letter");
         assert_eq!(s.name, "#/", "the root's name");
         assert_eq!(s.mode, DMDIR | 0o555, "the root's mode");
         assert_eq!(s.uid, "eve", "the root's owner");
-        let (_, s) = ROOT.stat(&open_name("/bin", OREAD, &pgrp).expect("/bin")).expect("stat /bin");
+        let (_, s) = ROOT
+            .stat(&open_name("/bin", OREAD, &pgrp, &crate::dev::root()).expect("/bin"))
+            .expect("stat /bin");
         assert_eq!(s.name, "boot", "boot's name");
         assert_eq!(s.mode, DMDIR | 0o555, "boot's mode");
         let (_, s) = ROOT
-            .stat(&open_name("/bin/echo", OREAD, &pgrp).expect("/bin/echo"))
+            .stat(&open_name("/bin/echo", OREAD, &pgrp, &crate::dev::root()).expect("/bin/echo"))
             .expect("stat /bin/echo");
         assert_eq!(s.name, "echo", "the file's name");
         assert_eq!(s.mode, 0o555, "a boot file is executable");
@@ -294,9 +402,34 @@ mod tests {
 
         // A directory read is its entries' stat records, sliced by the
         // offset, as a directory read is.
-        let c = open_name("#/", OREAD, &pgrp).expect("#/");
-        assert_eq!(names(&read(&c, 0, 4096).expect("a dir read")), ["boot"]);
-        let c = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        let c = open_name("#/", OREAD, &pgrp, &crate::dev::root()).expect("#/");
+        let buf = read(&c, 0, 4096).expect("a dir read");
+        assert_eq!(names(&buf), ["boot", "bin", "dev", "proc"], "the root's entries");
+        // Each entry's record is its directory's: bin the boot
+        // directory under that name, dev and proc their devices'
+        // roots, with their letters, qids and modes.
+        let mut rest = &buf[..];
+        let mut records = Vec::new();
+        while !rest.is_empty() {
+            let size = u16::from_le_bytes([rest[0], rest[1]]) as usize + 2;
+            records.push(Stat::decode(&rest[..size]).expect("a record"));
+            rest = &rest[size..];
+        }
+        let got: Vec<_> = records
+            .iter()
+            .map(|(dc, s)| (*dc, s.name.as_str(), s.qid.path, s.qid.kind, s.mode))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ('/', "boot", QBOOT, QTDIR, DMDIR | 0o555),
+                ('/', "bin", QBOOT, QTDIR, DMDIR | 0o555),
+                ('c', "dev", 0, QTDIR, DMDIR | 0o555),
+                ('p', "proc", 0, QTDIR, DMDIR | 0o555),
+            ],
+            "the entries' records"
+        );
+        let c = open_name("/bin", OREAD, &pgrp, &crate::dev::root()).expect("/bin");
         let buf = read(&c, 0, 4096).expect("a dir read");
         assert_eq!(names(&buf), ["echo", "cat"], "boot's files, in order");
         let first = u16::from_le_bytes([buf[0], buf[1]]) as usize + 2;

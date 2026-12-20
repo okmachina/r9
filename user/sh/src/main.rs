@@ -5,7 +5,8 @@
 //! command's failing status prints nothing, as in rc.  At the end of its
 //! input, it exits with the last command's status.  rc's `;` runs commands
 //! in sequence, `&` runs one in the background, `await` reaps a background
-//! one, `<`, `>` and `>>` redirect, and `$name` expands a variable which
+//! one, `cd` changes the shell's own current directory, as rc's
+//! builtin does, `<`, `>` and `>>` redirect, and `$name` expands a variable which
 //! `name=value` sets.  rc's other syntax isn't built, so it isn't called rc.
 
 #![no_std]
@@ -15,10 +16,10 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use libc::{
-    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, close, create, dup, exec, exits, fork, fprint,
-    open, pipe, read, rerrstr, seek, wait, werrstr, write,
+    ERRMAX, Errstr, Lines, OREAD, OTRUNC, OWRITE, chdir, close, create, dup, exec, exits, fork,
+    fprint, open, pipe, read, rerrstr, seek, wait, werrstr, write,
 };
-use sh::{MAXSTAGES, Parsed, ParseOut, Stage, Vars, assignment, file, parse};
+use sh::{MAXSTAGES, Parsed, ParseOut, Stage, Vars, assignment, cd_target, file, parse};
 
 /// The longest command, its lines together, as a Biobuf's.
 const CMDSIZE: usize = 8 * 1024;
@@ -440,7 +441,8 @@ fn after_assignments<'a>(words: &'a [u8], stage: &Stage) -> (Vec<&'a core::ffi::
 }
 
 /// Run one job of a parsed command line, as rc does: an assignment sets
-/// the variables, `await` reaps a background child, and anything else
+/// the variables, `await` reaps a background child, `cd` changes the
+/// shell's current directory, and anything else
 /// runs, in the background if it has `&`, else in the foreground, with
 /// the shell's status set to its exit's.  Return the status's length.
 fn run_job(sh: &mut Shell, words: &[u8], out: &ParseOut, status: &mut [u8]) -> usize {
@@ -477,6 +479,38 @@ fn run_job(sh: &mut Shell, words: &[u8], out: &ParseOut, status: &mut [u8]) -> u
             }
             None => return 0,
         }
+    }
+    // `cd`, rc's builtin: change the shell's own current directory,
+    // in this process, not a forked child's, so the commands after it
+    // resolve their relative names from there, as their rfork
+    // inherits it.  A background or pipelined cd is not the builtin,
+    // as rc forks those, so it goes to the search below and fails
+    // there, there being no /bin/cd.  No argument is the root, where
+    // rc goes home and r9 has none yet (see cd_target).  A failure
+    // prints the directory and the error, as a failed exec prints
+    // its word, and is the status.
+    if stages.len() == 1 && !out.background && first_words[nassign].to_bytes() == b"cd" {
+        let args = &first_words[nassign + 1..];
+        let slen = match cd_target(args) {
+            None => {
+                fprint(2, format_args!("cd: usage: cd [dir]\n"));
+                copy(status, b"usage")
+            }
+            Some(dir) => {
+                let dir = dir.unwrap_or(c"/");
+                if chdir(dir) == 0 {
+                    0
+                } else {
+                    let name = dir.to_string_lossy();
+                    fprint(2, format_args!("cd: {name}: {Errstr}\n"));
+                    let mut err = [0; ERRMAX];
+                    rerrstr(&mut err);
+                    copy(status, &err[..status_len(&err)])
+                }
+            }
+        };
+        set_status(sh, &status[..slen]);
+        return slen;
     }
     // Run the command without its leading assignment words: the first
     // stage's words start after them.

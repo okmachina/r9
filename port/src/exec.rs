@@ -38,9 +38,11 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
     // SAFETY: up is the running process, and only its own syscalls, one at a
-    // time, use its name space.
-    let pgrp = unsafe { (*up).pgrp.clone() };
-    let c = open_name(&name, OEXEC, &pgrp)?;
+    // time, use its name space and current directory.  The new program
+    // keeps both, as Plan 9's exec keeps up->pgrp and up->dot, so a
+    // relative name execs from where the caller stands.
+    let (pgrp, dot) = unsafe { ((*up).pgrp.clone(), (*up).dot().clone()) };
+    let c = open_name(&name, OEXEC, &pgrp, &dot)?;
     let image = read_image(&c, A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO)?;
     layout::<A>(&elf::parse(&image).map_err(|_| EBADEXEC)?)?;
     let Some(args) = copy_argv::<A>(argv) else {
@@ -554,7 +556,8 @@ mod tests {
         use crate::chan::{OCEXEC, OWRITE};
         let mut p = crate::proc::newproc::<Fake>(|| {}).expect("newproc");
         Fake::set_up(&mut *p);
-        let cexec = open_name("#c/cons", OWRITE | OCEXEC, &Pgrp::new()).expect("an OCEXEC open");
+        let cexec = open_name("#c/cons", OWRITE | OCEXEC, &Pgrp::new(), &crate::dev::root())
+            .expect("an OCEXEC open");
         assert!(cexec.cexec(), "OCEXEC is recorded");
         p.fds().with(|fds| {
             fds[3] = Some(cexec.clone());

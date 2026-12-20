@@ -7,7 +7,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
+use crate::chan::{Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode};
 use crate::dat::{Access, ProcArch};
 use crate::dev::{Dev, create_name, open_name, open_name_nomount, remove_name, walk_name};
 use crate::devpipe;
@@ -27,8 +27,8 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE,
-    PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN,
+    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -42,6 +42,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
     let r = match nr {
         SYSR1 => sysr1(&args),
         BIND => sysbind::<A>(&args),
+        CHDIR => syschdir::<A>(&args),
         CLOSE => sysclose::<A>(&args),
         DUP => sysdup::<A>(&args),
         EXEC => sysexec::<A>(&args),
@@ -104,6 +105,15 @@ fn pgrp<A: ProcArch>() -> Arc<Pgrp> {
     // SAFETY: up is the running process, and only its own syscalls, one at a
     // time, use its name space.
     unsafe { (*up).pgrp.clone() }
+}
+
+/// The current process's current directory, as a new reference to it.
+fn dot<A: ProcArch>() -> Arc<Chan> {
+    let up = A::up();
+    assert!(!up.is_null(), "syscall: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, use its current directory.
+    unsafe { (*up).dot().clone() }
 }
 
 /// Run `f` on the current process's file descriptors.
@@ -236,7 +246,7 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, mode) = (args[0] as usize, args[1] as u32);
     openmode(mode)?;
     let name = user_name::<A>(name)?;
-    let c = open_name(&name, mode, &pgrp::<A>())?;
+    let c = open_name(&name, mode, &pgrp::<A>(), &dot::<A>())?;
     with_fds::<A, _>(|fds| {
         let fd = freefd(fds)?;
         fds[fd] = Some(c);
@@ -252,7 +262,7 @@ fn syscreate<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, mode, perm) = (args[0] as usize, args[1] as u32, args[2] as u32);
     openmode(mode)?;
     let name = user_name::<A>(name)?;
-    let c = create_name(&name, mode, perm, &pgrp::<A>())?;
+    let c = create_name(&name, mode, perm, &pgrp::<A>(), &dot::<A>())?;
     with_fds::<A, _>(|fds| {
         let fd = freefd(fds)?;
         fds[fd] = Some(c);
@@ -264,7 +274,31 @@ fn syscreate<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// names removed, as Plan 9's sysremove.
 fn sysremove<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let name = user_name::<A>(args[0] as usize)?;
-    remove_name(&name, &pgrp::<A>())?;
+    remove_name(&name, &pgrp::<A>(), &dot::<A>())?;
+    Ok(0)
+}
+
+/// chdir(name): the name copied out of user memory, resolved and
+/// walked from the current directory, domounted as an open domounts
+/// it, and made the current directory, as Plan 9's syschdir.  A file
+/// that isn't a directory is Enotdir, as syschdir checks QTDIR, and
+/// an empty name is namec's empty file name.  The old directory is
+/// dropped here, in the caller's context, as syschdir ccloses it: a
+/// mounted tree's clunk may block.  There is no fchdir: Plan 9 has no
+/// such syscall, and its libc fchdir goes through fd2path, which
+/// needs a channel's name, and r9's channels hold none.
+fn syschdir<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let name = user_name::<A>(args[0] as usize)?;
+    let c = walk_name(&name, &pgrp::<A>(), &dot::<A>(), true)?;
+    if c.qid().kind != QTDIR {
+        return Err(ENOTDIR.into());
+    }
+    let up = A::up();
+    assert!(!up.is_null(), "syschdir: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, change its current directory.
+    let old = unsafe { (*up).dot.replace(c) };
+    drop(old);
     Ok(0)
 }
 
@@ -292,7 +326,7 @@ fn copy_stat<A: ProcArch>(
 fn sysstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, edir, nedir) = (args[0] as usize, args[1] as usize, args[2]);
     let name = user_name::<A>(name)?;
-    let c = walk_name(&name, &pgrp::<A>(), true)?;
+    let c = walk_name(&name, &pgrp::<A>(), &dot::<A>(), true)?;
     let (dc, stat) = c.dev().stat(&c)?;
     copy_stat::<A>(dc, stat, edir, nedir)
 }
@@ -316,8 +350,8 @@ fn sysbind<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let name0 = user_name::<A>(name0)?;
     let name1 = user_name::<A>(name1)?;
     let pgrp = pgrp::<A>();
-    let to = open_name(&name0, OREAD, &pgrp)?;
-    let from = open_name_nomount(&name1, OREAD, &pgrp)?;
+    let to = open_name(&name0, OREAD, &pgrp, &dot::<A>())?;
+    let from = open_name_nomount(&name1, OREAD, &pgrp, &dot::<A>())?;
     Ok(pgrp.bind(&from, to, flag, None)?)
 }
 
@@ -355,7 +389,7 @@ fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
             fds[afd as usize] = None;
         }
     });
-    let from = open_name_nomount(&name, OREAD, &pgrp)?;
+    let from = open_name_nomount(&name, OREAD, &pgrp, &dot::<A>())?;
     Ok(pgrp.bind(&from, root, flag, spec)?)
 }
 
@@ -385,9 +419,12 @@ fn sysserve<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 fn sysunmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name0, name1) = (args[0] as usize, args[1] as usize);
     let pgrp = pgrp::<A>();
-    let mounted =
-        if name0 == 0 { None } else { Some(open_name(&user_name::<A>(name0)?, OREAD, &pgrp)?) };
-    let from = open_name_nomount(&user_name::<A>(name1)?, OREAD, &pgrp)?;
+    let mounted = if name0 == 0 {
+        None
+    } else {
+        Some(open_name(&user_name::<A>(name0)?, OREAD, &pgrp, &dot::<A>())?)
+    };
+    let from = open_name_nomount(&user_name::<A>(name1)?, OREAD, &pgrp, &dot::<A>())?;
     pgrp.unmount(&from, mounted.as_ref())?;
     Ok(0)
 }
@@ -735,6 +772,45 @@ mod tests {
     #[test]
     fn sysr1_returns_0() {
         assert_eq!(syscall::<Fake>(SYSR1, [41, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn chdir_moves_where_relative_names_resolve() {
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // A name at the start of the page, for chdir and open alike.
+            let call = |mem: &mut crate::fake::Mem, nr: u64, name: &str| {
+                mem.0[..name.len()].copy_from_slice(name.as_bytes());
+                mem.0[name.len()] = 0;
+                let r = syscall::<Fake>(nr, [base as u64, OREAD as u64, 0, 0, 0, 0]);
+                (r, String::from_utf8(current_errstr()).unwrap())
+            };
+            let chdir = |mem: &mut crate::fake::Mem, name: &str| call(mem, CHDIR, name);
+            let open = |mem: &mut crate::fake::Mem, name: &str| call(mem, OPEN, name);
+
+            // From the root, dev/time; in /dev, time by its own name.
+            assert_eq!(open(&mut mem, "dev/time").0, 3, "relative, from the root");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(chdir(&mut mem, "/dev").0, 0, "chdir /dev");
+            assert_eq!(open(&mut mem, "time").0, 3, "relative, from /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+
+            // A file is no directory to chdir to, and no name is no
+            // name, as syschdir and namec refuse them; dot is unmoved.
+            assert_eq!(chdir(&mut mem, "time"), (u64::MAX, String::from("not a directory")));
+            assert_eq!(chdir(&mut mem, ""), (u64::MAX, String::from("empty file name")));
+            assert_eq!(open(&mut mem, "time").0, 3, "still in /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+
+            // .. from /dev stays in #c, and / is the way back.
+            assert_eq!(chdir(&mut mem, "..").0, 0, "chdir ..");
+            assert_eq!(open(&mut mem, "time").0, 3, ".. stayed in /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(chdir(&mut mem, "/").0, 0, "chdir /");
+            assert_eq!(open(&mut mem, "dev/time").0, 3, "from the root again");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+        });
     }
 
     #[test]

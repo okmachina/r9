@@ -244,12 +244,13 @@ mod tests {
 
     #[test]
     fn opens_time_and_pid() {
-        let time = open_name("#c/time", ORDWR, &Pgrp::new()).expect("time, read and write");
+        let time = open_name("#c/time", ORDWR, &Pgrp::new(), &crate::dev::root())
+            .expect("time, read and write");
         assert_eq!(time.length(), 78, "NUMSIZE plus three VLNUMSIZEs");
-        let pid = open_name("#c/pid", OREAD, &Pgrp::new()).expect("pid");
+        let pid = open_name("#c/pid", OREAD, &Pgrp::new(), &crate::dev::root()).expect("pid");
         assert_eq!(pid.length(), 12, "NUMSIZE");
         assert_eq!(
-            open_name("#c/pid", OWRITE, &Pgrp::new()).err(),
+            open_name("#c/pid", OWRITE, &Pgrp::new(), &crate::dev::root()).err(),
             Some(Error::Name("#c/pid".into(), EPERM)),
             "pid is read-only"
         );
@@ -258,7 +259,7 @@ mod tests {
     #[test]
     fn time_reads_and_is_set_by_seconds() {
         clock::init(&CLOCK);
-        let c = open_name("#c/time", ORDWR, &Pgrp::new()).expect("time");
+        let c = open_name("#c/time", ORDWR, &Pgrp::new(), &crate::dev::root()).expect("time");
 
         // Seconds, nanoseconds, the count and its frequency, each
         // right-aligned in its width, then a space.
@@ -305,7 +306,7 @@ mod tests {
 
     #[test]
     fn pid_reads_the_current_process() {
-        let c = open_name("#c/pid", OREAD, &Pgrp::new()).expect("pid");
+        let c = open_name("#c/pid", OREAD, &Pgrp::new(), &crate::dev::root()).expect("pid");
         assert_eq!(read(&c, 0, 100), Err(ENOTSUP), "without a current process");
 
         static CURRENT: proc::Current =

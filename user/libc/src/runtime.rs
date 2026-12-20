@@ -8,8 +8,8 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE, PREAD,
-    PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE,
+    PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -85,6 +85,16 @@ pub fn open(file: &CStr, mode: u32) -> i32 {
 /// Close `fd`, as Plan 9's close.  Return 0, or -1.
 pub fn close(fd: i32) -> i32 {
     syscall(CLOSE, fd as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Change the current directory to `name`, as Plan 9's chdir: a
+/// relative name is resolved from where the process stands, and the
+/// new directory is where its relative names resolve from then on,
+/// across a fork and an exec.  Return 0, or -1.  There is no fchdir:
+/// Plan 9 has no such syscall, and its libc fchdir goes through
+/// fd2path, which r9's nameless channels can't answer.
+pub fn chdir(name: &CStr) -> i32 {
+    syscall(CHDIR, name.as_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
 }
 
 /// Create `name` in `mode` with `perm`, and open it, as Plan 9's

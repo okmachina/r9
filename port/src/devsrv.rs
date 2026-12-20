@@ -331,7 +331,7 @@ mod tests {
 
         // The service is in the root's listing, and stats as the
         // create gave it.
-        let c = open_name("#s", OREAD, &pgrp).expect("#s");
+        let c = open_name("#s", OREAD, &pgrp, &crate::dev::root()).expect("#s");
         let c = SRV.open(&c, OREAD).expect("open #s");
         assert_eq!(names(&read(&c, 0, 4096).expect("a dir read")), ["boot"]);
         let walked = SRV.walk(&root, &["boot"]).expect("walk to boot");
@@ -380,10 +380,13 @@ mod tests {
     #[test]
     fn the_root_is_as_plan9s() {
         let pgrp = Pgrp::new();
-        let root = open_name("#s", OREAD, &pgrp).expect("#s");
+        let root = open_name("#s", OREAD, &pgrp, &crate::dev::root()).expect("#s");
         assert_eq!(root.qid().kind, QTDIR);
         // A directory opens OREAD only.
-        assert_eq!(open_name("#s", OWRITE, &pgrp).err(), Some(Error::Str(crate::error::EISDIR)));
+        assert_eq!(
+            open_name("#s", OWRITE, &pgrp, &crate::dev::root()).err(),
+            Some(Error::Str(crate::error::EISDIR))
+        );
         // .. from a service is the root.
         let server = SRV.create(&root, "x", ORDWR, 0o666).expect("create x");
         let _ = server;

@@ -773,7 +773,10 @@ mod tests {
     #[test]
     fn bare_attach_is_refused() {
         assert_eq!(MNT.attach("").err(), Some(ENOATTACH), "a bare #M attach");
-        assert!(open_name("#M", OREAD, &Pgrp::new()).is_err(), "no #M in the namespace");
+        assert!(
+            open_name("#M", OREAD, &Pgrp::new(), &crate::dev::root()).is_err(),
+            "no #M in the namespace"
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::ptr;
 use core::result::Result;
 
-use crate::chan::Fds;
+use crate::chan::{Chan, Fds};
 use crate::mcslock::Lock;
 use crate::mem::{PhysAddr, VirtRange};
 use crate::pagealloc::PageAllocError;
@@ -334,6 +334,14 @@ pub struct Proc<A: ProcArch> {
     /// The process's name space, as Plan 9's up->pgrp, which it may
     /// share with other processes.  newproc starts with an empty one.
     pub(crate) pgrp: Arc<Pgrp>,
+    /// The process's current directory, as Plan 9's up->dot: the
+    /// channel a relative name walks from, unopened, as namec's
+    /// Achdir gives it.  newproc starts at the name space root, an
+    /// rfork child inherits a clone of its parent's, and exec keeps
+    /// it.  None once it has exited, so pexit can let it go without
+    /// allocating, as with fds: dropping it may block, as a mounted
+    /// tree's clunk is an RPC, so it is dropped there, not in reap.
+    pub(crate) dot: Option<Arc<Chan>>,
     /// Set by pexit.  Empty means success, as in Plan 9.
     pub(crate) exit_status: Vec<u8>,
     /// The error string of the last syscall that failed, NUL-terminated, as
@@ -439,6 +447,11 @@ impl<A: ProcArch> Proc<A> {
     /// The process's file descriptors.
     pub(crate) fn fds(&self) -> &Arc<Fds> {
         self.fds.as_ref().expect("a process that has exited has no descriptors")
+    }
+
+    /// The process's current directory.
+    pub(crate) fn dot(&self) -> &Arc<Chan> {
+        self.dot.as_ref().expect("a process that has exited has no current directory")
     }
 
     /// Set where it is in its life, and mirror it in its table entry,
