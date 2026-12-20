@@ -489,6 +489,13 @@ mod tests {
         let conf = ENV.attach("c").expect("attach #ec");
         assert!(conf.egrp().is_some(), "the configuration group");
         assert_eq!(ENV.attach("x").err(), Some(EBADARG), "a bad spec");
+        // #e has no wstat: a variable's properties are its value,
+        // written, not stat fields changed.
+        assert_eq!(
+            ENV.wstat(&c, &Stat::unchanged()).err(),
+            Some(crate::error::ENOTSUP),
+            "no wstat"
+        );
         // The root opens OREAD only.
         let (_, root) = root();
         assert_eq!(ENV.open(&root, OWRITE).err(), Some(EPERM), "a root write");
@@ -554,15 +561,15 @@ mod tests {
         // current process the root opens, and a variable in it
         // is not there to walk to.
         let pgrp = Pgrp::new();
-        let c = open_name("/env", OREAD, &pgrp).expect("/env");
+        let c = open_name("/env", OREAD, &pgrp, &crate::dev::root()).expect("/env");
         assert_eq!((c.dev().dc(), c.qid().kind), ('e', QTDIR), "the env root");
         assert_eq!(
-            open_name("/env/x", OREAD, &pgrp).err(),
+            open_name("/env/x", OREAD, &pgrp, &crate::dev::root()).err(),
             Some(Error::Name("/env/x".into(), ENONEXIST)),
             "no current process, no x"
         );
         assert_eq!(
-            open_name("#e", OWRITE, &pgrp).err(),
+            open_name("#e", OWRITE, &pgrp, &crate::dev::root()).err(),
             Some(Error::Str(EPERM)),
             "the root opens OREAD only"
         );

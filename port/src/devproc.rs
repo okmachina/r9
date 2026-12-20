@@ -505,9 +505,9 @@ fn chan_name(c: &Chan) -> String {
 /// "bind flag to from", where a mount is told from a bind by whether
 /// its target is on a mounted tree.  Plan 9 reads one mount per
 /// read, through the channel's aux, and prints a "cd" line at the
-/// end; r9 has no aux on a channel and no current directory, so the
-/// whole list is returned at once, sliced by the offset, and no cd
-/// line is written.
+/// end; r9 has no aux on a channel, and its channels hold no name to
+/// print a current directory by, so the whole list is returned at
+/// once, sliced by the offset, and no cd line is written.
 fn ns(info: &ProcInfo) -> Vec<u8> {
     let mut out = Vec::new();
     for (source, mount) in info.pgrp.mounts() {

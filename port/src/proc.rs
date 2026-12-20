@@ -15,7 +15,7 @@ use crate::chan::{Fds, NOPEN, OREAD, OWRITE};
 use crate::dat::{
     KNAMELEN, MAXWAIT, Proc, ProcArch, QLock, QState, Rendez, State, WaitQueue, Waitmsg,
 };
-use crate::dev::open_name;
+use crate::dev::{open_name, root};
 use crate::error::{EBADARG, EINUSE, ENOCHILD, ENOVMEM, EPROCDIED};
 use crate::irq;
 use crate::mcslock::LockNode;
@@ -173,7 +173,8 @@ pub enum NewprocError {
 /// kproc runs a function in a new process.  `start` loads the process's
 /// program and enters user mode, and returns only if that fails.  Before
 /// it runs, the process's standard files are open: the console on 0, OREAD,
-/// and on 1 and 2, OWRITE, as Plan 9's opencons.
+/// and on 1 and 2, OWRITE, as Plan 9's opencons, and its current
+/// directory is the name space root.
 pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
     // A new process starts in a new, empty name space, as Plan 9's
     // newproc gives it a new pgrp.
@@ -183,7 +184,7 @@ pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
     // device whatever's bound on /dev.
     let mut fds = [const { None }; NOPEN];
     for (slot, mode) in fds.iter_mut().zip([OREAD, OWRITE, OWRITE]) {
-        *slot = Some(open_name("#c/cons", mode, &pgrp).expect(
+        *slot = Some(open_name("#c/cons", mode, &pgrp, &root()).expect(
             "newproc: opening #c/cons can't fail: attach has nothing to fail \
              it, cons is in the table, and 0660's group bits grant both modes",
         ));
@@ -240,6 +241,7 @@ fn alloc<A: ProcArch>(
         fds: Some(fds),
         pgrp,
         egrp,
+        dot: Some(root()),
         exit_status: Vec::new(),
         errstr: [0; sys::ERRMAX],
         state: State::Ready,
@@ -322,10 +324,14 @@ fn child_env<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<crate::devenv::Eg
 /// Plan 9's code does.  RFENVG gives the child a copy of the
 /// parent's environment; RFCENVG, a new empty one; and neither, the
 /// parent's own group, shared.  Without RFPROC, the same flags
-/// replace the current process's environment the same way.
-/// RFREND and RFNOTEG separate groups r9 doesn't have yet, so
-/// they're accepted; RFMEM needs segments shared between address
-/// spaces, which r9 doesn't have yet, so it's Ebadarg.  The child's memory is a copy of the parent's, made
+/// replace the current process's environment the same way.  The child
+/// inherits a clone of the parent's current directory, as Plan 9's
+/// rfork copies up->dot, and the two are independent from then on;
+/// without RFPROC the current directory is unchanged.  RFREND and
+/// RFNOTEG separate groups r9 doesn't have yet, so they're accepted;
+/// RFMEM needs segments shared between address spaces, which r9
+/// doesn't have yet, so it's Ebadarg.  The child's memory is a copy
+/// of the parent's, made
 /// now, and its FP state is the parent's at the call.
 pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     let both = |a, b| flags & (a | b) == a | b;
@@ -375,6 +381,7 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
         unsafe { reap(*child) };
         return Err(err);
     }
+    child.dot = Some(parent.dot().clone());
     child.segments = parent.segments.clone();
     child.bss = parent.bss;
     child.text = parent.text;
@@ -692,8 +699,9 @@ pub fn preempt_due<A: ProcArch>() -> bool {
     timer::ticks() >= up.quantum_end && !A::run_queue().ilock(&node).is_empty()
 }
 
-/// Close the current process's files and its text channel, as Plan 9's
-/// pexit closes the fd group and the text image.  A device close may
+/// Close the current process's files, its text channel and its
+/// current directory, as Plan 9's pexit closes the fd group, the
+/// text image and up->dot.  A device close may
 /// block — a mount's clunk is an RPC — so it has to happen here, in the
 /// exiting process's context: the table and the text channel are dropped
 /// with the process in reap, where there is no current process to sleep
@@ -704,6 +712,10 @@ fn close_on_exit<A: ProcArch>(up: &mut Proc<A>) {
     // text file.  Drop it outside the lock that guards it, so a blocking
     // close doesn't run with it held.
     drop(up.info.take_text_chan());
+    // Its current directory: unopened, but a directory on a mounted
+    // tree all the same, so dropping the last reference clunks its
+    // fid, an RPC that may block, here rather than in reap.
+    drop(up.dot.take());
     // Its descriptors: the table is shared through an Arc when one
     // rforks without RFFDG, and the last to let it go closes its files.
     // This process and its table entry are the only holders when the
@@ -1064,12 +1076,16 @@ mod tests {
         // references can be counted.
         let keep = p.fds().with(|fds| fds[0].clone()).expect("fd 0");
         p.info.set_text_chan(Some(keep.clone()));
-        assert_eq!(Arc::strong_count(&keep), 3, "fd 0, the text, and the keeper");
+        // And as its current directory, which a chdir to a mounted
+        // tree would leave holding a fid to clunk.
+        p.dot = Some(keep.clone());
+        assert_eq!(Arc::strong_count(&keep), 4, "fd 0, the text, dot, and the keeper");
         close_on_exit(&mut *p);
         // The exit path closed them: only the keeper is left, and the
         // text channel is gone.
         assert_eq!(Arc::strong_count(&keep), 1, "only the keeper is left");
         assert!(p.info.text_chan().is_none(), "the text channel is gone");
+        assert!(p.dot.is_none(), "the current directory is gone");
         // Reaping it then closes nothing more.
         // SAFETY: nothing runs in the fake process.
         unsafe { reap(*p) };
@@ -1500,6 +1516,30 @@ mod tests {
         assert!(Arc::ptr_eq(&p.info.egrp(), &p.egrp), "mirrored");
         assert_eq!(before.get("x").as_deref(), Some(b"one".as_slice()), "the old group kept");
         reap_all([shared, copied, cleared, p]);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn a_child_inherits_its_parents_current_directory() {
+        use crate::dev::walk_name;
+        let mut p = newproc::<Fake>(start).unwrap();
+        // A new process stands at the root.
+        assert_eq!((p.dot().dev().dc(), p.dot().qid().path), ('/', 0), "the root");
+        // Standing in /dev, as a chdir there leaves it, its child
+        // stands there too, on a clone of the channel.
+        p.dot = Some(walk_name("/dev", &p.pgrp, &root(), true).expect("/dev"));
+        rfork_from(&mut p, RFPROC).expect("rfork");
+        let mut child = next().expect("the child");
+        assert!(Arc::ptr_eq(child.dot(), p.dot()), "the parent's directory");
+        assert_eq!((child.dot().dev().dc(), child.dot().qid().path), ('c', 0), "/dev");
+        // And the two are independent from then on: the child's chdir
+        // to /bin leaves the parent in /dev.
+        child.dot = Some(walk_name("/bin", &child.pgrp, &root(), true).expect("/bin"));
+        assert_eq!(p.dot().dev().dc(), 'c', "the parent still in /dev");
+        // Without RFPROC, rfork leaves the caller's directory alone.
+        assert_eq!(rfork_from(&mut p, RFFDG), Ok(0));
+        assert_eq!(p.dot().dev().dc(), 'c', "unchanged");
+        reap_all([child, p]);
         assert_eq!(held(), (0, 0));
     }
 

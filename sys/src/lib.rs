@@ -6,6 +6,7 @@
 
 pub const SYSR1: u64 = 0;
 pub const BIND: u64 = 2;
+pub const CHDIR: u64 = 3;
 pub const CLOSE: u64 = 4;
 pub const DUP: u64 = 5;
 pub const EXEC: u64 = 7;

@@ -673,9 +673,15 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// an assignment and an expansion on one line, two commands on one line,
 /// and a redirect to the console; then a redirect that would create a
 /// file where nothing creates one, and rm of a file no device removes,
-/// both refused; then the process filesystem: ls /proc and ps, which
-/// must list the shell and themselves; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 31] = [
+/// both refused; then the current directory: cd /bin, ls . and a
+/// relative exec there, cd .. and ls . at the root, cd dev by its
+/// relative name, cd to a file there, which is refused, and a bare
+/// cd back to the root, ls . again; then the process filesystem: ls /proc and ps, which
+/// must list the shell and themselves; then the environment in /env,
+/// and cd into it to read a variable by its relative name, and cd /
+/// back; then serving and mounting /bin and chmod through it; and
+/// ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 43] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -697,16 +703,30 @@ const SHELL_INPUT: [&[u8]; 31] = [
     b"echo to cons > /dev/cons\r",
     b"echo x > /bin/new\r",
     b"rm /bin/echo\r",
+    b"cd /bin\r",
+    b"ls .\r",
+    b"./echo relative exec\r",
+    b"cd ..\r",
+    b"ls .\r",
+    b"cd dev\r",
+    b"cd time\r",
+    b"cd\r",
+    b"ls .\r",
     b"ls /proc\r",
     b"ps\r",
-    // The environment: x, set by assignment earlier, is in /env;
-    // a redirect creates y there from it; a command writing /env
-    // itself sets z, which the next job on the line expands; and
-    // ls lists the group, status first, as it was created first.
+    // The environment: x, set by assignment earlier, before the cd
+    // round trip, is in /env; a redirect creates y there from it; a
+    // command writing /env itself sets z, which the next job on the
+    // line expands; ls lists the group, status first, as it was
+    // created first; and cd into /env reads y by its relative name,
+    // before cd / takes the shell back to the root.
     b"echo $x > /env/y\r",
     b"cat /env/y\r",
     b"echo -n fromenv > /env/z; echo $z\r",
     b"ls /env\r",
+    b"cd /env\r",
+    b"cat y\r",
+    b"cd /\r",
     // Serve /bin on #s/boot in the background, sleep a second so the
     // service is created before mounting it, mount the served tree
     // over /bin, and list it through the mount.  Then chmod a file
@@ -762,10 +782,13 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// words, and the sequence, variable and redirect commands' output, and
 /// the refused create and remove: the redirect's create fails on the
 /// root device, which creates nothing, and rm of a boot file fails the
-/// same way.  The process filesystem's listing follows it, checked by
+/// same way; then the current directory's round trip: /bin's listing
+/// and a relative exec from there, the root's listing from .. and
+/// again from a bare cd, and cd to a file in /dev refused.  The
+/// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 15] = [
+const BIND_OUTPUT: [&str; 48] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -781,13 +804,47 @@ const BIND_OUTPUT: [&str; 15] = [
     "sh: /bin/new: '/bin/new' not supported",
     "% rm /bin/echo",
     "rm: '/bin/echo' not supported",
+    "% cd /bin",
+    "% ls .",
+    "bind",
+    "cat",
+    "echo",
+    "exportfs",
+    "factor",
+    "ls",
+    "mount",
+    "ps",
+    "rm",
+    "sh",
+    "sleep",
+    "unmount",
+    "% ./echo relative exec",
+    "relative exec",
+    "% cd ..",
+    "% ls .",
+    "boot/",
+    "bin/",
+    "dev/",
+    "env/",
+    "proc/",
+    "% cd dev",
+    "% cd time",
+    "cd: time: not a directory",
+    "% cd",
+    "% ls .",
+    "boot/",
+    "bin/",
+    "dev/",
+    "env/",
+    "proc/",
 ];
 
 /// What the shell's session prints for the environment, after `ps`:
 /// the redirect creating /env/y from $x, cat reading it back, a
-/// command writing /env/z and the next job expanding $z, and ls
-/// listing the group in creation order.
-const ENV_OUTPUT: [&str; 10] = [
+/// command writing /env/z and the next job expanding $z, ls listing
+/// the group in creation order, and cd into /env to cat y by its
+/// relative name, and cd / back to the root.
+const ENV_OUTPUT: [&str; 14] = [
     "% echo $x > /env/y",
     "% cat /env/y",
     "hello",
@@ -798,6 +855,10 @@ const ENV_OUTPUT: [&str; 10] = [
     "x",
     "y",
     "z",
+    "% cd /env",
+    "% cat y",
+    "hello",
+    "% cd /",
 ];
 
 /// What the shell's session prints after `ps`: exportfs serving /bin
