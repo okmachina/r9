@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::chan::{self, Chan, OCEXEC, OEXEC, OREAD, QTDIR};
-use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENONEXIST, ENOTDIR, ENOTSUP, Error};
+use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
 use crate::{devcons, devmnt, devpipe, devproc, devroot, devsrv};
@@ -86,12 +86,16 @@ fn devno(dc: char) -> Option<&'static dyn Dev> {
     DEVS.iter().find(|d| d.dc() == dc).copied()
 }
 
-/// The names in the root and the # names they stand for, as Plan 9's
-/// /lib/namespace binds #c on /dev, and its boot binds /bin.  A bind
-/// over one of them hangs its tree on the directory the # name
-/// attaches, so the bound name is the mount point, and what is bound
-/// on it is what the name shows.
-static BINDS: &[(&str, &str)] = &[("bin", "#//boot"), ("dev", "#c"), ("proc", "#p")];
+/// The name space root, unopened, as Plan 9's namec walks an absolute
+/// name from the root its name space is built on: #/'s root directory,
+/// which holds bin, dev and proc for the binds Plan 9's namespace file
+/// makes (see devroot).  A caller with no current directory of its own
+/// — the kernel opening the console, a test — resolves from here, and
+/// a new process starts here.
+pub(crate) fn root() -> Arc<Chan> {
+    // An attach of #/ has nothing to fail it: its root is in its table.
+    devroot::ROOT.attach("").expect("devroot attach")
+}
 
 /// The device, attach spec and path a # name names, from what follows its
 /// #, as the # branch of Plan 9's namec: a device's letter, then the spec,
@@ -126,25 +130,20 @@ struct Start<'a> {
     walked: usize,
 }
 
-/// Where a name starts: a # name's device's root, or for a name from the
-/// root, the directory bound on its first element.  Any other name is
-/// ENONEXIST at its first element, as there's nothing else in the root, and
-/// no current directory.
-fn resolve(name: &str) -> Result<Start<'_>, Error> {
+/// Where a name starts, as Plan 9's namec finds it: a # name at its
+/// device's root, an absolute name at the name space root, and any
+/// other name at `dot`, the current directory, as namec walks a
+/// relative name from up->dot.  A name with no elements — /, ., ./ —
+/// is the directory it starts at, and its whole length is walked, so
+/// an error opening it shows it.
+fn resolve<'a>(name: &'a str, dot: &Arc<Chan>) -> Result<Start<'a>, Error> {
     if let Some(rest) = name.strip_prefix('#') {
         let (c, elems, mustbedir) = sharp(rest)?;
         return Ok(Start { c, elems, mustbedir, walked: 0 });
     }
-    let (mut elems, mustbedir) = parse(name);
-    let Some(&first) = elems.first() else {
-        return Err(ENONEXIST.into());
-    };
-    let walked = end(name, first);
-    let bound = if name.starts_with('/') { BINDS.iter().find(|(n, _)| *n == first) } else { None };
-    let (_, target) = bound.ok_or_else(|| nameerror(name, walked, ENONEXIST))?;
-    let (c, under, _) = sharp(target.strip_prefix('#').ok_or(EBADSHARP)?)?;
-    let c = c.dev().walk(&c, &under)?;
-    elems.remove(0);
+    let (elems, mustbedir) = parse(name);
+    let c = if name.starts_with('/') { root() } else { dot.clone() };
+    let walked = if elems.is_empty() { name.len() } else { 0 };
     Ok(Start { c, elems, mustbedir, walked })
 }
 
@@ -165,7 +164,8 @@ fn end(name: &str, elem: &str) -> usize {
 }
 
 /// The channel `name` opens in `omode`, in the name space `pgrp`,
-/// as Plan 9's namec: the mode is checked first, as Plan 9's sysopen
+/// from the current directory `dot` if `name` is relative, as Plan
+/// 9's namec: the mode is checked first, as Plan 9's sysopen
 /// does with openmode, then an empty name refused, as namec's first
 /// check, then the name resolved, the device attached, the path walked
 /// an element at a time, and the channel opened in the mode without
@@ -178,25 +178,41 @@ fn end(name: &str, elem: &str) -> usize {
 /// Plan 9's undomount does.  An error from the walk or after it shows
 /// the name as namec's does: up to the element that failed, or for an
 /// element that isn't a directory, up to that element; past the walk,
-/// the whole name; and none if the name has no elements.
-pub(crate) fn open_name(name: &str, omode: u32, pgrp: &Pgrp) -> Result<Arc<Chan>, Error> {
-    open_name_cross(name, omode, pgrp, !name.starts_with('#'))
+/// the whole name; and none for a # name with no elements.
+pub(crate) fn open_name(
+    name: &str,
+    omode: u32,
+    pgrp: &Pgrp,
+    dot: &Arc<Chan>,
+) -> Result<Arc<Chan>, Error> {
+    open_name_cross(name, omode, pgrp, dot, !name.starts_with('#'))
 }
 
 /// The channel `name` opens in `omode`, without crossing a mount
 /// point, as Plan 9's namec with Amount: for the target of a bind,
 /// mount or unmount, which is the mount point itself, not what is
 /// mounted on it.
-pub(crate) fn open_name_nomount(name: &str, omode: u32, pgrp: &Pgrp) -> Result<Arc<Chan>, Error> {
-    open_name_cross(name, omode, pgrp, false)
+pub(crate) fn open_name_nomount(
+    name: &str,
+    omode: u32,
+    pgrp: &Pgrp,
+    dot: &Arc<Chan>,
+) -> Result<Arc<Chan>, Error> {
+    open_name_cross(name, omode, pgrp, dot, false)
 }
 
-fn open_name_cross(name: &str, omode: u32, pgrp: &Pgrp, cross: bool) -> Result<Arc<Chan>, Error> {
+fn open_name_cross(
+    name: &str,
+    omode: u32,
+    pgrp: &Pgrp,
+    dot: &Arc<Chan>,
+    cross: bool,
+) -> Result<Arc<Chan>, Error> {
     chan::openmode(omode)?;
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
-    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
     let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross)?;
     // The final channel, as Plan 9's namec domounts it for Aopen:
     // opening a mount point opens what is mounted on it.
@@ -264,17 +280,24 @@ fn walk_elems(
     Ok((c, walked))
 }
 
-/// The channel `name` names, walked but not opened, as Plan 9's namec
-/// with Aaccess: the name resolved and walked, crossing into a mount
+/// The channel `name` names, walked but not opened, from the current
+/// directory `dot` if `name` is relative, as Plan 9's namec with
+/// Aaccess — and with Achdir, whose channel syschdir makes the new
+/// dot: the name resolved and walked, crossing into a mount
 /// that has an element, and the final channel domounted when `domount`
 /// is set, as an open domounts it, and not when it isn't, as a remove
 /// removes a mount point itself rather than what is mounted on it.  A
 /// name that isn't there, or past a file, fails as an open's walk does.
-pub(crate) fn walk_name(name: &str, pgrp: &Pgrp, domount: bool) -> Result<Arc<Chan>, Error> {
+pub(crate) fn walk_name(
+    name: &str,
+    pgrp: &Pgrp,
+    dot: &Arc<Chan>,
+    domount: bool,
+) -> Result<Arc<Chan>, Error> {
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
-    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
     let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, true)?;
     if domount && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
         c = mount.target;
@@ -286,8 +309,9 @@ pub(crate) fn walk_name(name: &str, pgrp: &Pgrp, domount: bool) -> Result<Arc<Ch
     Ok(c)
 }
 
-/// Create the file `name` names in `mode` with `perm`, and open it, as
-/// Plan 9's syscreate through namec with Acreate: the parent walked as
+/// Create the file `name` names in `mode` with `perm`, and open it,
+/// from the current directory `dot` if `name` is relative, as Plan
+/// 9's syscreate through namec with Acreate: the parent walked as
 /// an open walks it, domounted as an open domounts it, and the last
 /// element created in it, or the error the walk or the create gives.  A
 /// failure past the walk shows the whole name, as an open's does.  A
@@ -298,11 +322,12 @@ pub(crate) fn create_name(
     mode: u32,
     perm: u32,
     pgrp: &Pgrp,
+    dot: &Arc<Chan>,
 ) -> Result<Arc<Chan>, Error> {
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
-    let Start { c, elems, mustbedir, walked } = resolve(name)?;
+    let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
     let Some(&last) = elems.last() else {
         return Err(ENOTDIR.into());
     };
@@ -320,13 +345,14 @@ pub(crate) fn create_name(
     dev.create(&c, last, mode, perm).map_err(|err| nameerror(name, name.len(), err))
 }
 
-/// Remove the file `name` names, as Plan 9's sysremove through namec
-/// with Aremove: the name resolved to its file without domounting it,
+/// Remove the file `name` names, from the current directory `dot` if
+/// `name` is relative, as Plan 9's sysremove through namec with
+/// Aremove: the name resolved to its file without domounting it,
 /// and the file removed, or the error the walk or the remove gives.  A
 /// failure past the walk shows the whole name, as an open's does, and a
 /// mount point is removed itself, not what is mounted on it.
-pub(crate) fn remove_name(name: &str, pgrp: &Pgrp) -> Result<(), Error> {
-    let c = walk_name(name, pgrp, false)?;
+pub(crate) fn remove_name(name: &str, pgrp: &Pgrp, dot: &Arc<Chan>) -> Result<(), Error> {
+    let c = walk_name(name, pgrp, dot, false)?;
     c.dev().remove(&c).map_err(|err| nameerror(name, name.len(), err))
 }
 
@@ -442,7 +468,7 @@ mod tests {
     use super::*;
     use alloc::string::String;
 
-    use crate::chan::{OWRITE, ORDWR, OTRUNC, QTDIR, QTFILE};
+    use crate::chan::{ORDWR, OTRUNC, OWRITE, QTDIR, QTFILE};
     use crate::error::{ENONEXIST, ENOTSUP};
     use crate::fake::{cons_output, fake_cons};
 
@@ -454,7 +480,7 @@ mod tests {
     /// Open `name` in an empty name space, as the tests that cross
     /// no mount do.
     fn open(name: &str, omode: u32) -> Result<Arc<Chan>, Error> {
-        open_name(name, omode, &Pgrp::new())
+        open_name(name, omode, &Pgrp::new(), &root())
     }
 
     /// The text of the error a name's open fails with.
@@ -588,10 +614,10 @@ mod tests {
         assert_eq!(err("#x/cons", OWRITE), "unknown device in # filename", "an unknown device");
     }
 
-    /// The device and elements a name resolves to, as resolve does, or its
-    /// error's text.
+    /// The device and elements a name resolves to from the root, as
+    /// resolve does, or its error's text.
     fn resolved(name: &str) -> Result<(char, Vec<&str>), String> {
-        resolve(name).map(|s| (s.c.dev().dc(), s.elems)).map_err(|e| text(&e))
+        resolve(name, &root()).map(|s| (s.c.dev().dc(), s.elems)).map_err(|e| text(&e))
     }
 
     #[test]
@@ -600,36 +626,124 @@ mod tests {
         let badsharp = || Err(EBADSHARP.into());
         assert_eq!(resolved("#x/cons"), badsharp(), "an unknown device");
         assert_eq!(resolved("#"), badsharp(), "no letter");
-        assert_eq!(resolved("/dev"), Ok(('c', vec![])), "the bound directory");
-        assert_eq!(resolved("/dev/"), Ok(('c', vec![])));
-        assert_eq!(resolved("/dev/cons"), Ok(('c', vec!["cons"])));
-        assert_eq!(resolved("//dev//cons"), Ok(('c', vec!["cons"])), "doubled slashes");
-        assert_eq!(resolved("/./dev/./cons"), Ok(('c', vec!["cons"])), "dots");
-        assert_eq!(resolved("/bin/echo"), Ok(('/', vec!["echo"])), "bound below a device's root");
+        // An absolute name walks from the root, whose entries are
+        // walked like any other element; a relative one from dot,
+        // here the root too.
+        assert_eq!(resolved("/dev"), Ok(('/', vec!["dev"])), "from the root");
+        assert_eq!(resolved("/dev/"), Ok(('/', vec!["dev"])));
+        assert_eq!(resolved("/dev/cons"), Ok(('/', vec!["dev", "cons"])));
+        assert_eq!(resolved("//dev//cons"), Ok(('/', vec!["dev", "cons"])), "doubled slashes");
+        assert_eq!(resolved("/./dev/./cons"), Ok(('/', vec!["dev", "cons"])), "dots");
+        assert_eq!(resolved("/bin/echo"), Ok(('/', vec!["bin", "echo"])));
+        assert_eq!(resolved("dev/cons"), Ok(('/', vec!["dev", "cons"])), "relative, from dot");
         assert_eq!(resolved("#//boot/echo"), Ok(('/', vec!["boot", "echo"])), "the root device");
+        assert_eq!(resolved("#//dev/cons"), Ok(('/', vec!["dev", "cons"])), "#/dev, as r9's root");
         // namec takes what follows #/ up to the next slash as an attach
         // spec, which #/ ignores, as Plan 9's rootattach: #/boot is #/.
         assert_eq!(resolved("#/boot"), Ok(('/', vec![])), "a spec");
         assert_eq!(resolved("#ccons/time"), Ok(('c', vec!["time"])), "#c's");
-        // A name that isn't bound fails at its first element, which is
-        // shown; one with no elements shows nothing.
-        let missing = |n: &str| Err(alloc::format!("'{n}' file does not exist"));
-        assert_eq!(resolved("/devcons"), missing("/devcons"), "not below /dev");
-        assert_eq!(resolved("/env/x"), missing("/env"), "nothing bound there");
-        assert_eq!(resolved("cons"), missing("cons"), "no current directory");
-        assert_eq!(resolved("/"), Err(ENONEXIST.into()), "no root");
-        assert_eq!(resolved(""), Err(ENONEXIST.into()), "nothing");
+        // A name with no elements is the directory it starts at.
+        assert_eq!(resolved("/"), Ok(('/', vec![])), "the root");
+        assert_eq!(resolved("."), Ok(('/', vec![])), "dot");
+        assert_eq!(resolved(".."), Ok(('/', vec![".."])), "dot's parent, walked");
+        // A name that isn't there resolves all the same, and fails in
+        // the walk, at the element that isn't there.
+        assert_eq!(resolved("/devcons"), Ok(('/', vec!["devcons"])), "not below /dev");
+        assert_eq!(resolved("/env/x"), Ok(('/', vec!["env", "x"])), "nothing there yet");
     }
 
     #[test]
-    fn binds_resolve() {
-        for (name, target) in BINDS {
+    fn root_entries_are_the_bound_directories() {
+        // Walking a root entry gives the directory Plan 9's binds put
+        // there, with its identity, so a mount on /dev keys on #c's
+        // root and one on /bin on the boot directory, as before.
+        for (name, target) in [("bin", "#//boot"), ("dev", "#c"), ("proc", "#p")] {
             let path = alloc::format!("/{name}");
-            let bound = resolve(&path).expect("a bound name");
-            let c = open(target, OREAD).expect("its target");
-            assert_eq!(bound.c.dev().dc(), c.dev().dc(), "{name}'s device");
-            assert_eq!(bound.c.qid(), c.qid(), "{name}'s directory");
+            let walked = walk_name(&path, &Pgrp::new(), &root(), false).expect("a root entry");
+            let c = open(target, OREAD).expect("its directory");
+            assert_eq!(walked.dev().dc(), c.dev().dc(), "{name}'s device");
+            assert_eq!(walked.qid(), c.qid(), "{name}'s directory");
         }
+        let boot = walk_name("/boot", &Pgrp::new(), &root(), false).expect("/boot");
+        let bin = walk_name("/bin", &Pgrp::new(), &root(), false).expect("/bin");
+        assert_eq!(boot.qid(), bin.qid(), "boot and bin are one directory");
+    }
+
+    #[test]
+    fn relative_names_walk_from_dot() {
+        use crate::devroot::{BootFile, init as root_init};
+        fake_cons();
+        static FILES: &[BootFile] = &[BootFile { name: "echo", data: b"echo's image" }];
+        root_init(&FILES);
+        let pgrp = Pgrp::new();
+        let open_from =
+            |name: &str, omode: u32, dot: &Arc<Chan>| open_name(name, omode, &pgrp, dot);
+        let err_from = |name: &str, omode: u32, dot: &Arc<Chan>| {
+            text(&open_from(name, omode, dot).err().expect("the open to fail"))
+        };
+
+        // From the root: the entries, and . and .. the root itself.
+        let dot = root();
+        assert_eq!(open_from("dev/cons", OWRITE, &dot).expect("dev/cons").qid().path, 1);
+        assert_eq!(open_from("bin/echo", OREAD, &dot).expect("bin/echo").dev().dc(), '/');
+        for name in [".", "..", "./", "../"] {
+            let c = open_from(name, OREAD, &dot).expect(name);
+            assert_eq!((c.dev().dc(), c.qid().path, c.qid().kind), ('/', 0, QTDIR), "{name}");
+        }
+        assert_eq!(
+            err_from("cons", OWRITE, &dot),
+            "'cons' file does not exist",
+            "no cons in the root"
+        );
+        assert_eq!(
+            err_from("/devcons", OREAD, &dot),
+            "'/devcons' file does not exist",
+            "not below /dev"
+        );
+        assert_eq!(err_from("/env/x", OREAD, &dot), "'/env' file does not exist", "no env yet");
+
+        // From /dev, as a chdir there leaves dot: its files by their
+        // names, . itself, and an absolute name still from the root.
+        let dev = walk_name("/dev", &pgrp, &dot, true).expect("/dev");
+        assert_eq!(open_from("cons", OWRITE, &dev).expect("cons").qid().path, 1);
+        assert_eq!(open_from("./time", OREAD, &dev).expect("./time").qid().path, 2);
+        let c = open_from(".", OREAD, &dev).expect(".");
+        assert_eq!((c.dev().dc(), c.qid().path), ('c', 0), "dot itself");
+        assert_eq!(open_from("/bin/echo", OREAD, &dev).expect("/bin/echo").dev().dc(), '/');
+        // .. from #c's root is #c's root, as a device's walk gives:
+        // channels hold no name, so there is no path back to the name
+        // space root, and ../bin is not there.  That was true of
+        // /dev/../bin before dot existed, and chdir inherits it.
+        assert_eq!(open_from("../time", OREAD, &dev).expect("../time").qid().path, 2);
+        assert_eq!(
+            err_from("../bin/echo", OREAD, &dev),
+            "'../bin' file does not exist",
+            ".. stays in #c"
+        );
+
+        // From /bin, .. is the root, as boot's walk gives, and back
+        // down the other side works.
+        let bin = walk_name("/bin", &pgrp, &dot, true).expect("/bin");
+        assert_eq!(open_from("echo", OREAD, &bin).expect("echo").dev().dc(), '/');
+        let c = open_from("..", OREAD, &bin).expect("..");
+        assert_eq!((c.dev().dc(), c.qid().path), ('/', 0), "the root");
+        assert_eq!(open_from("../dev/cons", OWRITE, &bin).expect("../dev/cons").qid().path, 1);
+
+        // What syschdir walks: a directory to stand in, a file it
+        // refuses for not being one, and no name at all.
+        let c = walk_name("dev", &pgrp, &dot, true).expect("dev");
+        assert_eq!(c.qid().kind, QTDIR, "a directory to chdir to");
+        let c = walk_name("cons", &pgrp, &dev, true).expect("cons");
+        assert_eq!(c.qid().kind, QTFILE, "a file, which syschdir refuses");
+        let err = walk_name("", &pgrp, &dot, true).err().expect("an empty name");
+        assert_eq!(text(&err), "empty file name", "chdir of nothing");
+
+        // A create and a remove resolve from dot too, and fail in the
+        // device they land in, showing the relative name.
+        let err = create_name("new", OWRITE, 0o644, &pgrp, &dev).err().expect("a create in #c");
+        assert_eq!(text(&err), "'new' not supported", "create, from dot");
+        let err = remove_name("cons", &pgrp, &dev).err().expect("a remove in #c");
+        assert_eq!(text(&err), "'cons' not supported", "remove, from dot");
     }
 
     #[test]
@@ -644,11 +758,15 @@ mod tests {
         assert_eq!(root.qid().kind, QTDIR, "the console's root");
 
         assert_eq!(err("/dev/pid", OWRITE), "'/dev/pid' permission denied", "pid's permissions");
-        assert_eq!(err("/dev", OWRITE), "'/dev' permission denied", "the bound directory");
+        assert_eq!(err("/dev", OWRITE), "'/dev' permission denied", "the root entry");
         assert_eq!(err("/dev/nope", OWRITE), "'/dev/nope' file does not exist", "a missing name");
-        assert_eq!(err("/dev/nope/x", OWRITE), "'/dev/nope' file does not exist", "up to the element");
+        assert_eq!(
+            err("/dev/nope/x", OWRITE),
+            "'/dev/nope' file does not exist",
+            "up to the element"
+        );
         assert_eq!(err("/dev/cons/x", OWRITE), "'/dev/cons' not a directory", "past the file");
-        assert_eq!(err("cons", OWRITE), "'cons' file does not exist", "no current directory");
+        assert_eq!(err("cons", OWRITE), "'cons' file does not exist", "no cons in the root");
     }
 
     #[test]
@@ -676,23 +794,23 @@ mod tests {
         let pgrp = Pgrp::new();
         // Bind #c over /bin: /bin/cons is the console, and /bin/echo
         // is still there, from the old node in the union.
-        let from = open_name("/bin", OREAD, &pgrp).expect("/bin");
-        let to = open_name("#c", OREAD, &pgrp).expect("#c");
+        let from = open_name("/bin", OREAD, &pgrp, &root()).expect("/bin");
+        let to = open_name("#c", OREAD, &pgrp, &root()).expect("#c");
         pgrp.bind(&from, to, MBEFORE, None).expect("bind");
-        let c = open_name("/bin/cons", OREAD, &pgrp).expect("/bin/cons");
+        let c = open_name("/bin/cons", OREAD, &pgrp, &root()).expect("/bin/cons");
         assert_eq!((c.dev().dc(), c.qid().path), ('c', 1), "the console, through /bin");
-        let c = open_name("/bin/echo", OREAD, &pgrp).expect("/bin/echo");
+        let c = open_name("/bin/echo", OREAD, &pgrp, &root()).expect("/bin/echo");
         assert_eq!(c.dev().dc(), '/', "the old node, through the union");
         // A # name never crosses a mount point.
-        let c = open_name("#//boot/echo", OREAD, &pgrp).expect("#//boot/echo");
+        let c = open_name("#//boot/echo", OREAD, &pgrp, &root()).expect("#//boot/echo");
         assert_eq!(c.dev().dc(), '/', "the root device, directly");
         // Opening the mount point opens what is mounted on it.
-        let c = open_name("/bin", OREAD, &pgrp).expect("/bin");
+        let c = open_name("/bin", OREAD, &pgrp, &root()).expect("/bin");
         assert_eq!((c.dev().dc(), c.qid().path), ('c', 0), "the mounted tree's root");
         // Unmounting shows the old tree again.
         pgrp.unmount(&from, None).expect("unmount");
-        assert!(open_name("/bin/cons", OREAD, &pgrp).is_err(), "cons, gone again");
-        assert!(open_name("/bin/echo", OREAD, &pgrp).is_ok(), "echo, back");
+        assert!(open_name("/bin/cons", OREAD, &pgrp, &root()).is_err(), "cons, gone again");
+        assert!(open_name("/bin/echo", OREAD, &pgrp, &root()).is_ok(), "echo, back");
     }
 
     #[test]
@@ -701,14 +819,14 @@ mod tests {
         let pgrp = Pgrp::new();
         // Bind #/ over /dev: /dev/boot is the root device's boot, and
         // .. from it is the root device's root.
-        let from = open_name("/dev", OREAD, &pgrp).expect("/dev");
-        let to = open_name("#/", OREAD, &pgrp).expect("#/");
+        let from = open_name("/dev", OREAD, &pgrp, &root()).expect("/dev");
+        let to = open_name("#/", OREAD, &pgrp, &root()).expect("#/");
         pgrp.bind(&from, to, MBEFORE, None).expect("bind");
-        let c = open_name("/dev/boot/..", OREAD, &pgrp).expect("/dev/boot/..");
+        let c = open_name("/dev/boot/..", OREAD, &pgrp, &root()).expect("/dev/boot/..");
         assert_eq!((c.dev().dc(), c.qid().path), ('/', 0), "the mounted tree's root");
         // .. from there steps back out of the mount to /dev, and the
         // final open crosses /dev to what is mounted on it again.
-        let c = open_name("/dev/boot/../..", OREAD, &pgrp).expect("/dev/boot/../..");
+        let c = open_name("/dev/boot/../..", OREAD, &pgrp, &root()).expect("/dev/boot/../..");
         assert_eq!((c.dev().dc(), c.qid().path), ('/', 0), "back out, and crossed again");
     }
 
@@ -737,11 +855,11 @@ mod tests {
         root_init(&FILES);
 
         let pgrp = Pgrp::new();
-        let from = open_name("/bin", OREAD, &pgrp).expect("/bin");
-        let to = open_name("/dev", OREAD, &pgrp).expect("/dev");
+        let from = open_name("/bin", OREAD, &pgrp, &root()).expect("/bin");
+        let to = open_name("/dev", OREAD, &pgrp, &root()).expect("/dev");
         pgrp.bind(&from, to, MBEFORE, None).expect("bind /dev over /bin");
 
-        let c = open_name("/bin/time", OREAD, &pgrp).expect("/bin/time");
+        let c = open_name("/bin/time", OREAD, &pgrp, &root()).expect("/bin/time");
         assert_eq!((c.dev().dc(), c.qid().path), ('c', 2), "the console's time, through /bin");
         // Read it the way cat does: until a read returns 0.
         let mut buf = [0u8; 128];

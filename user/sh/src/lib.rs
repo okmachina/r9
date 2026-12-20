@@ -1,6 +1,7 @@
 //! The shell's logic, apart from its system calls, so that it can be tested
 //! on the host: splitting a command into words as rc's lexer does, and
-//! finding the file to exec as rc's searchpath does.  Neither touches the
+//! finding the file to exec as rc's searchpath does, and where a `cd`
+//! goes.  Neither touches the
 //! heap, which never frees, since the shell reads commands until the end of
 //! its input.  The shell's variables are here too, a table the shell owns
 //! and passes to the parser, since r9 has no environment group yet for rc's
@@ -529,6 +530,19 @@ pub fn file<'a>(word: &[u8], buf: &'a mut [u8; 1024]) -> Option<&'a CStr> {
     CStr::from_bytes_with_nul(&buf[..=n]).ok()
 }
 
+/// Where a `cd` with `args` goes: the one directory it names, or
+/// no directory for no argument, which is the root — rc goes to
+/// $home, and r9 has no home yet, so the root it starts at is the
+/// one place a bare `cd` can mean.  More than one argument is
+/// nothing at all, as rc's usage is.
+pub fn cd_target<'a>(args: &[&'a CStr]) -> Option<Option<&'a CStr>> {
+    match args {
+        [] => Some(None),
+        [dir] => Some(Some(dir)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,5 +876,13 @@ mod tests {
         assert_eq!(f(".x").as_deref(), Some("/bin/.x"), "not ./");
         assert_eq!(f(&"x".repeat(1018)).map(|s| s.len()), Some(1023), "the longest that fits");
         assert_eq!(f(&"x".repeat(1019)), None, "too long");
+    }
+
+    #[test]
+    fn cd_goes_where_it_is_told() {
+        assert_eq!(cd_target(&[]), Some(None), "no argument is the root");
+        assert_eq!(cd_target(&[c"/bin"]), Some(Some(c"/bin")), "one directory");
+        assert_eq!(cd_target(&[c".."]), Some(Some(c"..")), "a relative one");
+        assert_eq!(cd_target(&[c"/bin", c"/dev"]), None, "two is usage");
     }
 }

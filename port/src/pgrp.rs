@@ -328,7 +328,7 @@ mod tests {
     fn chan(path: &str) -> Arc<Chan> {
         // A fresh, empty group: these are # names, which never cross a
         // mount point, so the group is only there for the signature.
-        open_name(path, OREAD, &Pgrp::new()).expect("test channel")
+        open_name(path, OREAD, &Pgrp::new(), &crate::dev::root()).expect("test channel")
     }
 
     #[test]

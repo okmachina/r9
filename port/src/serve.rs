@@ -681,7 +681,7 @@ mod tests {
         init_current(&TEST_CURRENT);
         init(&FILES);
         let (server_conn, client_conn) = pipe();
-        let root = open_name("/bin", OREAD, &Pgrp::new()).expect("/bin");
+        let root = open_name("/bin", OREAD, &Pgrp::new(), &crate::dev::root()).expect("/bin");
         let server_thread = std::thread::spawn(move || {
             init_current(&TEST_CURRENT);
             // The boot files are per test thread, as devroot's are.
