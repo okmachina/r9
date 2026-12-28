@@ -132,10 +132,10 @@ mod tests {
     /// then the fields, the strings empty but for the name.
     fn record(name: &str, mode: u32) -> Vec<u8> {
         let mut buf = Vec::new();
-        let mut put_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
-        let mut put_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
-        let mut put_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
-        let mut put_str = |buf: &mut Vec<u8>, s: &str| {
+        let put_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
+        let put_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let put_u64 = |buf: &mut Vec<u8>, v: u64| buf.extend_from_slice(&v.to_le_bytes());
+        let put_str = |buf: &mut Vec<u8>, s: &str| {
             put_u16(buf, s.len() as u16);
             buf.extend_from_slice(s.as_bytes());
         };
