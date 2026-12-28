@@ -330,11 +330,76 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// RFC 3986 section 5.2.4 dot-segment removal.  Only `.` and
+/// `..` segments are folded; empty segments (consecutive
+/// slashes) are meaningful path segments and are preserved, as
+/// is a trailing slash left by a terminal `.` or `..`.
+fn remove_dot_segments(path: &str) -> String {
+    fn pop_last_segment(out: &mut String) {
+        if let Some(i) = out.rfind('/') {
+            out.truncate(i);
+        }
+    }
+    let mut input = path;
+    let mut out = String::new();
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../").or_else(|| input.strip_prefix("./")) {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop_last_segment(&mut out);
+        } else if input == "/.." {
+            input = "/";
+            pop_last_segment(&mut out);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // Move the first segment, including a leading slash,
+            // up to but not including the next slash.  An empty
+            // segment moves as a bare slash, so `//` survives.
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| start + i);
+            out.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    out
+}
+
+/// Dot-segment removal on a `path[?query]` string: the query is
+/// split off first and reattached verbatim, so dot segments and
+/// empty segments inside query values are never rewritten.
+fn normalize_path_query(path_query: &str) -> String {
+    match path_query.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", remove_dot_segments(path)),
+        None => remove_dot_segments(path_query),
+    }
+}
+
+/// Dot-segment removal on the path of an authority URL given as
+/// `prefix` (through `://`) plus `rest` (authority and beyond).
+/// A URL with no path, or only a query, has nothing to fold and
+/// is returned with its query untouched.
+fn normalize_authority_url(prefix: &str, rest: &str) -> String {
+    match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => {
+            format!("{prefix}{}{}", &rest[..i], normalize_path_query(&rest[i..]))
+        }
+        _ => format!("{prefix}{rest}"),
+    }
+}
+
 /// Resolve a redirect `Location` against the URL that produced
 /// it: absolute, scheme-relative (`//host/path`), absolute-path
 /// (`/path`) and relative-path (`page`, `../page`) forms, with
-/// any fragment dropped, as a fragment is never sent.  The result
-/// is a URL string for the next fetch; parse_url judges it.
+/// any fragment dropped, as a fragment is never sent.  Every
+/// form gets the same RFC 3986 dot-segment removal on its path
+/// (empty segments preserved, query values untouched).  The
+/// result is a URL string for the next fetch; parse_url judges it.
 pub fn resolve_location(base: &Url, location: &str) -> String {
     let location = location.trim().split('#').next().unwrap_or("");
     // An absolute URL has its scheme at the very start; a
@@ -346,7 +411,10 @@ pub fn resolve_location(base: &Url, location: &str) -> String {
             && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
             && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
         {
-            return location.to_string();
+            return normalize_authority_url(
+                &location[..scheme_end + 3],
+                &location[scheme_end + 3..],
+            );
         }
     }
     let authority =
@@ -357,16 +425,15 @@ pub fn resolve_location(base: &Url, location: &str) -> String {
         return format!("{}://{authority}{}", base.scheme, base.path);
     }
     if let Some(rest) = location.strip_prefix("//") {
-        return format!("{}://{rest}", base.scheme);
+        return normalize_authority_url(&format!("{}://", base.scheme), rest);
     }
     if location.starts_with('/') {
-        return format!("{}://{authority}{location}", base.scheme);
+        return format!("{}://{authority}{}", base.scheme, normalize_path_query(location));
     }
-    // Relative to the base path's directory, with dot segments
-    // folded so ../ cannot walk above the root.
+    // Relative to the base path's directory, merged then folded
+    // so ../ cannot walk above the root and empty segments in
+    // either the base directory or the reference survive.
     let base_path = base.path.split(['?', '#']).next().unwrap_or("/");
-    let dir = &base_path[..base_path.rfind('/').map_or(1, |i| i + 1)];
-    let mut segments: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     let (rel_path, query) = match location.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (location, None),
@@ -380,25 +447,15 @@ pub fn resolve_location(base: &Url, location: &str) -> String {
         }
         return out;
     }
-    for seg in rel_path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                segments.pop();
-            }
-            s => segments.push(s),
-        }
-    }
-    let mut out = format!("{}://{authority}/{}", base.scheme, segments.join("/"));
-    // A trailing slash, or a terminal . or .. segment, names
-    // a directory: keep the resulting slash.
-    let terminal_dot = rel_path == "."
-        || rel_path == ".."
-        || rel_path.ends_with("/.")
-        || rel_path.ends_with("/..");
-    if (rel_path.ends_with('/') || terminal_dot) && !out.ends_with('/') {
-        out.push('/');
-    }
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..i + 1],
+        None => "/",
+    };
+    let mut out = format!(
+        "{}://{authority}{}",
+        base.scheme,
+        remove_dot_segments(&format!("{dir}{rel_path}"))
+    );
     if let Some(q) = query {
         out.push('?');
         out.push_str(q);
@@ -1721,6 +1778,60 @@ mod tests {
         assert_eq!(resolve_location(&base, "../"), "http://example.test/a/");
         let port = parse_url("http://example.test:8080/a/").expect("port");
         assert_eq!(resolve_location(&port, "b"), "http://example.test:8080/a/b");
+        // Dot-segment removal applies to every form, not just
+        // relative references: absolute, scheme-relative and
+        // absolute-path Locations fold the same way.
+        assert_eq!(
+            resolve_location(&base, "http://other.test/x/../target"),
+            "http://other.test/target"
+        );
+        assert_eq!(
+            resolve_location(&base, "http://other.test/a/./b/../c"),
+            "http://other.test/a/c"
+        );
+        assert_eq!(
+            resolve_location(&base, "http://other.test/../target"),
+            "http://other.test/target"
+        );
+        assert_eq!(resolve_location(&base, "//other.test/x/../target"), "http://other.test/target");
+        assert_eq!(resolve_location(&base, "//other.test/a/./b"), "http://other.test/a/b");
+        assert_eq!(resolve_location(&base, "/x/../target"), "http://example.test/target");
+        assert_eq!(resolve_location(&base, "/a/./b/../c"), "http://example.test/a/c");
+        assert_eq!(resolve_location(&base, "/x/.."), "http://example.test/");
+        assert_eq!(resolve_location(&base, "/x/."), "http://example.test/x/");
+        // Empty segments are meaningful and survive in every
+        // form, in the base directory and in the reference.
+        let gaps = parse_url("http://example.test/a//b/page").expect("gaps");
+        assert_eq!(resolve_location(&gaps, "next"), "http://example.test/a//b/next");
+        assert_eq!(resolve_location(&gaps, "../up"), "http://example.test/a//up");
+        assert_eq!(resolve_location(&base, "next//file"), "http://example.test/a/b/next//file");
+        assert_eq!(resolve_location(&base, "next//"), "http://example.test/a/b/next//");
+        assert_eq!(resolve_location(&base, "/a//b"), "http://example.test/a//b");
+        assert_eq!(resolve_location(&base, "/a//b/../c"), "http://example.test/a//c");
+        assert_eq!(resolve_location(&base, "http://other.test/a//b"), "http://other.test/a//b");
+        assert_eq!(resolve_location(&base, "//other.test/a//b"), "http://other.test/a//b");
+        // Query values are never normalized, whichever form
+        // carries them: dot and empty segments there stay put.
+        assert_eq!(
+            resolve_location(&base, "http://other.test/x/../y?next=/a//../b"),
+            "http://other.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "//other.test/x/../y?next=/a//../b"),
+            "http://other.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "/x/../y?next=/a//../b"),
+            "http://example.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "../y?next=/a//../b"),
+            "http://example.test/a/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "?next=/a//../b"),
+            "http://example.test/a/b/page?next=/a//../b"
+        );
     }
 
     /// Redirecting fixture: /old -> relative two (setting a
