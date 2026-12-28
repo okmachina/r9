@@ -384,7 +384,9 @@ const FACTOR_ARG: &[u8] = b"9007195909437503";
 /// programs, not a test.
 fn run_user() -> bool {
     #[cfg(all(feature = "network-smoke", not(test)))]
-    if !run_program("fixture external-udp", external_udp_start) {
+    if !run_program("fixture external-udp", external_udp_start)
+        || !run_program("fixture external-tcp", external_tcp_start)
+    {
         return false;
     }
     let sleep = match port::proc::newproc::<Aarch64>(sleep_start) {
@@ -458,6 +460,11 @@ fn exec(image: &[u8], args: &[&[u8]]) -> ! {
 #[cfg(all(feature = "network-smoke", not(test)))]
 fn external_udp_start() {
     exec(FIXTURE, &[b"fixture", b"external-udp"])
+}
+
+#[cfg(all(feature = "network-smoke", not(test)))]
+fn external_tcp_start() {
+    exec(FIXTURE, &[b"fixture", b"external-tcp"])
 }
 
 fn sleep_start() {

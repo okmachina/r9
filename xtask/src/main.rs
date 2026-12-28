@@ -1307,9 +1307,11 @@ impl SmokeStep {
             && (!has("genet udp peer smoke: ok")
                 || !has("native /net/udp peer smoke: ok")
                 || !has("fixture external-udp: exited")
+                || !has("native /net/tcp peer smoke: ok")
+                || !has("fixture external-tcp: exited")
                 || fixture.as_ref().is_none_or(|p| !p.complete()))
         {
-            Some("real GENET UDP peer exchange did not pass".to_string())
+            Some("real GENET UDP/TCP peer exchange did not pass".to_string())
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1372,6 +1374,7 @@ impl SmokeStep {
                     println!(
                         "native /net/udp peer smoke: ok (10 independent guest userspace exchanges)"
                     );
+                    println!("native /net/tcp peer smoke: ok (1600-byte request/response and EOF)");
                 }
                 println!("smoke test: ok");
                 Ok(())

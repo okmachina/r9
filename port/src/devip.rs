@@ -53,6 +53,7 @@ use crate::error::{
 use crate::fcall::Stat;
 use crate::mcslock::{Lock, LockNode};
 use crate::netctl::{Control, parse_control};
+use crate::tcpflow::{self, Reassembly};
 
 /// The IP device, reached as #I and bound at /net by devroot.
 pub struct IpDev;
@@ -192,6 +193,9 @@ struct Inner {
     snd_nxt: u32,
     rcv_nxt: u32,
     fin_sent: bool,
+    /// External TCP: peer's unscaled advertised window and bounded reassembly.
+    peer_window: usize,
+    reassembly: Reassembly,
     /// UDP headers mode, from a `headers` ctl write.
     headers: bool,
     /// Channels referring to this conversation.
@@ -229,6 +233,8 @@ impl Conv {
                     snd_nxt: 0,
                     rcv_nxt: 0,
                     fin_sent: false,
+                    peer_window: 0,
+                    reassembly: Reassembly::default(),
                     headers: false,
                     refs: 0,
                     ctl_open: 0,
@@ -360,7 +366,7 @@ fn external() -> Option<ExternalMedium> {
     }
 }
 
-fn udp_source(remote: Ipv4Addr) -> crate::Result<Ipv4Addr> {
+fn route_source(remote: Ipv4Addr) -> crate::Result<Ipv4Addr> {
     if remote.is_loopback() {
         Ok(LOOPBACK)
     } else {
@@ -369,20 +375,32 @@ fn udp_source(remote: Ipv4Addr) -> crate::Result<Ipv4Addr> {
 }
 
 /// Only an explicitly connected conversation on this interface can receive
-/// external UDP. The loopback listeners are not exposed on the NIC.
-fn external_udp_target(dst: Ep, src: Ep) -> Option<Arc<Conv>> {
+/// external TCP/UDP. The loopback listeners are not exposed on the NIC.
+fn external_target(proto: u64, dst: Ep, src: Ep) -> Option<Arc<Conv>> {
     let node = LockNode::new();
     let stack = STACK.ilock(&node);
     stack
         .convs
         .iter()
         .find(|c| {
-            if c.proto != P_UDP {
+            if c.proto != proto {
                 return false;
             }
             let node = LockNode::new();
             let inner = c.inner.ilock(&node);
-            inner.state == State::Announced && inner.local == Some(dst) && inner.remote == Some(src)
+            let active = if proto == P_UDP {
+                inner.state == State::Announced
+            } else {
+                matches!(
+                    inner.state,
+                    State::SynSent
+                        | State::Established
+                        | State::CloseWait
+                        | State::FinWait
+                        | State::LastAck
+                )
+            };
+            active && inner.local == Some(dst) && inner.remote == Some(src)
         })
         .cloned()
 }
@@ -448,6 +466,19 @@ fn udp_packet(src: Ep, dst: Ep, payload: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn tcp_packet(src: Ep, dst: Ep, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+    tcp_packet_window(src, dst, seq, ack, flags, u16::MAX, payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tcp_packet_window(
+    src: Ep,
+    dst: Ep,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut seg = Vec::with_capacity(20 + payload.len());
     seg.extend_from_slice(&src.port.to_be_bytes());
     seg.extend_from_slice(&dst.port.to_be_bytes());
@@ -455,7 +486,7 @@ fn tcp_packet(src: Ep, dst: Ep, seq: u32, ack: u32, flags: u8, payload: &[u8]) -
     seg.extend_from_slice(&ack.to_be_bytes());
     seg.push(0x50); // 20-byte header
     seg.push(flags);
-    seg.extend_from_slice(&((RCV_CAP as u32).min(65535) as u16).to_be_bytes());
+    seg.extend_from_slice(&window.to_be_bytes());
     seg.extend_from_slice(&[0, 0]); // checksum, below
     seg.extend_from_slice(&[0, 0]); // urgent pointer
     seg.extend_from_slice(payload);
@@ -521,7 +552,9 @@ fn demux(proto: u64, dst_port: u16, src: Ep) -> Option<Arc<Conv>> {
 fn ip_input(pkt: &[u8]) {
     let Some(p) = parse_ip(pkt) else { return };
     if !p.dst.is_loopback()
-        && !external().is_some_and(|m| p.dst == m.local && p.src == m.peer && p.proto == PROTO_UDP)
+        && !external().is_some_and(|m| {
+            p.dst == m.local && p.src == m.peer && matches!(p.proto, PROTO_UDP | PROTO_TCP)
+        })
     {
         return;
     }
@@ -549,7 +582,7 @@ fn udp_input(p: &Packet) {
     let target = if p.dst.is_loopback() {
         demux(P_UDP, dst_port, src)
     } else {
-        external_udp_target(Ep { ip: p.dst, port: dst_port }, src)
+        external_target(P_UDP, Ep { ip: p.dst, port: dst_port }, src)
     };
     let Some(conv) = target else { return };
     {
@@ -581,6 +614,19 @@ fn tcp_input(p: &Packet) {
     }
     let payload = &seg[hlen..];
     let dst = Ep { ip: p.dst, port: dst_port };
+    if !p.dst.is_loopback() {
+        if let Some(conv) = external_target(P_TCP, dst, src) {
+            external_tcp_input(
+                &conv,
+                seq,
+                ack,
+                flags,
+                u16::from_be_bytes([seg[14], seg[15]]) as usize,
+                payload,
+            );
+        }
+        return;
+    }
     let Some(conv) = demux(P_TCP, dst_port, src) else {
         // Nothing listening: refuse, as a RST, unless it was one.
         if flags & RST == 0 {
@@ -700,6 +746,237 @@ fn tcp_input(p: &Packet) {
     conv.rendez.wakeup();
 }
 
+// External client TCP is a deliberately bounded stop-and-wait stack. It
+// uses the translated Plan 9 seq and reassembly logic without changing
+// the synchronous loopback implementation while #118 hardens it.
+const EXTERNAL_MSS: usize = 536; // conservative default without MSS option negotiation
+const EXTERNAL_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(4);
+
+fn external_window(inner: &Inner) -> u16 {
+    inner.reassembly.available(inner.rcv.len(), RCV_CAP).min(u16::MAX as usize) as u16
+}
+
+fn send_ip(packet: &[u8]) -> crate::Result<()> {
+    let p = parse_ip(packet).ok_or(EBADCTL)?;
+    if p.dst.is_loopback() {
+        MEDIUM.transmit(packet);
+        Ok(())
+    } else {
+        let m = external().filter(|m| p.src == m.local && p.dst == m.peer).ok_or(ENOROUTE)?;
+        (m.transmit)(packet)
+    }
+}
+
+fn poll_external(m: ExternalMedium) {
+    let mut packet = [0u8; crate::netwire::MTU];
+    if let Some(n) = (m.receive)(&mut packet) {
+        if let Some(packet) = packet.get(..n)
+            && parse_ip(packet).is_some_and(|p| {
+                p.src == m.peer && p.dst == m.local && matches!(p.proto, PROTO_UDP | PROTO_TCP)
+            })
+        {
+            ip_input(packet);
+        }
+    } else {
+        (m.pause)();
+    }
+}
+
+/// Wait for a state/ACK while polling. Retransmit at snd.una (tcprxmit)
+/// with bounded backoff (tcptimeout); callers reset or fail on expiry.
+fn external_wait(
+    medium: ExternalMedium,
+    mut done: impl FnMut() -> bool,
+    mut retry: impl FnMut() -> crate::Result<()>,
+) -> crate::Result<()> {
+    let hz = crate::clock::frequency().ok_or(ENOTSUP)?;
+    let start = crate::clock::now().ok_or(ENOTSUP)?;
+    let deadline = start.saturating_add(crate::clock::to_counts(EXTERNAL_TIMEOUT, hz));
+    let mut delay = crate::clock::to_counts(core::time::Duration::from_millis(250), hz);
+    let mut retry_at = start.saturating_add(delay);
+    while !done() {
+        let now = crate::clock::now().ok_or(ENOTSUP)?;
+        if now >= deadline {
+            return Err("TCP acknowledgement timed out");
+        }
+        if now >= retry_at {
+            retry()?;
+            delay = delay.saturating_mul(2);
+            retry_at = now.saturating_add(delay);
+        }
+        poll_external(medium);
+    }
+    Ok(())
+}
+
+fn external_tcp_input(
+    conv: &Arc<Conv>,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    window: usize,
+    payload: &[u8],
+) {
+    let reply = {
+        let node = LockNode::new();
+        let mut inner = conv.inner.ilock(&node);
+        let (Some(local), Some(remote)) = (inner.local, inner.remote) else { return };
+        if inner.state == State::SynSent {
+            if flags & ACK == 0 || ack != inner.snd_nxt {
+                return;
+            }
+            if flags & RST != 0 {
+                inner.err = Some(ECONNREFUSED);
+                inner.state = State::Closed;
+                None
+            } else if flags & SYN != 0 {
+                inner.snd_una = ack;
+                inner.rcv_nxt = seq.wrapping_add(1);
+                inner.peer_window = window;
+                inner.state = State::Established;
+                Some(tcp_packet_window(
+                    local,
+                    remote,
+                    inner.snd_nxt,
+                    inner.rcv_nxt,
+                    ACK,
+                    external_window(&inner),
+                    &[],
+                ))
+            } else {
+                None
+            }
+        } else if flags & RST != 0 {
+            // Ignore a reset outside our current receive sequence.
+            if seq == inner.rcv_nxt {
+                inner.err = Some(ECONNRESET);
+                inner.state = State::Closed;
+            }
+            None
+        } else {
+            if flags & ACK != 0 && tcpflow::acknowledged(inner.snd_una, inner.snd_nxt, ack) {
+                inner.snd_una = ack;
+                inner.peer_window = window;
+                if inner.state == State::LastAck && ack == inner.snd_nxt {
+                    inner.state = State::Closed;
+                }
+            }
+            if flags & SYN != 0 || !payload.is_empty() || flags & FIN != 0 {
+                // Re-ACK retransmitted SYN-ACK and duplicates, but only
+                // deliver actual in-window stream bytes in sequence.
+                if flags & SYN == 0 && !inner.eof {
+                    let Inner { reassembly, rcv_nxt, rcv, .. } = &mut *inner;
+                    if reassembly.receive(rcv_nxt, rcv, RCV_CAP, seq, payload, flags & FIN != 0) {
+                        inner.eof = true;
+                        inner.state = match inner.state {
+                            State::Established => State::CloseWait,
+                            State::FinWait => State::Closed,
+                            other => other,
+                        };
+                    }
+                }
+                Some(tcp_packet_window(
+                    local,
+                    remote,
+                    inner.snd_nxt,
+                    inner.rcv_nxt,
+                    ACK,
+                    external_window(&inner),
+                    &[],
+                ))
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(pkt) = reply {
+        let _ = send_ip(&pkt);
+    }
+    conv.rendez.wakeup();
+}
+
+fn external_tcp_write(conv: &Arc<Conv>, data: &[u8], medium: ExternalMedium) -> crate::Result<u64> {
+    let mut written = 0usize;
+    let result = (|| -> crate::Result<()> {
+        while written < data.len() {
+            // Respect the advertised receive window; never have more than
+            // one conservative MSS outstanding. No persist probe yet.
+            external_wait(
+                medium,
+                || {
+                    let node = LockNode::new();
+                    let inner = conv.inner.ilock(&node);
+                    !matches!(inner.state, State::Established | State::CloseWait)
+                        || inner.peer_window != 0
+                },
+                || Ok(()),
+            )?;
+            let (local, remote, start, n) = {
+                let node = LockNode::new();
+                let mut inner = conv.inner.ilock(&node);
+                if !matches!(inner.state, State::Established | State::CloseWait) {
+                    return Err(inner.err.unwrap_or(ECONNRESET));
+                }
+                let n = (data.len() - written).min(EXTERNAL_MSS).min(inner.peer_window);
+                let start = inner.snd_nxt;
+                inner.snd_nxt = start.wrapping_add(n as u32);
+                (inner.local.ok_or(EBADCTL)?, inner.remote.ok_or(EBADCTL)?, start, n)
+            };
+            let end = start.wrapping_add(n as u32);
+            let payload = &data[written..written + n];
+            let transmit_remaining = || -> crate::Result<()> {
+                let packet = {
+                    let node = LockNode::new();
+                    let inner = conv.inner.ilock(&node);
+                    tcpflow::remaining(start, inner.snd_una, payload).map(|(seq, bytes)| {
+                        tcp_packet_window(
+                            local,
+                            remote,
+                            seq,
+                            inner.rcv_nxt,
+                            ACK | PSH,
+                            external_window(&inner),
+                            bytes,
+                        )
+                    })
+                };
+                if let Some(packet) = packet {
+                    send_ip(&packet)?;
+                }
+                Ok(())
+            };
+            transmit_remaining()?;
+            external_wait(
+                medium,
+                || {
+                    let node = LockNode::new();
+                    let inner = conv.inner.ilock(&node);
+                    inner.state == State::Closed || inner.snd_una == end
+                },
+                transmit_remaining,
+            )?;
+            {
+                let node = LockNode::new();
+                let inner = conv.inner.ilock(&node);
+                if inner.snd_una != end {
+                    return Err(inner.err.unwrap_or(ECONNRESET));
+                }
+            }
+            written += n;
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        // A timed-out write must not leave a later writer reusing sequence
+        // state whose in-flight bytes may or may not have reached the peer.
+        send_close(conv, true);
+        if written == 0 {
+            return Err(err);
+        }
+    }
+    Ok(written as u64)
+}
+
 /// Send a FIN (data closed) or RST (hangup) for a conversation,
 /// updating its state.  The packet is built under the lock and
 /// transmitted after it drops.
@@ -724,7 +1001,7 @@ fn send_close(conv: &Arc<Conv>, reset: bool) {
         }
     };
     if let Some(pkt) = pkt {
-        MEDIUM.transmit(&pkt);
+        let _ = send_ip(&pkt);
     }
     conv.rendez.wakeup();
 }
@@ -802,8 +1079,8 @@ fn ctl_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
         Control::Announce(ep) => announce(conv, endpoint(&ep, true)?)?,
         Control::Connect(ep) => {
             let remote = match ep.ip {
-                IpAddr::V4(ip) if conv.proto == P_UDP && !ip.is_loopback() => {
-                    udp_source(ip)?;
+                IpAddr::V4(ip) if matches!(conv.proto, P_UDP | P_TCP) && !ip.is_loopback() => {
+                    route_source(ip)?;
                     Ep { ip, port: ep.port }
                 }
                 _ => endpoint(&ep, false)?,
@@ -847,7 +1124,7 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
 
 fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
     if conv.proto == P_UDP {
-        let source = udp_source(remote.ip)?;
+        let source = route_source(remote.ip)?;
         let needs_port = conv.inner.ilock(&LockNode::new()).local.is_none();
         let port = if needs_port { Some(ephemeral(P_UDP)) } else { None };
         let node = LockNode::new();
@@ -870,6 +1147,7 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         inner.err = None;
         return Ok(());
     }
+    let source = route_source(remote.ip)?;
     let isn = next_isn();
     // Before the conversation lock: ephemeral scans every
     // conversation under the stack lock.
@@ -880,7 +1158,7 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         if inner.state != State::Idle {
             return Err(EINUSE);
         }
-        let local = Ep { ip: LOOPBACK, port };
+        let local = Ep { ip: source, port };
         inner.local = Some(local);
         inner.remote = Some(remote);
         inner.state = State::SynSent;
@@ -890,17 +1168,23 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         inner.snd_nxt = isn.wrapping_add(1);
         local
     };
-    MEDIUM.transmit(&tcp_packet(local, remote, isn, 0, SYN, &[]));
-    // Loopback resolves synchronously; block anyway, so a lossy
-    // medium's SYN-ACK (or RST) wakes this the same way.
+    let syn = tcp_packet(local, remote, isn, 0, SYN, &[]);
     let c = conv.clone();
-    conv.rendez.sleep(|| c.inner.ilock(&LockNode::new()).state != State::SynSent);
+    let done = || c.inner.ilock(&LockNode::new()).state != State::SynSent;
+    let result = if source.is_loopback() {
+        MEDIUM.transmit(&syn);
+        conv.rendez.sleep(done);
+        Ok(())
+    } else {
+        let medium = external().filter(|m| m.peer == remote.ip).ok_or(ENOROUTE)?;
+        send_ip(&syn).and_then(|_| external_wait(medium, done, || send_ip(&syn)))
+    };
     let node = LockNode::new();
     let mut inner = conv.inner.ilock(&node);
     if inner.state == State::Established {
         Ok(())
     } else {
-        let err = inner.err.unwrap_or(ECONNREFUSED);
+        let err = result.err().or(inner.err).unwrap_or(ECONNREFUSED);
         inner.state = State::Idle;
         inner.local = None;
         inner.remote = None;
@@ -928,25 +1212,43 @@ fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
                 for slot in &mut buf[..n] {
                     *slot = inner.rcv.pop_front().expect("rcv checked non-empty");
                 }
+                let window_update = match (inner.local, inner.remote) {
+                    (Some(local), Some(remote)) if !local.ip.is_loopback() => {
+                        Some(tcp_packet_window(
+                            local,
+                            remote,
+                            inner.snd_nxt,
+                            inner.rcv_nxt,
+                            ACK,
+                            external_window(&inner),
+                            &[],
+                        ))
+                    }
+                    _ => None,
+                };
                 drop(inner);
-                // A writer blocked on a full queue may proceed.
-                wake_peer(conv);
+                if let Some(packet) = window_update {
+                    let _ = send_ip(&packet);
+                } else {
+                    // A loopback writer blocked on a full queue may proceed.
+                    wake_peer(conv);
+                }
                 return Ok(n as u64);
+            }
+            if let Some(err) = inner.err
+                && (inner.local.is_some_and(|l| !l.ip.is_loopback()) || !inner.eof)
+            {
+                return Err(err);
             }
             if inner.eof {
                 return Ok(0);
-            }
-            if let Some(err) = inner.err {
-                return Err(err);
             }
             if inner.state == State::Closed {
                 return Ok(0);
             }
         }
         let remote = conv.inner.ilock(&LockNode::new()).remote;
-        if conv.proto == P_UDP
-            && let Some(m) = external().filter(|m| remote.is_some_and(|r| r.ip == m.peer))
-        {
+        if let Some(m) = external().filter(|m| remote.is_some_and(|r| r.ip == m.peer)) {
             let now = crate::clock::now().ok_or(ENOTSUP)?;
             let hz = crate::clock::frequency().ok_or(ENOTSUP)?;
             let end = *deadline.get_or_insert_with(|| {
@@ -955,18 +1257,7 @@ fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
             if now >= end {
                 return Err("network receive timed out");
             }
-            let mut packet = [0u8; crate::netwire::MTU];
-            if let Some(n) = (m.receive)(&mut packet) {
-                if let Some(packet) = packet.get(..n)
-                    && parse_ip(packet).is_some_and(|p| {
-                        p.src == m.peer && p.dst == m.local && p.proto == PROTO_UDP
-                    })
-                {
-                    ip_input(packet);
-                }
-            } else {
-                (m.pause)();
-            }
+            poll_external(m);
             continue;
         }
         let c = conv.clone();
@@ -1031,6 +1322,10 @@ fn conv_local(conv: &Arc<Conv>) -> Ep {
 fn data_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
     if conv.proto == P_UDP {
         return udp_write(conv, buf);
+    }
+    let remote = conv.inner.ilock(&LockNode::new()).remote;
+    if let Some(medium) = external().filter(|m| remote.is_some_and(|r| r.ip == m.peer)) {
+        return external_tcp_write(conv, buf, medium);
     }
     let mut written = 0;
     while written < buf.len() {
@@ -1640,10 +1935,110 @@ mod tests {
         assert!(RX.with(|q| q.borrow().is_empty()));
         write(&ctl, b"hangup").unwrap();
         assert_eq!(write(&channel, b"after hangup"), Err(EBADCTL));
-        // Installing a medium must not enable off-link TCP or expose a
-        // loopback listener for unsolicited inbound datagrams.
+        // The static peer route must not enable arbitrary off-link TCP.
         let (tcp, _) = clone("tcp");
-        assert_eq!(write(&tcp, b"connect 10.0.2.2!15353"), Err(ENOROUTE));
+        assert_eq!(write(&tcp, b"connect 192.0.2.1!15353"), Err(ENOROUTE));
+        EXTERNAL.with(|slot| slot.set(None));
+    }
+
+    #[test]
+    fn external_tcp_retries_lost_syn_and_data_and_reassembles_out_of_order() {
+        const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+        const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+        std::thread_local! {
+            static NOW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+            static SYN_TX: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static DATA_TX: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FIRST: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static RX: core::cell::RefCell<VecDeque<Vec<u8>>> = const { core::cell::RefCell::new(VecDeque::new()) };
+        }
+        static CLOCK: crate::clock::Ops = crate::clock::Ops {
+            now: || {
+                NOW.with(|n| {
+                    let t = n.get();
+                    n.set(t + 100);
+                    t
+                })
+            },
+            frequency: || 1000,
+            set_timer: |_| {},
+        };
+        crate::clock::init(&CLOCK);
+        install_external(ExternalMedium {
+            local: LOCAL,
+            peer: PEER,
+            transmit: |packet| {
+                let p = parse_ip(packet).expect("IPv4");
+                assert_eq!((p.src, p.dst, p.proto), (LOCAL, PEER, PROTO_TCP));
+                assert_eq!(segment_checksum(p.src, p.dst, PROTO_TCP, p.segment), 0);
+                let seg = p.segment;
+                let local = Ep { ip: LOCAL, port: u16::from_be_bytes([seg[0], seg[1]]) };
+                let peer = Ep { ip: PEER, port: u16::from_be_bytes([seg[2], seg[3]]) };
+                let seq = u32::from_be_bytes(seg[4..8].try_into().unwrap());
+                let flags = seg[13];
+                if flags & SYN != 0 {
+                    let n = SYN_TX.with(|n| {
+                        n.set(n.get() + 1);
+                        n.get()
+                    });
+                    if n == 1 {
+                        FIRST.with(|s| s.set(seq));
+                    }
+                    if n == 2 {
+                        assert_eq!(seq, FIRST.with(|s| s.get()));
+                        RX.with(|q| {
+                            q.borrow_mut().push_back(tcp_packet(
+                                peer,
+                                local,
+                                1000,
+                                seq.wrapping_add(1),
+                                SYN | ACK,
+                                &[],
+                            ))
+                        });
+                    }
+                } else if !seg[20..].is_empty() {
+                    let n = DATA_TX.with(|n| {
+                        n.set(n.get() + 1);
+                        n.get()
+                    });
+                    assert_eq!(&seg[20..], b"request");
+                    assert_eq!(seq, FIRST.with(|s| s.get().wrapping_add(1)));
+                    if n == 2 {
+                        let ack = seq.wrapping_add(7);
+                        RX.with(|q| {
+                            let mut q = q.borrow_mut();
+                            q.push_back(tcp_packet(peer, local, 1001, ack, ACK, &[]));
+                            q.push_back(tcp_packet(peer, local, 1003, ack, ACK | FIN, b"cd"));
+                            q.push_back(tcp_packet(peer, local, 1003, ack, ACK | FIN, b"cd"));
+                            q.push_back(tcp_packet(peer, local, 1001, ack, ACK, b"ab"));
+                        });
+                    }
+                }
+                Ok(())
+            },
+            receive: |out| {
+                RX.with(|q| {
+                    let packet = q.borrow_mut().pop_front()?;
+                    out[..packet.len()].copy_from_slice(&packet);
+                    Some(packet.len())
+                })
+            },
+            pause: || {},
+        });
+        let (ctl, id) = clone("tcp");
+        let cmd = b"connect 10.0.2.2!18080";
+        assert_eq!(write(&ctl, cmd), Ok(cmd.len() as u64));
+        assert_eq!(SYN_TX.with(|n| n.get()), 2);
+        let channel = data("tcp", id);
+        assert_eq!(write(&channel, b"request"), Ok(7));
+        assert_eq!(DATA_TX.with(|n| n.get()), 2);
+        let mut buf = [0; 8];
+        let n = read(&channel, &mut buf).unwrap() as usize;
+        assert_eq!(&buf[..n], b"abcd");
+        assert_eq!(read(&channel, &mut buf), Ok(0));
+        drop(channel);
+        drop(ctl);
         EXTERNAL.with(|slot| slot.set(None));
     }
 
