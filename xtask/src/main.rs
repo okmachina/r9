@@ -532,6 +532,14 @@ impl QemuStep {
 
                 apply_to_qemu_step(&mut cmd, &self.config);
 
+                // 512M, as the other archs' smokes get explicit
+                // memory (riscv64 256, x86-64 1024): the QEMU
+                // default 128M ran out during the shell smoke once
+                // libc grew the net client (#98) — ladybird's exec
+                // failed ENOVMEM on aarch64 only.  The kernel reads
+                // RAM size from the DTB.
+                cmd.args(["-m", "512"]);
+
                 // TODO Choose UART at cmdline
                 // If using UART0 (PL011), this enables serial
                 cmd.arg("-nographic");
