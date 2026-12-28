@@ -16,6 +16,7 @@ extern crate alloc;
 mod dir;
 mod lines;
 mod math;
+pub mod net;
 mod parse;
 #[cfg(target_os = "none")]
 mod runtime;
