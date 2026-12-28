@@ -684,12 +684,20 @@ pub fn map_phys_range<A: PageAllocator, B: VmTrait>(
 // TODO this needs to be a real virtual address allocator...
 static next_free_device_page_va: AtomicUsize = AtomicUsize::new(KZERO + 0x100000000000);
 pub fn next_free_device_page4k() -> VaMapping {
+    next_free_device_range(PageSize::Page4K.size(), PageSize::Page4K)
+}
+
+/// Reserve the complete virtual span for a device, not merely its first
+/// page. Otherwise a later DMA buffer overlaps multi-page MMIO windows.
+pub fn next_free_device_range(bytes: usize, page_size: PageSize) -> VaMapping {
+    let align = page_size.size();
+    assert!(bytes != 0 && bytes.is_multiple_of(align));
     next_free_device_page_va
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current + PageSize::Page4K.size())
+            current.checked_next_multiple_of(align)?.checked_add(bytes)
         })
-        .map(VaMapping::Addr)
-        .expect("next_free_device_page4k: unable to return new va")
+        .map(|old| VaMapping::Addr(old.next_multiple_of(align)))
+        .expect("device VA range exhausted")
 }
 
 /// Write the empty user root's recursive entry, once, at boot.

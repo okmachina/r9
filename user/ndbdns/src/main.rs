@@ -1,7 +1,7 @@
 //! Publish a mountable 9P service at #s/dns. Mount it after /net
 //! (mount -a '#s/dns' /net) so /net/dns works alongside TCP and UDP.
 //! With no argument use /lib/ndb/local; for a deterministic fixture
-//! pass a numeric recursive resolver address as the first argument.
+//! pass a numeric recursive resolver address and optional port (default 53).
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -9,9 +9,11 @@ extern crate alloc;
 use core::{ffi::CStr, net::IpAddr};
 use jetstream_9p::core as p9;
 use libc::{Errstr, ORDWR, OREAD, close, create, exits, fprint, open, read, write};
-use ndbdns::{Config, Exchange, MAXRPC, Server};
+use ndbdns::{Config, Exchange, MAXRPC, Server, upstream_port};
 
-struct Udp;
+struct Udp {
+    port: u16,
+}
 impl Exchange for Udp {
     fn exchange(
         &mut self,
@@ -19,8 +21,8 @@ impl Exchange for Udp {
         query: &[u8],
         response: &mut [u8],
     ) -> Result<usize, &'static str> {
-        let mut conn =
-            libc::net::dial_udp(IpAddr::V4(upstream), 53).map_err(|_| "DNS UDP dial failed")?;
+        let mut conn = libc::net::dial_udp(IpAddr::V4(upstream), self.port)
+            .map_err(|_| "DNS UDP dial failed")?;
         conn.send(query).map_err(|_| "DNS UDP write failed")?;
         conn.recv(response).map_err(|_| "DNS UDP read failed")
     }
@@ -76,7 +78,18 @@ fn config(argc: usize, argv: *const *const u8) -> Config {
 
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
-    let mut server = Server::new(config(argc, argv), Udp);
+    if argc > 3 {
+        fatal("usage: ndbdns [resolver [port]]");
+    }
+    let port = if argc > 2 {
+        // SAFETY: argv has argc NUL-terminated strings.
+        let arg = unsafe { CStr::from_ptr((*argv.add(2)).cast()) };
+        Some(arg.to_str().unwrap_or_else(|_| fatal("bad resolver port")))
+    } else {
+        None
+    };
+    let port = upstream_port(port).unwrap_or_else(|e| fatal(e));
+    let mut server = Server::new(config(argc, argv), Udp { port });
     let fd = create(c"#s/dns", ORDWR, 0o666);
     if fd < 0 {
         fatal("create #s/dns");

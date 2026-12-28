@@ -18,3 +18,5 @@ num_enum = { version = "0.7", default-features = false }
 # QEMU only: on hardware without a debugger, the call is an undefined
 # instruction.
 semihosting = []
+# Real QEMU GENET Ethernet/UDP exchange with an external fixture.
+network-smoke = ["semihosting"]

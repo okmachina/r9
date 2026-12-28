@@ -123,6 +123,7 @@ impl RustupState {
     }
 }
 
+mod network_peer;
 mod riscv_smoke;
 mod x86_smoke;
 
@@ -191,6 +192,7 @@ fn main() {
                     .default_value("default"),
                 clap::arg!(--verbose "Print commands"),
                 clap::arg!(--semihosting "Lint the kernel with its semihosting feature, as smoke --semihosting builds it"),
+                clap::arg!(--"network-smoke" "Lint opt-in GENET networking smoke"),
             ]),
         )
         .subcommand(clap::Command::new("check").about("Runs check").args(&[
@@ -225,6 +227,7 @@ fn main() {
                         .value_parser(clap::builder::NonEmptyStringValueParser::new())
                         .default_value("default"),
                     clap::arg!(--verbose "Print commands"),
+                    clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
                     ),
@@ -322,11 +325,16 @@ fn semihosting(matches: &clap::ArgMatches) -> bool {
     matches.try_get_one::<bool>("semihosting").ok().flatten().copied().unwrap_or(false)
 }
 
+fn network_smoke(matches: &clap::ArgMatches) -> bool {
+    matches.try_get_one::<bool>("network-smoke").ok().flatten().copied().unwrap_or(false)
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
     semihosting: bool,
+    network_smoke: bool,
     verbose: bool,
 }
 
@@ -336,9 +344,10 @@ impl BuildStep {
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
+        let network_smoke = network_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -365,6 +374,9 @@ impl BuildStep {
         exclude_other_arches(self.arch, &mut cmd);
         if self.semihosting {
             cmd.arg("--features").arg("aarch64/semihosting");
+        }
+        if self.network_smoke {
+            cmd.arg("--features").arg("aarch64/network-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -682,7 +694,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 58] = [
+const SHELL_INPUT: [&[u8]; 70] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -733,21 +745,27 @@ const SHELL_INPUT: [&[u8]; 58] = [
     // lists), and a redirect to /fd/1 writes through fd 1.
     b"ls /fd\r",
     b"echo through fd > /fd/1\r",
-    // Ladybird's tab file system: serve it on #s/ladybird, mount it
-    // over /proc, create a tab by reading new, navigate it to
-    // about:tabs by writing its url, and read the page back as
-    // body and title, then unmount.  No guest /net or DNS yet
-    // (Dot #89/#94, #90/#95), so no real fetch in the guest;
-    // about: is served locally, as a browser serves it.  When
-    // those land and QEMU exposes the deterministic fixture
-    // endpoint, this gains, before the unmount:
-    //   echo http://fixture.r9.test/ > /proc/tabs/1/url
-    //   cat /proc/tabs/1/body   (expects ladybird::FIXTURE_TEXT)
-    // with the name resolved by /net/dns and the fetch dialed
-    // through /net/tcp — the MVP acceptance on #88.  Until then
-    // that fetch cannot run in the guest and is covered on the
-    // host by ladybird's fixture tests.  This runs before /bin is
-    // mounted over, so ladybird execs from the boot tree directly.
+    // The network device and Ladybird's tab file system, the MVP
+    // acceptance on #88: ls /net and the loopback interface, the
+    // in-guest fixture DNS and HTTP servers announcing through
+    // /net, ndbdns publishing #s/dns with the fixture as its
+    // resolver, mounted after /net so /net/dns sits beside tcp
+    // and udp, then ladybird served on #s/ladybird and mounted
+    // over /proc.  A tab created by reading new navigates to
+    // about:tabs, then to http://fixture.r9.test/ — the name
+    // resolved by /net/dns over /net/udp, the page fetched over
+    // /net/tcp, both loopback — and body, title, event and
+    // history are read back, then unmount.  This runs before /bin
+    // is mounted over, so the servers exec from the boot tree
+    // directly.  The dns mount precedes ladybird's start so its
+    // name space holds /net/dns.
+    b"ls /net\r",
+    b"cat /net/ipifc/0/local\r",
+    b"fixture dns &\r",
+    b"fixture http &\r",
+    b"ndbdns 127.0.0.1 &\r",
+    b"sleep 1\r",
+    b"mount -a '#s/dns' /net\r",
     b"ladybird &\r",
     b"sleep 1\r",
     b"mount '#s/ladybird' /proc\r",
@@ -755,6 +773,11 @@ const SHELL_INPUT: [&[u8]; 58] = [
     b"echo about:tabs > /proc/tabs/1/url\r",
     b"cat /proc/tabs/1/body\r",
     b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/history\r",
+    b"echo http://fixture.r9.test/ > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/event\r",
     b"cat /proc/tabs/1/history\r",
     b"echo 'about:tabs Open tabs' > /proc/bookmarks\r",
     b"cat /proc/bookmarks\r",
@@ -769,6 +792,33 @@ const SHELL_INPUT: [&[u8]; 58] = [
     b"chmod 600 '#s/boot'\r",
     b"\x04",
 ];
+
+/// Preserve the ordinary loopback smoke byte-for-byte. In the separate
+/// real-network lane change only the DNS upstream, then add a second
+/// navigation to a name served by the external TCP/HTTP fixture.
+fn smoke_input(network: bool) -> Vec<&'static [u8]> {
+    let mut input = SHELL_INPUT.to_vec();
+    if network {
+        let dns = input
+            .iter()
+            .position(|&line| line == b"ndbdns 127.0.0.1 &\r")
+            .expect("DNS smoke command");
+        input[dns] = b"ndbdns 10.0.2.2 15354 &\r";
+        let before_bookmarks = input
+            .iter()
+            .position(|&line| line == b"echo 'about:tabs Open tabs' > /proc/bookmarks\r")
+            .expect("bookmark smoke command");
+        let add: [&[u8]; 5] = [
+            b"echo http://external.r9.test:18081/ > /proc/tabs/1/url\r",
+            b"cat /proc/tabs/1/body\r",
+            b"cat /proc/tabs/1/title\r",
+            b"cat /proc/tabs/1/event\r",
+            b"cat /proc/tabs/1/history\r",
+        ];
+        input.splice(before_bookmarks..before_bookmarks, add);
+    }
+    input
+}
 
 /// What the shell's session prints up to the bind round-trip's time read,
 /// prompts and the console's echo of what's typed included, ^D's echo
@@ -816,7 +866,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 52] = [
+const BIND_OUTPUT: [&str; 56] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -840,9 +890,11 @@ const BIND_OUTPUT: [&str; 52] = [
     "echo",
     "exportfs",
     "factor",
+    "fixture",
     "ladybird",
     "ls",
     "mount",
+    "ndbdns",
     "ps",
     "rm",
     "sh",
@@ -857,6 +909,7 @@ const BIND_OUTPUT: [&str; 52] = [
     "dev/",
     "env/",
     "fd/",
+    "net/",
     "proc/",
     "% cd dev",
     "% cd time",
@@ -868,6 +921,7 @@ const BIND_OUTPUT: [&str; 52] = [
     "dev/",
     "env/",
     "fd/",
+    "net/",
     "proc/",
 ];
 
@@ -906,15 +960,28 @@ const ENV_OUTPUT: [&str; 25] = [
     "through fd",
 ];
 
-/// What the shell's session prints after `ps`: ladybird's tab
-/// round trip, then exportfs serving /bin
+/// What the shell's session prints after `ps`: /net's listing and
+/// the loopback interface, the fixture and DNS servers starting
+/// silently, ladybird's tab round trip including the fixture
+/// fetch through /net/dns and /net/tcp, then exportfs serving /bin
 /// on #s/boot in the background, a second's sleep, the mount of the
 /// served tree over /bin, the listing through the mount, in the
 /// boot order, chmod through the mount refused by the boot tree,
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 42] = [
+const SERVE_OUTPUT: [&str; 68] = [
+    "% ls /net",
+    "tcp/",
+    "udp/",
+    "ipifc/",
+    "% cat /net/ipifc/0/local",
+    "127.0.0.1 255.0.0.0",
+    "% fixture dns &",
+    "% fixture http &",
+    "% ndbdns 127.0.0.1 &",
+    "% sleep 1",
+    "% mount -a '#s/dns' /net",
     "% ladybird &",
     "% sleep 1",
     "% mount '#s/ladybird' /proc",
@@ -928,6 +995,19 @@ const SERVE_OUTPUT: [&str; 42] = [
     "about:tabs",
     "% cat /proc/tabs/1/history",
     "* about:tabs",
+    "% echo http://fixture.r9.test/ > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "r9 fixture",
+    "Fetched through /net.",
+    "% cat /proc/tabs/1/title",
+    "Fixture",
+    "% cat /proc/tabs/1/event",
+    "1 new",
+    "1 load about:tabs",
+    "1 load http://fixture.r9.test/",
+    "% cat /proc/tabs/1/history",
+    "  about:tabs",
+    "* http://fixture.r9.test/",
     "% echo 'about:tabs Open tabs' > /proc/bookmarks",
     "% cat /proc/bookmarks",
     "about:tabs Open tabs",
@@ -945,9 +1025,11 @@ const SERVE_OUTPUT: [&str; 42] = [
     "echo",
     "exportfs",
     "factor",
+    "fixture",
     "ladybird",
     "ls",
     "mount",
+    "ndbdns",
     "ps",
     "rm",
     "sh",
@@ -958,6 +1040,42 @@ const SERVE_OUTPUT: [&str; 42] = [
     "% chmod 600 '#s/boot'",
     "% sh: exited",
 ];
+
+fn smoke_serve_output(network: bool) -> Vec<&'static str> {
+    let mut output = SERVE_OUTPUT.to_vec();
+    if network {
+        let dns = output
+            .iter()
+            .position(|&line| line == "% ndbdns 127.0.0.1 &")
+            .expect("DNS smoke output");
+        output[dns] = "% ndbdns 10.0.2.2 15354 &";
+        let before_bookmarks = output
+            .iter()
+            .position(|&line| line == "% echo 'about:tabs Open tabs' > /proc/bookmarks")
+            .expect("bookmark smoke output");
+        output.splice(
+            before_bookmarks..before_bookmarks,
+            [
+                "% echo http://external.r9.test:18081/ > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/body",
+                "external r9 fixture",
+                "Fetched from QEMU peer.",
+                "% cat /proc/tabs/1/title",
+                "External fixture",
+                "% cat /proc/tabs/1/event",
+                "1 new",
+                "1 load about:tabs",
+                "1 load http://fixture.r9.test/",
+                "1 load http://external.r9.test:18081/",
+                "% cat /proc/tabs/1/history",
+                "  about:tabs",
+                "  http://fixture.r9.test/",
+                "* http://external.r9.test:18081/",
+            ],
+        );
+    }
+    output
+}
 
 /// The shell's prompt, at the start of a line.
 const PROMPT: &str = "% ";
@@ -1069,6 +1187,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// with status 0 only if all succeeded, and that status must be 0 too.
 struct SmokeStep {
     qemu: QemuStep,
+    network_smoke: bool,
 }
 
 impl SmokeStep {
@@ -1084,10 +1203,13 @@ impl SmokeStep {
             semihosting: semihosting(matches),
             verbose: verbose(matches),
         };
-        Self { qemu }
+        Self { qemu, network_smoke: network_smoke(matches) }
     }
 
     fn validate(&self) -> Result<()> {
+        if self.network_smoke && (self.qemu.arch != Arch::Aarch64 || !self.qemu.semihosting) {
+            return Err("network-smoke requires aarch64 and semihosting".into());
+        }
         match self.qemu.arch {
             Arch::Aarch64 => Ok(()),
             Arch::X86_64 | Arch::Riscv64 if !self.qemu.semihosting => Ok(()),
@@ -1103,6 +1225,15 @@ impl SmokeStep {
             Arch::Aarch64 => {}
         }
         let mut cmd = self.qemu.command(false)?;
+        let fixture = if self.network_smoke {
+            // QEMU's on-board GENET; host loopback is the SLIRP
+            // gateway at 10.0.2.2. The fixture is an external test
+            // peer, not an implementation of guest networking.
+            cmd.args(["-nic", "user,mac=52:54:00:12:34:56"]);
+            Some(network_peer::Peer::start()?)
+        } else {
+            None
+        };
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", cmd.get_program().display()))?;
         let stdout = child.stdout.take().ok_or("smoke test: no stdout from QEMU")?;
@@ -1129,6 +1260,7 @@ impl SmokeStep {
         let mut timed_out = false;
         let mut exited = false;
         let mut typed = 0;
+        let shell_input = smoke_input(self.network_smoke);
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
@@ -1151,8 +1283,8 @@ impl SmokeStep {
                     // so the console's echo follows it.  Errors are ignored:
                     // QEMU may have exited, which is reported below.
                     let prompts = count_prompts(&lines, &partial);
-                    if typed < SHELL_INPUT.len() && prompts > typed {
-                        let _ = stdin.write_all(SHELL_INPUT[typed]).and_then(|_| stdin.flush());
+                    if typed < shell_input.len() && prompts > typed {
+                        let _ = stdin.write_all(shell_input[typed]).and_then(|_| stdin.flush());
                         typed += 1;
                     }
                     if done {
@@ -1219,9 +1351,10 @@ impl SmokeStep {
             (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
                 .then_some(p + ENV_OUTPUT.len())
         });
+        let serve_output = smoke_serve_output(self.network_smoke);
         let serve_ok = env_at.is_some_and(|p| {
-            lines.len() >= p + SERVE_OUTPUT.len()
-                && lines[p..p + SERVE_OUTPUT.len()] == SERVE_OUTPUT
+            lines.len() >= p + serve_output.len()
+                && lines[p..p + serve_output.len()] == serve_output
         });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
@@ -1235,6 +1368,18 @@ impl SmokeStep {
             Some("timed out before QEMU exited".to_string())
         } else if self.qemu.semihosting && !matches!(&status, Ok(s) if s.success()) {
             Some(qemu_exited(&status))
+        } else if self.network_smoke
+            && (!has("genet udp peer smoke: ok")
+                || !has("native /net/udp peer smoke: ok")
+                || !has("fixture external-udp: exited")
+                || !has("native /net/tcp peer smoke: ok")
+                || !has("fixture external-tcp: exited")
+                || fixture.as_ref().is_none_or(|p| !p.complete()))
+        {
+            Some(format!(
+                "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
+                fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
+            ))
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1285,6 +1430,12 @@ impl SmokeStep {
             } else {
                 "the serve round-trip isn't right".to_string()
             })
+        } else if !before(
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+            "cabismoke: exited",
+        ) || !before("cabismoke: exited", SHELL_OUTPUT[0])
+        {
+            Some("the C++ C ABI smoke did not complete".to_string())
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
         } else {
@@ -1292,6 +1443,17 @@ impl SmokeStep {
         };
         match failure {
             None => {
+                if self.network_smoke {
+                    println!("genet udp peer smoke: ok (10 raw external UDP exchanges, ring wrap)");
+                    println!(
+                        "native /net/udp peer smoke: ok (10 independent guest userspace exchanges)"
+                    );
+                    println!("native /net/tcp peer smoke: ok (1600-byte request/response and EOF)");
+                    println!(
+                        "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
+                    );
+                }
+                println!("C ABI guest smoke: ok (C++ caller, native Plan 9 clock and stdio)");
                 println!("smoke test: ok");
                 Ok(())
             }
@@ -1518,11 +1680,30 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // The fixture servers' DNS answers are a library, tested
+            // on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "fixture".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // The user library's parsing and math are tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
                 "--package".to_string(),
                 "r9-libc".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
+            // The C ABI clock parser is exercised with host boundary cases.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "r9-cabi".to_string(),
                 "--lib".to_string(),
                 "--target".to_string(),
                 target.to_string(),
@@ -1557,6 +1738,7 @@ struct ClippyStep {
     config: Configuration,
     profile: Profile,
     semihosting: bool,
+    network_smoke: bool,
     verbose: bool,
 }
 
@@ -1566,12 +1748,16 @@ impl ClippyStep {
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
+        let network_smoke = network_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
+        if self.network_smoke && (self.arch != Arch::Aarch64 || !self.semihosting) {
+            return Err("network-smoke requires aarch64 and semihosting".into());
+        }
         if self.semihosting && self.arch != Arch::Aarch64 {
             return Err("clippy: only aarch64 has semihosting".into());
         }
@@ -1594,6 +1780,9 @@ impl ClippyStep {
         }
         if self.semihosting {
             cmd.arg("--features").arg("aarch64/semihosting");
+        }
+        if self.network_smoke {
+            cmd.arg("--features").arg("aarch64/network-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -1665,7 +1854,16 @@ impl CheckStep {
             ],
         ];
         let user_lib_cmd_args = USER_LIBS.map(|p| {
-            vec!["check".to_string(), "--package".to_string(), p.to_string(), "--lib".to_string()]
+            // Explicit target avoids Cargo's per-package-target resolver
+            // failing to activate the C ABI's target-only libc dependency.
+            vec![
+                "check".to_string(),
+                "--package".to_string(),
+                p.to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                "aarch64-unknown-none".to_string(),
+            ]
         });
         let user_program_cmd_args = USER_PROGRAMS.map(|p| {
             vec!["check".to_string(), "--package".to_string(), p.to_string(), "--bins".to_string()]
@@ -1750,10 +1948,10 @@ fn workspace() -> PathBuf {
 
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
-const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 17] = [
-    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ladybird", "ls",
-    "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
+const USER_LIBS: [&str; 2] = ["r9-libc", "r9-cabi"];
+const USER_PROGRAMS: [&str; 18] = [
+    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "fixture",
+    "ladybird", "ls", "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
 ];
 
 /// Build the user programs for `arch`, and return the directory they're in,
@@ -1776,6 +1974,9 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
         }
         cmd.arg("--package").arg(p);
     }
+    if arch == Arch::Aarch64 {
+        cmd.arg("--package").arg("r9-cabi");
+    }
     cmd.arg("--target").arg(target);
     if profile == Profile::Release {
         cmd.arg("--release");
@@ -1794,7 +1995,20 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     if !status.success() {
         return Err("build user programs failed".into());
     }
-    Ok(Some(workspace().join("target").join(target).join(profile.dir())))
+    let dir = workspace().join("target").join(target).join(profile.dir());
+    if arch == Arch::Aarch64 {
+        let mut cxx = Command::new("sh");
+        cxx.arg(workspace().join("tools/ladybird/cabi/build-smoke.sh"))
+            .arg(dir.join("libr9_cabi.a"))
+            .arg(dir.join("cabismoke"));
+        if verbose {
+            println!("Executing {cxx:?}");
+        }
+        if !annotated_status(&mut cxx)?.success() {
+            return Err("build cabismoke failed (needs clang and lld)".into());
+        }
+    }
+    Ok(Some(dir))
 }
 
 /// Tell `cmd`'s compiles where the user programs are.
@@ -1831,6 +2045,37 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+#[cfg(test)]
+mod external_smoke_tests {
+    use super::*;
+
+    #[test]
+    fn external_sequence_preserves_normal_smoke() {
+        assert_eq!(smoke_input(false), SHELL_INPUT);
+        assert_eq!(smoke_serve_output(false), SERVE_OUTPUT);
+        let input = smoke_input(true);
+        let output = smoke_serve_output(true);
+        assert_eq!(input.len(), SHELL_INPUT.len() + 5);
+        assert_eq!(output.len(), SERVE_OUTPUT.len() + 15);
+        assert!(input.contains(&b"ndbdns 10.0.2.2 15354 &\r".as_slice()));
+        assert!(
+            input.contains(&b"echo http://external.r9.test:18081/ > /proc/tabs/1/url\r".as_slice())
+        );
+        assert!(output.contains(&"1 load http://external.r9.test:18081/"));
+        assert!(output.contains(&"* http://external.r9.test:18081/"));
+        assert_eq!(output.last(), SERVE_OUTPUT.last());
+        let mut stripped = output;
+        let at = stripped
+            .iter()
+            .position(|l| *l == "% echo http://external.r9.test:18081/ > /proc/tabs/1/url")
+            .unwrap();
+        stripped.drain(at..at + 15);
+        let dns = stripped.iter().position(|l| *l == "% ndbdns 10.0.2.2 15354 &").unwrap();
+        stripped[dns] = "% ndbdns 127.0.0.1 &";
+        assert_eq!(stripped, SERVE_OUTPUT);
+    }
 }
 
 #[cfg(test)]

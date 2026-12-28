@@ -4,10 +4,10 @@
 //! the Plan 9 way, through libc::net::dial_tcp (#98): names
 //! resolved by the DNS file server at /net/dns, then dialing
 //! through /net/tcp clone/ctl/data — the contracts Dot/@codex
-//! posted on #89/#90.  Dot's guest /net transport (#89/#94) and
-//! DNS server (#90/#95) are not landed yet, so until those files
-//! exist in the guest a navigation fails with the dial error,
-//! honestly; about: pages work now.  No sockets, no embedded
+//! posted on #89/#90.  The #I device (#115) and the ndbdns
+//! service (#109) now carry that in the guest: the smoke mounts
+//! #s/dns after /net and navigates a tab to the in-guest fixture.
+//! No sockets, no embedded
 //! resolver, and no second copy of the resolve/dial logic here.
 
 #![no_std]

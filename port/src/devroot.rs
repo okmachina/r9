@@ -1,8 +1,8 @@
 //! The root device, #/, as Plan 9's devroot: a root directory holding boot,
 //! which holds the programs the architecture registers, as Plan 9's kernel
 //! config puts its bootdir's files there.  It is also r9's name space
-//! root: bin, dev, env, fd and proc stand in it for the directories Plan 9's
-//! /lib/namespace and boot binds put there (#//boot, #c, #e, #d and #p), so a
+//! root: bin, dev, env, fd, net and proc stand in it for the directories Plan 9's
+//! /lib/namespace and boot binds put there (#//boot, #c, #e, #d, #I and #p), so a
 //! name from the root, or a relative name from a current directory at
 //! the root, walks through them.  Walking one gives that directory's
 //! own channel, so a bind over /dev hangs on #c's root, as it did when
@@ -25,7 +25,7 @@ use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dev::{self, Dev};
 use crate::error::{EGREG, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
 use crate::fcall::Stat;
-use crate::{devcons, devdup, devenv, devproc};
+use crate::{devcons, devdup, devenv, devip, devproc};
 
 /// The root device, reached as #/.
 pub struct Root;
@@ -120,7 +120,7 @@ fn stat_for(qid: &Qid) -> crate::Result<Stat> {
 
 /// The entries of the root directory, in the order a read of it lists
 /// them: boot itself, then the directories that model the binds.
-const ENTRIES: &[&str] = &["boot", "bin", "dev", "env", "fd", "proc"];
+const ENTRIES: &[&str] = &["boot", "bin", "dev", "env", "fd", "net", "proc"];
 
 /// The channel the root entry `name` walks to, or None if there is no
 /// such entry: boot and bin the boot directory, dev, env, fd and
@@ -138,6 +138,7 @@ fn entry(name: &str) -> Option<Arc<Chan>> {
         "dev" => Some(devcons::CONS.attach("").expect("devcons attach")),
         "env" => Some(devenv::ENV.attach("").expect("devenv attach")),
         "fd" => Some(devdup::DUP.attach("").expect("devdup attach")),
+        "net" => Some(devip::IP.attach("").expect("devip attach")),
         "proc" => Some(devproc::PROC.attach("").expect("devproc attach")),
         _ => None,
     }
@@ -155,6 +156,7 @@ fn entry_stat(name: &str) -> (char, Stat) {
         "dev" => ('c', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         "env" => ('e', Qid { path: 0, kind: QTDIR }, DMDIR | 0o775),
         "fd" => ('d', Qid { path: 0, kind: QTDIR }, DIR_MODE),
+        "net" => ('I', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         "proc" => ('p', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         _ => ('/', Qid { path: QBOOT, kind: QTDIR }, DIR_MODE),
     };
@@ -368,9 +370,11 @@ mod tests {
         for (name, dc) in [
             ("/dev", 'c'),
             ("/env", 'e'),
+            ("/net", 'I'),
             ("/proc", 'p'),
             ("#//dev", 'c'),
             ("#//env", 'e'),
+            ("#//net", 'I'),
             ("#//proc", 'p'),
         ] {
             let c = open_name(name, OREAD, &pgrp, &root).expect(name);
@@ -442,7 +446,11 @@ mod tests {
         // offset, as a directory read is.
         let c = open_name("#/", OREAD, &pgrp, &crate::dev::root()).expect("#/");
         let buf = read(&c, 0, 4096).expect("a dir read");
-        assert_eq!(names(&buf), ["boot", "bin", "dev", "env", "fd", "proc"], "the root's entries");
+        assert_eq!(
+            names(&buf),
+            ["boot", "bin", "dev", "env", "fd", "net", "proc"],
+            "the root's entries"
+        );
         // Each entry's record is its directory's: bin the boot
         // directory under that name, dev, env, fd and proc their
         // devices' roots, with their letters, qids and modes.
@@ -465,6 +473,7 @@ mod tests {
                 ('c', "dev", 0, QTDIR, DMDIR | 0o555),
                 ('e', "env", 0, QTDIR, DMDIR | 0o775),
                 ('d', "fd", 0, QTDIR, DMDIR | 0o555),
+                ('I', "net", 0, QTDIR, DMDIR | 0o555),
                 ('p', "proc", 0, QTDIR, DMDIR | 0o555),
             ],
             "the entries' records"

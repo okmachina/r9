@@ -13,6 +13,8 @@ mod boottest;
 mod clock;
 mod console;
 mod deviceutil;
+#[cfg(all(feature = "network-smoke", not(test)))]
+mod genet;
 mod gic;
 mod io;
 mod kmap;
@@ -245,8 +247,13 @@ extern "C" fn main9_rest() -> ! {
     clock::start();
     unmask_irqs();
     boottest::run();
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    genet::smoke();
 
-    shutdown(run_user())
+    let ok = run_user();
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    genet::shutdown();
+    shutdown(ok)
 }
 
 /// Run `f` on a newly allocated kernel stack.  The boot context isn't resumed.
@@ -306,6 +313,9 @@ mod runtime;
 static ECHO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/echo"));
 static CAT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cat"));
 
+/// C++ caller linked against the native Rust C ABI static library.
+static CABISMOKE: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cabismoke"));
+
 /// bind and unmount, built by xtask (user/bind and user/unmount).
 static BIND: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/bind"));
 static UNMOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/unmount"));
@@ -315,6 +325,12 @@ static MOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/mount"));
 
 /// ladybird, built by xtask (user/ladybird): the tab file system server.
 static LADYBIRD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ladybird"));
+
+/// fixture and ndbdns, built by xtask (user/fixture and
+/// user/ndbdns): the in-guest DNS/HTTP fixture servers and the
+/// /net/dns file server for the Ladybird MVP smoke.
+static FIXTURE: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/fixture"));
+static NDBDNS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ndbdns"));
 
 /// ls and ps, built by xtask (user/ls and user/ps).
 static LS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ls"));
@@ -344,9 +360,11 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
+    BootFile { name: "fixture", data: FIXTURE },
     BootFile { name: "ladybird", data: LADYBIRD },
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
+    BootFile { name: "ndbdns", data: NDBDNS },
     BootFile { name: "ps", data: PS },
     BootFile { name: "rm", data: RM },
     BootFile { name: "sh", data: SH },
@@ -368,6 +386,12 @@ const FACTOR_ARG: &[u8] = b"9007195909437503";
 /// is reported rather than asserted: this is the system running its
 /// programs, not a test.
 fn run_user() -> bool {
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    if !run_program("fixture external-udp", external_udp_start)
+        || !run_program("fixture external-tcp", external_tcp_start)
+    {
+        return false;
+    }
     let sleep = match port::proc::newproc::<Aarch64>(sleep_start) {
         Ok(p) => p,
         Err(err) => {
@@ -401,6 +425,7 @@ fn run_user() -> bool {
     }
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
+        && run_program("cabismoke", cabismoke_start)
         && run_program("sh", sh_start)
 }
 
@@ -436,6 +461,16 @@ fn exec(image: &[u8], args: &[&[u8]]) -> ! {
     unsafe { Aarch64::enter_user(&regs) }
 }
 
+#[cfg(all(feature = "network-smoke", not(test)))]
+fn external_udp_start() {
+    exec(FIXTURE, &[b"fixture", b"external-udp"])
+}
+
+#[cfg(all(feature = "network-smoke", not(test)))]
+fn external_tcp_start() {
+    exec(FIXTURE, &[b"fixture", b"external-tcp"])
+}
+
 fn sleep_start() {
     exec(SLEEP, &[b"sleep", b"1"])
 }
@@ -451,6 +486,10 @@ fn cat_time_start() {
 
 fn echo_start() {
     exec(ECHO, &[b"echo", b"hello", b"world"])
+}
+
+fn cabismoke_start() {
+    exec(CABISMOKE, &[b"cabismoke"])
 }
 
 /// The shell, reading commands typed at the console until ^D.
