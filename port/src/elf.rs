@@ -14,6 +14,8 @@ const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
 const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -46,6 +48,8 @@ pub enum ElfError {
     BadVersion,
     /// Not ET_EXEC: shared objects and PIEs aren't supported.
     NotExecutable,
+    /// A dynamic segment or interpreter is unsupported by the static loader.
+    DynamicExecutable,
     WrongMachine,
     BadPhentsize,
     /// The program headers aren't all within the image.
@@ -161,18 +165,23 @@ pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
 }
 
 /// The segment that program header `ph` describes, or None if it isn't a
-/// non-empty PT_LOAD.
+/// non-empty PT_LOAD. Reject headers requiring unsupported dynamic linking.
 fn segment<'a>(image: &'a [u8], ph: &[u8; PHDR_SIZE]) -> Result<Option<Segment<'a>>, ElfError> {
-    let memsz = u64_at(ph, 40) as usize;
-    if u32_at(ph, 0) != PT_LOAD || memsz == 0 {
-        return Ok(None);
+    match u32_at(ph, 0) {
+        PT_DYNAMIC | PT_INTERP => return Err(ElfError::DynamicExecutable),
+        PT_LOAD => {}
+        _ => return Ok(None),
     }
+    let memsz = u64_at(ph, 40) as usize;
     let flags = u32_at(ph, 4);
     let offset = u64_at(ph, 8) as usize;
     let vaddr = u64_at(ph, 16) as usize;
     let filesz = u64_at(ph, 32) as usize;
     if filesz > memsz {
         return Err(ElfError::FileszOverMemsz);
+    }
+    if memsz == 0 {
+        return Ok(None);
     }
     let file = offset
         .checked_add(filesz)
@@ -242,15 +251,18 @@ mod tests {
         assert_elftest_layout(parse(ELFTEST).expect("elftest didn't parse"));
     }
 
-    #[test]
-    fn x86_64_user_images_parse() {
+    fn x86_64_user_image(name: &str) -> Vec<u8> {
         let dir = std::env::var_os("R9_USER_BIN_X86_64")
             .expect("run cargo xtask test to build the x86-64 ELF fixtures");
-        let dir = std::path::Path::new(&dir);
+        let path = std::path::Path::new(&dir).join(name);
+        std::fs::read(&path)
+            .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()))
+    }
+
+    #[test]
+    fn x86_64_user_images_parse() {
         for name in ["elftest", "sh", "echo"] {
-            let path = dir.join(name);
-            let image = std::fs::read(&path)
-                .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()));
+            let image = x86_64_user_image(name);
             let elf = parse_for(&image, Machine::X86_64)
                 .unwrap_or_else(|err| panic!("{name}: invalid x86-64 ELF: {err:?}"));
             assert_eq!(parse_for(&image, Machine::Aarch64).err(), Some(ElfError::WrongMachine));
@@ -329,6 +341,39 @@ mod tests {
         assert_eq!(err(&patched(ph(1, 16), &shared)), ElfError::Unordered, "sharing a page");
         let below = (field(0, 16) - 0x1000).to_le_bytes();
         assert_eq!(err(&patched(ph(1, 16), &below)), ElfError::Unordered, "descending");
+    }
+
+    fn exec_fixtures() -> [(Machine, Vec<u8>); 2] {
+        [(Machine::Aarch64, ELFTEST.to_vec()), (Machine::X86_64, x86_64_user_image("elftest"))]
+    }
+
+    #[test]
+    fn dynamic_executables_are_rejected() {
+        // Change the rodata header in each architecture's real executable,
+        // keeping a valid entry and other loadable segments.
+        for (machine, mut image) in exec_fixtures() {
+            let rodata = u64_at(&image, 32) as usize + PHDR_SIZE;
+            for kind in [PT_DYNAMIC, PT_INTERP] {
+                image[rodata..rodata + 4].copy_from_slice(&kind.to_le_bytes());
+                assert_eq!(parse_for(&image, machine).err(), Some(ElfError::DynamicExecutable));
+            }
+        }
+    }
+
+    #[test]
+    fn empty_load_segments_must_have_no_file_bytes() {
+        for (machine, mut image) in exec_fixtures() {
+            // The rodata header is otherwise valid and has nonzero file bytes.
+            let rodata = u64_at(&image, 32) as usize + PHDR_SIZE;
+            assert!(u64_at(&image, rodata + 32) > 0);
+            image[rodata + 40..rodata + 48].copy_from_slice(&0u64.to_le_bytes());
+            assert_eq!(parse_for(&image, machine).err(), Some(ElfError::FileszOverMemsz));
+
+            // A genuinely empty load segment is still permitted and omitted.
+            image[rodata + 32..rodata + 40].copy_from_slice(&0u64.to_le_bytes());
+            let elf = parse_for(&image, machine).expect("empty load segment");
+            assert_eq!(elf.segments().count(), 2);
+        }
     }
 
     #[test]
