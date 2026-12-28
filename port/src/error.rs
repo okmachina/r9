@@ -3,6 +3,9 @@
 use alloc::string::String;
 
 pub const EBADARG: &str = "bad arg in system call";
+/// A bad character in a file name, as Plan 9's Ebadchar: a rename to
+/// a name with a slash in it, which no directory holds.
+pub const EBADCHAR: &str = "bad character in file name";
 pub const EBADFD: &str = "fd out of range or not open";
 pub const EBADSHARP: &str = "unknown device in # filename";
 pub const EBADTIMECTL: &str = "bad time control";
@@ -22,6 +25,9 @@ pub const EGREG: &str = "jmk added reentrancy for threads";
 pub const EHUNGUP: &str = "i/o on hungup channel";
 pub const EINUSE: &str = "device or object already in use";
 pub const EISDIR: &str = "file is a directory";
+/// Renaming a mount point, as Plan 9's Eismtpt: which of the mount
+/// point and what is mounted on it would be renamed is ambiguous.
+pub const EISMTPT: &str = "is a mount point";
 /// The two sides of a mount are not both directories, as Plan 9's
 /// Emount, "inconsistent mount" (error.h).
 pub const EMOUNT: &str = "inconsistent mount";

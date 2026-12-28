@@ -19,7 +19,7 @@ use crate::mcslock::{Lock, LockNode};
 /// programs need is all that's needed.
 pub const NOPEN: usize = 16;
 
-pub use sys::{OCEXEC, OEXEC, OREAD, ORCLOSE, ORDWR, OTRUNC, OWRITE};
+pub use sys::{OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The kinds of file a qid may name, as the type bits of Plan 9's lib.h.
 pub const QTDIR: u8 = 0x80;
@@ -73,6 +73,15 @@ pub struct Chan {
     /// (Plan 9 keeps it in pgrpid.vers; r9's Qid has no vers), and 0
     /// until a notepg open sets it.
     pgrpid: AtomicU64,
+    /// The environment group this channel names, as Plan 9's Chan.aux
+    /// for devenv: the configuration group for a #ec attach, and None
+    /// for a plain #e, whose group is the current process's, and on
+    /// every other device, which has no group.
+    egrp: Option<Arc<crate::devenv::Egrp>>,
+    /// Whether closing it removes its file, as Plan 9's CRCLOSE: set
+    /// when it's opened with ORCLOSE, and so shared by the
+    /// descriptors dup'd from it, as cexec is.
+    rclose: AtomicBool,
 }
 
 impl Chan {
@@ -93,6 +102,8 @@ impl Chan {
             fid: NOFID,
             mnt: None,
             pgrpid: AtomicU64::new(0),
+            egrp: None,
+            rclose: AtomicBool::new(false),
         })
     }
 
@@ -113,6 +124,8 @@ impl Chan {
             fid,
             mnt: Some(mnt),
             pgrpid: AtomicU64::new(0),
+            egrp: None,
+            rclose: AtomicBool::new(false),
         })
     }
 
@@ -134,6 +147,8 @@ impl Chan {
             fid: NOFID,
             mnt: None,
             pgrpid: AtomicU64::new(0),
+            egrp: None,
+            rclose: AtomicBool::new(false),
         })
     }
 
@@ -161,6 +176,8 @@ impl Chan {
             fid,
             mnt: Some(mnt),
             pgrpid: AtomicU64::new(0),
+            egrp: None,
+            rclose: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +244,39 @@ impl Chan {
     pub(crate) fn set_cexec(&self) {
         self.cexec.store(true, Ordering::Relaxed)
     }
+
+    /// Whether closing it removes its file, as Plan 9's CRCLOSE.
+    pub(crate) fn rclose(&self) -> bool {
+        self.rclose.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_rclose(&self) {
+        self.rclose.store(true, Ordering::Relaxed)
+    }
+
+    /// The environment group this channel names, as Plan 9's
+    /// Chan.aux for devenv: Some for a #ec attach, None for a
+    /// plain #e and every other device.
+    pub(crate) fn egrp(&self) -> Option<&Arc<crate::devenv::Egrp>> {
+        self.egrp.as_ref()
+    }
+
+    /// This fresh channel, naming `egrp` as its environment
+    /// group, as envattach sets c->aux.  The channel must be
+    /// fresh: nothing else holds it yet.
+    pub(crate) fn with_egrp(mut self: Arc<Self>, egrp: Arc<crate::devenv::Egrp>) -> Arc<Self> {
+        Arc::get_mut(&mut self).expect("with_egrp: a fresh channel").egrp = Some(egrp);
+        self
+    }
+
+    /// This fresh channel, naming the environment group `other`
+    /// names, as a walk or open of an env channel keeps its aux.
+    pub(crate) fn inherit_egrp(self: Arc<Self>, other: &Chan) -> Arc<Self> {
+        match &other.egrp {
+            Some(egrp) => self.with_egrp(egrp.clone()),
+            None => self,
+        }
+    }
 }
 
 impl Drop for Chan {
@@ -271,8 +321,7 @@ impl Fds {
     /// holder of an fd group: take the channels out of the table, then
     /// drop them, so a device's close doesn't run with the table locked.
     pub(crate) fn close(&self) {
-        let chans =
-            self.with(|table| table.iter_mut().map(|slot| slot.take()).collect::<Vec<_>>());
+        let chans = self.with(|table| table.iter_mut().map(|slot| slot.take()).collect::<Vec<_>>());
         drop(chans);
     }
 }
@@ -295,7 +344,11 @@ pub(crate) fn openmode(o: u32) -> crate::Result<u32> {
 /// An out-of-range fd or an empty slot is EBADFD; otherwise the channel must
 /// be open ORDWR or exactly `want`, and OTRUNC asked of a read-only channel
 /// is EBADUSEFD, as Plan 9's check is.
-pub(crate) fn fdtochan(fds: &[Option<Arc<Chan>>], fd: u64, want: Option<u32>) -> crate::Result<Arc<Chan>> {
+pub(crate) fn fdtochan(
+    fds: &[Option<Arc<Chan>>],
+    fd: u64,
+    want: Option<u32>,
+) -> crate::Result<Arc<Chan>> {
     let c = fds.get(fd as usize).and_then(Option::as_ref).ok_or(EBADFD)?;
     let want = match want {
         Some(want) if c.mode() != ORDWR => want,
@@ -384,7 +437,11 @@ mod tests {
 
         assert_eq!(fdtochan(&r(), 0, None).map(|c| c.mode()), Ok(OREAD), "None accepts a read");
         assert_eq!(fdtochan(&r(), 1, None).map(|c| c.mode()), Ok(OWRITE), "None accepts a write");
-        assert_eq!(fdtochan(&r(), 0, Some(OREAD)).map(|c| c.mode()), Ok(OREAD), "a read for a read");
+        assert_eq!(
+            fdtochan(&r(), 0, Some(OREAD)).map(|c| c.mode()),
+            Ok(OREAD),
+            "a read for a read"
+        );
         assert_eq!(
             fdtochan(&r(), 0, Some(OWRITE)).map(|c| c.mode()),
             Err(EBADUSEFD),
@@ -395,7 +452,11 @@ mod tests {
             Err(EBADUSEFD),
             "a read for a write"
         );
-        assert_eq!(fdtochan(&r(), 1, Some(OWRITE)).map(|c| c.mode()), Ok(OWRITE), "a write for a write");
+        assert_eq!(
+            fdtochan(&r(), 1, Some(OWRITE)).map(|c| c.mode()),
+            Ok(OWRITE),
+            "a write for a write"
+        );
         assert_eq!(
             fdtochan(&r(), 0, Some(OWRITE | OTRUNC)).map(|c| c.mode()),
             Err(EBADUSEFD),
@@ -405,9 +466,21 @@ mod tests {
         // Plan 9's fdtochan, in all the cases that reach this task.
         let c = chan(ORDWR);
         let fds = table(&[Some(c.clone())]);
-        assert_eq!(fdtochan(&fds, 0, Some(OREAD)).map(|c| c.mode()), Ok(ORDWR), "an ordwr for a read");
-        assert_eq!(fdtochan(&fds, 0, Some(OWRITE)).map(|c| c.mode()), Ok(ORDWR), "an ordwr for a write");
-        assert_eq!(fdtochan(&fds, 0, Some(OWRITE | OTRUNC)).map(|c| c.mode()), Ok(ORDWR), "an ordwr, truncating");
+        assert_eq!(
+            fdtochan(&fds, 0, Some(OREAD)).map(|c| c.mode()),
+            Ok(ORDWR),
+            "an ordwr for a read"
+        );
+        assert_eq!(
+            fdtochan(&fds, 0, Some(OWRITE)).map(|c| c.mode()),
+            Ok(ORDWR),
+            "an ordwr for a write"
+        );
+        assert_eq!(
+            fdtochan(&fds, 0, Some(OWRITE | OTRUNC)).map(|c| c.mode()),
+            Ok(ORDWR),
+            "an ordwr, truncating"
+        );
 
         assert_eq!(fdtochan(&r(), 2, None).map(|c| c.mode()), Err(EBADFD), "an empty slot");
         assert_eq!(

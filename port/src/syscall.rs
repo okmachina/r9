@@ -7,12 +7,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::chan::{fdtochan, freefd, openmode, Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR};
+use crate::chan::{Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode};
 use crate::dat::{Access, ProcArch};
-use crate::dev::{Dev, create_name, open_name, open_name_nomount, remove_name, walk_name};
+use crate::dev::{
+    Dev, create_name, open_name, open_name_nomount, remove_name, walk_name, wstat_chan, wstat_name,
+};
 use crate::devpipe;
 use crate::error::{
-    EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOATTACH, ENOTDIR, ENOVMEM, ETOOSMALL, Error,
+    EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOATTACH, ENOTDIR, ENOVMEM, ETOOBIG,
+    ETOOSMALL, Error,
 };
 use crate::exec;
 use crate::pgrp::Pgrp;
@@ -27,8 +30,9 @@ use crate::uaccess::{
 };
 
 use sys::{
-    AWAIT, BIND, BRK_, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, MOUNT, OPEN, PIPE,
-    PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT,
+    MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
+    WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -42,6 +46,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
     let r = match nr {
         SYSR1 => sysr1(&args),
         BIND => sysbind::<A>(&args),
+        CHDIR => syschdir::<A>(&args),
         CLOSE => sysclose::<A>(&args),
         DUP => sysdup::<A>(&args),
         EXEC => sysexec::<A>(&args),
@@ -51,6 +56,8 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         REMOVE => sysremove::<A>(&args),
         STAT => sysstat::<A>(&args),
         FSTAT => sysfstat::<A>(&args),
+        WSTAT => syswstat::<A>(&args),
+        FWSTAT => sysfwstat::<A>(&args),
         BRK_ => sysbrk_::<A>(&args),
         UNMOUNT => sysunmount::<A>(&args),
         SEEK => sysseek::<A>(&args),
@@ -104,6 +111,15 @@ fn pgrp<A: ProcArch>() -> Arc<Pgrp> {
     // SAFETY: up is the running process, and only its own syscalls, one at a
     // time, use its name space.
     unsafe { (*up).pgrp.clone() }
+}
+
+/// The current process's current directory, as a new reference to it.
+fn dot<A: ProcArch>() -> Arc<Chan> {
+    let up = A::up();
+    assert!(!up.is_null(), "syscall: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, use its current directory.
+    unsafe { (*up).dot().clone() }
 }
 
 /// Run `f` on the current process's file descriptors.
@@ -236,7 +252,7 @@ fn sysopen<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, mode) = (args[0] as usize, args[1] as u32);
     openmode(mode)?;
     let name = user_name::<A>(name)?;
-    let c = open_name(&name, mode, &pgrp::<A>())?;
+    let c = open_name(&name, mode, &pgrp::<A>(), &dot::<A>())?;
     with_fds::<A, _>(|fds| {
         let fd = freefd(fds)?;
         fds[fd] = Some(c);
@@ -252,7 +268,7 @@ fn syscreate<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, mode, perm) = (args[0] as usize, args[1] as u32, args[2] as u32);
     openmode(mode)?;
     let name = user_name::<A>(name)?;
-    let c = create_name(&name, mode, perm, &pgrp::<A>())?;
+    let c = create_name(&name, mode, perm, &pgrp::<A>(), &dot::<A>())?;
     with_fds::<A, _>(|fds| {
         let fd = freefd(fds)?;
         fds[fd] = Some(c);
@@ -264,7 +280,31 @@ fn syscreate<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// names removed, as Plan 9's sysremove.
 fn sysremove<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let name = user_name::<A>(args[0] as usize)?;
-    remove_name(&name, &pgrp::<A>())?;
+    remove_name(&name, &pgrp::<A>(), &dot::<A>())?;
+    Ok(0)
+}
+
+/// chdir(name): the name copied out of user memory, resolved and
+/// walked from the current directory, domounted as an open domounts
+/// it, and made the current directory, as Plan 9's syschdir.  A file
+/// that isn't a directory is Enotdir, as syschdir checks QTDIR, and
+/// an empty name is namec's empty file name.  The old directory is
+/// dropped here, in the caller's context, as syschdir ccloses it: a
+/// mounted tree's clunk may block.  There is no fchdir: Plan 9 has no
+/// such syscall, and its libc fchdir goes through fd2path, which
+/// needs a channel's name, and r9's channels hold none.
+fn syschdir<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let name = user_name::<A>(args[0] as usize)?;
+    let c = walk_name(&name, &pgrp::<A>(), &dot::<A>(), true)?;
+    if c.qid().kind != QTDIR {
+        return Err(ENOTDIR.into());
+    }
+    let up = A::up();
+    assert!(!up.is_null(), "syschdir: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one at a
+    // time, change its current directory.
+    let old = unsafe { (*up).dot.replace(c) };
+    drop(old);
     Ok(0)
 }
 
@@ -292,7 +332,7 @@ fn copy_stat<A: ProcArch>(
 fn sysstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name, edir, nedir) = (args[0] as usize, args[1] as usize, args[2]);
     let name = user_name::<A>(name)?;
-    let c = walk_name(&name, &pgrp::<A>(), true)?;
+    let c = walk_name(&name, &pgrp::<A>(), &dot::<A>(), true)?;
     let (dc, stat) = c.dev().stat(&c)?;
     copy_stat::<A>(dc, stat, edir, nedir)
 }
@@ -306,6 +346,45 @@ fn sysfstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     copy_stat::<A>(dc, stat, edir, nedir)
 }
 
+/// The stat record in the caller's buffer, as Plan 9's validstat
+/// checks it before syswstat and sysfwstat hand it to the device:
+/// copied in, bounded, and decoded, so its size must be the
+/// buffer's and its fields must fit.  A record is small — its
+/// strings are names — so a buffer past 8 KiB is refused rather
+/// than allocated, as a read or write past the iounit is.
+fn user_stat<A: ProcArch>(edir: usize, nedir: u64) -> Result<crate::fcall::Stat, Error> {
+    if nedir > 8192 {
+        return Err(ETOOBIG.into());
+    }
+    let mut buf = alloc::vec![0u8; nedir as usize];
+    copy_from_user::<A>(&mut buf, edir);
+    let (_, stat) = crate::fcall::Stat::decode(&buf)?;
+    Ok(stat)
+}
+
+/// wstat(name, edir, nedir): the name copied out of user memory,
+/// the stat record copied in and checked, and the file it names
+/// changed to the record's properties, as Plan 9's syswstat.  The
+/// count returned is the record's length, as the device's wstat
+/// returns it in Plan 9.
+fn syswstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (name, edir, nedir) = (args[0] as usize, args[1] as usize, args[2]);
+    let name = user_name::<A>(name)?;
+    let stat = user_stat::<A>(edir, nedir)?;
+    wstat_name(&name, &stat, &pgrp::<A>(), &dot::<A>())?;
+    Ok(nedir)
+}
+
+/// fwstat(fd, edir, nedir): the descriptor's channel, and its
+/// file changed to the record's properties, as Plan 9's sysfwstat.
+fn sysfwstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (fd, edir, nedir) = (args[0], args[1] as usize, args[2]);
+    let stat = user_stat::<A>(edir, nedir)?;
+    let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
+    wstat_chan(&c, &stat, &pgrp::<A>())?;
+    Ok(nedir)
+}
+
 /// bind(name0, name1, flag): mount the tree `name0` names on the
 /// directory `name1` names, as Plan 9's sysbind, and return the new
 /// binding's mount id.  The source is resolved as a bind source, so
@@ -316,8 +395,8 @@ fn sysbind<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let name0 = user_name::<A>(name0)?;
     let name1 = user_name::<A>(name1)?;
     let pgrp = pgrp::<A>();
-    let to = open_name(&name0, OREAD, &pgrp)?;
-    let from = open_name_nomount(&name1, OREAD, &pgrp)?;
+    let to = open_name(&name0, OREAD, &pgrp, &dot::<A>())?;
+    let from = open_name_nomount(&name1, OREAD, &pgrp, &dot::<A>())?;
     Ok(pgrp.bind(&from, to, flag, None)?)
 }
 
@@ -355,7 +434,7 @@ fn sysmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
             fds[afd as usize] = None;
         }
     });
-    let from = open_name_nomount(&name, OREAD, &pgrp)?;
+    let from = open_name_nomount(&name, OREAD, &pgrp, &dot::<A>())?;
     Ok(pgrp.bind(&from, root, flag, spec)?)
 }
 
@@ -385,9 +464,12 @@ fn sysserve<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 fn sysunmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (name0, name1) = (args[0] as usize, args[1] as usize);
     let pgrp = pgrp::<A>();
-    let mounted =
-        if name0 == 0 { None } else { Some(open_name(&user_name::<A>(name0)?, OREAD, &pgrp)?) };
-    let from = open_name_nomount(&user_name::<A>(name1)?, OREAD, &pgrp)?;
+    let mounted = if name0 == 0 {
+        None
+    } else {
+        Some(open_name(&user_name::<A>(name0)?, OREAD, &pgrp, &dot::<A>())?)
+    };
+    let from = open_name_nomount(&user_name::<A>(name1)?, OREAD, &pgrp, &dot::<A>())?;
     pgrp.unmount(&from, mounted.as_ref())?;
     Ok(0)
 }
@@ -649,12 +731,11 @@ fn syssleep<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::sync::Arc;
     use super::*;
-    use crate::dat::ProcArch;
     use crate::chan::ORDWR;
+    use crate::dat::ProcArch;
     use crate::error::{
-        EBADARG, EBADFD, EHUNGUP, ENOATTACH, ENONEXIST, ENOFD, EBADUSEFD, ENOTSUP, ETOOSMALL,
+        EBADARG, EBADFD, EBADUSEFD, EHUNGUP, ENOATTACH, ENOFD, ENONEXIST, ENOTSUP, ETOOSMALL,
         EUNION, EUNMOUNT,
     };
     use crate::fake::{Fake, Mem, cons_output, fake_cons, user_mem};
@@ -662,6 +743,7 @@ mod tests {
     use crate::mem::PAGE_SIZE_4K;
     use crate::proc::{newproc, reap};
     use alloc::string::String;
+    use alloc::sync::Arc;
 
     /// Run `f` as a new process, which is then reaped.
     fn as_proc<R>(f: impl FnOnce() -> R) -> R {
@@ -735,6 +817,45 @@ mod tests {
     #[test]
     fn sysr1_returns_0() {
         assert_eq!(syscall::<Fake>(SYSR1, [41, 0, 0, 0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn chdir_moves_where_relative_names_resolve() {
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            // A name at the start of the page, for chdir and open alike.
+            let call = |mem: &mut crate::fake::Mem, nr: u64, name: &str| {
+                mem.0[..name.len()].copy_from_slice(name.as_bytes());
+                mem.0[name.len()] = 0;
+                let r = syscall::<Fake>(nr, [base as u64, OREAD as u64, 0, 0, 0, 0]);
+                (r, String::from_utf8(current_errstr()).unwrap())
+            };
+            let chdir = |mem: &mut crate::fake::Mem, name: &str| call(mem, CHDIR, name);
+            let open = |mem: &mut crate::fake::Mem, name: &str| call(mem, OPEN, name);
+
+            // From the root, dev/time; in /dev, time by its own name.
+            assert_eq!(open(&mut mem, "dev/time").0, 3, "relative, from the root");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(chdir(&mut mem, "/dev").0, 0, "chdir /dev");
+            assert_eq!(open(&mut mem, "time").0, 3, "relative, from /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+
+            // A file is no directory to chdir to, and no name is no
+            // name, as syschdir and namec refuse them; dot is unmoved.
+            assert_eq!(chdir(&mut mem, "time"), (u64::MAX, String::from("not a directory")));
+            assert_eq!(chdir(&mut mem, ""), (u64::MAX, String::from("empty file name")));
+            assert_eq!(open(&mut mem, "time").0, 3, "still in /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+
+            // .. from /dev stays in #c, and / is the way back.
+            assert_eq!(chdir(&mut mem, "..").0, 0, "chdir ..");
+            assert_eq!(open(&mut mem, "time").0, 3, ".. stayed in /dev");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+            assert_eq!(chdir(&mut mem, "/").0, 0, "chdir /");
+            assert_eq!(open(&mut mem, "dev/time").0, 3, "from the root again");
+            assert_eq!(syscall::<Fake>(CLOSE, [3, 0, 0, 0, 0, 0]), 0);
+        });
     }
 
     #[test]
@@ -823,7 +944,8 @@ mod tests {
             // SAFETY: the pages are contiguous, and nothing else refers to
             // them while this slice lives.
             let len = pages.len() * PAGE_SIZE_4K;
-            let mem = unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), len) };
+            let mem =
+                unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr().cast::<u8>(), len) };
             let open = || syscall::<Fake>(OPEN, [base as u64, OWRITE as u64, 0, 0, 0, 0]);
             mem[..3].copy_from_slice(b"#c/");
 
@@ -924,10 +1046,8 @@ mod tests {
             // As cat reads it: all of it, then nothing, its end.
             assert_eq!(pread(fd, 600, u64::MAX), 78, "the whole time text");
             assert_eq!(pread(fd, 600, u64::MAX), 0, "the end");
-            let fields: Vec<&str> = core::str::from_utf8(&mem.0[..78])
-                .unwrap()
-                .split_whitespace()
-                .collect();
+            let fields: Vec<&str> =
+                core::str::from_utf8(&mem.0[..78]).unwrap().split_whitespace().collect();
             assert_eq!(fields, ["1", "1000000000", "1000", "1000"], "the time, through the mount");
         });
     }
@@ -1089,6 +1209,107 @@ mod tests {
     }
 
     #[test]
+    fn wstat_and_fwstat_through_a_mount() {
+        use sys::MBEFORE;
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            let put = |mem: &mut Mem, off: usize, s: &[u8]| {
+                mem.0[off..off + s.len()].copy_from_slice(s);
+                mem.0[off + s.len()] = 0;
+            };
+            put(&mut mem, 0, b"/dev");
+            put(&mut mem, 16, b"/dev/hello");
+            put(&mut mem, 32, b"/dev/greeting");
+            put(&mut mem, 64, b"/dev/cons");
+            let at = |off: usize| base as u64 + off as u64;
+            // The stat record is in the first page, clear of the
+            // names, as the stat buffer is in the create test.
+            let record = |mem: &mut Mem, stat: &crate::fcall::Stat| {
+                let buf = stat.encode('M');
+                mem.0[1024..1024 + buf.len()].copy_from_slice(&buf);
+                buf.len() as u64
+            };
+            let wstat =
+                |name, nedir| syscall::<Fake>(WSTAT, [name, base as u64 + 1024, nedir, 0, 0, 0]);
+            let stat = |name| syscall::<Fake>(STAT, [name, base as u64 + 2048, 512, 0, 0, 0]);
+            let record_at = |mem: &Mem, n: u64| {
+                crate::fcall::Stat::decode(&mem.0[2048..2048 + n as usize])
+                    .expect("a stat record")
+                    .1
+            };
+
+            // A 9P connection, on a descriptor, mounted over /dev.
+            let conn = crate::fake9p::conn();
+            // SAFETY: as_proc set up the current process.
+            unsafe {
+                (*Fake::up()).fds().with(|fds| fds[3] = Some(conn));
+            }
+            assert_ne!(
+                syscall::<Fake>(MOUNT, [3, u64::MAX, at(0), MBEFORE as u64, 0, 0]),
+                u64::MAX,
+                "mount"
+            );
+            // Wstat by name: the mode and owner change, and the
+            // count returned is the record's length.
+            let mut change = crate::fcall::Stat::unchanged();
+            change.mode = 0o600;
+            change.uid = "sevki".into();
+            let nedir = record(&mut mem, &change);
+            assert_eq!(wstat(at(16), nedir), nedir, "wstat, by name");
+            let n = stat(at(16));
+            assert_ne!(n, u64::MAX, "stat");
+            assert_eq!(record_at(&mem, n).mode, 0o600, "the mode, after");
+            assert_eq!(record_at(&mem, n).uid, "sevki", "the owner, after");
+            // Fwstat by descriptor: a rename, and the file is at
+            // its new name.
+            let fd = syscall::<Fake>(OPEN, [at(16), OREAD as u64, 0, 0, 0, 0]);
+            assert_ne!(fd, u64::MAX, "open");
+            let mut change = crate::fcall::Stat::unchanged();
+            change.name = "greeting".into();
+            let nedir = record(&mut mem, &change);
+            assert_eq!(
+                syscall::<Fake>(FWSTAT, [fd, base as u64 + 1024, nedir, 0, 0, 0]),
+                nedir,
+                "fwstat, by descriptor"
+            );
+            assert_eq!(stat(at(16)), u64::MAX, "the old name is gone");
+            let n = stat(at(32));
+            assert_ne!(n, u64::MAX, "stat the new name");
+            assert_eq!(record_at(&mem, n).name, "greeting", "renamed");
+            assert_eq!(syscall::<Fake>(CLOSE, [fd, 0, 0, 0, 0, 0]), 0, "close");
+            // Renaming the mount point is refused, as Plan 9
+            // refuses it; any other change to it lands on the
+            // mounted tree's root.
+            let mut change = crate::fcall::Stat::unchanged();
+            change.name = "elsewhere".into();
+            let nedir = record(&mut mem, &change);
+            assert_eq!(wstat(at(0), nedir), u64::MAX, "renaming a mount point");
+            assert_eq!(current_errstr(), b"'/dev' is a mount point", "renaming a mount point");
+            let mut change = crate::fcall::Stat::unchanged();
+            change.mode = 0o700;
+            let nedir = record(&mut mem, &change);
+            assert_eq!(wstat(at(0), nedir), nedir, "wstat the mount point's mode");
+            let n = stat(at(0));
+            assert_eq!(record_at(&mem, n).mode, sys::DMDIR | 0o700, "the mounted root's mode");
+            // A record that is not one, and one too large to be
+            // one, are refused before any device sees them.
+            mem.0[1024..1034].copy_from_slice(b"0123456789");
+            assert_eq!(wstat(at(32), 10), u64::MAX, "not a record");
+            assert_eq!(current_errstr(), b"bad 9P stat size", "not a record");
+            assert_eq!(wstat(at(32), 8193), u64::MAX, "too large");
+            assert_eq!(current_errstr(), crate::error::ETOOBIG.as_bytes(), "too large");
+            // Off the mount, a device that changes nothing refuses.
+            assert_eq!(syscall::<Fake>(UNMOUNT, [0, at(0), 0, 0, 0, 0]), 0, "unmount");
+            let mut change = crate::fcall::Stat::unchanged();
+            change.mode = 0o600;
+            let nedir = record(&mut mem, &change);
+            assert_eq!(wstat(at(64), nedir), u64::MAX, "wstat, off the mount");
+            assert_eq!(current_errstr(), b"'/dev/cons' not supported", "wstat, off the mount");
+        });
+    }
+
+    #[test]
     fn noattach_refuses_mount_but_not_bind() {
         use sys::{MBEFORE, RFNOMNT};
         as_proc(|| {
@@ -1217,7 +1438,11 @@ mod tests {
             let qid = crate::chan::Qid { path: 0, kind: crate::chan::QTFILE };
             // SAFETY: as_proc set up the current process, and its syscalls
             // run one at a time.
-            unsafe { (*Fake::up()).fds().with(|fds| fds[3] = Some(Chan::opened(&ShortDev, qid, ORDWR, 0))) };
+            unsafe {
+                (*Fake::up())
+                    .fds()
+                    .with(|fds| fds[3] = Some(Chan::opened(&ShortDev, qid, ORDWR, 0)))
+            };
             let seek = |off, whence| syscall::<Fake>(SEEK, [3, off, whence, 0, 0, 0]);
 
             // A read gets what the device's one short read gave, and nothing
@@ -1405,7 +1630,10 @@ mod tests {
                 // SAFETY: as_proc set up the current process.
                 let q = unsafe { (*Fake::up()).waitq.clone() };
                 let node = LockNode::new();
-                q.state.ilock(&node).exits.push_front(crate::dat::Waitmsg { pid, msg: msg.to_vec() });
+                q.state
+                    .ilock(&node)
+                    .exits
+                    .push_front(crate::dat::Waitmsg { pid, msg: msg.to_vec() });
             };
             let await_ = |n| syscall::<Fake>(AWAIT, [base as u64, n, 0, 0, 0, 0]);
 

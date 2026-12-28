@@ -103,6 +103,10 @@ pub struct ProcInfo {
     pub fds: Arc<Fds>,
     /// Its name space, as Plan 9's p->pgrp.
     pub pgrp: Arc<Pgrp>,
+    /// Its environment, as Plan 9's p->egrp, mirrored from the
+    /// process: rfork without RFPROC can replace it, so it is
+    /// behind a lock, where pgrp is not yet.
+    egrp: Lock<Arc<crate::devenv::Egrp>>,
     /// Its children's exits, as Plan 9's p->waitq.
     pub waitq: Arc<WaitQueue>,
     /// Its memory, as a device reaches it (its mem file), set when the
@@ -130,9 +134,13 @@ pub struct ProcInfo {
     /// this is set.
     privatemem: Lock<bool>,
     /// Its mode, as Plan 9's p->procmode: the mode its /proc files
-    /// take when the table's is 0.  It starts 0660; a wstat changes
-    /// it, and r9 has no wstat yet, so it stays 0660.
+    /// take when the table's is 0.  It starts 0660, and a wstat of
+    /// one of its files changes it.
     procmode: Lock<u32>,
+    /// Its user, as Plan 9's p->user: the owner its /proc files
+    /// show.  It starts as eve, the system user r9's processes are,
+    /// and a wstat of one of its files changes it.
+    user: Lock<String>,
     /// Its base priority, as Plan 9's p->basepri, and its priority, as
     /// p->priority.  The scheduler doesn't use them yet, so they are
     /// stored and shown, not scheduled by.
@@ -195,6 +203,7 @@ impl ProcInfo {
         pid: u64,
         fds: Arc<Fds>,
         pgrp: Arc<Pgrp>,
+        egrp: Arc<crate::devenv::Egrp>,
         waitq: Arc<WaitQueue>,
     ) -> Arc<Self> {
         Arc::new(ProcInfo {
@@ -208,6 +217,7 @@ impl ProcInfo {
             bss: Lock::new("proctab bss", None),
             fds,
             pgrp,
+            egrp: Lock::new("proctab egrp", egrp),
             waitq,
             address_space: Lock::new("proctab address space", None),
             notes: Lock::new("proctab notes", VecDeque::new()),
@@ -216,6 +226,7 @@ impl ProcInfo {
             noswap: Lock::new("proctab noswap", false),
             privatemem: Lock::new("proctab privatemem", false),
             procmode: Lock::new("proctab procmode", 0o660),
+            user: Lock::new("proctab user", "eve".into()),
             basepri: Lock::new("proctab basepri", PRI_NORMAL),
             priority: Lock::new("proctab priority", PRI_NORMAL),
             fixedpri: Lock::new("proctab fixedpri", false),
@@ -303,6 +314,21 @@ impl ProcInfo {
     pub(crate) fn set_bss(&self, bss: Option<VirtRange>) {
         let node = LockNode::new();
         *self.bss.ilock(&node) = bss;
+    }
+
+    /// Its environment, as the process last mirrored it: what a
+    /// plain #e attach shows, as envgrp gives the current
+    /// process's group.
+    pub(crate) fn egrp(&self) -> Arc<crate::devenv::Egrp> {
+        let node = LockNode::new();
+        self.egrp.ilock(&node).clone()
+    }
+
+    /// Mirror its environment, as rfork without RFPROC does when
+    /// it replaces the caller's group.
+    pub(crate) fn set_egrp(&self, egrp: Arc<crate::devenv::Egrp>) {
+        let node = LockNode::new();
+        *self.egrp.ilock(&node) = egrp;
     }
 
     /// Its memory handle, as a device reaches it, or None until the
@@ -403,6 +429,24 @@ impl ProcInfo {
     pub(crate) fn procmode(&self) -> u32 {
         let node = LockNode::new();
         *self.procmode.ilock(&node)
+    }
+
+    /// Set its mode, as a wstat of one of its files does.
+    pub(crate) fn set_procmode(&self, mode: u32) {
+        let node = LockNode::new();
+        *self.procmode.ilock(&node) = mode;
+    }
+
+    /// Its user, as Plan 9's p->user.
+    pub(crate) fn user(&self) -> String {
+        let node = LockNode::new();
+        self.user.ilock(&node).clone()
+    }
+
+    /// Set its user, as a wstat of one of its files does.
+    pub(crate) fn set_user(&self, user: String) {
+        let node = LockNode::new();
+        *self.user.ilock(&node) = user;
     }
 
     /// Its base priority, as Plan 9's p->basepri.
@@ -660,6 +704,7 @@ mod tests {
             pid,
             Arc::new(Fds::empty()),
             Arc::new(Pgrp::new()),
+            Arc::new(crate::devenv::Egrp::new()),
             Arc::new(WaitQueue::new()),
         )
     }

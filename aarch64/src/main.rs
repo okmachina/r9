@@ -324,6 +324,9 @@ static FACTOR: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/factor"));
 /// rm, built by xtask (user/rm).
 static RM: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/rm"));
 
+/// chmod, built by xtask (user/chmod).
+static CHMOD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/chmod"));
+
 /// exportfs, built by xtask (user/exportfs).
 static EXPORTFS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exportfs"));
 
@@ -334,6 +337,7 @@ static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 static BOOT: &[BootFile] = &[
     BootFile { name: "bind", data: BIND },
     BootFile { name: "cat", data: CAT },
+    BootFile { name: "chmod", data: CHMOD },
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },

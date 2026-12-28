@@ -6,6 +6,7 @@
 
 pub const SYSR1: u64 = 0;
 pub const BIND: u64 = 2;
+pub const CHDIR: u64 = 3;
 pub const CLOSE: u64 = 4;
 pub const DUP: u64 = 5;
 pub const EXEC: u64 = 7;
@@ -15,6 +16,8 @@ pub const CREATE: u64 = 22;
 pub const REMOVE: u64 = 25;
 pub const STAT: u64 = 42;
 pub const FSTAT: u64 = 43;
+pub const WSTAT: u64 = 44;
+pub const FWSTAT: u64 = 45;
 pub const SLEEP: u64 = 17;
 pub const RFORK: u64 = 19;
 pub const PIPE: u64 = 21;

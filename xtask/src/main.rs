@@ -622,7 +622,15 @@ impl QemuStep {
                 }
                 if boot_smoke {
                     cmd.args([
-                        "-smp", "2", "-m", "1024", "-nic", "none", "-monitor", "none", "-no-reboot",
+                        "-smp",
+                        "2",
+                        "-m",
+                        "1024",
+                        "-nic",
+                        "none",
+                        "-monitor",
+                        "none",
+                        "-no-reboot",
                     ]);
                 } else {
                     cmd.args(["-smp", "8", "-s", "-m", "8192"]);
@@ -665,9 +673,15 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// an assignment and an expansion on one line, two commands on one line,
 /// and a redirect to the console; then a redirect that would create a
 /// file where nothing creates one, and rm of a file no device removes,
-/// both refused; then the process filesystem: ls /proc and ps, which
-/// must list the shell and themselves; and ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 25] = [
+/// both refused; then the current directory: cd /bin, ls . and a
+/// relative exec there, cd .. and ls . at the root, cd dev by its
+/// relative name, cd to a file there, which is refused, and a bare
+/// cd back to the root, ls . again; then the process filesystem: ls /proc and ps, which
+/// must list the shell and themselves; then the environment in /env,
+/// and cd into it to read a variable by its relative name, and cd /
+/// back; then serving and mounting /bin and chmod through it; and
+/// ^D, the shell's end of file.
+const SHELL_INPUT: [&[u8]; 43] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -689,15 +703,42 @@ const SHELL_INPUT: [&[u8]; 25] = [
     b"echo to cons > /dev/cons\r",
     b"echo x > /bin/new\r",
     b"rm /bin/echo\r",
+    b"cd /bin\r",
+    b"ls .\r",
+    b"./echo relative exec\r",
+    b"cd ..\r",
+    b"ls .\r",
+    b"cd dev\r",
+    b"cd time\r",
+    b"cd\r",
+    b"ls .\r",
     b"ls /proc\r",
     b"ps\r",
+    // The environment: x, set by assignment earlier, before the cd
+    // round trip, is in /env; a redirect creates y there from it; a
+    // command writing /env itself sets z, which the next job on the
+    // line expands; ls lists the group, status first, as it was
+    // created first; and cd into /env reads y by its relative name,
+    // before cd / takes the shell back to the root.
+    b"echo $x > /env/y\r",
+    b"cat /env/y\r",
+    b"echo -n fromenv > /env/z; echo $z\r",
+    b"ls /env\r",
+    b"cd /env\r",
+    b"cat y\r",
+    b"cd /\r",
     // Serve /bin on #s/boot in the background, sleep a second so the
     // service is created before mounting it, mount the served tree
-    // over /bin, and list it through the mount.
+    // over /bin, and list it through the mount.  Then chmod a file
+    // through the mount, which the boot tree refuses, and chmod
+    // the service itself, which #s applies, so the shell's last
+    // command succeeds.
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
     b"ls /bin\r",
+    b"chmod 600 /bin/echo\r",
+    b"chmod 600 '#s/boot'\r",
     b"\x04",
 ];
 
@@ -741,10 +782,13 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// words, and the sequence, variable and redirect commands' output, and
 /// the refused create and remove: the redirect's create fails on the
 /// root device, which creates nothing, and rm of a boot file fails the
-/// same way.  The process filesystem's listing follows it, checked by
+/// same way; then the current directory's round trip: /bin's listing
+/// and a relative exec from there, the root's listing from .. and
+/// again from a bare cd, and cd to a file in /dev refused.  The
+/// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 15] = [
+const BIND_OUTPUT: [&str; 49] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -760,20 +804,11 @@ const BIND_OUTPUT: [&str; 15] = [
     "sh: /bin/new: '/bin/new' not supported",
     "% rm /bin/echo",
     "rm: '/bin/echo' not supported",
-];
-
-/// What the shell's session prints after `ps`: exportfs serving /bin
-/// on #s/boot in the background, a second's sleep, the mount of the
-/// served tree over /bin, and the listing through the mount, in the
-/// boot order, and then the kernel's report of the shell's exit after
-/// its last prompt.  The server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 17] = [
-    "% exportfs boot /bin &",
-    "% sleep 1",
-    "% mount '#s/boot' /bin",
-    "% ls /bin",
+    "% cd /bin",
+    "% ls .",
     "bind",
     "cat",
+    "chmod",
     "echo",
     "exportfs",
     "factor",
@@ -784,6 +819,77 @@ const SERVE_OUTPUT: [&str; 17] = [
     "sh",
     "sleep",
     "unmount",
+    "% ./echo relative exec",
+    "relative exec",
+    "% cd ..",
+    "% ls .",
+    "boot/",
+    "bin/",
+    "dev/",
+    "env/",
+    "proc/",
+    "% cd dev",
+    "% cd time",
+    "cd: time: not a directory",
+    "% cd",
+    "% ls .",
+    "boot/",
+    "bin/",
+    "dev/",
+    "env/",
+    "proc/",
+];
+
+/// What the shell's session prints for the environment, after `ps`:
+/// the redirect creating /env/y from $x, cat reading it back, a
+/// command writing /env/z and the next job expanding $z, ls listing
+/// the group in creation order, and cd into /env to cat y by its
+/// relative name, and cd / back to the root.
+const ENV_OUTPUT: [&str; 14] = [
+    "% echo $x > /env/y",
+    "% cat /env/y",
+    "hello",
+    "% echo -n fromenv > /env/z; echo $z",
+    "fromenv",
+    "% ls /env",
+    "status",
+    "x",
+    "y",
+    "z",
+    "% cd /env",
+    "% cat y",
+    "hello",
+    "% cd /",
+];
+
+/// What the shell's session prints after `ps`: exportfs serving /bin
+/// on #s/boot in the background, a second's sleep, the mount of the
+/// served tree over /bin, the listing through the mount, in the
+/// boot order, chmod through the mount refused by the boot tree,
+/// and chmod of the service, which prints nothing, and then the
+/// kernel's report of the shell's exit after its last prompt.  The
+/// server and the mount print nothing.
+const SERVE_OUTPUT: [&str; 21] = [
+    "% exportfs boot /bin &",
+    "% sleep 1",
+    "% mount '#s/boot' /bin",
+    "% ls /bin",
+    "bind",
+    "cat",
+    "chmod",
+    "echo",
+    "exportfs",
+    "factor",
+    "ls",
+    "mount",
+    "ps",
+    "rm",
+    "sh",
+    "sleep",
+    "unmount",
+    "% chmod 600 /bin/echo",
+    "chmod: '/bin/echo' not supported",
+    "% chmod 600 '#s/boot'",
     "% sh: exited",
 ];
 
@@ -860,7 +966,8 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
         if l.starts_with(PROMPT) {
             break;
         }
-        if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/') {
+        if l.len() < 2 || !l[..l.len() - 1].bytes().all(|b| b.is_ascii_digit()) || !l.ends_with('/')
+        {
             return None;
         }
         pids += 1;
@@ -1040,7 +1147,13 @@ impl SmokeStep {
         // BIND_OUTPUT: ls /proc and ps, and after it the serve
         // round-trip and the shell's exit.
         let proc_at = bind_at.and_then(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
-        let serve_ok = proc_at.is_some_and(|p| {
+        // Then the environment, right after the /proc listing,
+        // and the serve round-trip right after that.
+        let env_at = proc_at.and_then(|p| {
+            (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
+                .then_some(p + ENV_OUTPUT.len())
+        });
+        let serve_ok = env_at.is_some_and(|p| {
             lines.len() >= p + SERVE_OUTPUT.len()
                 && lines[p..p + SERVE_OUTPUT.len()] == SERVE_OUTPUT
         });
@@ -1093,6 +1206,12 @@ impl SmokeStep {
                 "timed out before the /proc listing finished".to_string()
             } else {
                 "the /proc listing isn't right".to_string()
+            })
+        } else if env_at.is_none() {
+            Some(if timed_out {
+                "timed out before the environment round-trip finished".to_string()
+            } else {
+                "the environment round-trip isn't right".to_string()
             })
         } else if !serve_ok {
             Some(if timed_out {
@@ -1216,8 +1335,10 @@ impl TestStep {
     }
 
     fn run(self) -> Result<()> {
-        // port's ELF tests, and the aarch64 kernel, embed user programs.
+        // The host ELF tests validate images emitted for both guest targets.
         let user_bin = build_user(Arch::Aarch64, Profile::Debug, self.verbose)?;
+        let x86_user_bin = build_user(Arch::X86_64, Profile::Debug, self.verbose)?
+            .ok_or("missing x86-64 user programs for ELF tests")?;
 
         let mut all_cmd_args = Vec::new();
 
@@ -1328,6 +1449,7 @@ impl TestStep {
             let mut cmd = Command::new(cargo());
             cmd.current_dir(workspace());
             set_user_bin(&mut cmd, &user_bin);
+            cmd.env("R9_USER_BIN_X86_64", &x86_user_bin);
 
             cmd.args(cmd_args);
             if self.json_output {
@@ -1542,32 +1664,35 @@ fn workspace() -> PathBuf {
     Path::new(&env!("CARGO_MANIFEST_DIR")).ancestors().nth(1).unwrap().to_path_buf()
 }
 
-/// The user libraries and programs, which are aarch64-only.  The programs are
-/// what the kernel and port's tests embed.
+/// The user libraries and programs. The kernel and port's tests embed these
+/// programs after building them for the guest.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 14] = [
-    "bind", "cat", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount", "ps", "rm",
-    "sh", "sleep", "unmount",
+const USER_PROGRAMS: [&str; 15] = [
+    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount",
+    "ps", "rm", "sh", "sleep", "unmount",
 ];
-
-/// The target user programs are built for.
-const USER_TARGET: &str = "aarch64-unknown-none";
 
 /// Build the user programs for `arch`, and return the directory they're in,
 /// or None if `arch` has none.  This must run before anything that embeds
 /// them is compiled, which finds them through R9_USER_BIN.
 fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<PathBuf>> {
-    if arch != Arch::Aarch64 {
-        return Ok(None);
-    }
+    let target = match arch {
+        Arch::Aarch64 => "aarch64-unknown-none",
+        Arch::X86_64 => "x86_64-unknown-none",
+        Arch::Riscv64 => return Ok(None),
+    };
     let ld = workspace().join("user/lib/user.ld");
     let mut cmd = Command::new(cargo());
     cmd.current_dir(workspace());
     cmd.arg("build");
     for p in USER_PROGRAMS {
+        // The exec regression has AArch64-specific FP/SIMD checks.
+        if p == "exectest" && arch != Arch::Aarch64 {
+            continue;
+        }
         cmd.arg("--package").arg(p);
     }
-    cmd.arg("--target").arg(USER_TARGET);
+    cmd.arg("--target").arg(target);
     if profile == Profile::Release {
         cmd.arg("--release");
     }
@@ -1585,7 +1710,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     if !status.success() {
         return Err("build user programs failed".into());
     }
-    Ok(Some(workspace().join("target").join(USER_TARGET).join(profile.dir())))
+    Ok(Some(workspace().join("target").join(target).join(profile.dir())))
 }
 
 /// Tell `cmd`'s compiles where the user programs are.
