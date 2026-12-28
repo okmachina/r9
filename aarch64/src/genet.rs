@@ -10,6 +10,7 @@ use crate::{deviceutil, io, vm::PageSize};
 use core::net::Ipv4Addr;
 use core::ptr::{read_volatile, write_volatile};
 use core::time::Duration;
+use port::mcslock::{Lock, LockNode};
 use port::mem::{PhysRange, VirtRange};
 use port::netwire::{self, Endpoint, MAX_FRAME, Mac};
 
@@ -58,6 +59,14 @@ const DESC_SOP_EOP: u32 = (1 << 13) | (1 << 14);
 const RX_ERRORS: u32 = 0x1f;
 const LENGTH_MASK: u32 = 0xfff;
 const WAIT: Duration = Duration::from_secs(3);
+const OWN: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+
+struct Link {
+    nic: Genet,
+    gateway: Mac,
+}
+static LINK: Lock<Option<Link>> = Lock::new("genet link", None);
 
 /// The DMA page is mapped Device (uncached). It is intentionally
 /// reserved for the lifetime of the controller, not reclaimed while
@@ -280,13 +289,49 @@ impl Genet {
     }
 }
 
+/// The transport callbacks wrap already-encoded IP packets. Do not call
+/// devip or sleep while holding the controller lock.
+fn transmit(packet: &[u8]) -> port::Result<()> {
+    let mut frame = [0; MAX_FRAME];
+    let node = LockNode::new();
+    let mut link = LINK.ilock(&node);
+    let link = link.as_mut().ok_or(port::error::ENOROUTE)?;
+    let n = netwire::ipv4_frame(link.nic.mac, link.gateway, packet, &mut frame)
+        .map_err(|_| port::error::ETOOBIG)?;
+    if link.nic.send(&frame[..n]) { Ok(()) } else { Err("network transmit timed out") }
+}
+
+fn receive(packet: &mut [u8]) -> Option<usize> {
+    let mut frame = [0; MAX_FRAME];
+    let node = LockNode::new();
+    let mut link = LINK.ilock(&node);
+    let link = link.as_mut()?;
+    let n = link.nic.poll_receive(&mut frame)?;
+    let ip = netwire::ipv4_payload(&frame[..n], link.nic.mac, link.gateway).ok()?;
+    packet.get_mut(..ip.len())?.copy_from_slice(ip);
+    Some(ip.len())
+}
+
+fn pause() {
+    let r = port::dat::Rendez::new();
+    port::proc::tsleep::<crate::proc::Aarch64>(&r, || false, Duration::from_millis(1));
+}
+
+/// Stop DMA only after the guest's user programs finish.
+pub fn shutdown() {
+    let node = LockNode::new();
+    if let Some(link) = LINK.ilock(&node).take() {
+        link.nic.stop();
+    }
+}
+
 /// Exercise actual Ethernet packets through QEMU's NIC, not an in-guest
 /// fake. ARP resolves SLIRP's gateway, then UDP sends/receives a fixture
 /// payload on the external host peer. Repeat across ring wrap.
 pub fn smoke() {
     let mut nic = Genet::init();
-    let own = Ipv4Addr::new(10, 0, 2, 15);
-    let peer = Ipv4Addr::new(10, 0, 2, 2);
+    let own = OWN;
+    let peer = PEER;
     let mut tx = [0; MAX_FRAME];
     let mut rx = [0; MAX_FRAME];
     let mut request = [0; 60];
@@ -320,6 +365,14 @@ pub fn smoke() {
             "GENET UDP RX timeout seq {seq}"
         );
     }
-    nic.stop();
     port::println!("genet udp peer smoke: ok");
+    // Preserve the proven ARP mapping and controller for native /net.
+    *LINK.ilock(&LockNode::new()) = Some(Link { nic, gateway });
+    port::devip::install_external(port::devip::ExternalMedium {
+        local: own,
+        peer,
+        transmit,
+        receive,
+        pause,
+    });
 }

@@ -75,6 +75,60 @@ pub fn arp_reply(
     Ok(mac)
 }
 
+/// Wrap an already-encoded IPv4 datagram in an Ethernet frame, including
+/// minimum Ethernet padding. The network layer owns transport encoding.
+pub fn ipv4_frame(
+    source: Mac,
+    target: Mac,
+    packet: &[u8],
+    out: &mut [u8],
+) -> Result<usize, WireError> {
+    let ip = checked_ipv4(packet)?;
+    if ip.len() != packet.len() {
+        return Err(WireError::Length);
+    }
+    let len = (ETHER_HEADER + ip.len()).max(60);
+    if out.len() < len {
+        return Err(WireError::Length);
+    }
+    out[..len].fill(0);
+    header(out, source, target, ETH_IP);
+    out[ETHER_HEADER..ETHER_HEADER + ip.len()].copy_from_slice(ip);
+    Ok(len)
+}
+
+/// Unwrap a frame for this exact link peer. The caller verifies transport
+/// checksums and demultiplexes the borrowed IPv4 datagram.
+pub fn ipv4_payload(frame: &[u8], local: Mac, peer: Mac) -> Result<&[u8], WireError> {
+    if frame.len() < ETHER_HEADER || frame.len() > MAX_FRAME {
+        return Err(WireError::Length);
+    }
+    if be16(frame, 12) != ETH_IP {
+        return Err(WireError::Type);
+    }
+    if frame[..6] != local || frame[6..12] != peer {
+        return Err(WireError::Malformed);
+    }
+    checked_ipv4(&frame[ETHER_HEADER..])
+}
+
+fn checked_ipv4(packet: &[u8]) -> Result<&[u8], WireError> {
+    if packet.len() < IP_HEADER {
+        return Err(WireError::Length);
+    }
+    if packet[0] != 0x45 || packet[8] == 0 || be16(packet, 6) & 0xbfff != 0 {
+        return Err(WireError::Malformed);
+    }
+    let n = usize::from(be16(packet, 2));
+    if !(IP_HEADER..=MTU).contains(&n) || n > packet.len() {
+        return Err(WireError::Length);
+    }
+    if checksum(&[&packet[..IP_HEADER]]) != 0 {
+        return Err(WireError::Checksum);
+    }
+    Ok(&packet[..n])
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Endpoint {
     pub mac: Mac,
@@ -206,6 +260,21 @@ mod tests {
         Endpoint { mac: [2, 0, 0, 0, 0, 1], ip: Ipv4Addr::new(10, 0, 2, 15), port: 40000 };
     const DST: Endpoint =
         Endpoint { mac: [2, 0, 0, 0, 0, 2], ip: Ipv4Addr::new(10, 0, 2, 2), port: 15353 };
+
+    #[test]
+    fn native_ipv4_frame_roundtrip_and_validation() {
+        let mut raw = [0; MAX_FRAME];
+        let n = udp_frame(SRC, DST, 1, b"native", &mut raw).unwrap();
+        let packet = ipv4_payload(&raw[..n], DST.mac, SRC.mac).unwrap();
+        let mut out = [0; MAX_FRAME];
+        let m = ipv4_frame(SRC.mac, DST.mac, packet, &mut out).unwrap();
+        assert_eq!(&out[..m], &raw[..n]);
+        assert_eq!(parse_udp(&out[..m]).unwrap().payload, b"native");
+        assert_eq!(ipv4_payload(&out[..m], SRC.mac, DST.mac), Err(WireError::Malformed));
+        out[ETHER_HEADER + 8] ^= 1;
+        assert_eq!(ipv4_payload(&out[..m], DST.mac, SRC.mac), Err(WireError::Checksum));
+        assert!(ipv4_frame(SRC.mac, DST.mac, &packet[..packet.len() - 1], &mut out).is_err());
+    }
 
     #[test]
     fn arp_solicitation_and_matching_reply() {

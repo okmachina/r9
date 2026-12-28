@@ -1304,7 +1304,10 @@ impl SmokeStep {
         } else if self.qemu.semihosting && !matches!(&status, Ok(s) if s.success()) {
             Some(qemu_exited(&status))
         } else if self.network_smoke
-            && (!has("genet udp peer smoke: ok") || fixture.as_ref().is_none_or(|p| !p.complete()))
+            && (!has("genet udp peer smoke: ok")
+                || !has("native /net/udp peer smoke: ok")
+                || !has("fixture external-udp: exited")
+                || fixture.as_ref().is_none_or(|p| !p.complete()))
         {
             Some("real GENET UDP peer exchange did not pass".to_string())
         } else if !has("pipe smoke: ok") {
@@ -1365,7 +1368,10 @@ impl SmokeStep {
         match failure {
             None => {
                 if self.network_smoke {
-                    println!("genet udp peer smoke: ok (10 external UDP exchanges, ring wrap)");
+                    println!("genet udp peer smoke: ok (10 raw external UDP exchanges, ring wrap)");
+                    println!(
+                        "native /net/udp peer smoke: ok (10 independent guest userspace exchanges)"
+                    );
                 }
                 println!("smoke test: ok");
                 Ok(())

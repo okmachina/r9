@@ -20,14 +20,15 @@
 //! Packets leave through a Medium; the only medium today is
 //! loopback (127.0.0.0/8, interface ipifc/0 at 127.0.0.1), which
 //! delivers synchronously to ip_input.  Dot's GENET driver (#94)
-//! plugs in as another Medium without changing /net: it transmits
+//! plugs in as another medium without changing /net: it transmits
 //! the same datagrams (with ethernet framing of its own) and feeds
 //! received ones to ip_input.  Hand-written rather than a c2rust
 //! translation of Plan 9's ip.c/devip.c (some 15k lines with
 //! routing, ICMP, IPv6 and fragmentation): this is the smallest
 //! real stack that carries the Ladybird MVP fixture, and the file
 //! interface is Plan 9's, so growing it towards ip.c changes no
-//! client.  Limits: IPv4 loopback only, no retransmission timer
+//! client. The opt-in external medium supports connected IPv4 UDP to
+//! a statically configured peer; TCP remains loopback only, no retransmission timer
 //! (loopback delivery is synchronous and reliable; a lossy medium
 //! needs one), no out-of-order reassembly, no ICMP, one blocked
 //! reader per conversation (a Rendez holds one sleeper).
@@ -293,9 +294,8 @@ fn next_isn() -> u32 {
     isn
 }
 
-/// Where packets go.  Loopback is the only medium; GENET (#94)
-/// implements the same trait over ethernet and calls ip_input for
-/// what it receives.
+/// Loopback remains the synchronous packet transport. The optional
+/// external medium below uses the same IPv4 datagram layer.
 trait Medium {
     fn transmit(&self, packet: &[u8]);
 }
@@ -309,6 +309,83 @@ impl Medium for Loopback {
 }
 
 static MEDIUM: Loopback = Loopback;
+
+/// Optional polled, point-to-point external IPv4 medium installed by an
+/// architecture after link setup. For now only connected UDP to the resolved
+/// peer is enabled; retain loopback for all normal guest services.
+/// Callbacks never run with the stack or conversation locks held.
+#[derive(Clone, Copy)]
+pub struct ExternalMedium {
+    pub local: Ipv4Addr,
+    pub peer: Ipv4Addr,
+    pub transmit: fn(&[u8]) -> crate::Result<()>,
+    pub receive: fn(&mut [u8]) -> Option<usize>,
+    /// Yield/sleep while waiting for polling rather than spinning in a syscall.
+    pub pause: fn(),
+}
+
+#[cfg(not(test))]
+static EXTERNAL: Lock<Option<ExternalMedium>> = Lock::new("external ip", None);
+
+// Host tests run in parallel; a fixture medium must not change the routing
+// behavior of unrelated loopback tests.
+#[cfg(test)]
+std::thread_local! {
+    static EXTERNAL: core::cell::Cell<Option<ExternalMedium>> = const { core::cell::Cell::new(None) };
+}
+
+pub fn install_external(medium: ExternalMedium) {
+    assert!(!medium.local.is_loopback() && !medium.peer.is_loopback());
+    #[cfg(not(test))]
+    {
+        let node = LockNode::new();
+        let mut slot = EXTERNAL.ilock(&node);
+        assert!(slot.is_none(), "external medium already installed");
+        *slot = Some(medium);
+    }
+    #[cfg(test)]
+    EXTERNAL.with(|slot| {
+        assert!(slot.replace(Some(medium)).is_none());
+    });
+}
+
+fn external() -> Option<ExternalMedium> {
+    #[cfg(not(test))]
+    {
+        *EXTERNAL.ilock(&LockNode::new())
+    }
+    #[cfg(test)]
+    {
+        EXTERNAL.with(|slot| slot.get())
+    }
+}
+
+fn udp_source(remote: Ipv4Addr) -> crate::Result<Ipv4Addr> {
+    if remote.is_loopback() {
+        Ok(LOOPBACK)
+    } else {
+        external().filter(|m| remote == m.peer).map(|m| m.local).ok_or(ENOROUTE)
+    }
+}
+
+/// Only an explicitly connected conversation on this interface can receive
+/// external UDP. The loopback listeners are not exposed on the NIC.
+fn external_udp_target(dst: Ep, src: Ep) -> Option<Arc<Conv>> {
+    let node = LockNode::new();
+    let stack = STACK.ilock(&node);
+    stack
+        .convs
+        .iter()
+        .find(|c| {
+            if c.proto != P_UDP {
+                return false;
+            }
+            let node = LockNode::new();
+            let inner = c.inner.ilock(&node);
+            inner.state == State::Announced && inner.local == Some(dst) && inner.remote == Some(src)
+        })
+        .cloned()
+}
 
 /// The Internet checksum, as RFC 1071.
 fn checksum(bytes: &[u8]) -> u16 {
@@ -443,8 +520,10 @@ fn demux(proto: u64, dst_port: u16, src: Ep) -> Option<Arc<Conv>> {
 /// A packet arrived from the medium: verify and deliver it.
 fn ip_input(pkt: &[u8]) {
     let Some(p) = parse_ip(pkt) else { return };
-    if !p.dst.is_loopback() {
-        return; // no route off the loopback interface yet
+    if !p.dst.is_loopback()
+        && !external().is_some_and(|m| p.dst == m.local && p.src == m.peer && p.proto == PROTO_UDP)
+    {
+        return;
     }
     match p.proto {
         PROTO_UDP => udp_input(&p),
@@ -467,7 +546,12 @@ fn udp_input(p: &Packet) {
     if seg[6..8] != [0, 0] && segment_checksum(p.src, p.dst, PROTO_UDP, &seg[..len]) != 0 {
         return;
     }
-    let Some(conv) = demux(P_UDP, dst_port, src) else { return };
+    let target = if p.dst.is_loopback() {
+        demux(P_UDP, dst_port, src)
+    } else {
+        external_udp_target(Ep { ip: p.dst, port: dst_port }, src)
+    };
+    let Some(conv) = target else { return };
     {
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
@@ -692,7 +776,14 @@ fn ctl_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
         if conv.proto != P_UDP {
             return Err(EBADCTL);
         }
-        conv.inner.ilock(&LockNode::new()).headers = true;
+        let node = LockNode::new();
+        let mut inner = conv.inner.ilock(&node);
+        // This first external slice is a connected UDP client, not an
+        // externally announced or headers-mode server.
+        if inner.local.is_some_and(|l| !l.ip.is_loopback()) {
+            return Err(ENOTSUP);
+        }
+        inner.headers = true;
         return Ok(buf.len() as u64);
     }
     match parse_control(text).map_err(|_| EBADCTL)? {
@@ -709,7 +800,16 @@ fn ctl_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
             }
         }
         Control::Announce(ep) => announce(conv, endpoint(&ep, true)?)?,
-        Control::Connect(ep) => connect(conv, endpoint(&ep, false)?)?,
+        Control::Connect(ep) => {
+            let remote = match ep.ip {
+                IpAddr::V4(ip) if conv.proto == P_UDP && !ip.is_loopback() => {
+                    udp_source(ip)?;
+                    Ep { ip, port: ep.port }
+                }
+                _ => endpoint(&ep, false)?,
+            };
+            connect(conv, remote)?;
+        }
     }
     Ok(buf.len() as u64)
 }
@@ -747,12 +847,20 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
 
 fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
     if conv.proto == P_UDP {
+        let source = udp_source(remote.ip)?;
         let needs_port = conv.inner.ilock(&LockNode::new()).local.is_none();
         let port = if needs_port { Some(ephemeral(P_UDP)) } else { None };
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
+        if !source.is_loopback()
+            && (inner.headers || !matches!(inner.state, State::Idle | State::Announced))
+        {
+            return Err(ENOTSUP);
+        }
         if let Some(port) = port {
-            inner.local = Some(Ep { ip: LOOPBACK, port });
+            inner.local = Some(Ep { ip: source, port });
+        } else if inner.local.is_some_and(|l| l.ip != source) {
+            return Err(ENOROUTE);
         }
         inner.remote = Some(remote);
         if inner.state == State::Idle {
@@ -802,6 +910,9 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
 
 /// Read a conversation's data file, blocking as Plan 9's does.
 fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
+    // Polled external reads have a bounded deadline; loopback retains its
+    // original blocking Rendez behavior. No packet input runs under a NIC lock.
+    let mut deadline = None;
     loop {
         {
             let node = LockNode::new();
@@ -831,6 +942,32 @@ fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
             if inner.state == State::Closed {
                 return Ok(0);
             }
+        }
+        let remote = conv.inner.ilock(&LockNode::new()).remote;
+        if conv.proto == P_UDP
+            && let Some(m) = external().filter(|m| remote.is_some_and(|r| r.ip == m.peer))
+        {
+            let now = crate::clock::now().ok_or(ENOTSUP)?;
+            let hz = crate::clock::frequency().ok_or(ENOTSUP)?;
+            let end = *deadline.get_or_insert_with(|| {
+                now.saturating_add(crate::clock::to_counts(core::time::Duration::from_secs(3), hz))
+            });
+            if now >= end {
+                return Err("network receive timed out");
+            }
+            let mut packet = [0u8; crate::netwire::MTU];
+            if let Some(n) = (m.receive)(&mut packet) {
+                if let Some(packet) = packet.get(..n)
+                    && parse_ip(packet).is_some_and(|p| {
+                        p.src == m.peer && p.dst == m.local && p.proto == PROTO_UDP
+                    })
+                {
+                    ip_input(packet);
+                }
+            } else {
+                (m.pause)();
+            }
+            continue;
         }
         let c = conv.clone();
         conv.rendez.sleep(|| {
@@ -940,10 +1077,10 @@ fn data_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
 }
 
 fn udp_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
-    let (local, headers, connected) = {
+    let (local, headers, connected, state) = {
         let node = LockNode::new();
         let inner = conv.inner.ilock(&node);
-        (inner.local, inner.headers, inner.remote)
+        (inner.local, inner.headers, inner.remote, inner.state)
     };
     let Some(local) = local else { return Err(EBADCTL) };
     let (remote, payload) = if headers {
@@ -960,10 +1097,22 @@ fn udp_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
         let Some(remote) = connected else { return Err(EBADCTL) };
         (remote, buf)
     };
-    if payload.len() > 65507 {
-        return Err(ETOOBIG);
+    if remote.ip.is_loopback() && local.ip.is_loopback() {
+        if payload.len() > 65507 {
+            return Err(ETOOBIG);
+        }
+        MEDIUM.transmit(&udp_packet(local, remote, payload));
+    } else {
+        if state != State::Announced {
+            return Err(EBADCTL);
+        }
+        let medium =
+            external().filter(|m| m.peer == remote.ip && m.local == local.ip).ok_or(ENOROUTE)?;
+        if payload.len() > crate::netwire::MTU - 28 {
+            return Err(ETOOBIG);
+        }
+        (medium.transmit)(&udp_packet(local, remote, payload))?;
     }
-    MEDIUM.transmit(&udp_packet(local, remote, payload));
     Ok(buf.len() as u64)
 }
 
@@ -1411,7 +1560,9 @@ mod tests {
         let n = read(&client, &mut buf).expect("client recv") as usize;
         assert_eq!(&buf[..n], b"answer");
         // Status, local and remote report the conversation.
-        let status = open_name(&format!("#I/udp/{cid}/status"), OREAD, &Pgrp::new(), &crate::dev::root()).expect("status");
+        let status =
+            open_name(&format!("#I/udp/{cid}/status"), OREAD, &Pgrp::new(), &crate::dev::root())
+                .expect("status");
         let n = read(&status, &mut buf).expect("status") as usize;
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.starts_with("Announced 127.0.0.1!"), "{text}");
@@ -1423,6 +1574,77 @@ mod tests {
         assert_eq!(write(&other_ctl, b"frobnicate"), Err(EBADCTL));
         assert_eq!(write(&other_ctl, b"connect 192.0.2.1!53"), Err(ENOROUTE));
         assert_eq!(write(&other_ctl, b"connect ::1!53"), Err(ENOTSUP));
+    }
+
+    #[test]
+    fn connected_external_udp_uses_registered_medium_and_exact_endpoint() {
+        const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 15);
+        const PEER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+        std::thread_local! {
+            static SENT: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
+            static RX: core::cell::RefCell<VecDeque<Vec<u8>>> = const { core::cell::RefCell::new(VecDeque::new()) };
+        }
+        static CLOCK: crate::clock::Ops =
+            crate::clock::Ops { now: || 0, frequency: || 1_000, set_timer: |_| {} };
+        crate::clock::init(&CLOCK);
+        install_external(ExternalMedium {
+            local: LOCAL,
+            peer: PEER,
+            transmit: |packet| {
+                SENT.with(|s| *s.borrow_mut() = packet.to_vec());
+                Ok(())
+            },
+            receive: |out| {
+                RX.with(|q| {
+                    let packet = q.borrow_mut().pop_front()?;
+                    out[..packet.len()].copy_from_slice(&packet);
+                    Some(packet.len())
+                })
+            },
+            pause: || panic!("unexpected empty external queue"),
+        });
+        let (ctl, id) = clone("udp");
+        assert_eq!(write(&ctl, b"connect 192.0.2.1!53"), Err(ENOROUTE));
+        write(&ctl, b"connect 10.0.2.2!15353").unwrap();
+        let channel = data("udp", id);
+        assert_eq!(write(&ctl, b"headers"), Err(ENOTSUP));
+        assert_eq!(write(&channel, b"one"), Ok(3));
+        let client = SENT.with(|s| {
+            let s = s.borrow();
+            let p = parse_ip(&s).expect("IP packet");
+            assert_eq!((p.src, p.dst, p.proto), (LOCAL, PEER, PROTO_UDP));
+            assert_eq!(&p.segment[8..], b"one");
+            assert_eq!(segment_checksum(p.src, p.dst, PROTO_UDP, p.segment), 0);
+            Ep { ip: LOCAL, port: u16::from_be_bytes([p.segment[0], p.segment[1]]) }
+        });
+        assert_eq!(write(&channel, &[0; crate::netwire::MTU - 27]), Err(ETOOBIG));
+        let peer = Ep { ip: PEER, port: 15353 };
+        RX.with(|q| {
+            let mut q = q.borrow_mut();
+            q.push_back(udp_packet(Ep { ip: PEER, port: 15354 }, client, b"wrong port"));
+            q.push_back(udp_packet(
+                peer,
+                Ep { ip: Ipv4Addr::new(10, 0, 2, 16), port: client.port },
+                b"wrong address",
+            ));
+            q.push_back(udp_packet(
+                peer,
+                Ep { ip: LOOPBACK, port: client.port },
+                b"loopback injection",
+            ));
+            q.push_back(udp_packet(peer, client, b"reply"));
+        });
+        let mut buf = [0; 64];
+        let n = read(&channel, &mut buf).unwrap() as usize;
+        assert_eq!(&buf[..n], b"reply");
+        assert!(RX.with(|q| q.borrow().is_empty()));
+        write(&ctl, b"hangup").unwrap();
+        assert_eq!(write(&channel, b"after hangup"), Err(EBADCTL));
+        // Installing a medium must not enable off-link TCP or expose a
+        // loopback listener for unsolicited inbound datagrams.
+        let (tcp, _) = clone("tcp");
+        assert_eq!(write(&tcp, b"connect 10.0.2.2!15353"), Err(ENOROUTE));
+        EXTERNAL.with(|slot| slot.set(None));
     }
 
     #[test]
