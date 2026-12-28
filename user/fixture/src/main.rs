@@ -14,7 +14,7 @@ extern crate alloc;
 use core::ffi::CStr;
 use core::net::IpAddr;
 use fixture::{FIXTURE_RESPONSE, dns_answer};
-use libc::net::{announce_tcp, announce_udp, dial_udp};
+use libc::net::{announce_tcp, announce_udp, dial_tcp, dial_udp};
 use libc::{Errstr, exits, fprint};
 
 fn fatal(message: &str) -> ! {
@@ -83,6 +83,47 @@ fn external_udp() -> ! {
     exits("");
 }
 
+/// Real external TCP: write a multi-segment byte stream, read an exact
+/// transformed response until the peer's FIN, and close both native fds.
+fn external_tcp() -> ! {
+    let mut conn = dial_tcp("10.0.2.2", 18080).unwrap_or_else(|_| fatal("external tcp dial"));
+    let mut payload = [0; 1600];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    let mut sent = 0;
+    while sent < payload.len() {
+        let n = conn.write(&payload[sent..]).unwrap_or_else(|_| fatal("external tcp send"));
+        if n == 0 {
+            fatal("external tcp short write");
+        }
+        sent += n;
+    }
+    let mut buf = [0; 257];
+    let mut received = 0;
+    loop {
+        let n = conn.read(&mut buf).unwrap_or_else(|_| fatal("external tcp recv"));
+        if n == 0 {
+            break;
+        }
+        if received + n > payload.len() {
+            fatal("external tcp oversized reply");
+        }
+        for (i, b) in buf[..n].iter().enumerate() {
+            if *b != payload[received + i] ^ 0x5a {
+                fatal("external tcp invalid reply");
+            }
+        }
+        received += n;
+    }
+    if received != payload.len() {
+        fatal("external tcp incomplete reply");
+    }
+    drop(conn);
+    fprint(1, format_args!("native /net/tcp peer smoke: ok\n"));
+    exits("");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
     let arg = if argc > 1 {
@@ -95,8 +136,9 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
         "dns" => dns(),
         "http" => http(),
         "external-udp" => external_udp(),
+        "external-tcp" => external_tcp(),
         _ => {
-            fprint(2, format_args!("usage: fixture dns|http|external-udp\n"));
+            fprint(2, format_args!("usage: fixture dns|http|external-udp|external-tcp\n"));
             exits("usage");
         }
     }

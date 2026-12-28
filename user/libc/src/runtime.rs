@@ -230,8 +230,18 @@ pub fn read(fd: i32, buf: &mut [u8]) -> isize {
 /// Write `buf` to `fd` at offset `off`, or at the current offset if it's -1.
 /// Return the count written, or -1.
 pub fn pwrite(fd: i32, buf: &[u8], off: i64) -> isize {
-    syscall(PWRITE, fd as u64, buf.as_ptr().addr() as u64, buf.len() as u64, off as u64, 0, 0)
-        as isize
+    // SAFETY: buf describes readable memory for its length.
+    unsafe { pwrite_raw(fd, buf.as_ptr(), buf.len(), off) }
+}
+
+/// C object representations can contain uninitialized padding. Pass the
+/// address to the kernel without constructing a Rust byte slice.
+///
+/// # Safety
+/// `buf` must describe `len` readable bytes of userspace memory for the
+/// duration of this syscall.
+pub unsafe fn pwrite_raw(fd: i32, buf: *const u8, len: usize, off: i64) -> isize {
+    syscall(PWRITE, fd as u64, buf.addr() as u64, len as u64, off as u64, 0, 0) as isize
 }
 
 /// Write `buf` to `fd`, as Plan 9's write: pwrite at the current offset.

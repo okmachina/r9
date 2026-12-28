@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Install C ABI compiler
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Clippy aarch64
         run: cargo xtask clippy --arch aarch64 --verbose
       - name: Clippy aarch64 with semihosting
@@ -29,6 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Install C ABI compiler
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Run tests
         run: cargo xtask test --verbose
       - name: Test the smoke runner
@@ -45,6 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Install C ABI compiler
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Build
         run: cargo xtask build --arch aarch64 --verbose
 
@@ -62,7 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld
       - name: Smoke test
         run: cargo xtask smoke --arch aarch64 --semihosting --verbose
 
@@ -93,6 +99,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
+      - name: Install C ABI compiler
+        run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: Install QEMU build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config ninja-build meson python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
       - name: Cache pinned QEMU

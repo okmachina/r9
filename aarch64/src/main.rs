@@ -313,6 +313,9 @@ mod runtime;
 static ECHO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/echo"));
 static CAT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cat"));
 
+/// C++ caller linked against the native Rust C ABI static library.
+static CABISMOKE: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cabismoke"));
+
 /// bind and unmount, built by xtask (user/bind and user/unmount).
 static BIND: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/bind"));
 static UNMOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/unmount"));
@@ -384,7 +387,9 @@ const FACTOR_ARG: &[u8] = b"9007195909437503";
 /// programs, not a test.
 fn run_user() -> bool {
     #[cfg(all(feature = "network-smoke", not(test)))]
-    if !run_program("fixture external-udp", external_udp_start) {
+    if !run_program("fixture external-udp", external_udp_start)
+        || !run_program("fixture external-tcp", external_tcp_start)
+    {
         return false;
     }
     let sleep = match port::proc::newproc::<Aarch64>(sleep_start) {
@@ -420,6 +425,7 @@ fn run_user() -> bool {
     }
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
+        && run_program("cabismoke", cabismoke_start)
         && run_program("sh", sh_start)
 }
 
@@ -460,6 +466,11 @@ fn external_udp_start() {
     exec(FIXTURE, &[b"fixture", b"external-udp"])
 }
 
+#[cfg(all(feature = "network-smoke", not(test)))]
+fn external_tcp_start() {
+    exec(FIXTURE, &[b"fixture", b"external-tcp"])
+}
+
 fn sleep_start() {
     exec(SLEEP, &[b"sleep", b"1"])
 }
@@ -475,6 +486,10 @@ fn cat_time_start() {
 
 fn echo_start() {
     exec(ECHO, &[b"echo", b"hello", b"world"])
+}
+
+fn cabismoke_start() {
+    exec(CABISMOKE, &[b"cabismoke"])
 }
 
 /// The shell, reading commands typed at the console until ^D.
