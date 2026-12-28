@@ -1,5 +1,8 @@
 //! ELF64 executables: validating a static ET_EXEC image and reading
-//! its loadable segments, without allocating.  Offsets and values are from the
+//! its loadable segments, without allocating or holding the whole image:
+//! a caller with a file reads the header and program headers, validates
+//! them against the file's length, then reads each segment's file bytes
+//! where they belong.  Offsets and values are from the
 //! System V gABI's ELF-64 object file format.  The image is untrusted, so every
 //! read is bounds-checked and every sum overflow-checked.  Where segments may
 //! go in memory is the loader's business, not the parser's.
@@ -7,8 +10,8 @@
 use crate::dat::Perm;
 use crate::mem::PAGE_SIZE_4K;
 
-const EHDR_SIZE: usize = 64;
-const PHDR_SIZE: usize = 56;
+pub const EHDR_SIZE: usize = 64;
+pub const PHDR_SIZE: usize = 56;
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EV_CURRENT: u8 = 1;
@@ -71,33 +74,49 @@ pub enum ElfError {
     MisalignedEntry,
 }
 
-/// A validated executable image.
+/// The most program headers an image may have.  A static executable
+/// needs a handful; the bound keeps a caller reading them from a file
+/// from allocating for a header count the file merely claims.
+pub const MAX_PHNUM: usize = 128;
+
+/// A validated ELF header: where the program headers are, and the entry
+/// point they must contain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Header {
+    pub entry: usize,
+    pub phoff: usize,
+    pub phnum: usize,
+}
+
+/// A validated executable image: its program headers, checked against
+/// the file's length, so every segment's file bytes are within it.
 pub struct Elf<'a> {
-    image: &'a [u8],
     phdrs: &'a [[u8; PHDR_SIZE]],
+    file_len: usize,
     entry: usize,
 }
 
-/// A loadable segment: `memsz` bytes at `vaddr`, the first of which are
-/// `file`, and the rest zero.
-#[derive(Debug, PartialEq)]
-pub struct Segment<'a> {
+/// A loadable segment: `memsz` bytes at `vaddr`, the first `filesz` of
+/// which are the file's bytes at `offset`, and the rest zero.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Segment {
     pub vaddr: usize,
     pub memsz: usize,
-    pub file: &'a [u8],
+    pub offset: usize,
+    pub filesz: usize,
     pub perm: Perm,
 }
 
-impl<'a> Elf<'a> {
+impl Elf<'_> {
     pub fn entry(&self) -> usize {
         self.entry
     }
 
     /// The loadable segments, in ascending order, no two sharing a page.
-    pub fn segments(&self) -> impl Iterator<Item = Segment<'a>> + use<'a> {
-        let image = self.image;
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + use<'_> {
+        let file_len = self.file_len;
         // parse has validated every segment, so none is dropped here.
-        self.phdrs.iter().filter_map(move |ph| segment(image, ph).ok().flatten())
+        self.phdrs.iter().filter_map(move |ph| segment(file_len, ph).ok().flatten())
     }
 }
 
@@ -108,7 +127,27 @@ pub fn parse(image: &[u8]) -> Result<Elf<'_>, ElfError> {
 
 /// Validate `image` for the explicitly selected machine.
 pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
-    let h = image.first_chunk::<EHDR_SIZE>().ok_or(ElfError::Truncated)?;
+    let header = parse_header(image, machine)?;
+    let phdrs = header
+        .phoff
+        .checked_add(header.phnum * PHDR_SIZE)
+        .and_then(|end| image.get(header.phoff..end))
+        .ok_or(ElfError::PhdrsOutOfRange)?
+        .as_chunks::<PHDR_SIZE>()
+        .0;
+    parse_phdrs(header, phdrs, image.len())
+}
+
+/// Validate the ELF header at the start of `bytes`, which need hold only
+/// the header itself, for the current aarch64 process loader.
+pub fn header(bytes: &[u8]) -> Result<Header, ElfError> {
+    parse_header(bytes, Machine::Aarch64)
+}
+
+/// Validate the ELF header at the start of `bytes`, which need hold only
+/// the header itself, for the explicitly selected machine.
+pub fn parse_header(bytes: &[u8], machine: Machine) -> Result<Header, ElfError> {
+    let h = bytes.first_chunk::<EHDR_SIZE>().ok_or(ElfError::Truncated)?;
     if h[..4] != *b"\x7fELF" {
         return Err(ElfError::BadMagic);
     }
@@ -134,19 +173,30 @@ pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
     if !entry.is_multiple_of(machine.entry_alignment()) {
         return Err(ElfError::MisalignedEntry);
     }
-    let phoff = u64_at(h, 32) as usize;
     let phnum = u16_at(h, 56) as usize;
-    let phdrs = phoff
-        .checked_add(phnum * PHDR_SIZE)
-        .and_then(|end| image.get(phoff..end))
-        .ok_or(ElfError::PhdrsOutOfRange)?
-        .as_chunks::<PHDR_SIZE>()
-        .0;
+    if phnum > MAX_PHNUM {
+        return Err(ElfError::PhdrsOutOfRange);
+    }
+    Ok(Header { entry, phoff: u64_at(h, 32) as usize, phnum })
+}
 
+/// Validate `phdrs`, read from the file `header` came from, against the
+/// file's length: every segment's file bytes within it, segments in
+/// ascending order sharing no page, and the entry point in text.
+pub fn parse_phdrs<'a>(
+    header: Header,
+    phdrs: &'a [[u8; PHDR_SIZE]],
+    file_len: usize,
+) -> Result<Elf<'a>, ElfError> {
+    if phdrs.len() != header.phnum
+        || header.phoff.checked_add(header.phnum * PHDR_SIZE).is_none_or(|end| end > file_len)
+    {
+        return Err(ElfError::PhdrsOutOfRange);
+    }
     let mut prev_end = 0;
     let mut entry_in_text = false;
     for ph in phdrs {
-        let Some(seg) = segment(image, ph)? else {
+        let Some(seg) = segment(file_len, ph)? else {
             continue;
         };
         // segment checked that this can't overflow.
@@ -155,18 +205,18 @@ pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
             return Err(ElfError::Unordered);
         }
         prev_end = end;
-        let file_end = seg.vaddr + seg.file.len();
-        entry_in_text |= seg.perm == Perm::Text && (seg.vaddr..file_end).contains(&entry);
+        let file_end = seg.vaddr + seg.filesz;
+        entry_in_text |= seg.perm == Perm::Text && (seg.vaddr..file_end).contains(&header.entry);
     }
     if !entry_in_text {
         return Err(ElfError::EntryNotInText);
     }
-    Ok(Elf { image, phdrs, entry })
+    Ok(Elf { phdrs, file_len, entry: header.entry })
 }
 
 /// The segment that program header `ph` describes, or None if it isn't a
 /// non-empty PT_LOAD. Reject headers requiring unsupported dynamic linking.
-fn segment<'a>(image: &'a [u8], ph: &[u8; PHDR_SIZE]) -> Result<Option<Segment<'a>>, ElfError> {
+fn segment(file_len: usize, ph: &[u8; PHDR_SIZE]) -> Result<Option<Segment>, ElfError> {
     match u32_at(ph, 0) {
         PT_DYNAMIC | PT_INTERP => return Err(ElfError::DynamicExecutable),
         PT_LOAD => {}
@@ -183,10 +233,9 @@ fn segment<'a>(image: &'a [u8], ph: &[u8; PHDR_SIZE]) -> Result<Option<Segment<'
     if memsz == 0 {
         return Ok(None);
     }
-    let file = offset
-        .checked_add(filesz)
-        .and_then(|end| image.get(offset..end))
-        .ok_or(ElfError::SegmentOutOfRange)?;
+    if offset.checked_add(filesz).is_none_or(|end| end > file_len) {
+        return Err(ElfError::SegmentOutOfRange);
+    }
     if vaddr % PAGE_SIZE_4K != offset % PAGE_SIZE_4K {
         return Err(ElfError::Misaligned);
     }
@@ -200,7 +249,7 @@ fn segment<'a>(image: &'a [u8], ph: &[u8; PHDR_SIZE]) -> Result<Option<Segment<'
         f if f == PF_R | PF_W => Perm::Data,
         _ => return Err(ElfError::BadFlags),
     };
-    Ok(Some(Segment { vaddr, memsz, file, perm }))
+    Ok(Some(Segment { vaddr, memsz, offset, filesz, perm }))
 }
 
 // Callers pass the header or a program header, which are arrays long enough for
@@ -280,11 +329,30 @@ mod tests {
         assert_eq!(segs[0].vaddr, 0x10000, "text at UTZERO");
         assert!(segs.iter().all(|s| s.vaddr.is_multiple_of(PAGE_SIZE_4K)), "on pages");
         let text = &segs[0];
-        assert!((text.vaddr..text.vaddr + text.file.len()).contains(&elf.entry()));
+        assert!((text.vaddr..text.vaddr + text.filesz).contains(&elf.entry()));
         let data = &segs[2];
-        assert!(data.file.len() > PAGE_SIZE_4K, "the data's file bytes span two pages");
+        assert!(data.filesz > PAGE_SIZE_4K, "the data's file bytes span two pages");
         let pages = |n: usize| n.div_ceil(PAGE_SIZE_4K);
-        assert!(pages(data.memsz) > pages(data.file.len()), "the bss runs onto another page");
+        assert!(pages(data.memsz) > pages(data.filesz), "the bss runs onto another page");
+    }
+
+    #[test]
+    fn header_and_phdrs_parse_without_the_image() {
+        // What sysexec reads: the header, then the program headers,
+        // validated against the file's length alone.
+        let hdr = header(&ELFTEST[..EHDR_SIZE]).expect("header");
+        let phdrs: &[[u8; PHDR_SIZE]] =
+            ELFTEST[hdr.phoff..hdr.phoff + hdr.phnum * PHDR_SIZE].as_chunks().0;
+        let elf = parse_phdrs(hdr, phdrs, ELFTEST.len()).expect("phdrs");
+        let seg_end = elf.segments().map(|s| s.offset + s.filesz).max().unwrap();
+        assert_elftest_layout(elf);
+        // A file shorter than its segments claim is out of range, and a
+        // header claiming more program headers than the cap is refused
+        // before a caller allocates for them.
+        assert_eq!(parse_phdrs(hdr, phdrs, seg_end - 1).err(), Some(ElfError::SegmentOutOfRange));
+        let mut many = ELFTEST[..EHDR_SIZE].to_vec();
+        many[56..58].copy_from_slice(&((MAX_PHNUM + 1) as u16).to_le_bytes());
+        assert_eq!(header(&many).err(), Some(ElfError::PhdrsOutOfRange));
     }
 
     #[test]
