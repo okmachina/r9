@@ -16,24 +16,26 @@ use crate::error::{EBADARG, EBADEXEC, ENOVMEM, Error};
 use crate::mem::{PAGE_SIZE_4K, VirtRange};
 use crate::pagealloc::{allocate_physpage, free_physpage};
 use crate::proc::pexit;
-use crate::str::kstrcpy;
 use crate::segment::{map_zeroed, set_bss, set_segments};
+use crate::str::kstrcpy;
 use crate::uaccess::{
     bad_address, copy_from_user, copy_to_user, try_copy_str_from_user, user_range_ok,
 };
 
-/// How much more of a file the EXEC syscall reads at a time, once it has
-/// read the file's length, for a file that's longer or has none.
-const CHUNK: usize = 64 * 1024;
-
 /// Exec the file `name`, with the arguments in the null-terminated array of
 /// pointers at user address `argv`, as Plan 9's sysexec, and return the
 /// registers to enter it with.  Before the point of no return, the file is
-/// opened OEXEC, read whole and its layout checked, and the arguments copied
-/// in, and a failure returns, leaving the process as it was.  Past it, the descriptors opened
-/// OCEXEC are closed, and the image loaded into a new address space, which
-/// replaces the old.  Plan 9 can't fail there, as it pages on demand, but
-/// r9 maps eagerly, so a failure there exits the process with the error.
+/// opened OEXEC, its header and program headers read and its layout
+/// checked against its length, and the arguments copied in, and a failure
+/// returns, leaving the process as it was.  The image itself is never held
+/// in the kernel heap: past the point of no return each segment's pages
+/// are read from the file where they belong, as Plan 9 pages from the
+/// image channel on demand.  Holding a whole image — over a megabyte for
+/// a user program — in the 4MiB heap exhausted it after a handful of
+/// execs, since the heap allocator can't split or coalesce the blocks
+/// images leave behind.  Plan 9 can't fail past the point of no return,
+/// as it pages on demand, but r9 maps eagerly, so a failure there exits
+/// the process with the error.
 pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs, Error> {
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
@@ -43,10 +45,21 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     // relative name execs from where the caller stands.
     let (pgrp, dot) = unsafe { ((*up).pgrp.clone(), (*up).dot().clone()) };
     let c = open_name(&name, OEXEC, &pgrp, &dot)?;
-    let image = read_image(&c, A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO)?;
-    layout::<A>(&elf::parse(&image).map_err(|_| EBADEXEC)?)?;
+    let max = A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO;
+    let length = usize::try_from(c.length()).unwrap_or(usize::MAX);
+    if length > max {
+        return Err(EBADEXEC.into());
+    }
+    let mut ehdr = [0; elf::EHDR_SIZE];
+    read_exact(&c, 0, &mut ehdr)?;
+    let header = elf::header(&ehdr).map_err(|_| EBADEXEC)?;
+    let mut phdr_bytes = vec![0; header.phnum * elf::PHDR_SIZE];
+    read_exact(&c, header.phoff, &mut phdr_bytes)?;
+    let phdrs: &[[u8; elf::PHDR_SIZE]] = phdr_bytes.as_chunks().0;
+    let elf = elf::parse_phdrs(header, phdrs, length).map_err(|_| EBADEXEC)?;
+    layout::<A>(&elf)?;
     let Some(args) = copy_argv::<A>(argv) else {
-        drop((image, name));
+        drop((phdr_bytes, name));
         bad_address::<A>()
     };
     let args = args?;
@@ -61,48 +74,32 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     // proctext expects.
     // SAFETY: up is the running process, and only its own syscalls, one
     // at a time, use its table entry.
-    unsafe { (*up).info.set_text_chan(Some(c)) };
+    unsafe { (*up).info.set_text_chan(Some(c.clone())) };
     // What's left in the kernel is freed before a failure exits.
     let r = {
         let argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-        exec::<A>(&image, &name, &argv)
+        exec_from::<A>(&elf, &mut |offset, buf| read_exact(&c, offset, buf), &name, &argv)
     };
-    drop((args, image, name));
+    drop((args, phdr_bytes, name));
     match r {
         Ok(regs) => Ok(regs),
         Err(err) => pexit::<A>(err.as_bytes()),
     }
 }
 
-/// The file `c` holds, read whole through its device, at most `max` bytes:
-/// a bigger file, by its length or by what's read, is Ebadexec, as
-/// sysexec's check of the header's text size against the user address
-/// space.  The buffer is the file's length, as its device set it on open,
-/// and a byte more, so the read that finds the end doesn't grow it: an image
-/// is most of a megabyte, and copying one as it grows could exhaust the
-/// heap.  The heap is the bound that matters, as `max` is most of the
-/// address space: an image that won't fit is Enovmem.
-fn read_image(c: &Arc<Chan>, max: usize) -> crate::Result<Vec<u8>> {
-    let length = usize::try_from(c.length()).unwrap_or(usize::MAX);
-    if length > max {
-        return Err(EBADEXEC);
-    }
-    let mut image = Vec::new();
-    loop {
-        let len = image.len();
-        if len > max {
+/// Fill `buf` with the file `c`'s bytes at `offset`, reading through its
+/// device until it's full: a short file is Ebadexec, as a truncated image
+/// is, and a device error is its own.
+fn read_exact(c: &Arc<Chan>, offset: usize, buf: &mut [u8]) -> crate::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = c.dev().read(c, &mut buf[done..], (offset + done) as u64)? as usize;
+        if n == 0 {
             return Err(EBADEXEC);
         }
-        let want = if len <= length { (length - len).saturating_add(1) } else { CHUNK };
-        let want = want.min(max + 1 - len);
-        image.try_reserve_exact(want).map_err(|_| ENOVMEM)?;
-        image.resize(len + want, 0);
-        let n = c.dev().read(c, &mut image[len..], len as u64)? as usize;
-        image.truncate(len + n);
-        if n == 0 {
-            return Ok(image);
-        }
+        done += n;
     }
+    Ok(())
 }
 
 /// The strings the null-terminated array of pointers at user address `argv`
@@ -174,8 +171,29 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
 /// nothing.  As with load, a failure after that isn't undone: the caller
 /// must exit the process.
 pub fn exec<A: ProcArch>(image: &[u8], name: &str, argv: &[&[u8]]) -> crate::Result<UserRegs> {
+    let elf = elf::parse(image).map_err(|_| EBADEXEC)?;
+    exec_from::<A>(
+        &elf,
+        &mut |offset, buf| {
+            buf.copy_from_slice(image.get(offset..offset + buf.len()).ok_or(EBADEXEC)?);
+            Ok(())
+        },
+        name,
+        argv,
+    )
+}
+
+/// Exec the validated image `elf`, reading its segments' file bytes with
+/// `read_at`, as exec does for an image in the kernel and sysexec for a
+/// file.
+fn exec_from<A: ProcArch>(
+    elf: &Elf,
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
+    name: &str,
+    argv: &[&[u8]],
+) -> crate::Result<UserRegs> {
     args_size::<A>(argv)?;
-    let (pc, mut segments) = load::<A>(image)?;
+    let (pc, mut segments) = load_from::<A>(elf, read_at)?;
     map_zeroed::<A>(stack::<A>()).map_err(|err| match err {
         PutError::AlreadyMapped => EBADEXEC,
         PutError::NoMemory => ENOVMEM,
@@ -255,17 +273,31 @@ pub fn push_args<A: ProcArch>(pc: usize, top: usize, argv: &[&[u8]]) -> crate::R
 /// Load the ELF executable `image` into the current process: map each of its
 /// segments, set its bss to what follows its data, and return its entry
 /// point and the segments its pages make, for the caller to record.
-/// The layout is checked before anything is mapped.  A failure while mapping
-/// isn't undone, as there's no going back after Plan 9's point of no return:
-/// the caller must exit the process, whose release frees what was mapped.
 pub fn load<A: ProcArch>(image: &[u8]) -> crate::Result<(usize, Vec<UserSegment>)> {
     let elf = elf::parse(image).map_err(|_| EBADEXEC)?;
-    let bss = layout::<A>(&elf)?;
+    load_from::<A>(&elf, &mut |offset, buf| {
+        buf.copy_from_slice(image.get(offset..offset + buf.len()).ok_or(EBADEXEC)?);
+        Ok(())
+    })
+}
+
+/// Load the validated image `elf` into the current process, reading each
+/// segment's file bytes with `read_at` a page at a time, set its bss to
+/// what follows its data, and return its entry point and the segments its
+/// pages make, for the caller to record.  The layout is checked before
+/// anything is mapped.  A failure while mapping isn't undone, as there's
+/// no going back after Plan 9's point of no return: the caller must exit
+/// the process, whose release frees what was mapped.
+fn load_from<A: ProcArch>(
+    elf: &Elf,
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
+) -> crate::Result<(usize, Vec<UserSegment>)> {
+    let bss = layout::<A>(elf)?;
     for seg in elf.segments() {
-        load_segment::<A>(&seg)?;
+        load_segment::<A>(&seg, read_at)?;
     }
     set_bss::<A>(bss);
-    Ok((elf.entry(), segments(&elf, bss)))
+    Ok((elf.entry(), segments(elf, bss)))
 }
 
 /// The user stack's pages.
@@ -309,28 +341,37 @@ fn layout<A: MMU>(elf: &Elf) -> crate::Result<VirtRange> {
     }
     let pgend = |addr: usize| addr.next_multiple_of(PAGE_SIZE_4K);
     Ok(match data {
-        Some(d) => VirtRange::new(d.vaddr + d.file.len(), pgend(d.vaddr + d.memsz)),
+        Some(d) => VirtRange::new(d.vaddr + d.filesz, pgend(d.vaddr + d.memsz)),
         None => VirtRange::new(pgend(end), pgend(end)),
     })
 }
 
-/// Map each page `seg` touches, holding its file bytes and zero elsewhere.
-fn load_segment<A: MMU>(seg: &Segment) -> crate::Result<()> {
+/// Map each page `seg` touches, holding its file bytes, read with
+/// `read_at`, and zero elsewhere.
+fn load_segment<A: MMU>(
+    seg: &Segment,
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
+) -> crate::Result<()> {
     let start = seg.vaddr & !(PAGE_SIZE_4K - 1);
     let end = (seg.vaddr + seg.memsz).next_multiple_of(PAGE_SIZE_4K);
-    let file_end = seg.vaddr + seg.file.len();
+    let file_end = seg.vaddr + seg.filesz;
     for va in (start..end).step_by(PAGE_SIZE_4K) {
         let pa = allocate_physpage().map_err(|_| ENOVMEM)?;
-        A::kmap(pa, |p| {
+        let filled = A::kmap(pa, |p| {
             // SAFETY: p maps the whole of the newly allocated page, which
             // nothing else refers to.
             let page = unsafe { core::slice::from_raw_parts_mut(p, PAGE_SIZE_4K) };
             page.fill(0);
             let (lo, hi) = (va.max(seg.vaddr), (va + PAGE_SIZE_4K).min(file_end));
             if lo < hi {
-                page[lo - va..hi - va].copy_from_slice(&seg.file[lo - seg.vaddr..hi - seg.vaddr]);
+                read_at(seg.offset + (lo - seg.vaddr), &mut page[lo - va..hi - va])?;
             }
+            Ok(())
         });
+        if let Err(err) = filled {
+            free_physpage(pa).expect("load: couldn't free an unmapped page");
+            return Err(err);
+        }
         A::put(va, pa, seg.perm).map_err(|err| {
             free_physpage(pa).expect("load: couldn't free an unmapped page");
             match err {
@@ -370,7 +411,7 @@ mod tests {
         let elf = elf::parse(ELFTEST).expect("didn't parse");
         let data = elf.segments().find(|s| s.perm == Perm::Data).expect("no data");
         let end = (data.vaddr + data.memsz).next_multiple_of(PAGE_SIZE_4K);
-        let bss = VirtRange::new(data.vaddr + data.file.len(), end);
+        let bss = VirtRange::new(data.vaddr + data.filesz, end);
         assert_eq!(layout_of(ELFTEST), Ok(bss));
     }
 
@@ -450,7 +491,7 @@ mod tests {
         // to the bss's, which start with the page after its last file byte.
         for (seg, s) in elf.segments().zip(&segs) {
             let end = match seg.perm {
-                Perm::Data => pgend(seg.vaddr + seg.file.len()),
+                Perm::Data => pgend(seg.vaddr + seg.filesz),
                 _ => pgend(seg.vaddr + seg.memsz),
             };
             assert_eq!(s.range, VirtRange::new(page(seg.vaddr), end), "{:?}", seg.perm);
@@ -507,18 +548,15 @@ mod tests {
     }
 
     #[test]
-    fn read_image_reads_whole_but_bounded() {
+    fn read_exact_fills_through_short_reads_or_reports_a_short_file() {
         let qid = crate::chan::Qid { path: 0, kind: 0 };
         let c = Chan::opened(&Big, qid, 0, LEN);
-        let image = read_image(&c, 100).expect("the image");
-        assert_eq!(image, vec![b'x'; 100], "short reads, to the end");
-        assert_eq!(image.capacity(), 101, "sized by the file's length");
-        assert_eq!(read_image(&c, 99), Err(EBADEXEC), "a byte too many");
-        // A file longer than its length, or without one, is read anyway.
-        for length in [0, 10] {
-            let c = Chan::opened(&Big, qid, 0, length);
-            assert_eq!(read_image(&c, 100), Ok(vec![b'x'; 100]), "a length of {length}");
-        }
+        let mut buf = [0; 100];
+        read_exact(&c, 0, &mut buf).expect("the whole file, in short reads");
+        assert_eq!(buf, [b'x'; 100]);
+        // Past the end is a truncated image.
+        assert_eq!(read_exact(&c, 99, &mut buf[..2]), Err(EBADEXEC));
+        assert_eq!(read_exact(&c, 100, &mut buf[..1]), Err(EBADEXEC));
     }
 
     #[test]

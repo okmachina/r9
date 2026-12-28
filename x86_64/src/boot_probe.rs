@@ -121,12 +121,13 @@ unsafe extern "C" {
     static r9_user_probe_end: u8;
 }
 
-fn image() -> Elf<'static> {
+fn image() -> (&'static [u8], Elf<'static>) {
     let start = &raw const r9_user_probe_start;
     let end = &raw const r9_user_probe_end;
     // SAFETY: the assembly labels delimit one static read-only byte array.
     let bytes = unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) };
-    elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe")
+    let elf = elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe");
+    (bytes, elf)
 }
 
 /// Initialize an unpublished frame before installing it in the probe root.
@@ -173,7 +174,7 @@ unsafe fn write_cr3(value: u64) {
 /// `mach` must describe the active BSP tables, with interrupts masked,
 /// and the temporary mapping region and lower half must be unused.
 pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
-    let elf = image();
+    let (bytes, elf) = image();
     let mut segments = elf.segments();
     let segment = segments.next().expect("ELF probe has no load segment");
     assert!(segments.next().is_none(), "ELF probe needs exactly one load segment");
@@ -196,7 +197,7 @@ pub(crate) unsafe fn install(mach: &mut Mach) -> ProbeSpace {
             assert_eq!(&table[509..], &shared);
         });
         init_frame(mach, text, |dst| {
-            ptr::copy_nonoverlapping(segment.file.as_ptr(), dst, segment.file.len());
+            ptr::copy_nonoverlapping(bytes[segment.offset..].as_ptr(), dst, segment.filesz);
         });
         init_frame(mach, stack, |dst| {
             let arg0_va = (ARG0_VA as u64).to_le_bytes();
@@ -342,7 +343,7 @@ pub(crate) unsafe fn run(mach: &mut Mach, mut space: ProbeSpace) {
 }
 
 extern "C" fn enter() -> ! {
-    let entry = image().entry();
+    let entry = image().1.entry();
     let (kernel_cr3, root) = {
         let node = LockNode::new();
         let active = ACTIVE.lock(&node);
