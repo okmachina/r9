@@ -1225,7 +1225,7 @@ mod tests {
             let at = |off: usize| base as u64 + off as u64;
             // The stat record is in the first page, clear of the
             // names, as the stat buffer is in the create test.
-            let mut record = |mem: &mut Mem, stat: &crate::fcall::Stat| {
+            let record = |mem: &mut Mem, stat: &crate::fcall::Stat| {
                 let buf = stat.encode('M');
                 mem.0[1024..1024 + buf.len()].copy_from_slice(&buf);
                 buf.len() as u64
