@@ -384,6 +384,9 @@ impl Browser {
     /// `host name=` deletes.  Anything else is an error, so a
     /// script learns its line was not a cookie.
     fn write_cookie(&mut self, text: &str) -> Result<(), String> {
+        if text.trim().contains('\n') {
+            return Err("bad cookie: one cookie per write".into());
+        }
         let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
         let (name, value) =
             rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
@@ -402,6 +405,9 @@ impl Browser {
     /// tab cannot navigate to is a typo, not a bookmark.
     fn write_bookmark(&mut self, text: &str) -> Result<(), String> {
         let text = text.trim();
+        if text.contains('\n') {
+            return Err("bad bookmark: one bookmark per write".into());
+        }
         if let Some(url) = text.strip_prefix('-') {
             let before = self.bookmarks.len();
             self.bookmarks.retain(|(u, _)| u != url.trim());
@@ -1075,6 +1081,10 @@ mod tests {
         write(&mut s, 1, "example.test session=");
         assert_eq!(read(&mut s, 1), "example.test theme=dark\n", "empty value deletes");
         assert!(matches!(write(&mut s, 1, "nonsense"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "example.test a=1\nexample.test b=2\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the value"
+        );
     }
 
     #[test]
@@ -1097,6 +1107,10 @@ mod tests {
             "removing twice errors"
         );
         assert!(matches!(write(&mut s, 1, "not-a-url Title"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "about:tabs One\nabout:blank Two\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the title"
+        );
     }
 
     #[test]
