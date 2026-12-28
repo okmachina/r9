@@ -250,7 +250,10 @@ extern "C" fn main9_rest() -> ! {
     #[cfg(all(feature = "network-smoke", not(test)))]
     genet::smoke();
 
-    shutdown(run_user())
+    let ok = run_user();
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    genet::shutdown();
+    shutdown(ok)
 }
 
 /// Run `f` on a newly allocated kernel stack.  The boot context isn't resumed.
@@ -380,6 +383,10 @@ const FACTOR_ARG: &[u8] = b"9007195909437503";
 /// is reported rather than asserted: this is the system running its
 /// programs, not a test.
 fn run_user() -> bool {
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    if !run_program("fixture external-udp", external_udp_start) {
+        return false;
+    }
     let sleep = match port::proc::newproc::<Aarch64>(sleep_start) {
         Ok(p) => p,
         Err(err) => {
@@ -446,6 +453,11 @@ fn exec(image: &[u8], args: &[&[u8]]) -> ! {
     // SAFETY: this is the process's start function, which holds nothing,
     // and exec mapped the program's text and stack.
     unsafe { Aarch64::enter_user(&regs) }
+}
+
+#[cfg(all(feature = "network-smoke", not(test)))]
+fn external_udp_start() {
+    exec(FIXTURE, &[b"fixture", b"external-udp"])
 }
 
 fn sleep_start() {

@@ -12,6 +12,16 @@ use std::time::Duration;
 
 const COUNT: usize = 10;
 
+// Require both paths, in order, with distinct payloads; a raw kernel smoke
+// cannot satisfy the native userspace /net assertion.
+fn expected(payload: &[u8], count: usize) -> bool {
+    if count >= 2 * COUNT {
+        return false;
+    }
+    let prefix = if count < COUNT { b"r9" } else { b"n9" };
+    payload.len() == 3 && &payload[..2] == prefix && usize::from(payload[2]) == count % COUNT
+}
+
 pub(crate) struct Peer {
     stop: Arc<AtomicBool>,
     replies: Arc<AtomicUsize>,
@@ -30,10 +40,7 @@ impl Peer {
             let mut buf = [0; 64];
             while !stopping.load(Ordering::Relaxed) {
                 match sock.recv_from(&mut buf) {
-                    Ok((3, addr))
-                        if &buf[..2] == b"r9"
-                            && usize::from(buf[2]) == count.load(Ordering::Relaxed) =>
-                    {
+                    Ok((3, addr)) if expected(&buf[..3], count.load(Ordering::Relaxed)) => {
                         let seq = buf[2];
                         if sock.send_to(&[b'o', b'k', seq], addr).is_ok_and(|n| n == 3) {
                             count.fetch_add(1, Ordering::Release);
@@ -55,7 +62,7 @@ impl Peer {
     }
 
     pub(crate) fn complete(&self) -> bool {
-        self.replies.load(Ordering::Acquire) == COUNT
+        self.replies.load(Ordering::Acquire) == 2 * COUNT
     }
 }
 
@@ -65,5 +72,22 @@ impl Drop for Peer {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_independent_peer_sequences() {
+        for i in 0..COUNT {
+            assert!(expected(&[b'r', b'9', i as u8], i));
+            assert!(!expected(&[b'n', b'9', i as u8], i));
+            assert!(expected(&[b'n', b'9', i as u8], COUNT + i));
+            assert!(!expected(&[b'r', b'9', i as u8], COUNT + i));
+        }
+        assert!(!expected(b"n9", COUNT));
+        assert!(!expected(b"n9\0", 2 * COUNT));
     }
 }

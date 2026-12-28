@@ -14,7 +14,7 @@ extern crate alloc;
 use core::ffi::CStr;
 use core::net::IpAddr;
 use fixture::{FIXTURE_RESPONSE, dns_answer};
-use libc::net::{announce_tcp, announce_udp};
+use libc::net::{announce_tcp, announce_udp, dial_udp};
 use libc::{Errstr, exits, fprint};
 
 fn fatal(message: &str) -> ! {
@@ -65,6 +65,22 @@ fn http() -> ! {
     }
 }
 
+/// Independent guest userspace regression: use only the native /net file
+/// client. The external fixture is not reachable on the guest loopback.
+fn external_udp() {
+    let mut conn =
+        dial_udp(IpAddr::from([10, 0, 2, 2]), 15353).unwrap_or_else(|_| fatal("external udp dial"));
+    let mut buf = [0u8; 16];
+    for seq in 0..10u8 {
+        conn.send(&[b'n', b'9', seq]).unwrap_or_else(|_| fatal("external udp send"));
+        let n = conn.recv(&mut buf).unwrap_or_else(|_| fatal("external udp receive"));
+        if buf[..n] != [b'o', b'k', seq] {
+            fatal("external udp unexpected reply");
+        }
+    }
+    fprint(1, format_args!("native /net/udp peer smoke: ok\n"));
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
     let arg = if argc > 1 {
@@ -76,8 +92,9 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
     match arg {
         "dns" => dns(),
         "http" => http(),
+        "external-udp" => external_udp(),
         _ => {
-            fprint(2, format_args!("usage: fixture dns|http\n"));
+            fprint(2, format_args!("usage: fixture dns|http|external-udp\n"));
             exits("usage");
         }
     }
