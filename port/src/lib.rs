@@ -16,6 +16,7 @@ pub mod dev;
 pub mod devcons;
 pub mod devdup;
 pub mod devenv;
+pub mod devip;
 pub mod devmnt;
 pub mod devpipe;
 pub mod devproc;

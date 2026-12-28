@@ -320,6 +320,12 @@ static MOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/mount"));
 /// ladybird, built by xtask (user/ladybird): the tab file system server.
 static LADYBIRD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ladybird"));
 
+/// fixture and ndbdns, built by xtask (user/fixture and
+/// user/ndbdns): the in-guest DNS/HTTP fixture servers and the
+/// /net/dns file server for the Ladybird MVP smoke.
+static FIXTURE: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/fixture"));
+static NDBDNS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ndbdns"));
+
 /// ls and ps, built by xtask (user/ls and user/ps).
 static LS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ls"));
 static PS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ps"));
@@ -348,9 +354,11 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
+    BootFile { name: "fixture", data: FIXTURE },
     BootFile { name: "ladybird", data: LADYBIRD },
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
+    BootFile { name: "ndbdns", data: NDBDNS },
     BootFile { name: "ps", data: PS },
     BootFile { name: "rm", data: RM },
     BootFile { name: "sh", data: SH },
