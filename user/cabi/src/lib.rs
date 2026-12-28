@@ -1,0 +1,8 @@
+//! Narrow C ABI for Lagom's native r9 platform, implemented on top of
+//! the Rust Plan 9 user library. This is not a POSIX libc.
+#![cfg_attr(target_os = "none", no_std)]
+
+#[cfg(any(test, target_os = "none"))]
+mod clock;
+#[cfg(target_os = "none")]
+mod native;

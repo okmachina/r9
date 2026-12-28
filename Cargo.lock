@@ -801,6 +801,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-cabi"
+version = "0.1.0"
+dependencies = [
+ "r9-libc",
+]
+
+[[package]]
 name = "r9-libc"
 version = "0.1.0"
 dependencies = [

@@ -1430,6 +1430,12 @@ impl SmokeStep {
             } else {
                 "the serve round-trip isn't right".to_string()
             })
+        } else if !before(
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+            "cabismoke: exited",
+        ) || !before("cabismoke: exited", SHELL_OUTPUT[0])
+        {
+            Some("the C++ C ABI smoke did not complete".to_string())
         } else if !before("echo: exited", SHELL_OUTPUT[0]) {
             Some("the shell didn't run after echo".to_string())
         } else {
@@ -1447,6 +1453,7 @@ impl SmokeStep {
                         "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
                     );
                 }
+                println!("C ABI guest smoke: ok (C++ caller, native Plan 9 clock and stdio)");
                 println!("smoke test: ok");
                 Ok(())
             }
@@ -1692,6 +1699,15 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // The C ABI clock parser is exercised with host boundary cases.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "r9-cabi".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
         }
 
         for cmd_args in all_cmd_args {
@@ -1838,7 +1854,16 @@ impl CheckStep {
             ],
         ];
         let user_lib_cmd_args = USER_LIBS.map(|p| {
-            vec!["check".to_string(), "--package".to_string(), p.to_string(), "--lib".to_string()]
+            // Explicit target avoids Cargo's per-package-target resolver
+            // failing to activate the C ABI's target-only libc dependency.
+            vec![
+                "check".to_string(),
+                "--package".to_string(),
+                p.to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                "aarch64-unknown-none".to_string(),
+            ]
         });
         let user_program_cmd_args = USER_PROGRAMS.map(|p| {
             vec!["check".to_string(), "--package".to_string(), p.to_string(), "--bins".to_string()]
@@ -1923,7 +1948,7 @@ fn workspace() -> PathBuf {
 
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
-const USER_LIBS: [&str; 1] = ["r9-libc"];
+const USER_LIBS: [&str; 2] = ["r9-libc", "r9-cabi"];
 const USER_PROGRAMS: [&str; 18] = [
     "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "fixture",
     "ladybird", "ls", "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
@@ -1949,6 +1974,9 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
         }
         cmd.arg("--package").arg(p);
     }
+    if arch == Arch::Aarch64 {
+        cmd.arg("--package").arg("r9-cabi");
+    }
     cmd.arg("--target").arg(target);
     if profile == Profile::Release {
         cmd.arg("--release");
@@ -1967,7 +1995,20 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     if !status.success() {
         return Err("build user programs failed".into());
     }
-    Ok(Some(workspace().join("target").join(target).join(profile.dir())))
+    let dir = workspace().join("target").join(target).join(profile.dir());
+    if arch == Arch::Aarch64 {
+        let mut cxx = Command::new("sh");
+        cxx.arg(workspace().join("tools/ladybird/cabi/build-smoke.sh"))
+            .arg(dir.join("libr9_cabi.a"))
+            .arg(dir.join("cabismoke"));
+        if verbose {
+            println!("Executing {cxx:?}");
+        }
+        if !annotated_status(&mut cxx)?.success() {
+            return Err("build cabismoke failed (needs clang and lld)".into());
+        }
+    }
+    Ok(Some(dir))
 }
 
 /// Tell `cmd`'s compiles where the user programs are.
