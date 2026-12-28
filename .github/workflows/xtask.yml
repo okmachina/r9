@@ -31,6 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Install clang for cxxhello
+        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
       - name: Run tests
         run: cargo xtask test --verbose
       - name: Test the smoke runner
@@ -97,6 +99,8 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
+      - name: Install clang for cxxhello
+        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
       - name: Install QEMU build dependencies
         run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config ninja-build meson python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
       - name: Cache pinned QEMU
