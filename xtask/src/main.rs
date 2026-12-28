@@ -793,6 +793,33 @@ const SHELL_INPUT: [&[u8]; 70] = [
     b"\x04",
 ];
 
+/// Preserve the ordinary loopback smoke byte-for-byte. In the separate
+/// real-network lane change only the DNS upstream, then add a second
+/// navigation to a name served by the external TCP/HTTP fixture.
+fn smoke_input(network: bool) -> Vec<&'static [u8]> {
+    let mut input = SHELL_INPUT.to_vec();
+    if network {
+        let dns = input
+            .iter()
+            .position(|&line| line == b"ndbdns 127.0.0.1 &\r")
+            .expect("DNS smoke command");
+        input[dns] = b"ndbdns 10.0.2.2 15354 &\r";
+        let before_bookmarks = input
+            .iter()
+            .position(|&line| line == b"echo 'about:tabs Open tabs' > /proc/bookmarks\r")
+            .expect("bookmark smoke command");
+        let add: [&[u8]; 5] = [
+            b"echo http://external.r9.test:18081/ > /proc/tabs/1/url\r",
+            b"cat /proc/tabs/1/body\r",
+            b"cat /proc/tabs/1/title\r",
+            b"cat /proc/tabs/1/event\r",
+            b"cat /proc/tabs/1/history\r",
+        ];
+        input.splice(before_bookmarks..before_bookmarks, add);
+    }
+    input
+}
+
 /// What the shell's session prints up to the bind round-trip's time read,
 /// prompts and the console's echo of what's typed included, ^D's echo
 /// dropped: factor's number, its factors and a blank line; the line typed
@@ -1014,6 +1041,42 @@ const SERVE_OUTPUT: [&str; 68] = [
     "% sh: exited",
 ];
 
+fn smoke_serve_output(network: bool) -> Vec<&'static str> {
+    let mut output = SERVE_OUTPUT.to_vec();
+    if network {
+        let dns = output
+            .iter()
+            .position(|&line| line == "% ndbdns 127.0.0.1 &")
+            .expect("DNS smoke output");
+        output[dns] = "% ndbdns 10.0.2.2 15354 &";
+        let before_bookmarks = output
+            .iter()
+            .position(|&line| line == "% echo 'about:tabs Open tabs' > /proc/bookmarks")
+            .expect("bookmark smoke output");
+        output.splice(
+            before_bookmarks..before_bookmarks,
+            [
+                "% echo http://external.r9.test:18081/ > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/body",
+                "external r9 fixture",
+                "Fetched from QEMU peer.",
+                "% cat /proc/tabs/1/title",
+                "External fixture",
+                "% cat /proc/tabs/1/event",
+                "1 new",
+                "1 load about:tabs",
+                "1 load http://fixture.r9.test/",
+                "1 load http://external.r9.test:18081/",
+                "% cat /proc/tabs/1/history",
+                "  about:tabs",
+                "  http://fixture.r9.test/",
+                "* http://external.r9.test:18081/",
+            ],
+        );
+    }
+    output
+}
+
 /// The shell's prompt, at the start of a line.
 const PROMPT: &str = "% ";
 
@@ -1197,6 +1260,7 @@ impl SmokeStep {
         let mut timed_out = false;
         let mut exited = false;
         let mut typed = 0;
+        let shell_input = smoke_input(self.network_smoke);
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
@@ -1219,8 +1283,8 @@ impl SmokeStep {
                     // so the console's echo follows it.  Errors are ignored:
                     // QEMU may have exited, which is reported below.
                     let prompts = count_prompts(&lines, &partial);
-                    if typed < SHELL_INPUT.len() && prompts > typed {
-                        let _ = stdin.write_all(SHELL_INPUT[typed]).and_then(|_| stdin.flush());
+                    if typed < shell_input.len() && prompts > typed {
+                        let _ = stdin.write_all(shell_input[typed]).and_then(|_| stdin.flush());
                         typed += 1;
                     }
                     if done {
@@ -1287,9 +1351,10 @@ impl SmokeStep {
             (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
                 .then_some(p + ENV_OUTPUT.len())
         });
+        let serve_output = smoke_serve_output(self.network_smoke);
         let serve_ok = env_at.is_some_and(|p| {
-            lines.len() >= p + SERVE_OUTPUT.len()
-                && lines[p..p + SERVE_OUTPUT.len()] == SERVE_OUTPUT
+            lines.len() >= p + serve_output.len()
+                && lines[p..p + serve_output.len()] == serve_output
         });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
@@ -1311,7 +1376,10 @@ impl SmokeStep {
                 || !has("fixture external-tcp: exited")
                 || fixture.as_ref().is_none_or(|p| !p.complete()))
         {
-            Some("real GENET UDP/TCP peer exchange did not pass".to_string())
+            Some(format!(
+                "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
+                fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
+            ))
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1375,6 +1443,9 @@ impl SmokeStep {
                         "native /net/udp peer smoke: ok (10 independent guest userspace exchanges)"
                     );
                     println!("native /net/tcp peer smoke: ok (1600-byte request/response and EOF)");
+                    println!(
+                        "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
+                    );
                 }
                 println!("smoke test: ok");
                 Ok(())
@@ -1933,6 +2004,37 @@ fn exclude_other_arches(arch: Arch, cmd: &mut Command) {
 /// Annotates the error result with the calling binary's name.
 fn annotated_status(cmd: &mut Command) -> Result<process::ExitStatus> {
     Ok(cmd.status().map_err(|e| format!("{}: {}", cmd.get_program().to_string_lossy(), e))?)
+}
+
+#[cfg(test)]
+mod external_smoke_tests {
+    use super::*;
+
+    #[test]
+    fn external_sequence_preserves_normal_smoke() {
+        assert_eq!(smoke_input(false), SHELL_INPUT);
+        assert_eq!(smoke_serve_output(false), SERVE_OUTPUT);
+        let input = smoke_input(true);
+        let output = smoke_serve_output(true);
+        assert_eq!(input.len(), SHELL_INPUT.len() + 5);
+        assert_eq!(output.len(), SERVE_OUTPUT.len() + 15);
+        assert!(input.contains(&b"ndbdns 10.0.2.2 15354 &\r".as_slice()));
+        assert!(
+            input.contains(&b"echo http://external.r9.test:18081/ > /proc/tabs/1/url\r".as_slice())
+        );
+        assert!(output.contains(&"1 load http://external.r9.test:18081/"));
+        assert!(output.contains(&"* http://external.r9.test:18081/"));
+        assert_eq!(output.last(), SERVE_OUTPUT.last());
+        let mut stripped = output;
+        let at = stripped
+            .iter()
+            .position(|l| *l == "% echo http://external.r9.test:18081/ > /proc/tabs/1/url")
+            .unwrap();
+        stripped.drain(at..at + 15);
+        let dns = stripped.iter().position(|l| *l == "% ndbdns 10.0.2.2 15354 &").unwrap();
+        stripped[dns] = "% ndbdns 127.0.0.1 &";
+        assert_eq!(stripped, SERVE_OUTPUT);
+    }
 }
 
 #[cfg(test)]
