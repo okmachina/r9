@@ -140,9 +140,14 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
     if scheme != "http" {
         return Err(format!("unsupported scheme: {scheme}"));
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    // The authority ends at the first '/' or '?': a query-only
+    // URL (http://host?x=1, as a redirect Location may supply)
+    // has no path segment, so the request path is "/" with the
+    // query attached, not a hostname containing "?x=1".
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (rest[..i].to_string(), rest[i..].to_string()),
+        Some(i) => (rest[..i].to_string(), format!("/{}", &rest[i..])),
+        None => (rest.to_string(), "/".to_string()),
     };
     if authority.is_empty() {
         return Err("bad url: no host".into());
@@ -151,9 +156,9 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
         Some((h, p)) if !h.is_empty() => {
             (h.to_string(), p.parse::<u16>().map_err(|_| "bad url: bad port")?)
         }
-        _ => (authority.to_string(), 80),
+        _ => (authority, 80),
     };
-    Ok(Url { scheme: scheme.into(), host, port, path: path.to_string() })
+    Ok(Url { scheme: scheme.into(), host, port, path })
 }
 
 /// The HTTP request for `url`, as HTTP/1.0 with the host named, so a
@@ -1577,6 +1582,45 @@ mod tests {
         assert!(parse_url("example.test").is_err(), "no scheme");
         assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
     }
+
+    #[test]
+    fn query_only_authority_url() {
+        // '?' terminates the authority: http://host?x=1 has host
+        // "host" and request path "/?x=1", with or without a
+        // port — not a hostname containing the query, and not a
+        // bad-port error when a port is present.
+        for (text, host, port) in [
+            ("http://other.test?x=1", "other.test", 80),
+            ("http://other.test:8080?x=1", "other.test", 8080),
+        ] {
+            let url = parse_url(text).expect("query-only authority");
+            assert_eq!(url.host, host, "{text}");
+            assert_eq!(url.port, port, "{text}");
+            assert_eq!(url.path, "/?x=1", "{text}");
+            assert!(
+                http_request(&url).starts_with("GET /?x=1 HTTP/1.0\r\nHost: other.test\r\n"),
+                "{text}"
+            );
+        }
+        assert!(parse_url("http://?x=1").is_err(), "still no host");
+        // Both Location forms that can carry a query-only
+        // authority — absolute and scheme-relative, each with
+        // and without a port — resolve to a URL parse_url reads
+        // the same way.
+        let base = parse_url("http://example.test/a/b/page").expect("base");
+        for (location, port) in [
+            ("http://other.test?x=1", 80),
+            ("http://other.test:8080?x=1", 8080),
+            ("//other.test?x=1", 80),
+            ("//other.test:8080?x=1", 8080),
+        ] {
+            let resolved = resolve_location(&base, location);
+            let url = parse_url(&resolved).expect("resolved query-only authority");
+            assert_eq!(url.host, "other.test", "{location} -> {resolved}");
+            assert_eq!(url.port, port, "{location} -> {resolved}");
+            assert_eq!(url.path, "/?x=1", "{location} -> {resolved}");
+        }
+    }
     #[test]
     fn url_rejects_controls_and_whitespace() {
         // The authority lands in the Host header and the path in
@@ -1860,6 +1904,19 @@ mod tests {
                 }
                 "http://example.test/loop" => resp(301, Some("/loop"), Vec::new(), b""),
                 "http://example.test/gone" => resp(404, None, Vec::new(), b"nope"),
+                // Query-only authority Locations, absolute and
+                // scheme-relative: the next fetch is the raw
+                // resolved URL, which parse_url must read as
+                // other.test with path /?x=1 (checked there).
+                "http://example.test/query-abs" => {
+                    resp(302, Some("http://other.test?x=1"), Vec::new(), b"")
+                }
+                "http://example.test/query-rel" => {
+                    resp(302, Some("//other.test:8080?x=1"), Vec::new(), b"")
+                }
+                "http://other.test?x=1" | "http://other.test:8080?x=1" => {
+                    resp(200, None, Vec::new(), b"<title>Query</title><p>landed</p>")
+                }
                 _ => Err("dial: no such host".into()),
             }
         }
@@ -1885,6 +1942,14 @@ mod tests {
         );
         assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://example.test/two");
         assert_eq!(b.navigate(id, "http://example.test/gone").err().as_deref(), Some("http 404"));
+        // Query-only authority redirects land, both Location
+        // forms, and the tab stands at the resolved URL.
+        b.navigate(id, "http://example.test/query-abs").expect("absolute query-only");
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://other.test?x=1");
+        assert_eq!(b.tabs[0].title, "Query");
+        b.navigate(id, "http://example.test/query-rel").expect("scheme-relative query-only");
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://other.test:8080?x=1");
+        assert_eq!(b.tabs[0].title, "Query");
     }
 
     #[test]
