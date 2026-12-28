@@ -132,6 +132,7 @@ public:
     friend bool operator==(const string& a, const string& b) noexcept { return a.compare(string_view(b)) == 0; }
     friend bool operator!=(const string& a, const string& b) noexcept { return !(a == b); }
     friend bool operator<(const string& a, const string& b) noexcept { return a.compare(string_view(b)) < 0; }
+    friend string operator+(const string& a, const string& b) { string r(a); r += b; return r; }
     friend string operator+(const string& a, string_view b) { string r(a); r += b; return r; }
     friend string operator+(string_view a, const string& b) { string r(a); r += b; return r; }
 private:

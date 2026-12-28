@@ -1,4 +1,4 @@
-# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #131, #146)
+# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #131, #138, #146)
 
 C++23 on r9 aarch64, growing toward real Ladybird:
 
@@ -26,7 +26,18 @@ and only this works:
   fill/copy/reverse, insertion sort — honest O(n^2)), `<string>`
   (basic_string<char> only: heap buffer once non-empty, embedded
   empty terminator so `s[s.size()]` is valid when empty, checked sizes,
-  aliased append safe), `<typeinfo>`.
+  aliased append safe), and since #138: `<functional>`
+  (std::function 32-byte SBO + heap path, hash/less/equal_to),
+  `<map>` (sorted-vector, O(log n) find, O(n) insert; comparator
+  state travels on copy/assignment), `<unordered_map>` (open
+  addressing, tombstones, rehash at 70%), `<chrono>` (steady_clock
+  over the native C ABI `clock_gettime(CLOCK_MONOTONIC)`, duration/
+  time_point; no system_clock — no verified UTC to fake), `<atomic>`
+  (real builtin atomics, lock-free integral/bool/pointer; signed
+  prefix ++/-- wrap at the limits), `<mutex>` (single-thread
+  honest: relocking aborts, no threads in the C ABI yet), `<ratio>`
+  (periods only, no reduction arithmetic). Map/unordered_map
+  iterators are invalidated by insert/erase, `<typeinfo>`.
 - Runtime: `.init_array` global constructors and `__cxa_atexit`
   destructors use the native 128-entry shared C/C++ exit registry,
   composed into r9-libc's one `_start` via weak
@@ -57,7 +68,7 @@ and only this works:
 
 Honest limits: no exceptions (failed throwing `operator new` aborts
 with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no
-`<functional>`/`<unordered_map>`/`<map>`/`<chrono>`/`<atomic>` yet, no
+`<set>`/`<shared_ptr>`/`<thread>` yet, no
 iostreams, no locale, no filesystem. A C++ main's int return value
 is not propagated yet (returning main exits success after
 destructors; `exit`/`_Exit` composition is #140, and calling them
@@ -77,8 +88,8 @@ order AK will hit them, are:
 
 1. C headers + shim symbols AK/LibCore call (string.h, stdlib.h,
    stdio.h subset, math.h, time) over Plan 9 calls.
-2. `<functional>`, `<unordered_map>`, `<map>`, `<set>`, `<chrono>`,
-   `<atomic>`, `<mutex>` — or the real libc++ once (1) exists.
+2. `<set>`, `<shared_ptr>`, `<thread>`/`<condition_variable>` — or
+   the real libc++ once (1) exists.
 3. Exceptions/RTTI decision: Lagom builds with neither much, but
    libc++abi internals and `std::bad_alloc` paths care.
 4. Threads: shared-memory procs + rendezvous vs pthread shim

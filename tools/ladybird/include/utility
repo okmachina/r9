@@ -12,7 +12,6 @@ template <typename T> using remove_reference_t = typename remove_reference<T>::t
 template <typename T> constexpr T&& forward(remove_reference_t<T>& v) noexcept {
     return static_cast<T&&>(v);
 }
-template <typename T> using remove_reference_t = typename remove_reference<T>::type;
 template <typename T> constexpr T&& forward(remove_reference_t<T>&& v) noexcept {
     return static_cast<T&&>(v);
 }
@@ -21,4 +20,13 @@ template <typename T> constexpr void swap(T& a, T& b) {
     a = std::move(b);
     b = std::move(t);
 }
+template <typename A, typename B> struct pair {
+    A first; B second;
+    constexpr pair() : first(), second() {}
+    constexpr pair(const A& a, const B& b) : first(a), second(b) {}
+    template <typename U, typename V> constexpr pair(U&& a, V&& b) : first(forward<U>(a)), second(forward<V>(b)) {}
+    template <typename U, typename V> constexpr pair(pair<U, V>&& o) : first(move(o.first)), second(move(o.second)) {}
+    template <typename U, typename V> constexpr pair(const pair<U, V>& o) : first(o.first), second(o.second) {}
+};
+template <typename A, typename B> constexpr pair<A, B> make_pair(A a, B b) { return pair<A, B>(move(a), move(b)); }
 } // namespace std

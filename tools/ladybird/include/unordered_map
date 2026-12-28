@@ -1,0 +1,99 @@
+// Freestanding C++ subset for r9 (#138). Open addressing, linear
+// probing, power-of-two table, tombstones, rehash at 70% load.
+// Iterators invalidated by insert/rehash/erase. No allocator.
+#pragma once
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+namespace std {
+template <typename K, typename V, typename Hash = hash<K>, typename Eq = equal_to<K>>
+class unordered_map {
+    using Node = pair<const K, V>;
+    struct Slot { unique_ptr<Node> node; bool tomb = false; };
+    vector<Slot> slots_;
+    size_t size_ = 0, used_ = 0;
+    Hash hash_{}; Eq eq_{};
+    size_t mask() const noexcept { return slots_.size() - 1; }
+    void rehash(size_t cap) {
+        vector<Slot> old; old.swap(slots_);
+        slots_.resize(cap);
+        used_ = size_;
+        for (auto& s : old) if (s.node) place(move(s.node));
+    }
+    void place(unique_ptr<Node> n) {
+        size_t i = hash_(n->first) & mask();
+        while (slots_[i].node) i = (i + 1) & mask();
+        slots_[i].node = move(n); slots_[i].tomb = false;
+    }
+    Slot* find_slot(const K& k) {
+        if (slots_.empty()) return nullptr;
+        size_t i = hash_(k) & mask();
+        while (true) {
+            Slot& s = slots_[i];
+            if (s.node && eq_(s.node->first, k)) return &s;
+            if (!s.node && !s.tomb) return nullptr;
+            i = (i + 1) & mask();
+        }
+    }
+    const Slot* find_slot(const K& k) const { return const_cast<unordered_map*>(this)->find_slot(k); }
+public:
+    using key_type = K; using mapped_type = V; using value_type = Node; using size_type = size_t;
+    struct iterator {
+        Slot* p = nullptr; Slot* last = nullptr;
+        Node& operator*() const { return *p->node; }
+        Node* operator->() const { return p->node.get(); }
+        iterator& operator++() { do { ++p; } while (p != last && !p->node); return *this; }
+        iterator operator++(int) { auto t = *this; ++*this; return t; }
+        bool operator==(iterator o) const { return p == o.p; }
+        bool operator!=(iterator o) const { return p != o.p; }
+    };
+    struct const_iterator {
+        const Slot* p = nullptr; const Slot* last = nullptr;
+        const Node& operator*() const { return *p->node; }
+        const Node* operator->() const { return p->node.get(); }
+        const_iterator& operator++() { do { ++p; } while (p != last && !p->node); return *this; }
+        const_iterator operator++(int) { auto t = *this; ++*this; return t; }
+        bool operator==(const_iterator o) const { return p == o.p; }
+        bool operator!=(const_iterator o) const { return p != o.p; }
+    };
+    unordered_map() = default;
+    unordered_map(const unordered_map& o) { for (auto& kv : o) insert(kv); }
+    unordered_map(unordered_map&& o) noexcept : slots_(move(o.slots_)), size_(o.size_), used_(o.used_) { o.size_ = o.used_ = 0; }
+    unordered_map& operator=(const unordered_map& o) { if (this != &o) { unordered_map t(o); swap(t); } return *this; }
+    unordered_map& operator=(unordered_map&& o) noexcept { if (this != &o) { slots_ = move(o.slots_); size_ = o.size_; used_ = o.used_; o.size_ = o.used_ = 0; } return *this; }
+    void swap(unordered_map& o) noexcept { slots_.swap(o.slots_); std::swap(size_, o.size_); std::swap(used_, o.used_); }
+    size_type size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    size_type bucket_count() const noexcept { return slots_.size(); }
+    void clear() noexcept { for (auto& s : slots_) { s.node.reset(); s.tomb = false; } size_ = used_ = 0; }
+    void reserve(size_type n) { size_t cap = 8; while (cap * 7 / 10 < n) cap *= 2; if (cap > slots_.size()) rehash(cap); }
+    iterator begin() noexcept { iterator it{slots_.data(), slots_.data() + slots_.size()}; while (it.p != it.last && !it.p->node) ++it.p; return it; }
+    iterator end() noexcept { return {slots_.data() + slots_.size(), slots_.data() + slots_.size()}; }
+    const_iterator begin() const noexcept { const_iterator it{slots_.data(), slots_.data() + slots_.size()}; while (it.p != it.last && !it.p->node) ++it.p; return it; }
+    const_iterator end() const noexcept { return {slots_.data() + slots_.size(), slots_.data() + slots_.size()}; }
+    iterator find(const K& k) { Slot* s = find_slot(k); return s ? iterator{s, slots_.data() + slots_.size()} : end(); }
+    const_iterator find(const K& k) const { const Slot* s = find_slot(k); return s ? const_iterator{s, slots_.data() + slots_.size()} : end(); }
+    bool contains(const K& k) const { return find_slot(k) != nullptr; }
+    pair<iterator, bool> insert(const value_type& v) {
+        if (Slot* s = find_slot(v.first)) return {iterator{s, slots_.data() + slots_.size()}, false};
+        if (slots_.empty() || (used_ + 1) * 10 >= slots_.size() * 7) rehash(slots_.empty() ? 8 : slots_.size() * 2);
+        size_t i = hash_(v.first) & mask();
+        while (slots_[i].node) i = (i + 1) & mask();
+        if (!slots_[i].tomb) ++used_;
+        slots_[i].tomb = false;
+        slots_[i].node = make_unique<Node>(v.first, v.second);
+        ++size_;
+        return {iterator{&slots_[i], slots_.data() + slots_.size()}, true};
+    }
+    template <typename... A> pair<iterator, bool> emplace(A&&... a) { return insert(Node(forward<A>(a)...)); }
+    V& operator[](const K& k) { return insert(Node(k, V{})).first->second; }
+    size_type erase(const K& k) {
+        Slot* s = find_slot(k);
+        if (!s) return 0;
+        s->node.reset(); s->tomb = true; --size_;
+        return 1;
+    }
+};
+} // namespace std

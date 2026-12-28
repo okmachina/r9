@@ -1,0 +1,104 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #138).
+// Hand-written, not libc++. No exceptions: calling an empty
+// std::function aborts. No RTTI target_type.
+#pragma once
+#include <cstddef>
+#include <new>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+extern "C" [[noreturn]] void r9_exits(const char*);
+namespace std {
+template <typename T> struct hash;
+template <> struct hash<bool> { size_t operator()(bool v) const noexcept { return v ? 1 : 0; } };
+template <> struct hash<char> { size_t operator()(char v) const noexcept { return static_cast<unsigned char>(v); } };
+template <> struct hash<signed char> { size_t operator()(signed char v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<unsigned char> { size_t operator()(unsigned char v) const noexcept { return v; } };
+template <> struct hash<short> { size_t operator()(short v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<unsigned short> { size_t operator()(unsigned short v) const noexcept { return v; } };
+template <> struct hash<int> { size_t operator()(int v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<unsigned int> { size_t operator()(unsigned int v) const noexcept { return v; } };
+template <> struct hash<long> { size_t operator()(long v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<unsigned long> { size_t operator()(unsigned long v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<long long> { size_t operator()(long long v) const noexcept { return static_cast<size_t>(v); } };
+template <> struct hash<unsigned long long> { size_t operator()(unsigned long long v) const noexcept { return static_cast<size_t>(v); } };
+template <typename T> struct hash<T*> { size_t operator()(T* p) const noexcept { return reinterpret_cast<size_t>(p) >> 4; } };
+// FNV-1a; not DoS-resistant, documented.
+inline size_t fnv1a(string_view s) noexcept {
+    size_t h = static_cast<size_t>(1469598103934665603ULL);
+    for (char c : s) { h ^= static_cast<unsigned char>(c); h *= static_cast<size_t>(1099511628211ULL); }
+    return h;
+}
+template <> struct hash<string_view> { size_t operator()(string_view v) const noexcept { return fnv1a(v); } };
+template <> struct hash<string> { size_t operator()(const string& v) const noexcept { return fnv1a(string_view(v)); } };
+template <typename T> struct less { constexpr bool operator()(const T& a, const T& b) const { return a < b; } };
+template <typename T> struct equal_to { constexpr bool operator()(const T& a, const T& b) const { return a == b; } };
+
+// std::function with 32-byte small buffer; larger callables heap-allocate.
+// Copyable when the callable is; move leaves source empty.
+template <typename Sig> class function;
+template <typename R, typename... Args> class function<R(Args...)> {
+    struct Ops {
+        R (*call)(void*, Args...);
+        void (*destroy)(void*) noexcept;
+        void (*copy)(void* dst, const void* src);
+        void (*move)(void* dst, void* src) noexcept;
+        bool heap;
+        size_t size;
+        size_t align;
+    };
+    template <typename F> static const Ops* ops_for() {
+        static const Ops ops{
+            [](void* p, Args... a) -> R { return (*static_cast<F*>(p))(forward<Args>(a)...); },
+            [](void* p) noexcept { static_cast<F*>(p)->~F(); },
+            [](void* d, const void* s) { new (d) F(*static_cast<const F*>(s)); },
+            [](void* d, void* s) noexcept { new (d) F(move(*static_cast<F*>(s))); static_cast<F*>(s)->~F(); },
+            sizeof(F) > kSbo || alignof(F) > alignof(void*), sizeof(F), alignof(F)};
+        return &ops;
+    }
+    static constexpr size_t kSbo = 32;
+    alignas(void*) unsigned char buf_[kSbo];
+    void* heap_ = nullptr;
+    const Ops* ops_ = nullptr;
+    void* ptr() noexcept { return ops_ && ops_->heap ? heap_ : static_cast<void*>(buf_); }
+    const void* ptr() const noexcept { return ops_ && ops_->heap ? heap_ : static_cast<const void*>(buf_); }
+    void reset() noexcept {
+        if (!ops_) return;
+        ops_->destroy(ptr());
+        if (ops_->heap) operator delete(heap_, ops_->size, align_val_t(ops_->align));
+        ops_ = nullptr; heap_ = nullptr;
+    }
+public:
+    function() noexcept = default;
+    function(decltype(nullptr)) noexcept {}
+    template <typename F, typename = enable_if_t<!is_same_v<remove_cv_t<remove_reference_t<F>>, function>>>
+    function(F&& f) {
+        using Fn = remove_cv_t<remove_reference_t<F>>;
+        ops_ = ops_for<Fn>();
+        if (ops_->heap) { heap_ = operator new(sizeof(Fn), align_val_t(alignof(Fn))); new (heap_) Fn(forward<F>(f)); }
+        else new (buf_) Fn(forward<F>(f));
+    }
+    function(const function& o) : ops_(o.ops_) {
+        if (!ops_) return;
+        if (ops_->heap) { heap_ = operator new(ops_->size, align_val_t(ops_->align)); ops_->copy(heap_, o.heap_); }
+        else ops_->copy(buf_, o.buf_);
+    }
+    function(function&& o) noexcept : ops_(o.ops_) {
+        if (!ops_) return;
+        if (ops_->heap) { heap_ = o.heap_; }
+        else ops_->move(buf_, o.buf_);
+        o.ops_ = nullptr; o.heap_ = nullptr;
+    }
+    function& operator=(const function& o) { if (this != &o) { function t(o); swap(t); } return *this; }
+    function& operator=(function&& o) noexcept { if (this != &o) { reset(); ops_ = o.ops_; if (ops_ && ops_->heap) heap_ = o.heap_; else if (ops_) ops_->move(buf_, o.buf_); o.ops_ = nullptr; o.heap_ = nullptr; } return *this; }
+    function& operator=(decltype(nullptr)) noexcept { reset(); return *this; }
+    ~function() { reset(); }
+    void swap(function& o) noexcept { function t(move(*this)); *this = move(o); o = move(t); }
+    explicit operator bool() const noexcept { return ops_ != nullptr; }
+    R operator()(Args... a) const {
+        if (!ops_) ::r9_exits("cxx: empty std::function called");
+        return ops_->call(const_cast<void*>(ptr()), forward<Args>(a)...);
+    }
+};
+} // namespace std

@@ -1,0 +1,97 @@
+// Freestanding C++ subset for r9 (#138). steady_clock only, over
+// Plan 9 #c/time monotonic counter via r9_monotonic_ns() in the shim.
+// No system_clock: r9 has no verified UTC, and faking it is worse
+// than absence. Durations are int64 counts of a fixed period.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <ratio>
+#include <type_traits>
+extern "C" long long r9_monotonic_ns();
+namespace std {
+namespace chrono {
+namespace detail {
+// a*b/c truncating toward zero, no __int128 division (no compiler-rt
+// in the freestanding link): bitwise 128/64 long division.
+constexpr int64_t mul_div(int64_t a, int64_t b, int64_t c) {
+    bool neg = (a < 0) != (b < 0) != (c < 0);
+    unsigned long long ua = a < 0 ? 0ULL - static_cast<unsigned long long>(a) : static_cast<unsigned long long>(a);
+    unsigned long long ub = b < 0 ? 0ULL - static_cast<unsigned long long>(b) : static_cast<unsigned long long>(b);
+    unsigned long long uc = c < 0 ? 0ULL - static_cast<unsigned long long>(c) : static_cast<unsigned long long>(c);
+    unsigned __int128 num = static_cast<unsigned __int128>(ua) * ub;
+    unsigned __int128 q = 0, r = 0;
+    for (int i = 127; i >= 0; --i) {
+        r = (r << 1) | ((num >> i) & 1);
+        if (r >= uc) { r -= uc; q |= static_cast<unsigned __int128>(1) << i; }
+    }
+    unsigned long long uq = static_cast<unsigned long long>(q);
+    return neg ? -static_cast<int64_t>(uq) : static_cast<int64_t>(uq);
+}
+} // namespace detail
+template <typename Rep, typename Period = ratio<1>>
+class duration {
+    Rep count_{};
+public:
+    using rep = Rep; using period = Period;
+    constexpr duration() = default;
+    template <typename R2> constexpr explicit duration(R2 c) : count_(static_cast<Rep>(c)) {}
+    // Converting ctor: truncates toward zero (documented).
+    template <typename R2, typename P2>
+    constexpr duration(duration<R2, P2> o)
+        : count_(static_cast<Rep>(detail::mul_div(o.count(),
+              static_cast<int64_t>(P2::num) * Period::den,
+              static_cast<int64_t>(P2::den) * Period::num))) {}
+    constexpr rep count() const noexcept { return count_; }
+    constexpr duration operator+(duration o) const { return duration(count_ + o.count_); }
+    constexpr duration operator-(duration o) const { return duration(count_ - o.count_); }
+    constexpr duration operator-() const { return duration(-count_); }
+    constexpr duration& operator+=(duration o) { count_ += o.count_; return *this; }
+    constexpr duration& operator-=(duration o) { count_ -= o.count_; return *this; }
+    template <typename R2> constexpr duration operator*(R2 m) const { return duration(count_ * static_cast<Rep>(m)); }
+    template <typename R2> constexpr duration operator/(R2 d) const { return duration(count_ / static_cast<Rep>(d)); }
+    constexpr bool operator==(duration o) const { return count_ == o.count_; }
+    constexpr bool operator!=(duration o) const { return count_ != o.count_; }
+    constexpr bool operator<(duration o) const { return count_ < o.count_; }
+    constexpr bool operator<=(duration o) const { return count_ <= o.count_; }
+    constexpr bool operator>(duration o) const { return count_ > o.count_; }
+    constexpr bool operator>=(duration o) const { return count_ >= o.count_; }
+    static constexpr duration zero() noexcept { return duration(0); }
+};
+using nanoseconds = duration<int64_t, ratio<1, 1000000000>>;
+using microseconds = duration<int64_t, ratio<1, 1000000>>;
+using milliseconds = duration<int64_t, ratio<1, 1000>>;
+using seconds = duration<int64_t>;
+using minutes = duration<int64_t, ratio<60>>;
+using hours = duration<int64_t, ratio<3600>>;
+template <typename To, typename Rep, typename Period>
+constexpr To duration_cast(duration<Rep, Period> d) {
+    return To(d); // converting ctor does the period arithmetic
+}
+template <typename Clock, typename Dur = typename Clock::duration>
+class time_point {
+    Dur since_{};
+public:
+    using clock = Clock; using duration = Dur;
+    constexpr time_point() = default;
+    constexpr explicit time_point(duration d) : since_(d) {}
+    constexpr duration time_since_epoch() const noexcept { return since_; }
+    constexpr time_point operator+(duration d) const { return time_point(since_ + d); }
+    constexpr time_point operator-(duration d) const { return time_point(since_ - d); }
+    constexpr duration operator-(time_point o) const { return since_ - o.since_; }
+    constexpr bool operator==(time_point o) const { return since_ == o.since_; }
+    constexpr bool operator!=(time_point o) const { return since_ != o.since_; }
+    constexpr bool operator<(time_point o) const { return since_ < o.since_; }
+    constexpr bool operator<=(time_point o) const { return since_ <= o.since_; }
+    constexpr bool operator>(time_point o) const { return since_ > o.since_; }
+    constexpr bool operator>=(time_point o) const { return since_ >= o.since_; }
+};
+struct steady_clock {
+    using duration = nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = chrono::time_point<steady_clock>;
+    static constexpr bool is_steady = true;
+    static time_point now() noexcept { return time_point(duration(::r9_monotonic_ns())); }
+};
+} // namespace chrono
+} // namespace std
