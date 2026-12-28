@@ -26,10 +26,11 @@
 //! an empty value deletes it.  `bookmarks` reads as `url title`
 //! lines (title may be empty); writing one adds or replaces the
 //! bookmark for that URL, writing `-url` removes it.  Both are
-//! in-memory only: nothing persists across a reboot yet, and
-//! cookies are stored, not yet sent — the transport has no header
-//! hook until the Ladybird phases give it one.  Those are the
-//! honest limits of the minimal semantics.
+//! in-memory only: nothing persists across a reboot yet.  Cookies
+//! are sent on fetch and stored from `Set-Cookie` response headers,
+//! scoped by exact host match only — no domain, path, expiry or
+//! secure semantics yet.  Those are the honest limits of the
+//! minimal semantics.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
@@ -70,6 +71,9 @@ const IOHDRSZ: u32 = 24;
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// `Set-Cookie` header values, as `name=value` pairs with any
+    /// attributes stripped; the browser stores them host-scoped.
+    pub set_cookies: Vec<String>,
 }
 
 /// How a page is fetched.  The one implementation in the guest dials
@@ -77,7 +81,10 @@ pub struct Response {
 /// answers from memory.  An error is the string the write to `url`
 /// fails with, as a 9P write carries its error back.
 pub trait Transport {
-    fn fetch(&mut self, url: &str) -> Result<Response, String>;
+    /// Fetch `url`, sending `cookie_header` (the jar's cookies for
+    /// the URL's exact host, `name=value; name=value`) as the
+    /// request's Cookie header when it is not empty.
+    fn fetch(&mut self, url: &str, cookie_header: &str) -> Result<Response, String>;
 }
 
 /// A parsed URL: the scheme, host, port and path a fetch needs.
@@ -139,7 +146,23 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
 /// The HTTP request for `url`, as HTTP/1.0 with the host named, so a
 /// fixture server and a real one answer the same way.
 pub fn http_request(url: &Url) -> String {
-    format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ladybird-r9\r\n\r\n", url.path, url.host)
+    http_request_with_cookies(url, "")
+}
+
+/// As [`http_request`], with a Cookie header when `cookie_header`
+/// is not empty.  The header value comes from the browser's jar,
+/// whose writes reject embedded newlines, so it cannot inject
+/// further headers.
+pub fn http_request_with_cookies(url: &Url, cookie_header: &str) -> String {
+    let cookie = if cookie_header.is_empty() {
+        String::new()
+    } else {
+        format!("Cookie: {cookie_header}\r\n")
+    };
+    format!(
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ladybird-r9\r\n{cookie}\r\n",
+        url.path, url.host
+    )
 }
 
 /// Write all of `bytes` through `write`, looping over partial
@@ -219,7 +242,20 @@ pub fn parse_response(raw: &[u8]) -> Result<Response, String> {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("bad http status")?;
-    Ok(Response { status, body: body.as_bytes().to_vec() })
+    let set_cookies = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim().eq_ignore_ascii_case("set-cookie").then(|| {
+                // name=value only; attributes (Path, Expires, ...)
+                // are not honoured yet, as the module docs say.
+                value.trim().split(';').next().unwrap_or("").trim().to_string()
+            })
+        })
+        .filter(|pair| pair.contains('='))
+        .collect();
+    Ok(Response { status, body: body.as_bytes().to_vec(), set_cookies })
 }
 
 /// The page title: the `<title>` element's text, or empty.
@@ -353,6 +389,50 @@ impl Browser {
         id
     }
 
+    /// The Cookie header for `host`: the jar's cookies for that
+    /// exact host, in set order.  No domain matching yet.
+    fn cookie_header(&self, host: &str) -> String {
+        self.cookies
+            .iter()
+            .filter(|(h, _, _)| h == host)
+            .map(|(_, name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Store a response's Set-Cookie pairs for `host`, replacing
+    /// same-name cookies; an empty value deletes, as a cookies
+    /// file write does.  Malformed pairs are dropped, not fatal:
+    /// a bad header must not fail the page load.
+    fn store_cookies(&mut self, host: &str, pairs: &[String]) {
+        for pair in pairs {
+            let pair = pair.split(';').next().unwrap_or("");
+            let Some((name, value)) = pair.split_once('=') else { continue };
+            let (name, value) = (name.trim(), value.trim());
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                continue;
+            }
+            self.cookies.retain(|(h, n, _)| !(h == host && n == name));
+            if !value.is_empty() {
+                self.cookies.push((host.into(), name.into(), value.into()));
+            }
+        }
+    }
+
+    /// Fetch `url` through the transport with the jar's cookies
+    /// for its host, storing any Set-Cookie pairs back — even on
+    /// a non-2xx reply, as a browser does — and return the page.
+    fn fetch_page(&mut self, parsed: &Url, url: &str) -> Result<(String, String, String), String> {
+        let header = self.cookie_header(&parsed.host);
+        let response = self.transport.fetch(url, &header)?;
+        self.store_cookies(&parsed.host, &response.set_cookies);
+        if !(200..300).contains(&response.status) {
+            return Err(format!("http {}", response.status));
+        }
+        let html = String::from_utf8_lossy(&response.body).into_owned();
+        Ok((page_title(&html), page_text(&html), html))
+    }
+
     /// Navigate tab `id` to `url`, fetching the page.  A failed
     /// fetch leaves the tab where it was and the error is the
     /// write's, as a browser keeps the old page on a failed load.
@@ -362,12 +442,7 @@ impl Browser {
             let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
             (format!("about:{}", parsed.path), page_text(&html), html)
         } else {
-            let response = self.transport.fetch(url.trim())?;
-            if !(200..300).contains(&response.status) {
-                return Err(format!("http {}", response.status));
-            }
-            let html = String::from_utf8_lossy(&response.body).into_owned();
-            (page_title(&html), page_text(&html), html)
+            self.fetch_page(&parsed, url.trim())?
         };
         let tab = self.tab_mut(id).ok_or("no such tab")?;
         tab.history.truncate(tab.at + usize::from(!tab.history.is_empty()));
@@ -390,7 +465,11 @@ impl Browser {
         let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
         let (name, value) =
             rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
-        if host.is_empty() || name.is_empty() || name.contains(char::is_whitespace) {
+        if host.is_empty()
+            || name.is_empty()
+            || name.contains(char::is_whitespace)
+            || value.contains([';', '\r', '\n'])
+        {
             return Err("bad cookie: want host name=value".into());
         }
         self.cookies.retain(|(h, n, _)| !(h == host && n == name));
@@ -466,12 +545,7 @@ impl Browser {
                     let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
                     (format!("about:{}", parsed.path), page_text(&html), html)
                 } else {
-                    let response = self.transport.fetch(&url)?;
-                    if !(200..300).contains(&response.status) {
-                        return Err(format!("http {}", response.status));
-                    }
-                    let html = String::from_utf8_lossy(&response.body).into_owned();
-                    (page_title(&html), page_text(&html), html)
+                    self.fetch_page(&parsed, &url)?
                 };
                 let tab = self.tab_mut(id).ok_or("no such tab")?;
                 tab.at = to;
@@ -875,7 +949,7 @@ mod tests {
     struct Fixture;
 
     impl Transport for Fixture {
-        fn fetch(&mut self, url: &str) -> Result<Response, String> {
+        fn fetch(&mut self, url: &str, _cookie_header: &str) -> Result<Response, String> {
             match url {
                 FIXTURE_URL => parse_response(FIXTURE_RESPONSE),
                 "http://example.test/" => Ok(Response {
@@ -884,13 +958,35 @@ mod tests {
                             <style>p{}</style></head><body><h1>Hello</h1>\
                             <p>First page.</p><script>var x=1;</script></body></html>"
                         .to_vec(),
+                    set_cookies: Vec::new(),
                 }),
                 "http://example.test/two" => Ok(Response {
                     status: 200,
                     body: b"<title>Two</title><p>Second page.</p>".to_vec(),
+                    set_cookies: Vec::new(),
                 }),
                 _ => Err("dial: no such host".into()),
             }
+        }
+    }
+
+    /// A recording fixture: notes the Cookie header each fetch
+    /// carried, and answers with Set-Cookie pairs to store.
+    struct CookieFixture {
+        seen: alloc::rc::Rc<core::cell::RefCell<Vec<(String, String)>>>,
+    }
+
+    impl Transport for CookieFixture {
+        fn fetch(&mut self, url: &str, cookie_header: &str) -> Result<Response, String> {
+            self.seen.borrow_mut().push((url.into(), cookie_header.into()));
+            let set_cookies = match url {
+                "http://example.test/" => {
+                    alloc::vec!["session=abc; Path=/; HttpOnly".into(), "theme=dark".into()]
+                }
+                "http://other.test/" => alloc::vec!["session=zzz".into()],
+                _ => Vec::new(),
+            };
+            Ok(Response { status: 200, body: b"<title>P</title><p>page</p>".to_vec(), set_cookies })
         }
     }
 
@@ -1082,7 +1178,10 @@ mod tests {
         assert_eq!(read(&mut s, 1), "example.test theme=dark\n", "empty value deletes");
         assert!(matches!(write(&mut s, 1, "nonsense"), p9::Rmessage::Error { .. }));
         assert!(
-            matches!(write(&mut s, 1, "example.test a=1\nexample.test b=2\n"), p9::Rmessage::Error { .. }),
+            matches!(
+                write(&mut s, 1, "example.test a=1\nexample.test b=2\n"),
+                p9::Rmessage::Error { .. }
+            ),
             "embedded newlines rejected, not stored in the value"
         );
     }
@@ -1108,7 +1207,10 @@ mod tests {
         );
         assert!(matches!(write(&mut s, 1, "not-a-url Title"), p9::Rmessage::Error { .. }));
         assert!(
-            matches!(write(&mut s, 1, "about:tabs One\nabout:blank Two\n"), p9::Rmessage::Error { .. }),
+            matches!(
+                write(&mut s, 1, "about:tabs One\nabout:blank Two\n"),
+                p9::Rmessage::Error { .. }
+            ),
             "embedded newlines rejected, not stored in the title"
         );
     }
@@ -1212,8 +1314,44 @@ mod tests {
         // DNS land in the guest; here the fixture transport serves
         // it, so the expected body text is pinned either way.
         let mut fixture = Fixture;
-        let response = fixture.fetch(FIXTURE_URL).expect("the fixture page");
+        let response = fixture.fetch(FIXTURE_URL, "").expect("the fixture page");
         assert_eq!(response.status, 200);
         assert_eq!(page_text(&String::from_utf8_lossy(&response.body)), FIXTURE_TEXT);
+    }
+
+    #[test]
+    fn cookies_sent_and_stored_on_fetch() {
+        let seen = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut b = Browser::new(Box::new(CookieFixture { seen: seen.clone() }));
+        let id = b.new_tab();
+        // First fetch: empty jar, no Cookie header; the reply's
+        // Set-Cookie pairs land in the jar, attributes stripped.
+        b.navigate(id, "http://example.test/").expect("navigate");
+        assert_eq!(seen.borrow()[0], ("http://example.test/".into(), String::new()));
+        assert_eq!(b.cookie_header("example.test"), "session=abc; theme=dark");
+        // Second fetch to the same host sends them; another host
+        // gets none of example.test's and stores its own.
+        b.navigate(id, "http://example.test/two").expect("navigate");
+        assert_eq!(seen.borrow()[1].1, "session=abc; theme=dark");
+        b.navigate(id, "http://other.test/").expect("navigate");
+        assert_eq!(seen.borrow()[2].1, "", "exact host match only");
+        assert_eq!(b.cookie_header("other.test"), "session=zzz");
+        assert_eq!(b.cookie_header("example.test"), "session=abc; theme=dark");
+        // A cookie written through the jar is sent too, and a
+        // semicolon in a value is rejected rather than injected.
+        b.write_cookie("example.test extra=1").expect("write cookie");
+        assert!(b.cookie_header("example.test").contains("extra=1"));
+        assert!(b.write_cookie("example.test bad=a; b=c").is_err());
+    }
+
+    #[test]
+    fn set_cookie_parsing_and_request_header() {
+        let raw = b"HTTP/1.0 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\n\
+                    X-Other: nope\r\n\r\nbody";
+        let response = parse_response(raw).expect("a response");
+        assert_eq!(response.set_cookies, ["a=1", "b=2"]);
+        let url = parse_url("http://example.test/").expect("a url");
+        assert!(http_request_with_cookies(&url, "a=1; b=2").contains("\r\nCookie: a=1; b=2\r\n"));
+        assert!(!http_request(&url).contains("Cookie:"));
     }
 }

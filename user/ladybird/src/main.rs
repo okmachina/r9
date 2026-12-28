@@ -23,8 +23,8 @@ use core::ffi::CStr;
 use core::fmt;
 use jetstream_9p::core as p9;
 use ladybird::{
-    Browser, MAXRPC, Response, Server, Transport, http_request, parse_response, parse_url,
-    read_to_end_with, write_all_with,
+    Browser, MAXRPC, Response, Server, Transport, http_request_with_cookies, parse_response,
+    parse_url, read_to_end_with, write_all_with,
 };
 use libc::net::{NetError, dial_tcp};
 use libc::{Errstr, ORDWR, close, create, exits, fprint, read, write};
@@ -58,10 +58,10 @@ fn net_error(e: NetError) -> String {
 struct NetTransport;
 
 impl Transport for NetTransport {
-    fn fetch(&mut self, url: &str) -> Result<Response, String> {
+    fn fetch(&mut self, url: &str, cookie_header: &str) -> Result<Response, String> {
         let parsed = parse_url(url)?;
         let mut conn = dial_tcp(&parsed.host, parsed.port).map_err(net_error)?;
-        let request = http_request(&parsed);
+        let request = http_request_with_cookies(&parsed, cookie_header);
         write_all_with(request.as_bytes(), |bytes| conn.write(bytes).map_err(net_error))?;
         let raw = read_to_end_with(|buf| conn.read(buf).map_err(net_error))?;
         parse_response(&raw)
