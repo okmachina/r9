@@ -31,8 +31,14 @@ class basic_string_view {
         return size_ >= p.size_ && substr(size_ - p.size_) == p;
     }
     constexpr size_type find(basic_string_view needle, size_type pos = 0) const noexcept {
-        if (needle.empty()) return pos <= size_ ? pos : npos;
-        for (size_type i = pos; i + needle.size_ <= size_; ++i)
+        // Subtraction-based bound: i + needle.size_ wraps for a huge
+        // pos (npos), which used to walk off the end. Check pos first,
+        // then compare against size_ - needle.size_ (no wrap: the
+        // needle fits, checked just above).
+        if (pos > size_) return npos;
+        if (needle.empty()) return pos;
+        if (needle.size_ > size_ - pos) return npos;
+        for (size_type i = pos; i <= size_ - needle.size_; ++i)
             if (substr(i, needle.size_) == needle) return i;
         return npos;
     }

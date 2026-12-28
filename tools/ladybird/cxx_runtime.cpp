@@ -31,18 +31,39 @@ struct Block {
 };
 constexpr std::size_t kAlign = 16;
 constexpr std::size_t kHeader = 16;
+constexpr std::size_t kMax = ~std::size_t{0};
 Block* g_free = nullptr;
 char* g_break = nullptr;
 
+// Overflow-checked arithmetic: a wrapped size must never reach brk or
+// the free list, where it would hand back a tiny block for a huge
+// request. Callers turn a false here into nullptr (nothrow) or abort
+// (throwing operator new), with the heap untouched.
+bool add_checked(std::size_t a, std::size_t b, std::size_t* out) {
+    if (a > kMax - b) return false;
+    *out = a + b;
+    return true;
+}
+// a must be a power of two.
+bool round_up_checked(std::size_t n, std::size_t a, std::size_t* out) {
+    if (n > kMax - (a - 1)) return false;
+    *out = (n + a - 1) & ~(a - 1);
+    return true;
+}
 std::size_t round_up(std::size_t n, std::size_t a) { return (n + a - 1) & ~(a - 1); }
 
 bool grow(std::size_t need) {
     if (!g_break) g_break = reinterpret_cast<char*>(round_up(reinterpret_cast<std::uintptr_t>(&end), kAlign));
-    std::size_t chunk = round_up(need, 4096);
+    std::size_t chunk = 0;
+    if (!round_up_checked(need, 4096, &chunk)) return false;
     if (chunk < 65536) chunk = 65536;
     char* old = g_break;
-    if (r9_brk(old + chunk) < 0) return false;
-    g_break = old + chunk;
+    // Reject before brk: old + chunk wrapping would ask the kernel to
+    // shrink/move the break to a low address and corrupt the heap.
+    std::size_t new_break = 0;
+    if (!add_checked(reinterpret_cast<std::uintptr_t>(old), chunk, &new_break)) return false;
+    if (r9_brk(reinterpret_cast<char*>(new_break)) < 0) return false;
+    g_break = reinterpret_cast<char*>(new_break);
     auto* b = reinterpret_cast<Block*>(old);
     b->size = chunk;
     b->next = nullptr;
@@ -51,14 +72,16 @@ bool grow(std::size_t need) {
     while (*link && *link < b) link = &(*link)->next;
     b->next = *link;
     *link = b;
-    if (b->next && reinterpret_cast<char*>(b) + b->size == reinterpret_cast<char*>(b->next)) {
+    if (b->next && reinterpret_cast<char*>(b) + b->size == reinterpret_cast<char*>(b->next) &&
+        b->size <= kMax - b->next->size) {
         b->size += b->next->size;
         b->next = b->next->next;
     }
     if (link != &g_free) {
         // Find predecessor to coalesce backwards.
         for (Block* p = g_free; p; p = p->next)
-            if (p->next == b && reinterpret_cast<char*>(p) + p->size == reinterpret_cast<char*>(b)) {
+            if (p->next == b && reinterpret_cast<char*>(p) + p->size == reinterpret_cast<char*>(b) &&
+                p->size <= kMax - b->size) {
                 p->size += b->size;
                 p->next = b->next;
                 break;
@@ -68,20 +91,28 @@ bool grow(std::size_t need) {
 }
 
 void* alloc(std::size_t n, std::size_t align) {
+    if (align == 0 || (align & (align - 1))) return nullptr; // not a power of two
     if (align < kAlign) align = kAlign;
-    std::size_t need = round_up(n + kHeader + align, kAlign);
+    // Worst-case layout: aligned payload sits at most align bytes into
+    // the block (block starts are kAlign-aligned), header word before
+    // it. Every step checked: SIZE_MAX / over-aligned requests fail
+    // here, before any brk, leaving the heap usable.
+    std::size_t need = 0;
+    if (!add_checked(n, kHeader, &need) || !add_checked(need, align, &need) ||
+        !round_up_checked(need, kAlign, &need))
+        return nullptr;
     for (int attempt = 0; attempt < 2; ++attempt) {
         for (Block** link = &g_free; *link; link = &(*link)->next) {
             Block* b = *link;
             if (b->size < need) continue;
-            char* payload = reinterpret_cast<char*>(b) + kHeader;
-            char* aligned = reinterpret_cast<char*>(
-                round_up(reinterpret_cast<std::uintptr_t>(payload), align));
-            // Header sits immediately before the aligned payload; store
-            // block start offset in the word before it for free().
-            if (aligned - reinterpret_cast<char*>(b) < static_cast<std::ptrdiff_t>(kHeader))
-                continue;
-            std::size_t used = round_up((aligned - reinterpret_cast<char*>(b)) + n, kAlign);
+            std::uintptr_t base = reinterpret_cast<std::uintptr_t>(b);
+            std::uintptr_t aligned_addr = 0;
+            if (!round_up_checked(base + kHeader, align, &aligned_addr)) continue;
+            std::size_t offset = static_cast<std::size_t>(aligned_addr - base);
+            if (offset < kHeader || offset > b->size || n > b->size - offset) continue;
+            std::size_t used = 0;
+            if (!round_up_checked(offset + n, kAlign, &used) || used > b->size) continue;
+            char* aligned = reinterpret_cast<char*>(aligned_addr);
             if (b->size - used >= kHeader + kAlign) {
                 auto* rest = reinterpret_cast<Block*>(reinterpret_cast<char*>(b) + used);
                 rest->size = b->size - used;
@@ -109,12 +140,14 @@ void dealloc(void* p) noexcept {
     while (*link && *link < b) link = &(*link)->next;
     b->next = *link;
     *link = b;
-    if (b->next && reinterpret_cast<char*>(b) + b->size == reinterpret_cast<char*>(b->next)) {
+    if (b->next && reinterpret_cast<char*>(b) + b->size == reinterpret_cast<char*>(b->next) &&
+        b->size <= kMax - b->next->size) {
         b->size += b->next->size;
         b->next = b->next->next;
     }
     for (Block* q = g_free; q; q = q->next)
-        if (q->next == b && reinterpret_cast<char*>(q) + q->size == reinterpret_cast<char*>(b)) {
+        if (q->next == b && reinterpret_cast<char*>(q) + q->size == reinterpret_cast<char*>(b) &&
+            q->size <= kMax - b->size) {
             q->size += b->size;
             q->next = b->next;
             break;
@@ -160,12 +193,20 @@ void* operator new(std::size_t n, std::align_val_t a) {
     return p;
 }
 void* operator new[](std::size_t n, std::align_val_t a) { return operator new(n, a); }
+void* operator new(std::size_t n, std::align_val_t a, const std::nothrow_t&) noexcept {
+    return alloc(n ? n : 1, static_cast<std::size_t>(a));
+}
+void* operator new[](std::size_t n, std::align_val_t a, const std::nothrow_t& t) noexcept {
+    return operator new(n, a, t);
+}
 void operator delete(void* p) noexcept { dealloc(p); }
 void operator delete[](void* p) noexcept { dealloc(p); }
 void operator delete(void* p, std::size_t) noexcept { dealloc(p); }
 void operator delete[](void* p, std::size_t) noexcept { dealloc(p); }
 void operator delete(void* p, std::align_val_t) noexcept { dealloc(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { dealloc(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { dealloc(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { dealloc(p); }
 
 // Compiler-emitted memory functions.
 extern "C" void* memcpy(void* dst, const void* src, std::size_t n) {

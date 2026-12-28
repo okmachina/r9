@@ -23,7 +23,12 @@ and only this works:
   memcpy/memmove/memset/memcmp.
 - Heap: first-fit free list with splitting/coalescing over Plan 9
   `brk` growth; operator new/delete incl. array, sized, aligned and
-  nothrow forms.
+  nothrow forms. Size/alignment arithmetic is overflow-checked before
+  any `brk`: impossible requests return nullptr (nothrow) or abort
+  (throwing) with the heap untouched. `vector` storage uses the
+  aligned new/delete pair (over-aligned `T` works), its size/growth
+  arithmetic is checked against `max_size()`, and aliased
+  `push_back(v[0])`/`emplace_back` across growth is preserved.
 
 Honest limits: no exceptions (failed throwing `operator new` aborts
 with a message, no `std::bad_alloc`), no RTTI, no threads or

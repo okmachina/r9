@@ -17,8 +17,8 @@ template <typename T> constexpr T&& forward(remove_reference_t<T>&& v) noexcept 
     return static_cast<T&&>(v);
 }
 template <typename T> constexpr void swap(T& a, T& b) {
-    T t = move(a);
-    a = move(b);
-    b = move(t);
+    T t = std::move(a);
+    a = std::move(b);
+    b = std::move(t);
 }
 } // namespace std

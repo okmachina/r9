@@ -11,11 +11,15 @@ void* operator new(std::size_t, const std::nothrow_t&) noexcept;
 void* operator new[](std::size_t, const std::nothrow_t&) noexcept;
 void* operator new(std::size_t, std::align_val_t);
 void* operator new[](std::size_t, std::align_val_t);
+void* operator new(std::size_t, std::align_val_t, const std::nothrow_t&) noexcept;
+void* operator new[](std::size_t, std::align_val_t, const std::nothrow_t&) noexcept;
 void operator delete(void*) noexcept;
 void operator delete[](void*) noexcept;
 void operator delete(void*, std::size_t) noexcept;
 void operator delete[](void*, std::size_t) noexcept;
 void operator delete(void*, std::align_val_t) noexcept;
 void operator delete[](void*, std::align_val_t) noexcept;
+void operator delete(void*, std::size_t, std::align_val_t) noexcept;
+void operator delete[](void*, std::size_t, std::align_val_t) noexcept;
 inline void* operator new(std::size_t, void* p) noexcept { return p; }
 inline void* operator new[](std::size_t, void* p) noexcept { return p; }
