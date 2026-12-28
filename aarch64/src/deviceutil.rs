@@ -21,7 +21,7 @@ pub fn map_device_register(
         &mut vmtrait_impl,
         id,
         &page_physrange,
-        vm::next_free_device_page4k(),
+        vm::next_free_device_range(page_physrange.size(), page_size),
         vm::Entry::rw_device(),
         page_size,
         vm::RootPageTableType::Kernel,
