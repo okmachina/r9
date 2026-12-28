@@ -788,7 +788,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 48] = [
+const BIND_OUTPUT: [&str; 49] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -808,6 +808,7 @@ const BIND_OUTPUT: [&str; 48] = [
     "% ls .",
     "bind",
     "cat",
+    "chmod",
     "echo",
     "exportfs",
     "factor",
