@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 58] = [
+const SHELL_INPUT: [&[u8]; 61] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -760,6 +760,12 @@ const SHELL_INPUT: [&[u8]; 58] = [
     b"cat /proc/bookmarks\r",
     b"echo 'example.test session=abc' > /proc/cookies\r",
     b"cat /proc/cookies\r",
+    // Downloads: empty records, an about: write refused, and
+    // still empty afterwards — the mounted 9P path exercised
+    // without guest networking.
+    b"cat /proc/downloads\r",
+    b"echo about:tabs > /proc/downloads\r",
+    b"cat /proc/downloads\r",
     b"unmount /proc\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
@@ -914,7 +920,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 42] = [
+const SERVE_OUTPUT: [&str; 46] = [
     "% ladybird &",
     "% sleep 1",
     "% mount '#s/ladybird' /proc",
@@ -934,6 +940,10 @@ const SERVE_OUTPUT: [&str; 42] = [
     "% echo 'example.test session=abc' > /proc/cookies",
     "% cat /proc/cookies",
     "example.test session=abc",
+    "% cat /proc/downloads",
+    "% echo about:tabs > /proc/downloads",
+    "echo: write error: cannot download about:",
+    "% cat /proc/downloads",
     "% unmount /proc",
     "% exportfs boot /bin &",
     "% sleep 1",
