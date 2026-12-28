@@ -28,9 +28,10 @@
 //! bookmark for that URL, writing `-url` removes it.  Both are
 //! in-memory only: nothing persists across a reboot yet.  Cookies
 //! are sent on fetch and stored from `Set-Cookie` response headers,
-//! scoped by exact host match only — no domain, path, expiry or
-//! secure semantics yet.  Those are the honest limits of the
-//! minimal semantics.
+//! scoped by exact host match only — no domain, path or expiry
+//! semantics yet.  This engine is HTTP-only, so a `Secure` cookie
+//! is refused rather than stripped and sent over plaintext.  Those
+//! are the honest limits of the minimal semantics.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
@@ -73,6 +74,8 @@ pub struct Response {
     pub body: Vec<u8>,
     /// `Set-Cookie` header values, as `name=value` pairs with any
     /// attributes stripped; the browser stores them host-scoped.
+    /// A `Secure` cookie is dropped here, not stripped: this
+    /// engine is HTTP-only and must not send it over plaintext.
     pub set_cookies: Vec<String>,
 }
 
@@ -151,10 +154,12 @@ pub fn http_request(url: &Url) -> String {
 
 /// As [`http_request`], with a Cookie header when `cookie_header`
 /// is not empty.  The header value comes from the browser's jar,
-/// whose writes reject embedded newlines, so it cannot inject
+/// whose writes share the validation below; it is checked again
+/// here, at the boundary, and an invalid value is omitted whole
+/// rather than copied into the request, so it cannot inject
 /// further headers.
 pub fn http_request_with_cookies(url: &Url, cookie_header: &str) -> String {
-    let cookie = if cookie_header.is_empty() {
+    let cookie = if cookie_header.is_empty() || !valid_cookie_header(cookie_header) {
         String::new()
     } else {
         format!("Cookie: {cookie_header}\r\n")
@@ -247,11 +252,18 @@ pub fn parse_response(raw: &[u8]) -> Result<Response, String> {
         .skip(1)
         .filter_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("set-cookie").then(|| {
-                // name=value only; attributes (Path, Expires, ...)
-                // are not honoured yet, as the module docs say.
-                value.trim().split(';').next().unwrap_or("").trim().to_string()
-            })
+            if !name.trim().eq_ignore_ascii_case("set-cookie") {
+                return None;
+            }
+            // name=value only; attributes (Path, Expires, ...) are
+            // not honoured yet, as the module docs say — except
+            // Secure, which is honoured by refusal: this engine is
+            // HTTP-only, so the cookie is dropped whole rather
+            // than stripped and later sent over plaintext.
+            if has_secure_attribute(value) {
+                return None;
+            }
+            Some(value.trim().split(';').next().unwrap_or("").trim().to_string())
         })
         .filter(|pair| pair.contains('='))
         .collect();
@@ -348,6 +360,70 @@ impl Tab {
     }
 }
 
+/// A cookie name is an RFC 6265 token: ASCII alphanumerics and
+/// `!#$%&'*+-.^_`|~`, nothing else — no separators, controls,
+/// DEL, whitespace or non-ASCII bytes.
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// A cookie value is RFC 6265 cookie-octets: printable ASCII
+/// except space, `"`, `,`, `;` and `\\` — so no controls (NUL,
+/// BEL, CR, LF included), DEL or non-ASCII bytes.  The empty
+/// value is valid: it deletes, on both the local and the peer
+/// path.
+fn valid_cookie_value(value: &str) -> bool {
+    value.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+}
+
+/// The one validation both cookie ingress paths share — a local
+/// jar write and a received `Set-Cookie` — so neither can store
+/// what the other refuses, and nothing invalid reaches the
+/// outgoing Cookie header.
+fn valid_cookie(name: &str, value: &str) -> bool {
+    valid_cookie_name(name) && valid_cookie_value(value)
+}
+
+/// A whole Cookie header value, `name=value; name=value`, each
+/// pair valid as above.  Checked again where the request is
+/// built, at the boundary.
+fn valid_cookie_header(header: &str) -> bool {
+    header.split("; ").all(|pair| match pair.split_once('=') {
+        Some((name, value)) => valid_cookie(name, value) && !value.is_empty(),
+        None => false,
+    })
+}
+
+/// Whether a `Set-Cookie` header value carries a `Secure`
+/// attribute, in any case, with or without a value.  The first
+/// `;`-separated part is the pair itself (a cookie value cannot
+/// contain `;`), the rest are attributes.
+fn has_secure_attribute(set_cookie: &str) -> bool {
+    set_cookie.split(';').skip(1).any(|attr| {
+        attr.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case("secure")
+    })
+}
+
 /// The browser: its tabs and the transport pages are fetched
 /// through.  One connection is served at a time, as r9's exportfs
 /// serves one, so the state needs no lock.
@@ -394,7 +470,7 @@ impl Browser {
     fn cookie_header(&self, host: &str) -> String {
         self.cookies
             .iter()
-            .filter(|(h, _, _)| h == host)
+            .filter(|(h, name, value)| h == host && valid_cookie(name, value))
             .map(|(_, name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("; ")
@@ -406,18 +482,26 @@ impl Browser {
     /// a bad header must not fail the page load.
     fn store_cookies(&mut self, host: &str, pairs: &[String]) {
         for pair in pairs {
+            // A Secure cookie is skipped whole, leaving any
+            // existing cookie in place: this engine is HTTP-only
+            // and must not strip the attribute and send the
+            // cookie over plaintext.  parse_response drops these
+            // too; this is the same refusal for pairs that reach
+            // the jar by any other route.
+            if has_secure_attribute(pair) {
+                continue;
+            }
             let pair = pair.split(';').next().unwrap_or("");
             let Some((name, value)) = pair.split_once('=') else { continue };
             let (name, value) = (name.trim(), value.trim());
-            // A control in either would be copied verbatim into
-            // the next request's Cookie header (an embedded CR
-            // survives line splitting), so a malformed pair is
-            // dropped whole, leaving any existing cookie in place.
-            if name.is_empty()
-                || name.contains(char::is_whitespace)
-                || name.bytes().any(|b| b.is_ascii_control())
-                || value.bytes().any(|b| b.is_ascii_control())
-            {
+            // The shared validation, as a local jar write gets: a
+            // name that is not a token or a value with a control,
+            // DEL, space, `;` or non-ASCII byte would otherwise be
+            // copied verbatim into the next request's Cookie
+            // header (an embedded CR survives line splitting), so
+            // a malformed pair is dropped whole, leaving any
+            // existing cookie in place.
+            if !valid_cookie(name, value) {
                 continue;
             }
             self.cookies.retain(|(h, n, _)| !(h == host && n == name));
@@ -473,10 +557,16 @@ impl Browser {
         let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
         let (name, value) =
             rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
+        // The shared validation, as a received Set-Cookie gets:
+        // the name must be a token and the value cookie-octets,
+        // so a local write cannot store a control, DEL, `;` or
+        // non-ASCII byte the peer path would refuse and then have
+        // it copied into the outgoing Cookie header.  The host is
+        // held to the same printable, separator-free shape, so it
+        // cannot corrupt the jar's one-cookie-per-line reading.
         if host.is_empty()
-            || name.is_empty()
-            || name.contains(char::is_whitespace)
-            || value.contains([';', '\r', '\n'])
+            || !host.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b'='))
+            || !valid_cookie(name, value)
         {
             return Err("bad cookie: want host name=value".into());
         }
@@ -643,10 +733,17 @@ impl Node {
 /// One served connection: the browser, the negotiated message size,
 /// and the fids, as exportfs's Fid table is.  A fid opened on `new`
 /// remembers the tab it created, so reading it gives that id.
+/// One fid: its number, where it stands, its open access and the
+/// tab its open created, if it stands on `new`.  The access is
+/// the Topen mode's OREAD/OWRITE/ORDWR, retained so a Tread on a
+/// write-only fid and a Twrite on a read-only one are refused
+/// rather than served; `None` is a fid not yet opened.
+type Fid = (u32, Node, Option<u8>, Option<u64>);
+
 pub struct Server {
     browser: Browser,
     msize: u32,
-    fids: Vec<(u32, Node, bool, Option<u64>)>,
+    fids: Vec<Fid>,
 }
 
 impl Server {
@@ -654,7 +751,7 @@ impl Server {
         Server { browser, msize: MAXRPC as u32, fids: Vec::new() }
     }
 
-    fn fid(&self, fid: u32) -> Result<&(u32, Node, bool, Option<u64>), String> {
+    fn fid(&self, fid: u32) -> Result<&Fid, String> {
         self.fids.iter().find(|(f, ..)| *f == fid).ok_or_else(|| "Bad fid".into())
     }
 
@@ -795,7 +892,7 @@ impl Server {
                 if self.fid(fid).is_ok() {
                     return err("Fid already in use");
                 }
-                self.fids.push((fid, Node::Root, false, None));
+                self.fids.push((fid, Node::Root, None, None));
                 p9::Rmessage::Attach { qid: Node::Root.qid() }
             }
             p9::Tmessage::Walk { fid, newfid, wname } => self.walk(fid, newfid, &wname),
@@ -850,48 +947,56 @@ impl Server {
             if newfid == fid {
                 if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
                     slot.1 = node;
-                    slot.2 = false;
+                    slot.2 = None;
                     slot.3 = None;
                 }
             } else {
-                self.fids.push((newfid, node, false, None));
+                self.fids.push((newfid, node, None, None));
             }
         }
         p9::Rmessage::Walk { qid: qids }
     }
 
     fn open(&mut self, fid: u32, mode: u8) -> p9::Rmessage {
-        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, _)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if opened {
+        if access.is_some() {
             return err("Fid already opened");
         }
         let access = mode & 3;
-        let writable =
-            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
-        if access != 0 && !writable {
+        // OEXEC is not an access this tree serves, as ndbdns's
+        // server refuses it too; the fid keeps the access it was
+        // opened with, below.
+        if access == p9::P9_OEXEC {
             return err("permission denied");
         }
-        if node.qid().ty & p9::P9_QTDIR != 0 && access != 0 {
+        let writable =
+            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
+        if access != p9::P9_OREAD && !writable {
+            return err("permission denied");
+        }
+        if node.qid().ty & p9::P9_QTDIR != 0 && access != p9::P9_OREAD {
             return err("is a directory");
         }
         // Opening new creates the tab, as acme's does; the fid
         // remembers it so a read gives its id.
         let created = if node == Node::New { Some(self.browser.new_tab()) } else { None };
         if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
-            slot.2 = true;
+            slot.2 = Some(access);
             slot.3 = created;
         }
         p9::Rmessage::Open { qid: node.qid(), iounit: self.msize - IOHDRSZ }
     }
 
     fn read(&mut self, fid: u32, offset: u64, count: u32) -> p9::Rmessage {
-        let Ok((_, node, opened, created)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, created)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if !opened {
-            return err("fid not open");
+        // OREAD or ORDWR only: a write-only fid is not readable,
+        // however the client got it opened.
+        if !matches!(access, Some(p9::P9_OREAD | p9::P9_ORDWR)) {
+            return err(if access.is_none() { "fid not open" } else { "fid not readable" });
         }
         let Some(content) = self.content(node, created) else {
             return err("file does not exist");
@@ -902,11 +1007,13 @@ impl Server {
     }
 
     fn write(&mut self, fid: u32, data: &Data) -> p9::Rmessage {
-        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, _)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if !opened {
-            return err("fid not open");
+        // OWRITE or ORDWR only: a read-only fid is not writable,
+        // however the client got it opened.
+        if !matches!(access, Some(p9::P9_OWRITE | p9::P9_ORDWR)) {
+            return err(if access.is_none() { "fid not open" } else { "fid not writable" });
         }
         let text = String::from_utf8_lossy(&data.0).into_owned();
         let result = match node {
@@ -1361,10 +1468,160 @@ mod tests {
     }
 
     #[test]
+    fn fid_access_is_enforced() {
+        // The Topen access is retained per fid: a Twrite on an
+        // OREAD fid and a Tread on an OWRITE fid are refused, on
+        // cookies and on a tab's url/ctl alike, and the refused
+        // write changes nothing.  ORDWR does both, as before.
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, p9::P9_OREAD);
+        assert_eq!(read(&mut s, 1), "1\n");
+        // cookies, read-only: readable, not writable.
+        walk(&mut s, 2, &["cookies"]);
+        open(&mut s, 2, p9::P9_OREAD);
+        assert_eq!(read(&mut s, 2), "");
+        assert_eq!(
+            write(&mut s, 2, "example.test session=abc"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        assert_eq!(read(&mut s, 2), "", "the refused write stored nothing");
+        // cookies, write-only: writable, not readable.
+        walk(&mut s, 3, &["cookies"]);
+        open(&mut s, 3, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 3, "example.test session=abc"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 3, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        assert_eq!(read(&mut s, 2), "example.test session=abc\n", "the write landed");
+        // url, read-only: a navigate write is refused.
+        walk(&mut s, 4, &["tabs", "1", "url"]);
+        open(&mut s, 4, p9::P9_OREAD);
+        assert_eq!(
+            write(&mut s, 4, "http://example.test/"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        assert_eq!(read(&mut s, 4), "\n", "no navigation happened");
+        // url, write-only: navigates, not readable.
+        walk(&mut s, 5, &["tabs", "1", "url"]);
+        open(&mut s, 5, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 5, "http://example.test/"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 5, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        assert_eq!(read(&mut s, 4), "http://example.test/\n");
+        // ctl, read-only then write-only, the same way.
+        walk(&mut s, 6, &["tabs", "1", "ctl"]);
+        open(&mut s, 6, p9::P9_OREAD);
+        assert_eq!(
+            write(&mut s, 6, "stop"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        walk(&mut s, 7, &["tabs", "1", "ctl"]);
+        open(&mut s, 7, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 7, "stop"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 7, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        // OEXEC is not an access this tree serves, and an unopened
+        // fid still reads and writes as "fid not open".
+        walk(&mut s, 8, &["cookies"]);
+        assert!(matches!(
+            s.dispatch(p9::Tmessage::Open { fid: 8, mode: p9::P9_OEXEC }),
+            p9::Rmessage::Error { .. }
+        ));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 8, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not open".into() }
+        );
+        assert_eq!(
+            write(&mut s, 8, "example.test a=1"),
+            p9::Rmessage::Error { ename: "fid not open".into() }
+        );
+    }
+
+    #[test]
+    fn cookie_validation_is_shared_local_and_peer() {
+        // One validation for both ingress paths: what a local jar
+        // write refuses, a received Set-Cookie is dropped for,
+        // and vice versa — a name that is not a token, a value
+        // that is not cookie-octets.
+        let seen = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut b = Browser::new(Box::new(CookieFixture { seen }));
+        b.write_cookie("example.test session=abc").expect("a good cookie");
+        for bad_name in ["a;b", "a\x07b", "a\x7fb", "a b", "a(b", "a/b", "caf\u{e9}", ""] {
+            assert!(
+                b.write_cookie(&format!("example.test {bad_name}=x")).is_err(),
+                "local name refused: {bad_name:?}"
+            );
+            b.store_cookies("example.test", &[format!("{bad_name}=x")]);
+        }
+        for bad_value in
+            ["a\x07b", "a\x7fb", "a\0b", "a\rb", "a\nb", "a b", "a\"b", "a,b", "a\\b", "caf\u{e9}"]
+        {
+            assert!(
+                b.write_cookie(&format!("example.test session={bad_value}")).is_err(),
+                "local value refused: {bad_value:?}"
+            );
+            b.store_cookies("example.test", &[format!("session={bad_value}")]);
+            assert_eq!(
+                b.cookie_header("example.test"),
+                "session=abc",
+                "peer value dropped, good cookie kept: {bad_value:?}"
+            );
+        }
+        // A `;` in a local value is refused (it would split the
+        // outgoing header into a second cookie); on the peer path
+        // `;` starts the attributes, so it never reaches the
+        // value validation at all.
+        assert!(b.write_cookie("example.test session=a; b=c").is_err());
+        // A control in the local host is refused too, so the jar
+        // file's lines cannot be corrupted.
+        assert!(b.write_cookie("exam\x07ple.test a=1").is_err());
+        assert!(b.write_cookie("example.test;a=1").is_err());
+        // Token punctuation in a name and cookie-octets (base64
+        // padding included) in a value are fine on both paths.
+        b.write_cookie("example.test a-b_c.d=e+f/g==").expect("token and octets");
+        b.store_cookies("example.test", &["x!y=z~w".into()]);
+        assert_eq!(b.cookie_header("example.test"), "session=abc; a-b_c.d=e+f/g==; x!y=z~w");
+        // Secure, in any case or shape, is skipped whole on this
+        // HTTP-only engine — never stripped and sent over
+        // plaintext — and does not replace or delete the cookie
+        // already in the jar.  Other attributes still strip.
+        for secure in [
+            "session=evil; Secure",
+            "session=evil; secure=1",
+            "session=evil; Path=/; SECURE",
+            "session=; Secure",
+            "fresh=1; Secure; HttpOnly",
+        ] {
+            b.store_cookies("example.test", &[secure.into()]);
+        }
+        assert_eq!(b.cookie_header("example.test"), "session=abc; a-b_c.d=e+f/g==; x!y=z~w");
+        b.store_cookies("example.test", &["theme=dark; Path=/; HttpOnly".into()]);
+        assert!(b.cookie_header("example.test").ends_with("theme=dark"));
+        // And at the boundary: an invalid Cookie header value is
+        // omitted whole from the request, never copied in.
+        let url = parse_url("http://example.test/").expect("a url");
+        for bad in ["a=b\r\nX-Test: injected", "a=\x07b", "a;b=c", "a b=c", "=c", "a="] {
+            assert!(
+                !http_request_with_cookies(&url, bad).contains("Cookie:"),
+                "invalid header omitted: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn set_cookie_parsing_and_request_header() {
         let raw = b"HTTP/1.0 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\n\
+                    Set-Cookie: c=3; Secure\r\nSet-Cookie: d=4; Path=/; secure\r\n\
                     X-Other: nope\r\n\r\nbody";
         let response = parse_response(raw).expect("a response");
+        // Secure cookies are dropped at parse, not stripped: this
+        // engine is HTTP-only.
         assert_eq!(response.set_cookies, ["a=1", "b=2"]);
         let url = parse_url("http://example.test/").expect("a url");
         assert!(http_request_with_cookies(&url, "a=1; b=2").contains("\r\nCookie: a=1; b=2\r\n"));
