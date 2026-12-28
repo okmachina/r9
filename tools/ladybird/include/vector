@@ -1,0 +1,71 @@
+#pragma once
+#include <cstddef>
+#include <new>
+#include <utility>
+namespace std {
+// Minimal vector: contiguous storage via operator new, geometric growth,
+// move semantics. No allocator parameter, no exceptions: allocation
+// failure aborts in the runtime (documented limit, #125).
+template <typename T>
+class vector {
+  public:
+    using value_type = T;
+    using size_type = size_t;
+    vector() noexcept = default;
+    explicit vector(size_type n) { resize(n); }
+    vector(size_type n, const T& v) { reserve(n); for (size_type i=0;i<n;++i) push_back(v); }
+    vector(const vector& o) { reserve(o.size_); for (auto& v : o) push_back(v); }
+    vector(vector&& o) noexcept : data_(o.data_), size_(o.size_), cap_(o.cap_) {
+        o.data_ = nullptr; o.size_ = o.cap_ = 0;
+    }
+    vector& operator=(vector o) noexcept { swap(o); return *this; }
+    ~vector() { clear(); operator delete(data_); }
+    void swap(vector& o) noexcept {
+        std::swap(data_, o.data_); std::swap(size_, o.size_); std::swap(cap_, o.cap_);
+    }
+    size_type size() const noexcept { return size_; }
+    size_type capacity() const noexcept { return cap_; }
+    bool empty() const noexcept { return size_ == 0; }
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    T* begin() noexcept { return data_; }
+    T* end() noexcept { return data_ + size_; }
+    const T* begin() const noexcept { return data_; }
+    const T* end() const noexcept { return data_ + size_; }
+    T& operator[](size_type i) noexcept { return data_[i]; }
+    const T& operator[](size_type i) const noexcept { return data_[i]; }
+    T& front() noexcept { return data_[0]; }
+    T& back() noexcept { return data_[size_ - 1]; }
+    void reserve(size_type n) {
+        if (n <= cap_) return;
+        T* fresh = static_cast<T*>(operator new(n * sizeof(T)));
+        for (size_type i = 0; i < size_; ++i) {
+            new (&fresh[i]) T(move(data_[i]));
+            data_[i].~T();
+        }
+        operator delete(data_);
+        data_ = fresh;
+        cap_ = n;
+    }
+    void resize(size_type n) {
+        if (n < size_) { for (size_type i = n; i < size_; ++i) data_[i].~T(); size_ = n; return; }
+        reserve(n);
+        for (size_type i = size_; i < n; ++i) new (&data_[i]) T();
+        size_ = n;
+    }
+    void clear() noexcept { for (size_type i = 0; i < size_; ++i) data_[i].~T(); size_ = 0; }
+    void push_back(const T& v) { if (size_ == cap_) reserve(cap_ ? cap_ * 2 : 4); new (&data_[size_++]) T(v); }
+    void push_back(T&& v) { if (size_ == cap_) reserve(cap_ ? cap_ * 2 : 4); new (&data_[size_++]) T(move(v)); }
+    template <typename... Args> T& emplace_back(Args&&... args) {
+        if (size_ == cap_) reserve(cap_ ? cap_ * 2 : 4);
+        new (&data_[size_]) T(forward<Args>(args)...);
+        return data_[size_++];
+    }
+    void pop_back() noexcept { data_[--size_].~T(); }
+
+  private:
+    T* data_ = nullptr;
+    size_type size_ = 0;
+    size_type cap_ = 0;
+};
+} // namespace std

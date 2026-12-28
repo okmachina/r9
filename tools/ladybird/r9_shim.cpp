@@ -10,6 +10,7 @@ using uint64_t = __UINT64_TYPE__;
 namespace {
 
 constexpr uint64_t kExits = 8;
+constexpr uint64_t kBrk = 24;
 constexpr uint64_t kPwrite = 51;
 
 inline uint64_t syscall6(uint64_t nr, uint64_t a0,
@@ -47,12 +48,16 @@ extern "C" [[noreturn]] void r9_exits(const char* status) {
     }
 }
 
+extern "C" long r9_brk(void* addr) {
+    return static_cast<long>(
+        syscall6(kBrk, reinterpret_cast<uint64_t>(addr), 0, 0, 0, 0, 0));
+}
+
 // The kernel enters at _start with argc/argv in registers (see
-// user/libc runtime). No constructors run yet: .init_array support is
-// part of the real C++ runtime work, tracked in the prerequisites audit.
-extern "C" void main(int argc, const char* const* argv);
+// user/libc runtime). Global constructors, heap and atexit live in
+// cxx_runtime.cpp (#125).
+extern "C" [[noreturn]] void r9_cxx_start(int argc, const char* const* argv);
 
 extern "C" [[noreturn]] void _start(int argc, const char* const* argv) {
-    main(argc, argv);
-    r9_exits("main");
+    r9_cxx_start(argc, argv);
 }

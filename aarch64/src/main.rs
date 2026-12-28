@@ -343,6 +343,10 @@ static RM: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/rm"));
 /// chmod, built by xtask (user/chmod).
 static CHMOD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/chmod"));
 
+/// cxxhello, built by xtask with clang (tools/ladybird): the C++23
+/// freestanding runtime subset proof (#125).
+static CXXHELLO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cxxhello"));
+
 /// exportfs, built by xtask (user/exportfs).
 static EXPORTFS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exportfs"));
 
@@ -354,6 +358,7 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "bind", data: BIND },
     BootFile { name: "cat", data: CAT },
     BootFile { name: "chmod", data: CHMOD },
+    BootFile { name: "cxxhello", data: CXXHELLO },
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
