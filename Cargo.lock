@@ -684,6 +684,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndbdns"
+version = "0.1.0"
+dependencies = [
+ "jetstream_9p",
+ "jetstream_wireformat",
+ "r9-libc",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
