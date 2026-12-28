@@ -14,7 +14,22 @@
 //! tabs/<id>/html      the page source
 //! tabs/<id>/ctl       write back, forward, reload, stop or close
 //! tabs/<id>/event     navigation and load events, one per line
+//! tabs/<id>/history   visited URLs, one per line, current marked *
+//! cookies             the cookie jar, one cookie per line
+//! bookmarks           bookmarked pages, one per line
 //! ```
+//!
+//! `history` is read-only: each line is two spaces and a URL, or
+//! `* ` and the URL the tab stands on; ctl back/forward move the
+//! mark.  `cookies` reads as `host name=value` lines; writing such
+//! a line sets or replaces that cookie, writing `host name=` with
+//! an empty value deletes it.  `bookmarks` reads as `url title`
+//! lines (title may be empty); writing one adds or replaces the
+//! bookmark for that URL, writing `-url` removes it.  Both are
+//! in-memory only: nothing persists across a reboot yet, and
+//! cookies are stored, not yet sent — the transport has no header
+//! hook until the Ladybird phases give it one.  Those are the
+//! honest limits of the minimal semantics.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
@@ -304,11 +319,21 @@ pub struct Browser {
     transport: Box<dyn Transport>,
     tabs: Vec<Tab>,
     next_id: u64,
+    /// The cookie jar: (host, name, value), in set order.
+    cookies: Vec<(String, String, String)>,
+    /// Bookmarks: (url, title), in added order.
+    bookmarks: Vec<(String, String)>,
 }
 
 impl Browser {
     pub fn new(transport: Box<dyn Transport>) -> Browser {
-        Browser { transport, tabs: Vec::new(), next_id: 1 }
+        Browser {
+            transport,
+            tabs: Vec::new(),
+            next_id: 1,
+            cookies: Vec::new(),
+            bookmarks: Vec::new(),
+        }
     }
 
     fn tab(&self, id: u64) -> Option<&Tab> {
@@ -352,6 +377,52 @@ impl Browser {
         tab.body = body;
         tab.html = html;
         tab.events.push_str(&format!("{id} load {}\n", url.trim()));
+        Ok(())
+    }
+
+    /// A write to `cookies`: `host name=value` sets or replaces,
+    /// `host name=` deletes.  Anything else is an error, so a
+    /// script learns its line was not a cookie.
+    fn write_cookie(&mut self, text: &str) -> Result<(), String> {
+        if text.trim().contains('\n') {
+            return Err("bad cookie: one cookie per write".into());
+        }
+        let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
+        let (name, value) =
+            rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
+        if host.is_empty() || name.is_empty() || name.contains(char::is_whitespace) {
+            return Err("bad cookie: want host name=value".into());
+        }
+        self.cookies.retain(|(h, n, _)| !(h == host && n == name));
+        if !value.is_empty() {
+            self.cookies.push((host.into(), name.into(), value.into()));
+        }
+        Ok(())
+    }
+
+    /// A write to `bookmarks`: `url title` adds or replaces by
+    /// URL, `-url` removes.  The URL must parse, as a bookmark a
+    /// tab cannot navigate to is a typo, not a bookmark.
+    fn write_bookmark(&mut self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.contains('\n') {
+            return Err("bad bookmark: one bookmark per write".into());
+        }
+        if let Some(url) = text.strip_prefix('-') {
+            let before = self.bookmarks.len();
+            self.bookmarks.retain(|(u, _)| u != url.trim());
+            if self.bookmarks.len() == before {
+                return Err("no such bookmark".into());
+            }
+            return Ok(());
+        }
+        let (url, title) = match text.split_once(char::is_whitespace) {
+            Some((u, t)) => (u, t.trim()),
+            None => (text, ""),
+        };
+        parse_url(url)?;
+        self.bookmarks.retain(|(u, _)| u != url);
+        self.bookmarks.push((url.into(), title.into()));
         Ok(())
     }
 
@@ -439,11 +510,13 @@ enum Node {
     Root,
     New,
     Tabs,
+    Cookies,
+    Bookmarks,
     Tab(u64),
     File(u64, &'static str),
 }
 
-const TAB_FILES: [&str; 6] = ["url", "title", "body", "html", "ctl", "event"];
+const TAB_FILES: [&str; 7] = ["url", "title", "body", "html", "ctl", "event", "history"];
 
 impl Node {
     fn qid(&self) -> p9::Qid {
@@ -451,6 +524,8 @@ impl Node {
             Node::Root => (p9::P9_QTDIR, 0),
             Node::New => (p9::P9_QTFILE, 1),
             Node::Tabs => (p9::P9_QTDIR, 2),
+            Node::Cookies => (p9::P9_QTFILE, 3),
+            Node::Bookmarks => (p9::P9_QTFILE, 4),
             Node::Tab(id) => (p9::P9_QTDIR, 0x100 + id * 16),
             Node::File(id, name) => {
                 let i = TAB_FILES.iter().position(|f| f == name).unwrap_or(0) as u64;
@@ -465,6 +540,8 @@ impl Node {
             Node::Root => "/".into(),
             Node::New => "new".into(),
             Node::Tabs => "tabs".into(),
+            Node::Cookies => "cookies".into(),
+            Node::Bookmarks => "bookmarks".into(),
             Node::Tab(id) => format!("{id}"),
             Node::File(_, name) => name.to_string(),
         }
@@ -474,6 +551,7 @@ impl Node {
         match self {
             Node::Root | Node::Tabs | Node::Tab(_) => p9::P9_DMDIR | 0o555,
             Node::New => 0o444,
+            Node::Cookies | Node::Bookmarks => 0o644,
             Node::File(_, "url" | "ctl") => 0o644,
             Node::File(..) => 0o444,
         }
@@ -519,7 +597,9 @@ impl Server {
     /// as the id of the tab its open created.
     fn content(&self, node: Node, created: Option<u64>) -> Option<Vec<u8>> {
         match node {
-            Node::Root => Some(self.dir_bytes(&[Node::New, Node::Tabs])),
+            Node::Root => {
+                Some(self.dir_bytes(&[Node::New, Node::Tabs, Node::Cookies, Node::Bookmarks]))
+            }
             Node::Tabs => {
                 let nodes: Vec<Node> = self.browser.tabs.iter().map(|t| Node::Tab(t.id)).collect();
                 Some(self.dir_bytes(&nodes))
@@ -530,6 +610,26 @@ impl Server {
                 Some(self.dir_bytes(&nodes))
             }
             Node::New => Some(format!("{}\n", created.unwrap_or(0)).into_bytes()),
+            Node::Cookies => Some(
+                self.browser
+                    .cookies
+                    .iter()
+                    .map(|(h, n, v)| format!("{h} {n}={v}\n"))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            Node::Bookmarks => Some(
+                self.browser
+                    .bookmarks
+                    .iter()
+                    .map(
+                        |(u, t)| {
+                            if t.is_empty() { format!("{u}\n") } else { format!("{u} {t}\n") }
+                        },
+                    )
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
             Node::File(id, name) => {
                 let tab = self.browser.tab(id)?;
                 let text = match name {
@@ -538,6 +638,16 @@ impl Server {
                     "body" => tab.body.clone(),
                     "html" => tab.html.clone(),
                     "event" => tab.events.clone(),
+                    "history" => tab
+                        .history
+                        .iter()
+                        .enumerate()
+                        .map(
+                            |(i, u)| {
+                                if i == tab.at { format!("* {u}\n") } else { format!("  {u}\n") }
+                            },
+                        )
+                        .collect(),
                     _ => String::new(),
                 };
                 Some(text.into_bytes())
@@ -569,6 +679,8 @@ impl Server {
             }),
             (Node::Root, "new") => Ok(Node::New),
             (Node::Root, "tabs") => Ok(Node::Tabs),
+            (Node::Root, "cookies") => Ok(Node::Cookies),
+            (Node::Root, "bookmarks") => Ok(Node::Bookmarks),
             (Node::Tabs, id) => {
                 let id: u64 = id.parse().map_err(|_| "file does not exist".to_string())?;
                 self.browser.tab(id).map(|_| Node::Tab(id)).ok_or("file does not exist".into())
@@ -674,7 +786,8 @@ impl Server {
             return err("Fid already opened");
         }
         let access = mode & 3;
-        let writable = matches!(node, Node::File(_, "url" | "ctl"));
+        let writable =
+            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
         if access != 0 && !writable {
             return err("permission denied");
         }
@@ -717,6 +830,8 @@ impl Server {
         let result = match node {
             Node::File(id, "url") => self.browser.navigate(id, &text),
             Node::File(id, "ctl") => self.browser.ctl(id, &text),
+            Node::Cookies => self.browser.write_cookie(&text),
+            Node::Bookmarks => self.browser.write_bookmark(&text),
             _ => Err("permission denied".into()),
         };
         match result {
@@ -911,7 +1026,13 @@ mod tests {
         walk(&mut s, 2, &[]);
         open(&mut s, 2, 0);
         let root = read(&mut s, 2);
-        assert!(root.contains("new") && root.contains("tabs"), "root lists new and tabs");
+        assert!(
+            root.contains("new")
+                && root.contains("tabs")
+                && root.contains("cookies")
+                && root.contains("bookmarks"),
+            "root lists the tree"
+        );
         walk(&mut s, 3, &["tabs"]);
         open(&mut s, 3, 0);
         assert!(read(&mut s, 3).contains('1'), "tabs lists tab 1");
@@ -921,6 +1042,75 @@ mod tests {
         for name in TAB_FILES {
             assert!(tab.contains(name), "tab lists {name}");
         }
+    }
+
+    #[test]
+    fn history_marks_where_the_tab_stands() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        walk(&mut s, 3, &["tabs", "1", "history"]);
+        open(&mut s, 3, 0);
+        assert_eq!(read(&mut s, 3), "", "no history before navigating");
+        write(&mut s, 2, "http://example.test/");
+        write(&mut s, 2, "http://example.test/two");
+        assert_eq!(read(&mut s, 3), "  http://example.test/\n* http://example.test/two\n");
+        walk(&mut s, 4, &["tabs", "1", "ctl"]);
+        open(&mut s, 4, 1);
+        write(&mut s, 4, "back");
+        assert_eq!(read(&mut s, 3), "* http://example.test/\n  http://example.test/two\n");
+    }
+
+    #[test]
+    fn cookies_set_replace_delete() {
+        let mut s = server();
+        walk(&mut s, 1, &["cookies"]);
+        open(&mut s, 1, 2);
+        assert_eq!(read(&mut s, 1), "");
+        assert!(matches!(write(&mut s, 1, "example.test session=abc"), p9::Rmessage::Write { .. }));
+        assert!(matches!(write(&mut s, 1, "example.test theme=dark"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 1), "example.test session=abc\nexample.test theme=dark\n");
+        write(&mut s, 1, "example.test session=xyz");
+        assert_eq!(
+            read(&mut s, 1),
+            "example.test theme=dark\nexample.test session=xyz\n",
+            "replace moves to the end"
+        );
+        write(&mut s, 1, "example.test session=");
+        assert_eq!(read(&mut s, 1), "example.test theme=dark\n", "empty value deletes");
+        assert!(matches!(write(&mut s, 1, "nonsense"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "example.test a=1\nexample.test b=2\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the value"
+        );
+    }
+
+    #[test]
+    fn bookmarks_add_replace_remove() {
+        let mut s = server();
+        walk(&mut s, 1, &["bookmarks"]);
+        open(&mut s, 1, 2);
+        assert!(matches!(
+            write(&mut s, 1, "http://example.test/ Hello page"),
+            p9::Rmessage::Write { .. }
+        ));
+        assert!(matches!(write(&mut s, 1, "about:tabs"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 1), "http://example.test/ Hello page\nabout:tabs\n");
+        write(&mut s, 1, "http://example.test/ Renamed");
+        assert_eq!(read(&mut s, 1), "about:tabs\nhttp://example.test/ Renamed\n");
+        write(&mut s, 1, "-about:tabs");
+        assert_eq!(read(&mut s, 1), "http://example.test/ Renamed\n");
+        assert!(
+            matches!(write(&mut s, 1, "-about:tabs"), p9::Rmessage::Error { .. }),
+            "removing twice errors"
+        );
+        assert!(matches!(write(&mut s, 1, "not-a-url Title"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "about:tabs One\nabout:blank Two\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the title"
+        );
     }
 
     #[test]
