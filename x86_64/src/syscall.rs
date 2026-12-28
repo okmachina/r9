@@ -3,6 +3,7 @@
 use crate::boot_probe;
 use crate::cpu;
 use crate::dat;
+use crate::proc;
 use crate::vsvm;
 
 use core::arch::naked_asm;
@@ -111,8 +112,8 @@ unsafe extern "C" fn entry() {
         scratch = const dat::Mach::GS_SCRATCH,
         stack = const dat::Mach::GS_SYSCALL_STACK,
         frame_size = const core::mem::size_of::<dat::Ureg>(),
-        user_cs = const boot_probe::USER_CS,
-        user_ss = const boot_probe::USER_SS,
+        user_cs = const proc::USER_CS,
+        user_ss = const proc::USER_SS,
         syscall = sym dispatch,
         syscallret = sym ret,
         options(att_syntax)
