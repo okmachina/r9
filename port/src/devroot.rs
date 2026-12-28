@@ -1,15 +1,17 @@
 //! The root device, #/, as Plan 9's devroot: a root directory holding boot,
 //! which holds the programs the architecture registers, as Plan 9's kernel
 //! config puts its bootdir's files there.  It is also r9's name space
-//! root: bin, dev, env and proc stand in it for the directories Plan 9's
-//! /lib/namespace and boot binds put there (#//boot, #c, #e and #p), so a
+//! root: bin, dev, env, fd and proc stand in it for the directories Plan 9's
+//! /lib/namespace and boot binds put there (#//boot, #c, #e, #d and #p), so a
 //! name from the root, or a relative name from a current directory at
 //! the root, walks through them.  Walking one gives that directory's
 //! own channel, so a bind over /dev hangs on #c's root, as it did when
-//! the binds were a table in name resolution, and #/dev, #/env and
+//! the binds were a table in name resolution, and #/dev, #/env, #/fd and
 //! #/proc work here where Plan 9's #/ holds only boot.  The env entry
 //! is a plain #e attach, with no group of its own, so /env shows each
-//! process its own environment, as the bind it models does.  A
+//! process its own environment, as the bind it models does, and
+//! the fd entry is a plain #d attach, so /fd shows each process
+//! its own descriptors.  A
 //! directory the name space grows later is one more entry here.
 
 use alloc::sync::Arc;
@@ -23,7 +25,7 @@ use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dev::{self, Dev};
 use crate::error::{EGREG, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
 use crate::fcall::Stat;
-use crate::{devcons, devenv, devproc};
+use crate::{devcons, devdup, devenv, devproc};
 
 /// The root device, reached as #/.
 pub struct Root;
@@ -118,11 +120,12 @@ fn stat_for(qid: &Qid) -> crate::Result<Stat> {
 
 /// The entries of the root directory, in the order a read of it lists
 /// them: boot itself, then the directories that model the binds.
-const ENTRIES: &[&str] = &["boot", "bin", "dev", "env", "proc"];
+const ENTRIES: &[&str] = &["boot", "bin", "dev", "env", "fd", "proc"];
 
 /// The channel the root entry `name` walks to, or None if there is no
-/// such entry: boot and bin the boot directory, dev, env and proc
-/// their devices' roots, unopened, as an attach gives them.  Env's
+/// such entry: boot and bin the boot directory, dev, env, fd and
+/// proc their devices' roots, unopened, as an attach gives them.
+/// Env's
 /// attach is the plain #e one, carrying no group, so the channel
 /// shows the current process's environment, as devenv's envgrp
 /// gives it, and not the #ec configuration group.
@@ -134,6 +137,7 @@ fn entry(name: &str) -> Option<Arc<Chan>> {
         // #c/cons is, and a plain #e attach names no group to make.
         "dev" => Some(devcons::CONS.attach("").expect("devcons attach")),
         "env" => Some(devenv::ENV.attach("").expect("devenv attach")),
+        "fd" => Some(devdup::DUP.attach("").expect("devdup attach")),
         "proc" => Some(devproc::PROC.attach("").expect("devproc attach")),
         _ => None,
     }
@@ -141,7 +145,7 @@ fn entry(name: &str) -> Option<Arc<Chan>> {
 
 /// A stat record for the root entry `name`, and its device's letter,
 /// as a read of the root lists it: bin is the boot directory under
-/// that name, and dev, env and proc are their devices' roots, with
+/// that name, and dev, env, fd and proc are their devices' roots, with
 /// their qids and modes — env's 0775, as devenv gives #e, where the
 /// others are 0555.  Env's version is 0 here: the group's version is
 /// the current process's to report, through #e's own stat, and a
@@ -150,6 +154,7 @@ fn entry_stat(name: &str) -> (char, Stat) {
     let (dc, qid, mode) = match name {
         "dev" => ('c', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         "env" => ('e', Qid { path: 0, kind: QTDIR }, DMDIR | 0o775),
+        "fd" => ('d', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         "proc" => ('p', Qid { path: 0, kind: QTDIR }, DIR_MODE),
         _ => ('/', Qid { path: QBOOT, kind: QTDIR }, DIR_MODE),
     };
@@ -437,9 +442,9 @@ mod tests {
         // offset, as a directory read is.
         let c = open_name("#/", OREAD, &pgrp, &crate::dev::root()).expect("#/");
         let buf = read(&c, 0, 4096).expect("a dir read");
-        assert_eq!(names(&buf), ["boot", "bin", "dev", "env", "proc"], "the root's entries");
+        assert_eq!(names(&buf), ["boot", "bin", "dev", "env", "fd", "proc"], "the root's entries");
         // Each entry's record is its directory's: bin the boot
-        // directory under that name, dev, env and proc their
+        // directory under that name, dev, env, fd and proc their
         // devices' roots, with their letters, qids and modes.
         let mut rest = &buf[..];
         let mut records = Vec::new();
@@ -459,6 +464,7 @@ mod tests {
                 ('/', "bin", QBOOT, QTDIR, DMDIR | 0o555),
                 ('c', "dev", 0, QTDIR, DMDIR | 0o555),
                 ('e', "env", 0, QTDIR, DMDIR | 0o775),
+                ('d', "fd", 0, QTDIR, DMDIR | 0o555),
                 ('p', "proc", 0, QTDIR, DMDIR | 0o555),
             ],
             "the entries' records"

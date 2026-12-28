@@ -447,28 +447,32 @@ fn args(info: &ProcInfo) -> Vec<u8> {
 /// directory.
 fn fds(info: &ProcInfo) -> Vec<u8> {
     let mut out = Vec::new();
-    info.fds.with(|fds| {
+    info.fds().with(|fds| {
         for (fd, chan) in fds.iter().enumerate() {
             let Some(chan) = chan else { continue };
-            let mode = match chan.mode() {
-                OREAD => "r ",
-                OWRITE => " w",
-                ORDWR => "rw",
-                _ => "??",
-            };
-            out.extend_from_slice(
-                format!(
-                    "{fd:>3} {mode} {} {:016x} {:02x} {:>8}\n",
-                    chan.dev().dc(),
-                    chan.qid().path,
-                    chan.qid().kind,
-                    chan.offset()
-                )
-                .as_bytes(),
-            );
+            out.extend_from_slice(fdprint(fd, chan).as_bytes());
         }
     });
     out
+}
+
+/// One descriptor's line, as Plan 9's procfdprint writes it for
+/// a single channel: devdup's ctl file reads as this, as
+/// dupread calls procfdprint for the one descriptor.
+pub(crate) fn fdprint(fd: usize, chan: &Chan) -> String {
+    let mode = match chan.mode() {
+        OREAD => "r ",
+        OWRITE => " w",
+        ORDWR => "rw",
+        _ => "??",
+    };
+    format!(
+        "{fd:>3} {mode} {} {:016x} {:02x} {:>8}\n",
+        chan.dev().dc(),
+        chan.qid().path,
+        chan.qid().kind,
+        chan.offset()
+    )
 }
 
 /// The flag string for a mount, as Plan 9's int2flag: empty for no
@@ -679,7 +683,7 @@ fn stop_wait(
 /// and then drop the channel, so closing it can't block on the
 /// table.
 fn close_one(info: &ProcInfo, fd: usize) -> crate::Result<()> {
-    let chan = info.fds.with(|fds| fds.get_mut(fd).map(|slot| slot.take()).unwrap_or(None));
+    let chan = info.fds().with(|fds| fds.get_mut(fd).map(|slot| slot.take()).unwrap_or(None));
     match chan {
         Some(chan) => {
             drop(chan);
@@ -692,7 +696,7 @@ fn close_one(info: &ProcInfo, fd: usize) -> crate::Result<()> {
 /// Close all of a process's descriptors, as Plan 9's
 /// procctlclosefiles does.
 fn close_files(info: &ProcInfo) {
-    let chans = info.fds.with(|fds| fds.iter_mut().map(|slot| slot.take()).collect::<Vec<_>>());
+    let chans = info.fds().with(|fds| fds.iter_mut().map(|slot| slot.take()).collect::<Vec<_>>());
     drop(chans);
 }
 
@@ -1608,7 +1612,7 @@ mod tests {
     fn ctl_close_and_closefiles_drop_descriptors() {
         let pid = next_pid();
         let info = make_info(pid);
-        let fds = &info.fds;
+        let fds = info.fds();
         // Give it a channel on fd 0 and fd 1.
         let c0 = Chan::opened(&PROC, Qid { path: 0, kind: QTFILE }, OREAD, 0);
         let c1 = Chan::opened(&PROC, Qid { path: 0, kind: QTFILE }, OREAD, 0);
@@ -1806,7 +1810,7 @@ mod tests {
         let pid = next_pid();
         let info = make_info(pid);
         let c0 = Chan::opened(&PROC, Qid { path: 0, kind: QTFILE }, OREAD, 0);
-        info.fds.with(|table| table[0] = Some(c0));
+        info.fds().with(|table| table[0] = Some(c0));
         let fd = open_path(&format!("{pid}/fd"), OREAD).expect("fd");
         let text = read(&fd, 0, 4096).expect("a read");
         let text = core::str::from_utf8(&text).expect("utf8");
