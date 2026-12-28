@@ -409,7 +409,15 @@ impl Browser {
             let pair = pair.split(';').next().unwrap_or("");
             let Some((name, value)) = pair.split_once('=') else { continue };
             let (name, value) = (name.trim(), value.trim());
-            if name.is_empty() || name.contains(char::is_whitespace) {
+            // A control in either would be copied verbatim into
+            // the next request's Cookie header (an embedded CR
+            // survives line splitting), so a malformed pair is
+            // dropped whole, leaving any existing cookie in place.
+            if name.is_empty()
+                || name.contains(char::is_whitespace)
+                || name.bytes().any(|b| b.is_ascii_control())
+                || value.bytes().any(|b| b.is_ascii_control())
+            {
                 continue;
             }
             self.cookies.retain(|(h, n, _)| !(h == host && n == name));
@@ -1342,6 +1350,14 @@ mod tests {
         b.write_cookie("example.test extra=1").expect("write cookie");
         assert!(b.cookie_header("example.test").contains("extra=1"));
         assert!(b.write_cookie("example.test bad=a; b=c").is_err());
+        // A Set-Cookie value with an embedded control is dropped
+        // whole, not stored to be copied into the next request's
+        // Cookie header, and does not replace the good cookie.
+        b.store_cookies(
+            "example.test",
+            &["session=a\rb".into(), "theme=da\x07rk".into(), "new=x\ny".into()],
+        );
+        assert_eq!(b.cookie_header("example.test"), "session=abc; theme=dark; extra=1");
     }
 
     #[test]
