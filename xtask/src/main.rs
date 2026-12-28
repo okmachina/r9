@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 53] = [
+const SHELL_INPUT: [&[u8]; 58] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -736,10 +736,18 @@ const SHELL_INPUT: [&[u8]; 53] = [
     // Ladybird's tab file system: serve it on #s/ladybird, mount it
     // over /proc, create a tab by reading new, navigate it to
     // about:tabs by writing its url, and read the page back as
-    // body and title, then unmount.  No /net yet, so no real fetch
-    // in the guest; about: is served locally, as a browser serves
-    // it.  This runs before /bin is mounted over, so ladybird
-    // execs from the boot tree directly.
+    // body and title, then unmount.  No guest /net or DNS yet
+    // (Dot #89/#94, #90/#95), so no real fetch in the guest;
+    // about: is served locally, as a browser serves it.  When
+    // those land and QEMU exposes the deterministic fixture
+    // endpoint, this gains, before the unmount:
+    //   echo http://fixture.r9.test/ > /proc/tabs/1/url
+    //   cat /proc/tabs/1/body   (expects ladybird::FIXTURE_TEXT)
+    // with the name resolved by /net/dns and the fetch dialed
+    // through /net/tcp — the MVP acceptance on #88.  Until then
+    // that fetch cannot run in the guest and is covered on the
+    // host by ladybird's fixture tests.  This runs before /bin is
+    // mounted over, so ladybird execs from the boot tree directly.
     b"ladybird &\r",
     b"sleep 1\r",
     b"mount '#s/ladybird' /proc\r",
@@ -747,6 +755,11 @@ const SHELL_INPUT: [&[u8]; 53] = [
     b"echo about:tabs > /proc/tabs/1/url\r",
     b"cat /proc/tabs/1/body\r",
     b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/history\r",
+    b"echo 'about:tabs Open tabs' > /proc/bookmarks\r",
+    b"cat /proc/bookmarks\r",
+    b"echo 'example.test session=abc' > /proc/cookies\r",
+    b"cat /proc/cookies\r",
     b"unmount /proc\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
@@ -901,7 +914,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 34] = [
+const SERVE_OUTPUT: [&str; 42] = [
     "% ladybird &",
     "% sleep 1",
     "% mount '#s/ladybird' /proc",
@@ -913,6 +926,14 @@ const SERVE_OUTPUT: [&str; 34] = [
     "1 about:tabs",
     "% cat /proc/tabs/1/title",
     "about:tabs",
+    "% cat /proc/tabs/1/history",
+    "* about:tabs",
+    "% echo 'about:tabs Open tabs' > /proc/bookmarks",
+    "% cat /proc/bookmarks",
+    "about:tabs Open tabs",
+    "% echo 'example.test session=abc' > /proc/cookies",
+    "% cat /proc/cookies",
+    "example.test session=abc",
     "% unmount /proc",
     "% exportfs boot /bin &",
     "% sleep 1",

@@ -14,18 +14,34 @@
 //! tabs/<id>/html      the page source
 //! tabs/<id>/ctl       write back, forward, reload, stop or close
 //! tabs/<id>/event     navigation and load events, one per line
+//! tabs/<id>/history   visited URLs, one per line, current marked *
+//! cookies             the cookie jar, one cookie per line
+//! bookmarks           bookmarked pages, one per line
 //! ```
+//!
+//! `history` is read-only: each line is two spaces and a URL, or
+//! `* ` and the URL the tab stands on; ctl back/forward move the
+//! mark.  `cookies` reads as `host name=value` lines; writing such
+//! a line sets or replaces that cookie, writing `host name=` with
+//! an empty value deletes it.  `bookmarks` reads as `url title`
+//! lines (title may be empty); writing one adds or replaces the
+//! bookmark for that URL, writing `-url` removes it.  Both are
+//! in-memory only: nothing persists across a reboot yet, and
+//! cookies are stored, not yet sent — the transport has no header
+//! hook until the Ladybird phases give it one.  Those are the
+//! honest limits of the minimal semantics.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
 //! resolved by the DNS file server (`ndb/dns` model) — never sockets
-//! and never an embedded resolver, per the design on r9 #88.  Dot's
-//! `/net` (#89/#94) and DNS server (#90/#95) are not landed yet and
-//! no contract has been posted for them, so the transport is a trait:
-//! the guest implementation speaks the #88 interfaces and fails
-//! honestly until those files exist, tests use a fixture, and the
-//! tab file interface does not change when the real transport plugs
-//! in.  The engine behind it is minimal for the MVP — HTTP fetch and
+//! and never an embedded resolver, per the design on r9 #88.  The
+//! contracts are posted (#89/#90) and the client side is
+//! libc::net::dial_tcp (#98); Dot's guest `/net` transport
+//! (#89/#94) and DNS server (#90/#95) are not landed yet, so the
+//! transport is a trait: the guest implementation dials through
+//! dial_tcp and fails honestly until those files exist in the
+//! guest, tests use a fixture, and the tab file interface does not
+//! change when the guest services land.  The engine behind it is minimal for the MVP — HTTP fetch and
 //! text extraction — until the Ladybird/Lagom phases of #88 catch up;
 //! `about:` pages are served locally, as a browser serves them.
 //!
@@ -77,6 +93,18 @@ pub struct Url {
 
 pub fn parse_url(text: &str) -> Result<Url, String> {
     let text = text.trim();
+    // The authority and path are copied verbatim into the HTTP
+    // request (Host header and request line), so an interior
+    // control or space would inject headers or split the request
+    // line: reject ASCII controls and whitespace anywhere in the
+    // trimmed URL, before any dialing.  ASCII whitespace other
+    // than space is already a control.  Percent-encoded bytes
+    // (%20, %0d%0a) are not decoded and stay allowed.  Checking
+    // the whole URL also keeps controls out of about: names and
+    // the tab event log, which record the URL per line.
+    if text.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err("bad url: control or whitespace".into());
+    }
     if let Some(rest) = text.strip_prefix("about:") {
         return Ok(Url {
             scheme: "about".into(),
@@ -113,6 +141,71 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
 pub fn http_request(url: &Url) -> String {
     format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ladybird-r9\r\n\r\n", url.path, url.host)
 }
+
+/// Write all of `bytes` through `write`, looping over partial
+/// writes, as a /net data file may accept only part of a write.
+/// A zero write is an error, not a spin.
+pub fn write_all_with(
+    bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, String>,
+) -> Result<(), String> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match write(rest)? {
+            0 => return Err("write: zero write".into()),
+            n if n > rest.len() => return Err("write: overlong write".into()),
+            n => rest = &rest[n..],
+        }
+    }
+    Ok(())
+}
+
+/// The largest HTTP response read into memory, headers included.
+/// The peer controls how much it sends before closing, and the
+/// guest heap is small (and never freed), so an uncapped read
+/// would let any server exhaust it; the copies parse_response
+/// and page_text make of the body are bounded by this too.
+/// 256 KiB is far over the MVP fixture page and any page the
+/// minimal engine renders usefully, and a larger reply fails
+/// the navigation with an error instead of truncating silently.
+pub const MAX_RESPONSE: usize = 256 * 1024;
+
+/// Read through `read` until it reports EOF (zero), as an HTTP/1.0
+/// response ends when the peer closes.  A response over
+/// [`MAX_RESPONSE`] is an error, checked before each append so
+/// many short reads cannot grow past the cap either.
+pub fn read_to_end_with(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, String>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match read(&mut buf)? {
+            0 => return Ok(out),
+            n if n > buf.len() => return Err("read: overlong read".into()),
+            n => {
+                if out.len().checked_add(n).is_none_or(|total| total > MAX_RESPONSE) {
+                    return Err(format!("read: response over {MAX_RESPONSE} bytes"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+}
+
+/// The deterministic MVP guest fixture: the page the guest smoke
+/// will fetch once Dot's guest /net (#89/#94) and DNS server
+/// (#90/#95) land and QEMU exposes the fixture endpoint to the
+/// guest (no host-side implementation of guest services).  The
+/// smoke writes FIXTURE_URL to a tab's url and expects
+/// FIXTURE_TEXT in its body.  Until then this is exercised on the
+/// host through the Fixture transport, and the guest smoke covers
+/// about: only — a real fetch cannot run in the guest yet.
+pub const FIXTURE_URL: &str = "http://fixture.r9.test/";
+pub const FIXTURE_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n\
+    <html><head><title>Fixture</title></head>\
+    <body><h1>r9 fixture</h1><p>Fetched through /net.</p></body></html>";
+pub const FIXTURE_TEXT: &str = "r9 fixture\nFetched through /net.\n";
 
 /// A response's status and body from the raw bytes, headers skipped.
 /// A chunked body is not decoded — HTTP/1.0 asks for none — and a
@@ -226,11 +319,21 @@ pub struct Browser {
     transport: Box<dyn Transport>,
     tabs: Vec<Tab>,
     next_id: u64,
+    /// The cookie jar: (host, name, value), in set order.
+    cookies: Vec<(String, String, String)>,
+    /// Bookmarks: (url, title), in added order.
+    bookmarks: Vec<(String, String)>,
 }
 
 impl Browser {
     pub fn new(transport: Box<dyn Transport>) -> Browser {
-        Browser { transport, tabs: Vec::new(), next_id: 1 }
+        Browser {
+            transport,
+            tabs: Vec::new(),
+            next_id: 1,
+            cookies: Vec::new(),
+            bookmarks: Vec::new(),
+        }
     }
 
     fn tab(&self, id: u64) -> Option<&Tab> {
@@ -274,6 +377,52 @@ impl Browser {
         tab.body = body;
         tab.html = html;
         tab.events.push_str(&format!("{id} load {}\n", url.trim()));
+        Ok(())
+    }
+
+    /// A write to `cookies`: `host name=value` sets or replaces,
+    /// `host name=` deletes.  Anything else is an error, so a
+    /// script learns its line was not a cookie.
+    fn write_cookie(&mut self, text: &str) -> Result<(), String> {
+        if text.trim().contains('\n') {
+            return Err("bad cookie: one cookie per write".into());
+        }
+        let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
+        let (name, value) =
+            rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
+        if host.is_empty() || name.is_empty() || name.contains(char::is_whitespace) {
+            return Err("bad cookie: want host name=value".into());
+        }
+        self.cookies.retain(|(h, n, _)| !(h == host && n == name));
+        if !value.is_empty() {
+            self.cookies.push((host.into(), name.into(), value.into()));
+        }
+        Ok(())
+    }
+
+    /// A write to `bookmarks`: `url title` adds or replaces by
+    /// URL, `-url` removes.  The URL must parse, as a bookmark a
+    /// tab cannot navigate to is a typo, not a bookmark.
+    fn write_bookmark(&mut self, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.contains('\n') {
+            return Err("bad bookmark: one bookmark per write".into());
+        }
+        if let Some(url) = text.strip_prefix('-') {
+            let before = self.bookmarks.len();
+            self.bookmarks.retain(|(u, _)| u != url.trim());
+            if self.bookmarks.len() == before {
+                return Err("no such bookmark".into());
+            }
+            return Ok(());
+        }
+        let (url, title) = match text.split_once(char::is_whitespace) {
+            Some((u, t)) => (u, t.trim()),
+            None => (text, ""),
+        };
+        parse_url(url)?;
+        self.bookmarks.retain(|(u, _)| u != url);
+        self.bookmarks.push((url.into(), title.into()));
         Ok(())
     }
 
@@ -361,11 +510,13 @@ enum Node {
     Root,
     New,
     Tabs,
+    Cookies,
+    Bookmarks,
     Tab(u64),
     File(u64, &'static str),
 }
 
-const TAB_FILES: [&str; 6] = ["url", "title", "body", "html", "ctl", "event"];
+const TAB_FILES: [&str; 7] = ["url", "title", "body", "html", "ctl", "event", "history"];
 
 impl Node {
     fn qid(&self) -> p9::Qid {
@@ -373,6 +524,8 @@ impl Node {
             Node::Root => (p9::P9_QTDIR, 0),
             Node::New => (p9::P9_QTFILE, 1),
             Node::Tabs => (p9::P9_QTDIR, 2),
+            Node::Cookies => (p9::P9_QTFILE, 3),
+            Node::Bookmarks => (p9::P9_QTFILE, 4),
             Node::Tab(id) => (p9::P9_QTDIR, 0x100 + id * 16),
             Node::File(id, name) => {
                 let i = TAB_FILES.iter().position(|f| f == name).unwrap_or(0) as u64;
@@ -387,6 +540,8 @@ impl Node {
             Node::Root => "/".into(),
             Node::New => "new".into(),
             Node::Tabs => "tabs".into(),
+            Node::Cookies => "cookies".into(),
+            Node::Bookmarks => "bookmarks".into(),
             Node::Tab(id) => format!("{id}"),
             Node::File(_, name) => name.to_string(),
         }
@@ -396,6 +551,7 @@ impl Node {
         match self {
             Node::Root | Node::Tabs | Node::Tab(_) => p9::P9_DMDIR | 0o555,
             Node::New => 0o444,
+            Node::Cookies | Node::Bookmarks => 0o644,
             Node::File(_, "url" | "ctl") => 0o644,
             Node::File(..) => 0o444,
         }
@@ -441,7 +597,9 @@ impl Server {
     /// as the id of the tab its open created.
     fn content(&self, node: Node, created: Option<u64>) -> Option<Vec<u8>> {
         match node {
-            Node::Root => Some(self.dir_bytes(&[Node::New, Node::Tabs])),
+            Node::Root => {
+                Some(self.dir_bytes(&[Node::New, Node::Tabs, Node::Cookies, Node::Bookmarks]))
+            }
             Node::Tabs => {
                 let nodes: Vec<Node> = self.browser.tabs.iter().map(|t| Node::Tab(t.id)).collect();
                 Some(self.dir_bytes(&nodes))
@@ -452,6 +610,26 @@ impl Server {
                 Some(self.dir_bytes(&nodes))
             }
             Node::New => Some(format!("{}\n", created.unwrap_or(0)).into_bytes()),
+            Node::Cookies => Some(
+                self.browser
+                    .cookies
+                    .iter()
+                    .map(|(h, n, v)| format!("{h} {n}={v}\n"))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            Node::Bookmarks => Some(
+                self.browser
+                    .bookmarks
+                    .iter()
+                    .map(
+                        |(u, t)| {
+                            if t.is_empty() { format!("{u}\n") } else { format!("{u} {t}\n") }
+                        },
+                    )
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
             Node::File(id, name) => {
                 let tab = self.browser.tab(id)?;
                 let text = match name {
@@ -460,6 +638,16 @@ impl Server {
                     "body" => tab.body.clone(),
                     "html" => tab.html.clone(),
                     "event" => tab.events.clone(),
+                    "history" => tab
+                        .history
+                        .iter()
+                        .enumerate()
+                        .map(
+                            |(i, u)| {
+                                if i == tab.at { format!("* {u}\n") } else { format!("  {u}\n") }
+                            },
+                        )
+                        .collect(),
                     _ => String::new(),
                 };
                 Some(text.into_bytes())
@@ -491,6 +679,8 @@ impl Server {
             }),
             (Node::Root, "new") => Ok(Node::New),
             (Node::Root, "tabs") => Ok(Node::Tabs),
+            (Node::Root, "cookies") => Ok(Node::Cookies),
+            (Node::Root, "bookmarks") => Ok(Node::Bookmarks),
             (Node::Tabs, id) => {
                 let id: u64 = id.parse().map_err(|_| "file does not exist".to_string())?;
                 self.browser.tab(id).map(|_| Node::Tab(id)).ok_or("file does not exist".into())
@@ -596,7 +786,8 @@ impl Server {
             return err("Fid already opened");
         }
         let access = mode & 3;
-        let writable = matches!(node, Node::File(_, "url" | "ctl"));
+        let writable =
+            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
         if access != 0 && !writable {
             return err("permission denied");
         }
@@ -639,6 +830,8 @@ impl Server {
         let result = match node {
             Node::File(id, "url") => self.browser.navigate(id, &text),
             Node::File(id, "ctl") => self.browser.ctl(id, &text),
+            Node::Cookies => self.browser.write_cookie(&text),
+            Node::Bookmarks => self.browser.write_bookmark(&text),
             _ => Err("permission denied".into()),
         };
         match result {
@@ -684,6 +877,7 @@ mod tests {
     impl Transport for Fixture {
         fn fetch(&mut self, url: &str) -> Result<Response, String> {
             match url {
+                FIXTURE_URL => parse_response(FIXTURE_RESPONSE),
                 "http://example.test/" => Ok(Response {
                     status: 200,
                     body: b"<html><head><title>Hello &amp; welcome</title>\
@@ -832,7 +1026,13 @@ mod tests {
         walk(&mut s, 2, &[]);
         open(&mut s, 2, 0);
         let root = read(&mut s, 2);
-        assert!(root.contains("new") && root.contains("tabs"), "root lists new and tabs");
+        assert!(
+            root.contains("new")
+                && root.contains("tabs")
+                && root.contains("cookies")
+                && root.contains("bookmarks"),
+            "root lists the tree"
+        );
         walk(&mut s, 3, &["tabs"]);
         open(&mut s, 3, 0);
         assert!(read(&mut s, 3).contains('1'), "tabs lists tab 1");
@@ -842,6 +1042,75 @@ mod tests {
         for name in TAB_FILES {
             assert!(tab.contains(name), "tab lists {name}");
         }
+    }
+
+    #[test]
+    fn history_marks_where_the_tab_stands() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        walk(&mut s, 3, &["tabs", "1", "history"]);
+        open(&mut s, 3, 0);
+        assert_eq!(read(&mut s, 3), "", "no history before navigating");
+        write(&mut s, 2, "http://example.test/");
+        write(&mut s, 2, "http://example.test/two");
+        assert_eq!(read(&mut s, 3), "  http://example.test/\n* http://example.test/two\n");
+        walk(&mut s, 4, &["tabs", "1", "ctl"]);
+        open(&mut s, 4, 1);
+        write(&mut s, 4, "back");
+        assert_eq!(read(&mut s, 3), "* http://example.test/\n  http://example.test/two\n");
+    }
+
+    #[test]
+    fn cookies_set_replace_delete() {
+        let mut s = server();
+        walk(&mut s, 1, &["cookies"]);
+        open(&mut s, 1, 2);
+        assert_eq!(read(&mut s, 1), "");
+        assert!(matches!(write(&mut s, 1, "example.test session=abc"), p9::Rmessage::Write { .. }));
+        assert!(matches!(write(&mut s, 1, "example.test theme=dark"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 1), "example.test session=abc\nexample.test theme=dark\n");
+        write(&mut s, 1, "example.test session=xyz");
+        assert_eq!(
+            read(&mut s, 1),
+            "example.test theme=dark\nexample.test session=xyz\n",
+            "replace moves to the end"
+        );
+        write(&mut s, 1, "example.test session=");
+        assert_eq!(read(&mut s, 1), "example.test theme=dark\n", "empty value deletes");
+        assert!(matches!(write(&mut s, 1, "nonsense"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "example.test a=1\nexample.test b=2\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the value"
+        );
+    }
+
+    #[test]
+    fn bookmarks_add_replace_remove() {
+        let mut s = server();
+        walk(&mut s, 1, &["bookmarks"]);
+        open(&mut s, 1, 2);
+        assert!(matches!(
+            write(&mut s, 1, "http://example.test/ Hello page"),
+            p9::Rmessage::Write { .. }
+        ));
+        assert!(matches!(write(&mut s, 1, "about:tabs"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 1), "http://example.test/ Hello page\nabout:tabs\n");
+        write(&mut s, 1, "http://example.test/ Renamed");
+        assert_eq!(read(&mut s, 1), "about:tabs\nhttp://example.test/ Renamed\n");
+        write(&mut s, 1, "-about:tabs");
+        assert_eq!(read(&mut s, 1), "http://example.test/ Renamed\n");
+        assert!(
+            matches!(write(&mut s, 1, "-about:tabs"), p9::Rmessage::Error { .. }),
+            "removing twice errors"
+        );
+        assert!(matches!(write(&mut s, 1, "not-a-url Title"), p9::Rmessage::Error { .. }));
+        assert!(
+            matches!(write(&mut s, 1, "about:tabs One\nabout:blank Two\n"), p9::Rmessage::Error { .. }),
+            "embedded newlines rejected, not stored in the title"
+        );
     }
 
     #[test]
@@ -856,5 +1125,95 @@ mod tests {
         assert_eq!(response.body, b"nope");
         assert!(parse_url("example.test").is_err(), "no scheme");
         assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
+    }
+    #[test]
+    fn url_rejects_controls_and_whitespace() {
+        // The authority lands in the Host header and the path in
+        // the request line, verbatim: CR, LF or a space in either
+        // is header/request injection, rejected before dialing.
+        for bad in [
+            "http://fixture.r9.test/a\r\nX-Test: injected",
+            "http://fixture.r9.test/a\nX-Test: injected",
+            "http://fixture.r9.test/a b",
+            "http://fixture.r9.test/a\tb",
+            "http://fix ture.r9.test/",
+            "http://fixture.r9.test\r\nX-Test: injected/",
+            "http://fixture.r9.test:80\r/",
+            "http://fixture.r9.test/\u{7f}",
+            "http://fixture.r9.test/\u{1}",
+            "about:ta bs",
+        ] {
+            assert!(parse_url(bad).is_err(), "rejected: {bad:?}");
+        }
+        // Trailing whitespace is the echo that wrote the url file,
+        // trimmed as before; percent-encoded bytes are not decoded.
+        assert!(parse_url("http://fixture.r9.test/\n").is_ok());
+        let url = parse_url("http://fixture.r9.test/a%20b%0d%0a").expect("encoded bytes");
+        assert_eq!(url.path, "/a%20b%0d%0a");
+    }
+
+    #[test]
+    fn read_to_end_caps_the_response() {
+        // Exactly the cap, in short reads, is a page; one byte
+        // over, however the reads are split, is an error rather
+        // than growth until the guest heap runs out.
+        let mut sent = 0;
+        let raw = read_to_end_with(|buf| {
+            if sent >= MAX_RESPONSE {
+                return Ok(0);
+            }
+            let n = 7.min(buf.len()).min(MAX_RESPONSE - sent);
+            buf[..n].fill(b'x');
+            sent += n;
+            Ok(n)
+        })
+        .expect("a response at the cap");
+        assert_eq!(raw.len(), MAX_RESPONSE);
+        let mut reads = 0;
+        let err = read_to_end_with(|buf| {
+            reads += 1;
+            buf[..7].fill(b'x');
+            Ok(7)
+        })
+        .expect_err("a response over the cap");
+        assert_eq!(err, format!("read: response over {MAX_RESPONSE} bytes"));
+        assert!(reads > MAX_RESPONSE / 7, "many short reads hit the cap: {reads}");
+    }
+
+    #[test]
+    fn partial_writes_and_reads_loop() {
+        // A data file accepting three bytes at a time still gets
+        // the whole request; a zero write errors instead of spinning.
+        let mut sent = Vec::new();
+        write_all_with(b"GET / HTTP/1.0\r\n\r\n", |bytes| {
+            let n = bytes.len().min(3);
+            sent.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        })
+        .expect("write all");
+        assert_eq!(sent, b"GET / HTTP/1.0\r\n\r\n");
+        assert!(write_all_with(b"x", |_| Ok(0)).is_err());
+        let mut chunks: &[&[u8]] = &[b"HTTP/1.0 200 OK\r\n\r\n", b"bo", b"dy"];
+        let raw = read_to_end_with(|buf| {
+            let Some((first, rest)) = chunks.split_first() else {
+                return Ok(0);
+            };
+            chunks = rest;
+            buf[..first.len()].copy_from_slice(first);
+            Ok(first.len())
+        })
+        .expect("read to end");
+        assert_eq!(parse_response(&raw).expect("a response").body, b"body");
+    }
+
+    #[test]
+    fn fixture_page_is_the_guest_smoke_page() {
+        // The page the guest smoke will fetch by name once /net and
+        // DNS land in the guest; here the fixture transport serves
+        // it, so the expected body text is pinned either way.
+        let mut fixture = Fixture;
+        let response = fixture.fetch(FIXTURE_URL).expect("the fixture page");
+        assert_eq!(response.status, 200);
+        assert_eq!(page_text(&String::from_utf8_lossy(&response.body)), FIXTURE_TEXT);
     }
 }

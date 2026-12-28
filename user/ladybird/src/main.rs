@@ -1,12 +1,14 @@
 //! Ladybird on r9, MVP slice (#91): serve the acme-style tab file
 //! system on #s/ladybird, so `mount '#s/ladybird' /mnt` (or any
 //! directory) gives the tree lib.rs describes.  Pages are fetched
-//! the Plan 9 way: names resolved by writing to the DNS file
-//! server's file and reading the answer, then dialing through
-//! /net/tcp clone/ctl/data.  Dot's /net (#89/#94) and DNS server
-//! (#90/#95) are not landed yet, so until those files exist a
-//! navigation fails with the dial error, honestly; about: pages
-//! work now.  No sockets, no embedded resolver.
+//! the Plan 9 way, through libc::net::dial_tcp (#98): names
+//! resolved by the DNS file server at /net/dns, then dialing
+//! through /net/tcp clone/ctl/data — the contracts Dot/@codex
+//! posted on #89/#90.  Dot's guest /net transport (#89/#94) and
+//! DNS server (#90/#95) are not landed yet, so until those files
+//! exist in the guest a navigation fails with the dial error,
+//! honestly; about: pages work now.  No sockets, no embedded
+//! resolver, and no second copy of the resolve/dial logic here.
 
 #![no_std]
 #![no_main]
@@ -15,15 +17,17 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::fmt;
 use jetstream_9p::core as p9;
 use ladybird::{
     Browser, MAXRPC, Response, Server, Transport, http_request, parse_response, parse_url,
+    read_to_end_with, write_all_with,
 };
-use libc::{Errstr, ORDWR, close, create, exits, fprint, open, read, write};
+use libc::net::{NetError, dial_tcp};
+use libc::{Errstr, ORDWR, close, create, exits, fprint, read, write};
 
 fn sysfatal(args: fmt::Arguments) -> ! {
     let msg = format!("{args}");
@@ -37,96 +41,30 @@ fn cstr(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Read a file to its end, or the error string the open gave.
-fn read_all(fd: i32) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = read(fd, &mut buf);
-        if n < 0 {
-            return Err(format!("{Errstr}"));
-        }
-        if n == 0 {
-            return Ok(out);
-        }
-        out.extend_from_slice(&buf[..n as usize]);
+fn net_error(e: NetError) -> String {
+    match e {
+        NetError::BadArgument => "dial: bad address".into(),
+        NetError::Io => format!("dial: {Errstr}"),
+        NetError::ShortWrite => "dial: short ctl write".into(),
+        NetError::BadReply => "dial: bad reply from /net".into(),
+        NetError::NoAddress => "dial: no such host".into(),
     }
 }
 
-/// Resolve `host` through the DNS file server: write the name and
-/// the record wanted to its file, read the answer back, as
-/// ndb/dns's file is used.  The file is /net/dns in the #88 design;
-/// until Dot's server (#90/#95) posts it, this fails and the dial
-/// below is tried with the name itself, as Plan 9's dial resolves
-/// through the connection server when given a name.
-fn resolve(host: &str) -> Option<String> {
-    let name = cstr("/net/dns");
-    let fd = open(CStr::from_bytes_with_nul(&name).expect("a name"), ORDWR);
-    if fd < 0 {
-        return None;
-    }
-    let query = format!("{host} ip\n");
-    let answer = (write(fd, query.as_bytes()) >= 0).then(|| read_all(fd).ok()).flatten();
-    close(fd);
-    let answer = answer?;
-    // The answer's first field that looks like an address.
-    String::from_utf8_lossy(&answer)
-        .split_whitespace()
-        .find(|f| f.chars().all(|c| c.is_ascii_digit() || c == '.') && f.contains('.'))
-        .map(String::from)
-}
-
-/// Dial tcp!host!port through /net: clone a conversation, write
-/// connect to its ctl, open its data — Plan 9's dial, file by file.
-/// Returns the data fd.  Until Dot's /net (#89/#94) lands, the
-/// clone open fails and that error is the navigation's.
-fn dial(host: &str, port: u16) -> Result<i32, String> {
-    let addr = resolve(host).unwrap_or_else(|| host.into());
-    let clone_name = cstr("/net/tcp/clone");
-    let ctl = open(CStr::from_bytes_with_nul(&clone_name).expect("a name"), ORDWR);
-    if ctl < 0 {
-        return Err(format!("dial: {Errstr}"));
-    }
-    // Reading clone gives the conversation number, as Plan 9's does.
-    let mut num = [0u8; 32];
-    let n = read(ctl, &mut num);
-    if n <= 0 {
-        let e = format!("dial: {Errstr}");
-        close(ctl);
-        return Err(e);
-    }
-    let conv = String::from_utf8_lossy(&num[..n as usize]).trim().to_string();
-    let connect = format!("connect {addr}!{port}");
-    if write(ctl, connect.as_bytes()) < 0 {
-        let e = format!("dial: {Errstr}");
-        close(ctl);
-        return Err(e);
-    }
-    let data_name = cstr(&format!("/net/tcp/{conv}/data"));
-    let data = open(CStr::from_bytes_with_nul(&data_name).expect("a name"), ORDWR);
-    close(ctl);
-    if data < 0 {
-        return Err(format!("dial: {Errstr}"));
-    }
-    Ok(data)
-}
-
-/// The guest transport: HTTP over a /net dial.
+/// The guest transport: HTTP over libc::net::dial_tcp, which
+/// resolves through /net/dns and dials /net/tcp clone/ctl/data.
+/// Writes loop over partial writes; reads run to EOF, as HTTP/1.0
+/// closes.  Dropping the connection closes data, then ctl.
 struct NetTransport;
 
 impl Transport for NetTransport {
     fn fetch(&mut self, url: &str) -> Result<Response, String> {
         let parsed = parse_url(url)?;
-        let data = dial(&parsed.host, parsed.port)?;
+        let mut conn = dial_tcp(&parsed.host, parsed.port).map_err(net_error)?;
         let request = http_request(&parsed);
-        let result = (|| {
-            if write(data, request.as_bytes()) < 0 {
-                return Err(format!("write: {Errstr}"));
-            }
-            parse_response(&read_all(data)?)
-        })();
-        close(data);
-        result
+        write_all_with(request.as_bytes(), |bytes| conn.write(bytes).map_err(net_error))?;
+        let raw = read_to_end_with(|buf| conn.read(buf).map_err(net_error))?;
+        parse_response(&raw)
     }
 }
 
