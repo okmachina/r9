@@ -14,6 +14,8 @@ pub const EBADEXEC: &str = "exec header invalid";
 /// A bad ctl message, as Plan 9's Ebadctl: a ctl write whose command
 /// devproc doesn't know, or whose command the process can't take.
 pub const EBADCTL: &str = "bad control message";
+pub const ECONNREFUSED: &str = "connection refused";
+pub const ECONNRESET: &str = "connection reset";
 pub const EEMPTYNAME: &str = "empty file name";
 pub const EEXECDIR: &str = "cannot exec directory";
 /// A file already exists, as Plan 9's Eexist.
@@ -38,6 +40,7 @@ pub const ENEGOFF: &str = "negative i/o offset";
 pub const ENOATTACH: &str = "mount/attach disallowed";
 pub const ENOCHILD: &str = "no living children";
 pub const ENOFD: &str = "no free file descriptors";
+pub const ENOROUTE: &str = "no route to host";
 pub const ENONEXIST: &str = "file does not exist";
 pub const ENOMEM: &str = "kernel allocate failed";
 /// The process has no saved registers, as Plan 9's Enoreg.

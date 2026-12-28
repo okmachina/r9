@@ -9,7 +9,7 @@ use crate::chan::{self, Chan, OCEXEC, OEXEC, ORCLOSE, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devdup, devenv, devmnt, devpipe, devproc, devroot, devsrv};
+use crate::{devcons, devdup, devenv, devip, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A device's operations for the files it holds, as Plan 9's Device, with
@@ -98,6 +98,7 @@ static DEVS: &[&dyn Dev] = &[
     &devsrv::SRV,
     &devenv::ENV,
     &devdup::DUP,
+    &devip::IP,
 ];
 
 /// The device with dc `dc`, as Plan 9's devno scans its table.

@@ -50,6 +50,32 @@ pub fn parse_dns_ipv4_record(record: &[u8]) -> Result<Ipv4Addr, NetError> {
     address.parse().map_err(|_| NetError::BadReply)
 }
 
+/// Plan 9's Udpheader, 52 bytes: raddr, laddr and ifcaddr as
+/// 16-byte addresses (IPv4 in the last four, ::ffff: mapped), then
+/// rport and lport big-endian.  A UDP conversation with `headers`
+/// written to its ctl carries one on every datagram, so a server
+/// learns each sender and can reply to it.
+pub const UDP_HEADER: usize = 52;
+
+pub fn udp_header(remote: Ipv4Addr, port: u16) -> [u8; UDP_HEADER] {
+    let mut header = [0u8; UDP_HEADER];
+    header[10] = 0xff;
+    header[11] = 0xff;
+    header[12..16].copy_from_slice(&remote.octets());
+    header[48..50].copy_from_slice(&port.to_be_bytes());
+    header
+}
+
+/// The sender a received datagram's Udpheader names.
+pub fn parse_udp_header(header: &[u8]) -> Option<(Ipv4Addr, u16)> {
+    if header.len() < UDP_HEADER {
+        return None;
+    }
+    let ip = Ipv4Addr::new(header[12], header[13], header[14], header[15]);
+    let port = u16::from_be_bytes([header[48], header[49]]);
+    (port != 0).then_some((ip, port))
+}
+
 #[cfg(any(test, target_os = "none"))]
 mod files {
     use super::*;
@@ -134,6 +160,26 @@ mod files {
         connect(fs, "udp", ip, port)
     }
 
+    /// Open clone and read the new conversation's id from it, as
+    /// every conversation starts.  The clone fd is the ctl file.
+    fn clone<F: Fs>(fs: &mut F, protocol: &str) -> Result<(F::Handle, u32), NetError> {
+        let mut ctl = fs.open(&format!("/net/{protocol}/clone"))?;
+        let mut buf = [0; 32];
+        let n = ctl.pread(&mut buf, 0)?;
+        Ok((ctl, parse_id(&buf[..n])?))
+    }
+
+    fn parse_id(bytes: &[u8]) -> Result<u32, NetError> {
+        if bytes.is_empty() || bytes.len() > 32 {
+            return Err(NetError::BadReply);
+        }
+        let id = core::str::from_utf8(bytes).map_err(|_| NetError::BadReply)?.trim();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(NetError::BadReply);
+        }
+        id.parse::<u32>().map_err(|_| NetError::BadReply)
+    }
+
     fn connect<F: Fs>(
         fs: &mut F,
         protocol: &str,
@@ -143,20 +189,100 @@ mod files {
         if ip.is_unspecified() || port == 0 {
             return Err(NetError::BadArgument);
         }
-        let mut ctl = fs.open(&format!("/net/{protocol}/clone"))?;
-        let mut buf = [0; 32];
-        let n = ctl.pread(&mut buf, 0)?;
-        if n == 0 || n > buf.len() {
-            return Err(NetError::BadReply);
-        }
-        let id = core::str::from_utf8(&buf[..n]).map_err(|_| NetError::BadReply)?.trim();
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(NetError::BadReply);
-        }
-        let id = id.parse::<u32>().map_err(|_| NetError::BadReply)?;
+        let (mut ctl, id) = clone(fs, protocol)?;
         complete_write(&mut ctl, format!("connect {ip}!{port}").as_bytes())?;
         let data = fs.open(&format!("/net/{protocol}/{id}/data"))?;
         Ok(Connection { data, _ctl: ctl })
+    }
+
+    /// An announced conversation: its ctl, held open so the
+    /// announcement stands, and for tcp its listen file.
+    pub(super) struct Listener<F> {
+        // Field order is drop order: listen closes before ctl, so
+        // the announcement stands until the listener is gone.
+        pub(super) listen: Option<F>,
+        pub(super) _ctl: F,
+        pub(super) id: u32,
+    }
+
+    pub(super) fn announce<F: Fs>(
+        fs: &mut F,
+        protocol: &'static str,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<Listener<F::Handle>, NetError> {
+        let (mut ctl, id) = clone(fs, protocol)?;
+        complete_write(&mut ctl, format!("announce {ip}!{port}").as_bytes())?;
+        let listen =
+            if protocol == "tcp" { Some(fs.open(&format!("/net/tcp/{id}/listen"))?) } else { None };
+        Ok(Listener { _ctl: ctl, listen, id })
+    }
+
+    /// Wait for a call on an announced tcp conversation: reading
+    /// its listen file blocks and gives the new conversation's id,
+    /// whose ctl and data are then opened, as Plan 9's listen does.
+    pub(super) fn accept<F: Fs>(
+        fs: &mut F,
+        listener: &mut Listener<F::Handle>,
+    ) -> Result<Connection<F::Handle>, NetError> {
+        let listen = listener.listen.as_mut().ok_or(NetError::BadArgument)?;
+        let mut buf = [0; 32];
+        let n = listen.pread(&mut buf, 0)?;
+        let id = parse_id(&buf[..n])?;
+        let ctl = fs.open(&format!("/net/tcp/{id}/ctl"))?;
+        let data = fs.open(&format!("/net/tcp/{id}/data"))?;
+        Ok(Connection { data, _ctl: ctl })
+    }
+
+    /// An announced udp conversation in headers mode: datagrams
+    /// arrive with their sender, and replies name their destination.
+    pub(super) struct UdpServer<F> {
+        pub(super) data: F,
+        pub(super) _ctl: F,
+        pub(super) scratch: alloc::vec::Vec<u8>,
+    }
+
+    pub(super) fn announce_udp<F: Fs>(
+        fs: &mut F,
+        ip: IpAddr,
+        port: u16,
+    ) -> Result<UdpServer<F::Handle>, NetError> {
+        let (mut ctl, id) = clone(fs, "udp")?;
+        complete_write(&mut ctl, format!("announce {ip}!{port}").as_bytes())?;
+        complete_write(&mut ctl, b"headers")?;
+        let data = fs.open(&format!("/net/udp/{id}/data"))?;
+        Ok(UdpServer { data, _ctl: ctl, scratch: alloc::vec![0; UDP_HEADER + 65535] })
+    }
+
+    impl<F: File> UdpServer<F> {
+        pub(super) fn recv_from(
+            &mut self,
+            buf: &mut [u8],
+        ) -> Result<(usize, Ipv4Addr, u16), NetError> {
+            let n = self.data.pread(&mut self.scratch, -1)?;
+            let (ip, port) =
+                parse_udp_header(&self.scratch[..n.min(UDP_HEADER)]).ok_or(NetError::BadReply)?;
+            let payload = &self.scratch[UDP_HEADER..n];
+            let m = buf.len().min(payload.len());
+            buf[..m].copy_from_slice(&payload[..m]);
+            Ok((m, ip, port))
+        }
+
+        pub(super) fn send_to(
+            &mut self,
+            ip: Ipv4Addr,
+            port: u16,
+            bytes: &[u8],
+        ) -> Result<(), NetError> {
+            let mut datagram = alloc::vec::Vec::with_capacity(UDP_HEADER + bytes.len());
+            datagram.extend_from_slice(&udp_header(ip, port));
+            datagram.extend_from_slice(bytes);
+            if self.data.pwrite(&datagram, -1)? == datagram.len() {
+                Ok(())
+            } else {
+                Err(NetError::ShortWrite)
+            }
+        }
     }
 
     impl<F: File> Connection<F> {
@@ -252,6 +378,41 @@ mod guest {
         files::dial_udp(&mut Net, ip, port).map(UdpConnection)
     }
 
+    /// An announced /net/tcp conversation, waiting for calls.
+    pub struct TcpListener(files::Listener<Fd>);
+
+    impl TcpListener {
+        /// The listening conversation's id, /net/tcp/<id>.
+        pub fn id(&self) -> u32 {
+            self.0.id
+        }
+        /// Block until a call arrives, then give its connection.
+        pub fn accept(&mut self) -> Result<TcpConnection, NetError> {
+            files::accept(&mut Net, &mut self.0).map(TcpConnection)
+        }
+    }
+
+    pub fn announce_tcp(ip: IpAddr, port: u16) -> Result<TcpListener, NetError> {
+        files::announce(&mut Net, "tcp", ip, port).map(TcpListener)
+    }
+
+    /// An announced /net/udp conversation in headers mode, for a
+    /// datagram server that replies to each sender.
+    pub struct UdpServer(files::UdpServer<Fd>);
+
+    impl UdpServer {
+        pub fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, Ipv4Addr, u16), NetError> {
+            self.0.recv_from(buf)
+        }
+        pub fn send_to(&mut self, ip: Ipv4Addr, port: u16, bytes: &[u8]) -> Result<(), NetError> {
+            self.0.send_to(ip, port, bytes)
+        }
+    }
+
+    pub fn announce_udp(ip: IpAddr, port: u16) -> Result<UdpServer, NetError> {
+        files::announce_udp(&mut Net, ip, port).map(UdpServer)
+    }
+
     /// Dial by numeric address or resolve through /net/dns first. The
     /// guest transport is /net/tcp/clone, ctl and data, exclusively.
     pub fn dial_tcp(host: &str, port: u16) -> Result<TcpConnection, NetError> {
@@ -260,7 +421,10 @@ mod guest {
 }
 
 #[cfg(target_os = "none")]
-pub use guest::{TcpConnection, UdpConnection, dial_tcp, dial_udp, resolve_ipv4};
+pub use guest::{
+    TcpConnection, TcpListener, UdpConnection, UdpServer, announce_tcp, announce_udp, dial_tcp,
+    dial_udp, resolve_ipv4,
+};
 
 #[cfg(test)]
 mod tests {
@@ -309,6 +473,8 @@ mod tests {
                 ("/net/dns", n) if n == FIRST.len() as i64 => SECOND,
                 ("/net/dns", n) if n == (FIRST.len() + SECOND.len()) as i64 => b"",
                 ("/net/tcp/clone", 0) => b"17\n",
+                ("/net/tcp/17/listen", 0) => b"23\n",
+                ("/net/tcp/23/data", -1) => b"ok",
                 ("/net/tcp/17/data", -1) => b"ok",
                 ("/net/udp/clone", 0) => b"19",
                 ("/net/udp/19/data", -1) => b"response",
@@ -338,6 +504,9 @@ mod tests {
                 "/net/dns" => "/net/dns",
                 "/net/tcp/clone" => "/net/tcp/clone",
                 "/net/tcp/17/data" => "/net/tcp/17/data",
+                "/net/tcp/17/listen" => "/net/tcp/17/listen",
+                "/net/tcp/23/ctl" => "/net/tcp/23/ctl",
+                "/net/tcp/23/data" => "/net/tcp/23/data",
                 "/net/udp/clone" => "/net/udp/clone",
                 "/net/udp/19/data" => "/net/udp/19/data",
                 _ => return Err(NetError::Io),
@@ -451,5 +620,39 @@ mod tests {
         assert_eq!(files::dial(&mut fs, "a.test", 0).err(), Some(NetError::BadArgument));
         assert_eq!(files::dial(&mut fs, "bad\nname", 80).err(), Some(NetError::BadArgument));
         assert!(fs.0.borrow().history.is_empty());
+    }
+
+    #[test]
+    fn announce_accept_and_udp_headers() {
+        let mut fs = Fake::default();
+        let mut listener = files::announce(&mut fs, "tcp", "0.0.0.0".parse().unwrap(), 80).unwrap();
+        assert_eq!(listener.id, 17);
+        let mut conn = files::accept(&mut fs, &mut listener).unwrap();
+        let mut buf = [0; 8];
+        assert_eq!(conn.read(&mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"ok");
+        drop(conn);
+        drop(listener);
+        let history = &fs.0.borrow().history;
+        assert_eq!(
+            history,
+            &[
+                Op::Open("/net/tcp/clone"),
+                Op::Read("/net/tcp/clone", 0),
+                Op::Write("/net/tcp/clone", 0, b"announce 0.0.0.0!80".to_vec()),
+                Op::Open("/net/tcp/17/listen"),
+                Op::Read("/net/tcp/17/listen", 0),
+                Op::Open("/net/tcp/23/ctl"),
+                Op::Open("/net/tcp/23/data"),
+                Op::Read("/net/tcp/23/data", -1),
+                Op::Close("/net/tcp/23/data"),
+                Op::Close("/net/tcp/23/ctl"),
+                Op::Close("/net/tcp/17/listen"),
+                Op::Close("/net/tcp/clone"),
+            ]
+        );
+        let header = udp_header(Ipv4Addr::new(127, 0, 0, 1), 49152);
+        assert_eq!(parse_udp_header(&header), Some((Ipv4Addr::new(127, 0, 0, 1), 49152)));
+        assert_eq!(parse_udp_header(&header[..20]), None);
     }
 }

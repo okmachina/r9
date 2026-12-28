@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 58] = [
+const SHELL_INPUT: [&[u8]; 70] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -733,21 +733,27 @@ const SHELL_INPUT: [&[u8]; 58] = [
     // lists), and a redirect to /fd/1 writes through fd 1.
     b"ls /fd\r",
     b"echo through fd > /fd/1\r",
-    // Ladybird's tab file system: serve it on #s/ladybird, mount it
-    // over /proc, create a tab by reading new, navigate it to
-    // about:tabs by writing its url, and read the page back as
-    // body and title, then unmount.  No guest /net or DNS yet
-    // (Dot #89/#94, #90/#95), so no real fetch in the guest;
-    // about: is served locally, as a browser serves it.  When
-    // those land and QEMU exposes the deterministic fixture
-    // endpoint, this gains, before the unmount:
-    //   echo http://fixture.r9.test/ > /proc/tabs/1/url
-    //   cat /proc/tabs/1/body   (expects ladybird::FIXTURE_TEXT)
-    // with the name resolved by /net/dns and the fetch dialed
-    // through /net/tcp — the MVP acceptance on #88.  Until then
-    // that fetch cannot run in the guest and is covered on the
-    // host by ladybird's fixture tests.  This runs before /bin is
-    // mounted over, so ladybird execs from the boot tree directly.
+    // The network device and Ladybird's tab file system, the MVP
+    // acceptance on #88: ls /net and the loopback interface, the
+    // in-guest fixture DNS and HTTP servers announcing through
+    // /net, ndbdns publishing #s/dns with the fixture as its
+    // resolver, mounted after /net so /net/dns sits beside tcp
+    // and udp, then ladybird served on #s/ladybird and mounted
+    // over /proc.  A tab created by reading new navigates to
+    // about:tabs, then to http://fixture.r9.test/ — the name
+    // resolved by /net/dns over /net/udp, the page fetched over
+    // /net/tcp, both loopback — and body, title, event and
+    // history are read back, then unmount.  This runs before /bin
+    // is mounted over, so the servers exec from the boot tree
+    // directly.  The dns mount precedes ladybird's start so its
+    // name space holds /net/dns.
+    b"ls /net\r",
+    b"cat /net/ipifc/0/local\r",
+    b"fixture dns &\r",
+    b"fixture http &\r",
+    b"ndbdns 127.0.0.1 &\r",
+    b"sleep 1\r",
+    b"mount -a '#s/dns' /net\r",
     b"ladybird &\r",
     b"sleep 1\r",
     b"mount '#s/ladybird' /proc\r",
@@ -755,6 +761,11 @@ const SHELL_INPUT: [&[u8]; 58] = [
     b"echo about:tabs > /proc/tabs/1/url\r",
     b"cat /proc/tabs/1/body\r",
     b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/history\r",
+    b"echo http://fixture.r9.test/ > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/event\r",
     b"cat /proc/tabs/1/history\r",
     b"echo 'about:tabs Open tabs' > /proc/bookmarks\r",
     b"cat /proc/bookmarks\r",
@@ -816,7 +827,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 52] = [
+const BIND_OUTPUT: [&str; 56] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -840,9 +851,11 @@ const BIND_OUTPUT: [&str; 52] = [
     "echo",
     "exportfs",
     "factor",
+    "fixture",
     "ladybird",
     "ls",
     "mount",
+    "ndbdns",
     "ps",
     "rm",
     "sh",
@@ -857,6 +870,7 @@ const BIND_OUTPUT: [&str; 52] = [
     "dev/",
     "env/",
     "fd/",
+    "net/",
     "proc/",
     "% cd dev",
     "% cd time",
@@ -868,6 +882,7 @@ const BIND_OUTPUT: [&str; 52] = [
     "dev/",
     "env/",
     "fd/",
+    "net/",
     "proc/",
 ];
 
@@ -906,15 +921,28 @@ const ENV_OUTPUT: [&str; 25] = [
     "through fd",
 ];
 
-/// What the shell's session prints after `ps`: ladybird's tab
-/// round trip, then exportfs serving /bin
+/// What the shell's session prints after `ps`: /net's listing and
+/// the loopback interface, the fixture and DNS servers starting
+/// silently, ladybird's tab round trip including the fixture
+/// fetch through /net/dns and /net/tcp, then exportfs serving /bin
 /// on #s/boot in the background, a second's sleep, the mount of the
 /// served tree over /bin, the listing through the mount, in the
 /// boot order, chmod through the mount refused by the boot tree,
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 42] = [
+const SERVE_OUTPUT: [&str; 68] = [
+    "% ls /net",
+    "tcp/",
+    "udp/",
+    "ipifc/",
+    "% cat /net/ipifc/0/local",
+    "127.0.0.1 255.0.0.0",
+    "% fixture dns &",
+    "% fixture http &",
+    "% ndbdns 127.0.0.1 &",
+    "% sleep 1",
+    "% mount -a '#s/dns' /net",
     "% ladybird &",
     "% sleep 1",
     "% mount '#s/ladybird' /proc",
@@ -928,6 +956,19 @@ const SERVE_OUTPUT: [&str; 42] = [
     "about:tabs",
     "% cat /proc/tabs/1/history",
     "* about:tabs",
+    "% echo http://fixture.r9.test/ > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "r9 fixture",
+    "Fetched through /net.",
+    "% cat /proc/tabs/1/title",
+    "Fixture",
+    "% cat /proc/tabs/1/event",
+    "1 new",
+    "1 load about:tabs",
+    "1 load http://fixture.r9.test/",
+    "% cat /proc/tabs/1/history",
+    "  about:tabs",
+    "* http://fixture.r9.test/",
     "% echo 'about:tabs Open tabs' > /proc/bookmarks",
     "% cat /proc/bookmarks",
     "about:tabs Open tabs",
@@ -945,9 +986,11 @@ const SERVE_OUTPUT: [&str; 42] = [
     "echo",
     "exportfs",
     "factor",
+    "fixture",
     "ladybird",
     "ls",
     "mount",
+    "ndbdns",
     "ps",
     "rm",
     "sh",
@@ -1518,6 +1561,16 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // The fixture servers' DNS answers are a library, tested
+            // on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "fixture".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // The user library's parsing and math are tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
@@ -1751,9 +1804,9 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 17] = [
-    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ladybird", "ls",
-    "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
+const USER_PROGRAMS: [&str; 18] = [
+    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "fixture",
+    "ladybird", "ls", "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
 ];
 
 /// Build the user programs for `arch`, and return the directory they're in,

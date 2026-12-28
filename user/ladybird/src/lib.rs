@@ -194,13 +194,10 @@ pub fn read_to_end_with(
 }
 
 /// The deterministic MVP guest fixture: the page the guest smoke
-/// will fetch once Dot's guest /net (#89/#94) and DNS server
-/// (#90/#95) land and QEMU exposes the fixture endpoint to the
-/// guest (no host-side implementation of guest services).  The
-/// smoke writes FIXTURE_URL to a tab's url and expects
-/// FIXTURE_TEXT in its body.  Until then this is exercised on the
-/// host through the Fixture transport, and the guest smoke covers
-/// about: only — a real fetch cannot run in the guest yet.
+/// fetches through /net/dns and /net/tcp from the in-guest
+/// fixture servers (#115), writing FIXTURE_URL to a tab's url and
+/// expecting FIXTURE_TEXT in its body.  On the host the Fixture
+/// transport serves the same response.
 pub const FIXTURE_URL: &str = "http://fixture.r9.test/";
 pub const FIXTURE_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n\
     <html><head><title>Fixture</title></head>\
