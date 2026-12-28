@@ -67,7 +67,7 @@ fn http() -> ! {
 
 /// Independent guest userspace regression: use only the native /net file
 /// client. The external fixture is not reachable on the guest loopback.
-fn external_udp() {
+fn external_udp() -> ! {
     let mut conn =
         dial_udp(IpAddr::from([10, 0, 2, 2]), 15353).unwrap_or_else(|_| fatal("external udp dial"));
     let mut buf = [0u8; 16];
@@ -78,7 +78,9 @@ fn external_udp() {
             fatal("external udp unexpected reply");
         }
     }
+    drop(conn);
     fprint(1, format_args!("native /net/udp peer smoke: ok\n"));
+    exits("");
 }
 
 #[unsafe(no_mangle)]
