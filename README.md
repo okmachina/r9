@@ -73,12 +73,16 @@ its user-mode network. It checks ten raw kernel UDP packets over GENET
 and ten further requests from a guest userspace program using
 `/net/udp/clone`, `ctl` and `data` via the native libc helper. Both
 sequences must reach the external UDP echo peer on host loopback
-port 15353; the usual shell and loopback DNS/HTTP fixture still run.
+port 15353. A separate external TCP fixture on port 18080 must receive
+a 1600-byte native /net stream and return the transformed stream and EOF.
+The usual shell and loopback DNS/HTTP fixture still run.
 The opt-in external medium uses static 10.0.2.15 and an ARP-resolved
-10.0.2.2 peer. It supports connected UDP to that peer only, with an
-MTU bound and bounded receive polling; there is no general route,
-DHCP, external TCP, externally announced UDP, or physical-hardware
-validation yet. Ordinary boots do not enable this test interface.
+10.0.2.2 peer. It supports connected UDP and bounded client TCP only.
+TCP uses conservative one-segment-in-flight retransmission and bounded
+receive resequencing; no general route, DHCP, internet-ready TCP, zero
+window persist, ICMP error propagation, full FIN retransmission/TIME_WAIT,
+external listeners or physical-hardware validation yet. Ordinary boots
+do not enable this test interface.
 
 ## Running on Real Hardware™️
 
