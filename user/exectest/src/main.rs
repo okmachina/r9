@@ -113,6 +113,8 @@ fn the_failures() {
     fails(c"/bin", &x, "'/bin' cannot exec directory");
     fails(c"#c/cons", &x, "'#c/cons' permission denied");
     fails(c"/bin/bad", &x, "exec header invalid");
+    fails(c"/bin/bad-interp", &x, "exec header invalid");
+    fails(c"/bin/bad-empty-load", &x, "exec header invalid");
     let big = (&raw mut BIG).cast::<u8>();
     // SAFETY: BIG is 20001 bytes, the last a NUL, and nothing else refers
     // to it.

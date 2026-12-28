@@ -16,9 +16,9 @@ use core::cell::SyncUnsafeCell;
 use core::hint::black_box;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
+use port::dat::UserRegs;
 use port::dat::{MMU, Perm, ProcArch, PutError, UserSegment};
 use port::devroot::BootFile;
-use port::dat::UserRegs;
 use port::mem::{PAGE_SIZE_4K, PhysAddr, VirtRange};
 use port::println;
 use port::segment;
@@ -933,10 +933,58 @@ fn elf_start() {
 /// The EXEC test's program, built by xtask (user/exectest).
 static EXECTEST: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exectest"));
 
-/// What the EXEC test finds in /bin: itself, echo, and a file that isn't an
-/// image.
+/// A minimal ELF64 with valid text and one malformed/unsupported program
+/// header. The entry is an actual file-backed, aligned address so that the
+/// invalid second header is what must stop exec before replacing its caller.
+const fn bad_exec_image(kind: u32, memsz: u64) -> [u8; 181] {
+    const TEXT: usize = 64 + 2 * 56;
+    const DATA: usize = TEXT + 4;
+    const fn put<const N: usize>(image: &mut [u8], off: usize, bytes: [u8; N]) {
+        let mut i = 0;
+        while i < N {
+            image[off + i] = bytes[i];
+            i += 1;
+        }
+    }
+
+    let mut image = [0; 181];
+    put(&mut image, 0, *b"\x7fELF");
+    put(&mut image, 4, [2, 1, 1]); // ELF64, little endian, current version
+    put(&mut image, 16, 2u16.to_le_bytes()); // ET_EXEC
+    put(&mut image, 18, 183u16.to_le_bytes()); // AArch64
+    put(&mut image, 20, 1u32.to_le_bytes());
+    let entry = (UTZERO + TEXT) as u64;
+    put(&mut image, 24, entry.to_le_bytes());
+    put(&mut image, 32, 64u64.to_le_bytes());
+    put(&mut image, 52, 64u16.to_le_bytes());
+    put(&mut image, 54, 56u16.to_le_bytes());
+    put(&mut image, 56, 2u16.to_le_bytes());
+    put(&mut image, 64, 1u32.to_le_bytes()); // PT_LOAD
+    put(&mut image, 68, 5u32.to_le_bytes()); // R+X
+    put(&mut image, 72, (TEXT as u64).to_le_bytes());
+    put(&mut image, 80, entry.to_le_bytes());
+    put(&mut image, 96, 4u64.to_le_bytes()); // file size
+    put(&mut image, 104, 4u64.to_le_bytes()); // memory size
+    put(&mut image, 112, (PAGE_SIZE_4K as u64).to_le_bytes());
+    // The test must not enter this program; BRK #0 traps if it does.
+    put(&mut image, TEXT, 0xd420_0000u32.to_le_bytes());
+    put(&mut image, 120, kind.to_le_bytes());
+    put(&mut image, 124, 4u32.to_le_bytes()); // R
+    put(&mut image, 128, (DATA as u64).to_le_bytes());
+    put(&mut image, 136, ((UTZERO + PAGE_SIZE_4K + DATA) as u64).to_le_bytes());
+    put(&mut image, 152, 1u64.to_le_bytes()); // file size
+    put(&mut image, 160, memsz.to_le_bytes());
+    put(&mut image, 168, (PAGE_SIZE_4K as u64).to_le_bytes());
+    image
+}
+static BAD_INTERP: [u8; 181] = bad_exec_image(3, 1); // PT_INTERP
+static BAD_EMPTY_LOAD: [u8; 181] = bad_exec_image(1, 0); // PT_LOAD with file bytes
+
+/// What the EXEC test finds in /bin: itself, echo, and invalid images.
 static EXEC_BOOT: &[BootFile] = &[
     BootFile { name: "bad", data: b"not an image" },
+    BootFile { name: "bad-interp", data: &BAD_INTERP },
+    BootFile { name: "bad-empty-load", data: &BAD_EMPTY_LOAD },
     BootFile { name: "echo", data: crate::ECHO },
     BootFile { name: "exectest", data: EXECTEST },
 ];
