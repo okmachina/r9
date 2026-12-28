@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 52] = [
+const SHELL_INPUT: [&[u8]; 54] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -751,6 +751,8 @@ const SHELL_INPUT: [&[u8]; 52] = [
     // body and title.  No /net yet, so no real fetch in the guest;
     // about: is served locally, as a browser serves it.
     b"ladybird &\r",
+    b"ps\r",
+    b"echo afterps\r",
     b"sleep 1\r",
     b"mount '#s/ladybird' /proc\r",
     b"cat /proc/new\r",
