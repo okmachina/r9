@@ -1,4 +1,4 @@
-# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #146)
+# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #131, #146)
 
 C++23 on r9 aarch64, growing toward real Ladybird:
 
@@ -18,7 +18,15 @@ and only this works:
 - Headers: `<cstddef>`, `<cstdint>`, `<utility>` (move/forward/swap),
   `<new>`, `<string_view>` (basic_string_view<char>), `<vector>`
   (contiguous, geometric growth, move semantics; no allocator param),
-  `<typeinfo>`.
+  and since #131: `<type_traits>` (integral_constant, is_same,
+  is_integral, enable_if, conditional, remove_cv), `<array>`,
+  `<span>` (checked subspan), `<optional>` (value_or is the checked
+  access; no bad_optional_access), `<memory>` (unique_ptr/make_unique,
+  no shared_ptr), `<algorithm>` (min/max/clamp/find/find_if/count/
+  fill/copy/reverse, insertion sort — honest O(n^2)), `<string>`
+  (basic_string<char> only: heap buffer once non-empty, embedded
+  empty terminator so `s[s.size()]` is valid when empty, checked sizes,
+  aliased append safe), `<typeinfo>`.
 - Runtime: `.init_array` global constructors and `__cxa_atexit`
   destructors use the native 128-entry shared C/C++ exit registry,
   composed into r9-libc's one `_start` via weak
@@ -48,10 +56,32 @@ and only this works:
   abort loudly.
 
 Honest limits: no exceptions (failed throwing `operator new` aborts
-with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no `<string>`, no
+with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no
+`<functional>`/`<unordered_map>`/`<map>`/`<chrono>`/`<atomic>` yet, no
 iostreams, no locale, no filesystem. A C++ main's int return value
 is not propagated yet (returning main exits success after
 destructors; `exit`/`_Exit` composition is #140, and calling them
 bypasses destructors). The audit of everything between this and Lagom is
 `docs/ladybird-prerequisites.md`; vendoring real libc++/libc++abi
 against this runtime surface is the next phase-2 step.
+
+## Gap list toward real AK/Lagom (#131)
+
+Vendoring upstream Ladybird AK or real libc++/libc++abi was assessed
+for this slice and not done: importing a large external codebase
+needs a provenance/licence review pass first, and libc++ additionally
+needs a C library surface (stdio/stdlib/string/math/pthread headers
+and symbols) r9 does not have yet. So this slice grew the hand-written
+surface in the shapes AK code uses, and the remaining gaps, in the
+order AK will hit them, are:
+
+1. C headers + shim symbols AK/LibCore call (string.h, stdlib.h,
+   stdio.h subset, math.h, time) over Plan 9 calls.
+2. `<functional>`, `<unordered_map>`, `<map>`, `<set>`, `<chrono>`,
+   `<atomic>`, `<mutex>` — or the real libc++ once (1) exists.
+3. Exceptions/RTTI decision: Lagom builds with neither much, but
+   libc++abi internals and `std::bad_alloc` paths care.
+4. Threads: shared-memory procs + rendezvous vs pthread shim
+   (prerequisites audit); TLS model.
+5. mmap/segment API for JS GC arenas; monotonic clock; entropy
+   device; poll over many /net fds for the LibCore event loop.

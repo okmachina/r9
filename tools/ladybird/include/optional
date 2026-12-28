@@ -1,0 +1,55 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+#include <new>
+#include <utility>
+namespace std {
+struct nullopt_t { explicit constexpr nullopt_t(int) noexcept {} };
+inline constexpr nullopt_t nullopt{0};
+template <typename T> class optional {
+public:
+    constexpr optional() noexcept : engaged_(false) {}
+    constexpr optional(nullopt_t) noexcept : engaged_(false) {}
+    optional(const T& v) : engaged_(true) { new (storage()) T(v); }
+    optional(T&& v) : engaged_(true) { new (storage()) T(move(v)); }
+    optional(const optional& o) : engaged_(o.engaged_) { if (engaged_) new (storage()) T(*o); }
+    optional(optional&& o) noexcept : engaged_(o.engaged_) { if (engaged_) new (storage()) T(move(*o)); }
+    ~optional() { reset(); }
+    optional& operator=(nullopt_t) noexcept { reset(); return *this; }
+    optional& operator=(const optional& o) {
+        if (this == &o) return *this;
+        if (o.engaged_) { if (engaged_) **this = *o; else { new (storage()) T(*o); engaged_ = true; } }
+        else reset();
+        return *this;
+    }
+    optional& operator=(optional&& o) noexcept {
+        if (this == &o) return *this;
+        if (o.engaged_) { if (engaged_) **this = move(*o); else { new (storage()) T(move(*o)); engaged_ = true; } }
+        else reset();
+        return *this;
+    }
+    template <typename... Args> T& emplace(Args&&... args) {
+        reset();
+        new (storage()) T(forward<Args>(args)...);
+        engaged_ = true;
+        return **this;
+    }
+    void reset() noexcept { if (engaged_) { ptr()->~T(); engaged_ = false; } }
+    constexpr bool has_value() const noexcept { return engaged_; }
+    constexpr explicit operator bool() const noexcept { return engaged_; }
+    T& operator*() noexcept { return *ptr(); }
+    const T& operator*() const noexcept { return *ptr(); }
+    T* operator->() noexcept { return ptr(); }
+    const T* operator->() const noexcept { return ptr(); }
+    // No exceptions: value_or is the checked access path.
+    template <typename U> T value_or(U&& fallback) const { return engaged_ ? **this : static_cast<T>(forward<U>(fallback)); }
+private:
+    T* ptr() noexcept { return reinterpret_cast<T*>(buf_); }
+    const T* ptr() const noexcept { return reinterpret_cast<const T*>(buf_); }
+    void* storage() noexcept { return buf_; }
+    alignas(T) unsigned char buf_[sizeof(T)];
+    bool engaged_;
+};
+} // namespace std

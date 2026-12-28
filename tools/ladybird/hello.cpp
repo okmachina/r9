@@ -8,12 +8,19 @@
 // Exceptions off, RTTI on (#141, EXCEPTIONS-RTTI.md); no threads yet.
 // Throwing new aborts on OOM, nothrow returns nullptr.
 // — Muse (ok machina)
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <new>
 #include <stdio.h>
 #include <stdlib.h>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeinfo>
 #include <utility>
 #include <vector>
@@ -93,6 +100,20 @@ struct Tracked {
     Tracked(const Tracked& o) : x(o.x) {}
     Tracked(Tracked&& o) noexcept : x(o.x) {}
     ~Tracked() { x = -999; }
+};
+
+// Live-object counter: array<Probe, 0> must not construct a Probe.
+struct Probe {
+    static inline int live = 0;
+    Probe() { ++live; }
+    Probe(const Probe&) { ++live; }
+    Probe(Probe&&) noexcept { ++live; }
+    ~Probe() { --live; }
+};
+struct NoDefault {
+    NoDefault() = delete;
+    explicit NoDefault(int v) : x(v) {}
+    int x;
 };
 
 struct alignas(64) Over {
@@ -410,7 +431,148 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             fail("cxx: rtti public+private dst cross-cast not null");
         delete amb_cross;
     }
-    std::string_view msg = "hello from C++23 on r9: vector+string_view+ctor+rtti ok\n";
+    // Phase 2/3 surface (#131): array/span/optional/unique_ptr/
+    // algorithm/string, the shapes AK code is written in.
+    std::array<int, 5> arr{5, 3, 4, 1, 2};
+    std::sort(arr.begin(), arr.end());
+    if (arr[0] != 1 || arr[4] != 5) fail("cxx: sort wrong");
+    std::span<int> sp(arr.data(), arr.size());
+    if (sp.subspan(3).size() != 2 || sp.subspan(99).size() != 0) fail("cxx: span wrong");
+    std::optional<std::string> opt;
+    if (opt.has_value() || opt.value_or(std::string("fallback")) != "fallback")
+        fail("cxx: optional wrong");
+    opt.emplace("ladybird");
+    if (!opt || opt->size() != 8) fail("cxx: optional emplace wrong");
+    auto owned = std::make_unique<std::string>("r9");
+    *owned += " p9";
+    if (*owned != "r9 p9") fail("cxx: unique_ptr/string wrong");
+    std::string text = "tab";
+    text += '/';
+    text.append(std::string_view("1/url"));
+    text += text; // aliased append across growth
+    if (text != "tab/1/urltab/1/url" || !text.starts_with("tab/"))
+        fail("cxx: string append wrong");
+    if (std::find(arr.begin(), arr.end(), 4) == arr.end()) fail("cxx: find wrong");
+    static_assert(std::is_integral_v<int> && !std::is_integral_v<double>);
+    // PR #135 review: is_integral itself is cv-insensitive and covers
+    // the character integral types, not just the _v wrapper.
+    static_assert(std::is_integral<const int>::value);
+    static_assert(std::is_integral<volatile unsigned long>::value);
+    static_assert(std::is_integral<const volatile char>::value);
+    static_assert(std::is_integral<wchar_t>::value);
+    static_assert(std::is_integral<char8_t>::value);
+    static_assert(std::is_integral<char16_t>::value);
+    static_assert(std::is_integral<const char32_t>::value);
+    static_assert(!std::is_integral<const double>::value);
+    static_assert(!std::is_integral<int*>::value);
+    // PR #135 review: zero-length appends on unallocated strings are
+    // no-ops, not writes through a null ptr_.
+    {
+        std::string e;
+        e += "";
+        e += std::string_view{};
+        e.append("");
+        e.append(std::string_view{});
+        if (!e.empty() || e.size() != 0 || e.c_str()[0] != '\0')
+            fail("cxx: empty string append wrong");
+        std::string moved_from = "x";
+        std::string moved_to = static_cast<std::string&&>(moved_from);
+        moved_from += "";
+        moved_from += std::string_view{};
+        if (!moved_from.empty() || moved_to != "x")
+            fail("cxx: moved-from string append wrong");
+        std::string empty_copy = e;
+        empty_copy += "";
+        if (!empty_copy.empty()) fail("cxx: empty-copy string append wrong");
+    }
+    // PR #135 review: s[s.size()] is valid terminator access even
+    // for empty strings, in both overloads (was a null dereference
+    // for default/empty-copy/moved-from strings).
+    {
+        const std::string empty_const;
+        if (empty_const[0] != '\0' || empty_const[empty_const.size()] != '\0')
+            fail("cxx: empty const string terminator index wrong");
+        std::string empty_mut;
+        if (empty_mut[0] != '\0' || empty_mut[empty_mut.size()] != '\0')
+            fail("cxx: empty mutable string terminator index wrong");
+        empty_mut[0] = '\0'; // the one write permitted at size()
+        if (&empty_mut[0] != empty_mut.data() ||
+            empty_mut.data() != empty_mut.c_str() ||
+            empty_mut.begin() != empty_mut.end())
+            fail("cxx: empty string data/begin wrong");
+        std::string empty_copy = empty_const;
+        if (empty_copy[0] != '\0' || empty_copy[empty_copy.size()] != '\0')
+            fail("cxx: empty-copy string terminator index wrong");
+        std::string moved_from = "x";
+        std::string moved_to = static_cast<std::string&&>(moved_from);
+        if (moved_to != "x" || moved_from[0] != '\0' ||
+            moved_from[moved_from.size()] != '\0')
+            fail("cxx: moved-from string terminator index wrong");
+        moved_from[0] = '\0';
+        std::string term; // appending an empty string's own terminator
+        term.append(term.c_str(), 1);
+        if (term.size() != 1 || term[0] != '\0' || term[1] != '\0')
+            fail("cxx: append empty terminator wrong");
+    }
+    // PR #135 review: array<T, 0> constructs no T at all.
+    {
+        constexpr std::array<int, 0> cz{};
+        static_assert(cz.size() == 0 && cz.empty() && cz.begin() == cz.end());
+        int before = Probe::live;
+        {
+            std::array<Probe, 0> zero;
+            std::array<Probe, 0> zero_init{};
+            std::array<Probe, 0> zero_copy = zero;
+            if (Probe::live != before)
+                fail("cxx: array<Probe,0> constructed an element");
+            if (!zero.empty() || zero.size() != 0 ||
+                zero.begin() != zero.end() || !zero_init.empty() ||
+                !zero_copy.empty())
+                fail("cxx: array<Probe,0> shape wrong");
+            int iterated = 0;
+            for (const Probe& probe : zero) { (void)probe; ++iterated; }
+            if (iterated != 0) fail("cxx: array<Probe,0> iterated elements");
+            Probe probe;
+            zero.fill(probe); // no elements to fill, no extra Probe
+            if (Probe::live != before + 1)
+                fail("cxx: array<Probe,0> fill constructed an element");
+        }
+        if (Probe::live != before)
+            fail("cxx: array<Probe,0> destroyed an element");
+        std::array<NoDefault, 0> nd; // T not default-constructible
+        std::array<NoDefault, 0> nd_init{};
+        if (!nd.empty() || nd.size() != 0 || nd.begin() != nd.end() ||
+            !nd_init.empty())
+            fail("cxx: array<NoDefault,0> wrong");
+    }
+    // PR #135 review: aliased append including the terminating NUL,
+    // with and without growth, at full capacity. The appended range
+    // must be the source as it was before the append (memmove).
+    {
+        std::string a = "abc"; // spare capacity: no growth
+        a.append(a.c_str(), a.size() + 1);
+        if (a.size() != 7 || a[3] != 'a' || a[5] != 'c' || a[6] != '\0' ||
+            a.c_str()[7] != '\0')
+            fail("cxx: string append incl NUL (no growth) wrong");
+        std::string b(15, 'x'); // size == capacity: growth frees source
+        if (b.size() != b.capacity()) fail("cxx: string test setup not full");
+        b.append(b.c_str() + b.size(), 1); // append the terminator itself
+        if (b.size() != 16 || b[14] != 'x' || b[15] != '\0' || b.c_str()[16] != '\0')
+            fail("cxx: string append terminator at full capacity wrong");
+        std::string c(15, 'y'); // full capacity, whole range incl NUL
+        c.append(c.c_str(), c.size() + 1);
+        if (c.size() != 31 || c[15] != 'y' || c[29] != 'y' || c[30] != '\0' ||
+            c.c_str()[31] != '\0')
+            fail("cxx: string append incl NUL at full capacity wrong");
+        std::string d = "abcd"; // partial overlap through the NUL
+        d.append(d.c_str() + 2, 3);
+        if (d.size() != 7 || d[4] != 'c' || d[5] != 'd' || d[6] != '\0')
+            fail("cxx: string append partial overlap wrong");
+        std::string f = "abcdef"; // aliased assign from inside itself
+        f = f.c_str() + 2;
+        if (f != "cdef") fail("cxx: string aliased assign wrong");
+    }
+    std::string_view msg = "hello from C++23 on r9: vector+string+optional+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)
         fail("cxx: string_view wrong");
     if (!write_all(msg)) fail("cxx: write failed");

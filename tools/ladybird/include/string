@@ -1,0 +1,137 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+#include <new>
+#include <string_view>
+#include <utility>
+extern "C" [[noreturn]] void r9_exits(const char*);
+namespace std {
+// Minimal basic_string<char>: heap buffer, always NUL-terminated, no SSO,
+// no allocator param, no exceptions (allocation failure aborts via
+// throwing operator new, as everywhere in this subset). Sizes are
+// checked: a request that would overflow size_t aborts rather than
+// wrapping into a small buffer.
+class string {
+public:
+    using value_type = char;
+    using size_type = size_t;
+    static constexpr size_type npos = static_cast<size_type>(-1);
+    string() : ptr_(nullptr), size_(0), cap_(0) {}
+    string(const char* s) : string() { assign(s, length(s)); }
+    string(const char* s, size_type n) : string() { assign(s, n); }
+    string(string_view sv) : string() { assign(sv.data(), sv.size()); }
+    string(size_type n, char c) : string() { resize(n, c); }
+    string(const string& o) : string() { assign(o.ptr_, o.size_); }
+    string(string&& o) noexcept : ptr_(o.ptr_), size_(o.size_), cap_(o.cap_) { o.ptr_ = nullptr; o.size_ = o.cap_ = 0; }
+    ~string() { delete[] ptr_; }
+    string& operator=(const string& o) { if (this != &o) assign(o.ptr_, o.size_); return *this; }
+    string& operator=(string&& o) noexcept {
+        if (this != &o) { delete[] ptr_; ptr_ = o.ptr_; size_ = o.size_; cap_ = o.cap_; o.ptr_ = nullptr; o.size_ = o.cap_ = 0; }
+        return *this;
+    }
+    string& operator=(const char* s) { assign(s, length(s)); return *this; }
+    size_type size() const noexcept { return size_; }
+    size_type length() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    size_type capacity() const noexcept { return cap_; }
+    const char* data() const noexcept { return ptr_ ? ptr_ : ""; }
+    const char* c_str() const noexcept { return data(); }
+    char& operator[](size_type i) noexcept { return ptr_[i]; }
+    const char& operator[](size_type i) const noexcept { return ptr_[i]; }
+    char* begin() noexcept { return ptr_; }
+    char* end() noexcept { return ptr_ ? ptr_ + size_ : nullptr; }
+    const char* begin() const noexcept { return ptr_; }
+    const char* end() const noexcept { return ptr_ ? ptr_ + size_ : nullptr; }
+    operator string_view() const noexcept { return string_view(data(), size_); }
+    void clear() noexcept { size_ = 0; if (ptr_) ptr_[0] = '\0'; }
+    void reserve(size_type n) {
+        if (n <= cap_) return;
+        if (n == npos) abort_overflow();
+        char* fresh = new char[n + 1];
+        for (size_type i = 0; i < size_; ++i) fresh[i] = ptr_[i];
+        fresh[size_] = '\0';
+        delete[] ptr_;
+        ptr_ = fresh;
+        cap_ = n;
+    }
+    void resize(size_type n, char c = '\0') {
+        if (n > cap_) reserve(grown(n));
+        for (size_type i = size_; i < n; ++i) ptr_[i] = c;
+        size_ = n;
+        if (ptr_) ptr_[size_] = '\0';
+    }
+    void push_back(char c) { append(&c, 1); }
+    void pop_back() noexcept { if (size_) { --size_; ptr_[size_] = '\0'; } }
+    string& append(const char* s, size_type n) {
+        if (n > npos - size_) abort_overflow();
+        // Aliased append (s inside our buffer): remember offset, the
+        // reserve below may move the buffer.
+        bool aliased = ptr_ && s >= ptr_ && s < ptr_ + size_;
+        size_type offset = aliased ? static_cast<size_type>(s - ptr_) : 0;
+        if (size_ + n > cap_) reserve(grown(size_ + n));
+        const char* src = aliased ? ptr_ + offset : s;
+        for (size_type i = 0; i < n; ++i) ptr_[size_ + i] = src[i];
+        size_ += n;
+        ptr_[size_] = '\0';
+        return *this;
+    }
+    string& append(const char* s) { return append(s, length(s)); }
+    string& append(string_view sv) { return append(sv.data(), sv.size()); }
+    string& append(const string& o) { return append(o.data(), o.size_); }
+    string& operator+=(const char* s) { return append(s); }
+    string& operator+=(string_view sv) { return append(sv); }
+    string& operator+=(const string& o) { return append(o); }
+    string& operator+=(char c) { push_back(c); return *this; }
+    string substr(size_type pos, size_type count = npos) const {
+        if (pos >= size_) return string();
+        size_type avail = size_ - pos;
+        return string(ptr_ + pos, count < avail ? count : avail);
+    }
+    size_type find(string_view needle, size_type pos = 0) const noexcept {
+        return string_view(data(), size_).find(needle, pos);
+    }
+    bool starts_with(string_view prefix) const noexcept { return string_view(data(), size_).starts_with(prefix); }
+    bool ends_with(string_view suffix) const noexcept { return string_view(data(), size_).ends_with(suffix); }
+    int compare(string_view o) const noexcept {
+        size_type n = size_ < o.size() ? size_ : o.size();
+        for (size_type i = 0; i < n; ++i) {
+            auto a = static_cast<unsigned char>(ptr_[i]);
+            auto b = static_cast<unsigned char>(o[i]);
+            if (a != b) return a < b ? -1 : 1;
+        }
+        if (size_ == o.size()) return 0;
+        return size_ < o.size() ? -1 : 1;
+    }
+    friend bool operator==(const string& a, string_view b) noexcept { return a.compare(b) == 0; }
+    friend bool operator==(string_view a, const string& b) noexcept { return b.compare(a) == 0; }
+    friend bool operator==(const string& a, const string& b) noexcept { return a.compare(string_view(b)) == 0; }
+    friend bool operator!=(const string& a, const string& b) noexcept { return !(a == b); }
+    friend bool operator<(const string& a, const string& b) noexcept { return a.compare(string_view(b)) < 0; }
+    friend string operator+(const string& a, string_view b) { string r(a); r += b; return r; }
+    friend string operator+(string_view a, const string& b) { string r(a); r += b; return r; }
+private:
+    static size_type length(const char* s) { size_type n = 0; while (s && s[n]) ++n; return n; }
+    [[noreturn]] static void abort_overflow() {
+        ::r9_exits("cxx: string size overflow");
+    }
+    size_type grown(size_type need) const {
+        size_type cap = cap_ ? cap_ : 15;
+        while (cap < need) {
+            if (cap > npos / 2) return need;
+            cap *= 2;
+        }
+        return cap;
+    }
+    void assign(const char* s, size_type n) {
+        if (n > cap_) reserve(grown(n));
+        for (size_type i = 0; i < n; ++i) ptr_[i] = s[i];
+        size_ = n;
+        if (ptr_) ptr_[size_] = '\0';
+    }
+    char* ptr_;
+    size_type size_;
+    size_type cap_;
+};
+} // namespace std

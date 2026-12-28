@@ -1,0 +1,25 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+namespace std {
+template <typename T, size_t N> struct array {
+    T elems[N == 0 ? 1 : N];
+    constexpr size_t size() const noexcept { return N; }
+    constexpr bool empty() const noexcept { return N == 0; }
+    constexpr T& operator[](size_t i) noexcept { return elems[i]; }
+    constexpr const T& operator[](size_t i) const noexcept { return elems[i]; }
+    constexpr T* data() noexcept { return elems; }
+    constexpr const T* data() const noexcept { return elems; }
+    constexpr T* begin() noexcept { return elems; }
+    constexpr T* end() noexcept { return elems + N; }
+    constexpr const T* begin() const noexcept { return elems; }
+    constexpr const T* end() const noexcept { return elems + N; }
+    constexpr T& front() noexcept { return elems[0]; }
+    constexpr const T& front() const noexcept { return elems[0]; }
+    constexpr T& back() noexcept { return elems[N - 1]; }
+    constexpr const T& back() const noexcept { return elems[N - 1]; }
+    constexpr void fill(const T& v) { for (size_t i = 0; i < N; ++i) elems[i] = v; }
+};
+} // namespace std
