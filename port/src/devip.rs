@@ -1,4 +1,4 @@
-//! The IP device, #I, as Plan 9's port/devip.c and ip(3): a /net tree
+//! The IP device, #I, as Plan 9's ip/devip.c and ip(3): a /net tree
 //! of protocol directories (tcp, udp, ipifc), each conversation a
 //! directory holding ctl, data, status, local and remote files (tcp
 //! also listen).  Opening clone allocates a conversation and the
@@ -22,16 +22,50 @@
 //! delivers synchronously to ip_input.  Dot's GENET driver (#94)
 //! plugs in as another medium without changing /net: it transmits
 //! the same datagrams (with ethernet framing of its own) and feeds
-//! received ones to ip_input.  Hand-written rather than a c2rust
-//! translation of Plan 9's ip.c/devip.c (some 15k lines with
-//! routing, ICMP, IPv6 and fragmentation): this is the smallest
-//! real stack that carries the Ladybird MVP fixture, and the file
-//! interface is Plan 9's, so growing it towards ip.c changes no
-//! client. The opt-in external medium supports connected IPv4 UDP to
-//! a statically configured peer; TCP remains loopback only, no retransmission timer
-//! (loopback delivery is synchronous and reliable; a lossy medium
-//! needs one), no out-of-order reassembly, no ICMP, one blocked
-//! reader per conversation (a Rendez holds one sleeper).
+//! received ones to ip_input.  The opt-in external medium (Dot's
+//! GENET, #122) supports connected IPv4 UDP to a statically
+//! configured peer through the same datagram layer; TCP remains
+//! loopback only.
+//!
+//! Provenance (AGENTS.md/C2RUST.md): the Plan 9 originals are
+//! sys/src/9/ip/{devip,ip,udp,tcp,loopbackmedium,ptclbsum}.c with
+//! ip.h (plan9foundation/plan9 ed1a9c2; devip 1457 lines, tcp
+//! 3440, udp 620, ip 707, ipifc 1669, iproute 892).  They were
+//! fetched with the real header chain (amd64/include/u.h, pc
+//! dat.h/mem.h/fns.h, port lib.h/portdat.h/portfns.h/error.h,
+//! sys/include/fcall.h) and put through c2rust 0.22.1 in scratch.
+//! ptclbsum.c translated cleanly; the checksum below is that
+//! translation cleaned up (see ptclbsum).  devip/udp/tcp/
+//! loopbackmedium also emitted Rust (3795/2259/5894/1185 lines),
+//! but not usable Rust: Plan 9's anonymous members (Conv's and
+//! Proto's `QLock;`, Ipifc's and Fs's `RWlock;`, Route's
+//! `RouteTree;` in ip.h, and more in portdat.h) are dropped from
+//! the translated structs, so e.g. devip's qlock(conv) becomes a
+//! cast to a QLock that is not in Conv's layout at all, and ip.c
+//! and iproute.c do not parse (r->ifc/r->type have no such member
+//! once RouteTree is dropped).  The documented remedy,
+//! tools/libclang-fix, cannot run in this VM: its Python bindings
+//! need ctypes and the installed python3.12-minimal has none.
+//! Even layout-fixed, the translation is written against kernel
+//! services r9 does not have: Fs/Proto/Conv with Block queues
+//! (allocb/freeb/qread/qwrite), qlock/sleep/wakeup on those
+//! structs, error/waserror longjmp, kproc timer and ack processes
+//! (tcp.c's tcptimer/tcpackproc), the routing table (iproute.c),
+//! ipifc/medium binding (ipifc.c, ethermedium.c), and ip.c's
+//! fragmentation, ICMP and IPv6 paths.  So the supported subset's
+//! semantics were taken from the originals -- the qid/file layout
+//! and clone/ctl/listen/hangup behaviour from devip.c, the
+//! Udpheader layout and headers mode from udp.c/ip.h, the TCP
+//! state names and transitions from tcp.c, synchronous loopback
+//! delivery from loopbackmedium.c -- and reimplemented against
+//! r9's Chan/Rendez/Lock, with the one self-contained piece,
+//! ptclbsum, carried over from its translation.  Growing this
+//! towards ip.c (routing, ICMP, IPv6, fragmentation, timers for
+//! a lossy medium) changes no /net client.  Limits: no
+//! retransmission timer (loopback delivery is synchronous and
+//! reliable; a lossy medium needs one), no out-of-order
+//! reassembly, no ICMP, one blocked reader per conversation (a
+//! Rendez holds one sleeper).
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -182,8 +216,10 @@ struct Inner {
     pending: VecDeque<u32>,
     /// TCP receive stream.
     rcv: VecDeque<u8>,
-    /// UDP datagrams: sender and payload, boundaries kept.
-    dgrams: VecDeque<(Ep, Vec<u8>)>,
+    /// UDP datagrams: sender, the address they were sent to
+    /// (a 127/8 alias is preserved for headers and replies), and
+    /// payload, boundaries kept.
+    dgrams: VecDeque<(Ep, Ep, Vec<u8>)>,
     /// Orderly peer close seen: reads EOF once rcv drains.
     eof: bool,
     /// A reset or refusal to report to a reader or connector.
@@ -277,8 +313,11 @@ fn ephemeral(proto: u64) -> u16 {
         let port = stack.next_ephemeral;
         stack.next_ephemeral = if port == u16::MAX { 49152 } else { port + 1 };
         let used = stack.convs.iter().any(|c| {
-            c.proto == proto
-                && c.inner.ilock(&LockNode::new()).local.is_some_and(|l| l.port == port)
+            c.proto == proto && {
+                let node = LockNode::new();
+                let inner = c.inner.ilock(&node);
+                inner.state != State::Closed && inner.local.is_some_and(|l| l.port == port)
+            }
         });
         if !used {
             return port;
@@ -387,8 +426,14 @@ fn external_udp_target(dst: Ep, src: Ep) -> Option<Arc<Conv>> {
         .cloned()
 }
 
-/// The Internet checksum, as RFC 1071.
-fn checksum(bytes: &[u8]) -> u16 {
+/// The folded ones-complement sum of `bytes` as big-endian
+/// 16-bit words, an odd trailing byte counting as the high byte:
+/// Plan 9's ptclbsum (sys/src/9/ip/ptclbsum.c), from its c2rust
+/// translation cleaned up -- the original's native-endian word
+/// loads and losum/hisum split are the same sum with the byte
+/// order folded in, and ipaux.c's ptclcsum complements it, as
+/// checksum does here.
+fn ptclbsum(bytes: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let (chunks, remainder) = bytes.as_chunks::<2>();
     for c in chunks {
@@ -400,7 +445,12 @@ fn checksum(bytes: &[u8]) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    sum as u16
+}
+
+/// The Internet checksum, as RFC 1071: the complement of ptclbsum.
+fn checksum(bytes: &[u8]) -> u16 {
+    !ptclbsum(bytes)
 }
 
 /// Checksum over the pseudo-header and a transport segment.
@@ -494,16 +544,24 @@ fn parse_ip(pkt: &[u8]) -> Option<Packet<'_>> {
 
 /// The conversation a packet is for: an exact local/remote match
 /// first (accepted calls share their listener's port), then an
-/// announced/listening one on the port.
-fn demux(proto: u64, dst_port: u16, src: Ep) -> Option<Arc<Conv>> {
+/// announced/listening one.  The local address must match the
+/// packet's destination, so a conversation announced on a 127/8
+/// alias only takes that alias's packets; an unspecified local
+/// address (announce 0.0.0.0) takes any.  A Closed conversation
+/// never matches: hangup ends delivery even while its channels
+/// remain open.
+fn demux(proto: u64, dst: Ep, src: Ep) -> Option<Arc<Conv>> {
     let node = LockNode::new();
     let stack = STACK.ilock(&node);
     let mut fallback = None;
     for c in stack.convs.iter().filter(|c| c.proto == proto) {
         let node = LockNode::new();
         let inner = c.inner.ilock(&node);
-        if inner.local.is_some_and(|l| l.port == dst_port) {
-            if inner.remote == Some(src) {
+        let local_matches = inner
+            .local
+            .is_some_and(|l| l.port == dst.port && (l.ip.is_unspecified() || l.ip == dst.ip));
+        if local_matches {
+            if inner.remote == Some(src) && inner.state != State::Closed {
                 return Some(c.clone());
             }
             if inner.remote.is_none()
@@ -546,17 +604,15 @@ fn udp_input(p: &Packet) {
     if seg[6..8] != [0, 0] && segment_checksum(p.src, p.dst, PROTO_UDP, &seg[..len]) != 0 {
         return;
     }
-    let target = if p.dst.is_loopback() {
-        demux(P_UDP, dst_port, src)
-    } else {
-        external_udp_target(Ep { ip: p.dst, port: dst_port }, src)
-    };
+    let dst = Ep { ip: p.dst, port: dst_port };
+    let target =
+        if p.dst.is_loopback() { demux(P_UDP, dst, src) } else { external_udp_target(dst, src) };
     let Some(conv) = target else { return };
     {
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
-        if inner.dgrams.len() < UDP_QUEUE {
-            inner.dgrams.push_back((src, seg[8..len].to_vec()));
+        if inner.state != State::Closed && inner.dgrams.len() < UDP_QUEUE {
+            inner.dgrams.push_back((src, dst, seg[8..len].to_vec()));
         }
     }
     conv.rendez.wakeup();
@@ -581,7 +637,7 @@ fn tcp_input(p: &Packet) {
     }
     let payload = &seg[hlen..];
     let dst = Ep { ip: p.dst, port: dst_port };
-    let Some(conv) = demux(P_TCP, dst_port, src) else {
+    let Some(conv) = demux(P_TCP, dst, src) else {
         // Nothing listening: refuse, as a RST, unless it was one.
         if flags & RST == 0 {
             let rst = tcp_packet(dst, src, 0, seq.wrapping_add(1), RST | ACK, &[]);
@@ -606,21 +662,16 @@ fn tcp_input(p: &Packet) {
             let node = LockNode::new();
             let mut inner = accepted.inner.ilock(&node);
             inner.state = State::SynReceived;
-            inner.local = Some(Ep { ip: LOOPBACK, port: dst_port });
+            // The accepted call's local address is the address the
+            // SYN was sent to, so a 127/8 alias answers as itself.
+            inner.local = Some(dst);
             inner.remote = Some(src);
             inner.listener = Some(conv.id);
             inner.snd_una = isn;
             inner.snd_nxt = isn.wrapping_add(1);
             inner.rcv_nxt = seq.wrapping_add(1);
         }
-        let synack = tcp_packet(
-            Ep { ip: LOOPBACK, port: dst_port },
-            src,
-            isn,
-            seq.wrapping_add(1),
-            SYN | ACK,
-            &[],
-        );
+        let synack = tcp_packet(dst, src, isn, seq.wrapping_add(1), SYN | ACK, &[]);
         MEDIUM.transmit(&synack);
         return;
     }
@@ -691,8 +742,23 @@ fn tcp_input(p: &Packet) {
         }
     }
     if let Some(listener) = established_listener.and_then(|id| conv_by_id(P_TCP, id)) {
-        listener.inner.ilock(&LockNode::new()).pending.push_back(conv.id);
-        listener.rendez.wakeup();
+        let queued = {
+            let node = LockNode::new();
+            let mut inner = listener.inner.ilock(&node);
+            if inner.state == State::Listen {
+                inner.pending.push_back(conv.id);
+                true
+            } else {
+                false
+            }
+        };
+        if queued {
+            listener.rendez.wakeup();
+        } else {
+            // The listener hung up while the call was completing:
+            // refuse the accepted call rather than queue it nowhere.
+            send_close(&conv, true);
+        }
     }
     if let Some(pkt) = reply {
         MEDIUM.transmit(&pkt);
@@ -704,15 +770,28 @@ fn tcp_input(p: &Packet) {
 /// updating its state.  The packet is built under the lock and
 /// transmitted after it drops.
 fn send_close(conv: &Arc<Conv>, reset: bool) {
+    let mut pending: Vec<u32> = Vec::new();
     let pkt = {
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
-        let (Some(local), Some(remote)) = (inner.local, inner.remote) else { return };
         if reset {
+            // Hangup closes the conversation whether or not it has
+            // a remote endpoint: a listener stops listening, wakes
+            // a blocked listen read, and drops queued calls.  Only
+            // the RST itself needs a remote endpoint.
             inner.state = State::Closed;
             inner.eof = true;
-            Some(tcp_packet(local, remote, inner.snd_nxt, inner.rcv_nxt, RST | ACK, &[]))
+            pending = inner.pending.drain(..).collect();
+            match (inner.local, inner.remote) {
+                (Some(local), Some(remote)) => {
+                    Some(tcp_packet(local, remote, inner.snd_nxt, inner.rcv_nxt, RST | ACK, &[]))
+                }
+                _ => None,
+            }
         } else if !inner.fin_sent && matches!(inner.state, State::Established | State::CloseWait) {
+            let (Some(local), Some(remote)) = (inner.local, inner.remote) else {
+                return;
+            };
             inner.fin_sent = true;
             let seq = inner.snd_nxt;
             inner.snd_nxt = inner.snd_nxt.wrapping_add(1);
@@ -727,6 +806,14 @@ fn send_close(conv: &Arc<Conv>, reset: bool) {
         MEDIUM.transmit(&pkt);
     }
     conv.rendez.wakeup();
+    for id in pending {
+        if let Some(accepted) = conv_by_id(conv.proto, id)
+            && accepted.inner.ilock(&LockNode::new()).refs == 0
+        {
+            send_close(&accepted, true);
+            remove(&accepted);
+        }
+    }
 }
 
 /// Remove a conversation whose last channel closed, hanging up any
@@ -780,7 +867,7 @@ fn ctl_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
         let mut inner = conv.inner.ilock(&node);
         // This first external slice is a connected UDP client, not an
         // externally announced or headers-mode server.
-        if inner.local.is_some_and(|l| !l.ip.is_loopback()) {
+        if inner.local.is_some_and(|l| !l.ip.is_loopback() && !l.ip.is_unspecified()) {
             return Err(ENOTSUP);
         }
         inner.headers = true;
@@ -830,7 +917,11 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
         for c in stack.convs.iter().filter(|c| c.proto == conv.proto && c.id != conv.id) {
             let node = LockNode::new();
             let inner = c.inner.ilock(&node);
-            let bound = inner.local.is_some_and(|l| l.port == port)
+            let bound = inner.state != State::Closed
+                && inner.local.is_some_and(|l| {
+                    l.port == port
+                        && (l.ip.is_unspecified() || ep.ip.is_unspecified() || l.ip == ep.ip)
+                })
                 && (inner.remote.is_none()
                     || matches!(inner.state, State::Listen | State::Announced));
             if bound {
@@ -840,7 +931,9 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
     }
     let node = LockNode::new();
     let mut inner = conv.inner.ilock(&node);
-    inner.local = Some(Ep { ip: LOOPBACK, port });
+    // Keep the announced address: unspecified takes every local
+    // address, a 127/8 alias takes only its own packets.
+    inner.local = Some(Ep { ip: ep.ip, port });
     inner.state = if conv.proto == P_TCP { State::Listen } else { State::Announced };
     Ok(())
 }
@@ -859,11 +952,16 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         }
         if let Some(port) = port {
             inner.local = Some(Ep { ip: source, port });
-        } else if inner.local.is_some_and(|l| l.ip != source) {
-            return Err(ENOROUTE);
+        } else if let Some(local) = inner.local {
+            if local.ip.is_unspecified() {
+                // Announced on every address; connecting picks one.
+                inner.local = Some(Ep { ip: source, port: local.port });
+            } else if local.ip != source && !(local.ip.is_loopback() && source.is_loopback()) {
+                return Err(ENOROUTE);
+            }
         }
         inner.remote = Some(remote);
-        if inner.state == State::Idle {
+        if matches!(inner.state, State::Idle | State::Closed) {
             inner.state = State::Announced;
         }
         inner.eof = false;
@@ -918,10 +1016,9 @@ fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
             let node = LockNode::new();
             let mut inner = conv.inner.ilock(&node);
             if conv.proto == P_UDP {
-                if let Some((src, payload)) = inner.dgrams.pop_front() {
-                    let local = inner.local.unwrap_or(Ep { ip: LOOPBACK, port: 0 });
+                if let Some((src, dst, payload)) = inner.dgrams.pop_front() {
                     drop(inner);
-                    return Ok(write_datagram(buf, src, local, &payload, conv));
+                    return Ok(write_datagram(buf, src, dst, &payload, conv));
                 }
             } else if !inner.rcv.is_empty() {
                 let n = buf.len().min(inner.rcv.len());
@@ -998,7 +1095,7 @@ fn write_datagram(buf: &mut [u8], src: Ep, local: Ep, payload: &[u8], conv: &Arc
         header[28..32].copy_from_slice(&local.ip.octets());
         header[42] = 0xff;
         header[43] = 0xff;
-        header[44..48].copy_from_slice(&LOOPBACK.octets());
+        header[44..48].copy_from_slice(&local.ip.octets());
         header[48..50].copy_from_slice(&src.port.to_be_bytes());
         header[50..52].copy_from_slice(&local.port.to_be_bytes());
         n = buf.len().min(UDP_HEADER);
@@ -1017,7 +1114,7 @@ fn write_datagram(buf: &mut [u8], src: Ep, local: Ep, payload: &[u8], conv: &Arc
 fn wake_peer(conv: &Arc<Conv>) {
     let remote = conv.inner.ilock(&LockNode::new()).remote;
     if let Some(remote) = remote
-        && let Some(peer) = demux(conv.proto, remote.port, conv_local(conv))
+        && let Some(peer) = demux(conv.proto, remote, conv_local(conv))
     {
         peer.rendez.wakeup();
     }
@@ -1044,15 +1141,21 @@ fn data_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
             (inner.local, inner.remote, inner.snd_nxt, inner.rcv_nxt)
         };
         let (Some(local), Some(remote)) = (local, remote) else { return Err(EBADCTL) };
-        if let Some(peer) = demux(P_TCP, remote.port, local)
+        if let Some(peer) = demux(P_TCP, remote, local)
             && peer.inner.ilock(&LockNode::new()).rcv.len() >= RCV_CAP
         {
             let c = conv.clone();
             conv.rendez.sleep(|| {
-                let node = LockNode::new();
-                let inner = c.inner.ilock(&node);
-                inner.state == State::Closed
-                    || demux(P_TCP, remote.port, local)
+                // Read our state and drop the guard before demux:
+                // demux takes STACK then each conversation's lock,
+                // including our own, so holding it here would
+                // self-deadlock and invert the lock order.
+                let closed = {
+                    let node = LockNode::new();
+                    c.inner.ilock(&node).state == State::Closed
+                };
+                closed
+                    || demux(P_TCP, remote, local)
                         .is_none_or(|p| p.inner.ilock(&LockNode::new()).rcv.len() < RCV_CAP)
             });
             continue;
@@ -1080,38 +1183,54 @@ fn udp_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
     let (local, headers, connected, state) = {
         let node = LockNode::new();
         let inner = conv.inner.ilock(&node);
+        if inner.state == State::Closed {
+            return Err(EBADCTL);
+        }
         (inner.local, inner.headers, inner.remote, inner.state)
     };
     let Some(local) = local else { return Err(EBADCTL) };
-    let (remote, payload) = if headers {
+    let (src, remote, payload) = if headers {
         if buf.len() < UDP_HEADER {
             return Err(EBADCTL);
         }
         let ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
         let port = u16::from_be_bytes([buf[48], buf[49]]);
-        if port == 0 || !ip.is_loopback() {
+        if port == 0 || !(ip.is_loopback() || external().is_some_and(|m| m.peer == ip)) {
             return Err(ENOROUTE);
         }
-        (Ep { ip, port }, &buf[UDP_HEADER..])
+        // Reply from the address the datagram was sent to (the
+        // header's laddr), so a 127/8 alias answers as itself and
+        // the sender's exact demux matches.
+        let laddr = Ipv4Addr::new(buf[28], buf[29], buf[30], buf[31]);
+        let lport = u16::from_be_bytes([buf[50], buf[51]]);
+        let src = Ep {
+            ip: if laddr.is_unspecified() { LOOPBACK } else { laddr },
+            port: if lport == 0 { local.port } else { lport },
+        };
+        (src, Ep { ip, port }, &buf[UDP_HEADER..])
     } else {
         let Some(remote) = connected else { return Err(EBADCTL) };
-        (remote, buf)
+        let src = Ep {
+            ip: if local.ip.is_unspecified() { LOOPBACK } else { local.ip },
+            port: local.port,
+        };
+        (src, remote, buf)
     };
-    if remote.ip.is_loopback() && local.ip.is_loopback() {
+    if remote.ip.is_loopback() && src.ip.is_loopback() {
         if payload.len() > 65507 {
             return Err(ETOOBIG);
         }
-        MEDIUM.transmit(&udp_packet(local, remote, payload));
+        MEDIUM.transmit(&udp_packet(src, remote, payload));
     } else {
         if state != State::Announced {
             return Err(EBADCTL);
         }
         let medium =
-            external().filter(|m| m.peer == remote.ip && m.local == local.ip).ok_or(ENOROUTE)?;
+            external().filter(|m| m.peer == remote.ip && m.local == src.ip).ok_or(ENOROUTE)?;
         if payload.len() > crate::netwire::MTU - 28 {
             return Err(ETOOBIG);
         }
-        (medium.transmit)(&udp_packet(local, remote, payload))?;
+        (medium.transmit)(&udp_packet(src, remote, payload))?;
     }
     Ok(buf.len() as u64)
 }
@@ -1326,6 +1445,13 @@ impl Dev for IpDev {
         if file == QDIR {
             if omode != OREAD {
                 return Err(EPERM);
+            }
+            // An opened conversation directory holds a reference,
+            // as its close releases one; without this, opening and
+            // closing /net/tcp/<id> would reap a live conversation.
+            if proto != P_IPIFC && id != 0 {
+                let conv = conv_by_id(proto, id).ok_or(ENONEXIST)?;
+                conv.inner.ilock(&LockNode::new()).refs += 1;
             }
             return Ok(Chan::opened(&IP, *c.qid(), openmode(omode)?, 0));
         }
@@ -1710,6 +1836,11 @@ mod tests {
 
     #[test]
     fn checksums_and_bad_packets() {
+        // RFC 1071's worked example, through ptclbsum/checksum.
+        let example = [0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7];
+        assert_eq!(ptclbsum(&example), 0xddf2);
+        assert_eq!(checksum(&example), 0x220d);
+        assert_eq!(checksum(&[0x01]), 0xfeff, "odd byte is the high byte");
         let src = Ep { ip: LOOPBACK, port: 1234 };
         let dst = Ep { ip: LOOPBACK, port: 41005 };
         let pkt = udp_packet(src, dst, b"payload");
@@ -1730,5 +1861,163 @@ mod tests {
         let pkt = tcp_packet(src, dst, 7, 9, ACK | PSH, b"data");
         let parsed = parse_ip(&pkt).expect("parse tcp");
         assert_eq!(segment_checksum(parsed.src, parsed.dst, PROTO_TCP, parsed.segment), 0);
+    }
+    #[test]
+    fn tcp_writer_blocks_on_full_queue_and_resumes() {
+        use crate::fake::wait_parked;
+        let (listen_ctl, lid) = clone("tcp");
+        write(&listen_ctl, b"announce 0.0.0.0!41010").expect("announce");
+        let listen = open(&format!("#I/tcp/{lid}/listen"));
+        let (client_ctl, cid) = clone("tcp");
+        write(&client_ctl, b"connect 127.0.0.1!41010").expect("connect");
+        let client = data("tcp", cid);
+        let mut buf = [0u8; 64];
+        let n = read(&listen, &mut buf).expect("accept") as usize;
+        let aid: u32 = core::str::from_utf8(&buf[..n]).unwrap().trim().parse().unwrap();
+        let _accepted_ctl = open(&format!("#I/tcp/{aid}/ctl"));
+        let accepted = data("tcp", aid);
+        // More than the receive queue holds: the writer must block
+        // (not self-deadlock on its own conversation lock), then
+        // resume as the reader drains.
+        let total = RCV_CAP + 65536;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let conv = conv_by_id(P_TCP, cid).expect("client conv");
+        let writer_payload = payload.clone();
+        let writer = std::thread::spawn(move || {
+            init_current(&TEST_CURRENT);
+            write(&client, &writer_payload).expect("blocked write completes")
+        });
+        wait_parked(&conv.rendez);
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 16384];
+        while got.len() < total {
+            let n = read(&accepted, &mut chunk).expect("drain") as usize;
+            assert!(n > 0, "EOF before all data drained");
+            got.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(writer.join().unwrap(), total as u64);
+        assert_eq!(got, payload);
+        drop(client_ctl);
+    }
+
+    #[test]
+    fn tcp_listener_hangup_wakes_listen_and_frees_port() {
+        use crate::fake::wait_parked;
+        let (listen_ctl, lid) = clone("tcp");
+        write(&listen_ctl, b"announce 0.0.0.0!41011").expect("announce");
+        let listen = open(&format!("#I/tcp/{lid}/listen"));
+        let _data = data("tcp", lid);
+        let conv = conv_by_id(P_TCP, lid).expect("listener conv");
+        let waiter = std::thread::spawn(move || {
+            init_current(&TEST_CURRENT);
+            let mut buf = [0u8; 64];
+            read(&listen, &mut buf)
+        });
+        wait_parked(&conv.rendez);
+        write(&listen_ctl, b"hangup").expect("hangup");
+        assert_eq!(waiter.join().unwrap(), Err(EBADCTL), "blocked listen wakes on hangup");
+        assert_eq!(conv.inner.ilock(&LockNode::new()).state, State::Closed);
+        // No longer accepting, and the port can be announced again.
+        let (refused_ctl, _rid) = clone("tcp");
+        assert_eq!(write(&refused_ctl, b"connect 127.0.0.1!41011"), Err(ECONNREFUSED));
+        let (again_ctl, _aid) = clone("tcp");
+        write(&again_ctl, b"announce 0.0.0.0!41011").expect("re-announce after hangup");
+    }
+
+    #[test]
+    fn udp_hangup_rejects_writes_and_delivery() {
+        let (server_ctl, sid) = clone("udp");
+        write(&server_ctl, b"announce 0.0.0.0!41012").expect("announce");
+        let server = data("udp", sid);
+        let (client_ctl, cid) = clone("udp");
+        write(&client_ctl, b"connect 127.0.0.1!41012").expect("connect");
+        let client = data("udp", cid);
+        write(&client, b"before").expect("send before hangup");
+        let mut buf = [0u8; 64];
+        let n = read(&server, &mut buf).expect("recv") as usize;
+        assert_eq!(&buf[..n], b"before");
+        // Hang up the server: later datagrams are not delivered,
+        // even though its ctl and data channels remain open.
+        write(&server_ctl, b"hangup").expect("server hangup");
+        write(&client, b"after").expect("send after peer hangup");
+        let conv = conv_by_id(P_UDP, sid).expect("server conv");
+        assert!(conv.inner.ilock(&LockNode::new()).dgrams.is_empty(), "closed conv takes nothing");
+        assert_eq!(write(&server, b"reply"), Err(EBADCTL), "closed conv cannot send");
+        // Hang up the client: its own writes are refused too.
+        write(&client_ctl, b"hangup").expect("client hangup");
+        assert_eq!(write(&client, b"more"), Err(EBADCTL));
+    }
+
+    #[test]
+    fn conversation_dir_open_close_keeps_conversation() {
+        let (ctl, id) = clone("tcp");
+        for _ in 0..3 {
+            let dir = open_name(&format!("#I/tcp/{id}"), OREAD, &Pgrp::new(), &crate::dev::root())
+                .expect("open conversation dir");
+            let mut buf = [0u8; 4096];
+            let n = dir.dev().read(&dir, &mut buf, 0).expect("list conversation") as usize;
+            assert!(n > 0);
+            drop(dir);
+        }
+        // The ctl that allocated the conversation is still usable.
+        let mut buf = [0u8; 64];
+        let n = read(&ctl, &mut buf).expect("ctl id after dir open/close") as usize;
+        assert_eq!(core::str::from_utf8(&buf[..n]).unwrap().trim(), format!("{id}"));
+        write(&ctl, b"announce 0.0.0.0!41013").expect("announce after dir open/close");
+    }
+
+    #[test]
+    fn loopback_alias_round_trip() {
+        // TCP: connect to 127.0.0.2; the accepted call's local
+        // address and the SYN-ACK source are the alias.
+        let (listen_ctl, lid) = clone("tcp");
+        write(&listen_ctl, b"announce 0.0.0.0!41014").expect("announce");
+        let listen = open(&format!("#I/tcp/{lid}/listen"));
+        let (client_ctl, cid) = clone("tcp");
+        write(&client_ctl, b"connect 127.0.0.2!41014").expect("connect alias");
+        let client = data("tcp", cid);
+        let mut buf = [0u8; 256];
+        let n = read(&listen, &mut buf).expect("accept") as usize;
+        let aid: u32 = core::str::from_utf8(&buf[..n]).unwrap().trim().parse().unwrap();
+        let _accepted_ctl = open(&format!("#I/tcp/{aid}/ctl"));
+        let accepted = data("tcp", aid);
+        let local =
+            open_name(&format!("#I/tcp/{aid}/local"), OREAD, &Pgrp::new(), &crate::dev::root())
+                .expect("accepted local");
+        let n = read(&local, &mut buf).expect("read local") as usize;
+        assert_eq!(
+            &buf[..n],
+            b"127.0.0.2!41014
+"
+        );
+        write(&client, b"ping").expect("client write");
+        let n = read(&accepted, &mut buf).expect("server read") as usize;
+        assert_eq!(&buf[..n], b"ping");
+        write(&accepted, b"pong").expect("server write");
+        let n = read(&client, &mut buf).expect("client read") as usize;
+        assert_eq!(&buf[..n], b"pong");
+        drop(client);
+        drop(client_ctl);
+
+        // UDP: headers carry the alias as laddr, and the reply
+        // comes from the alias so the connected client accepts it.
+        let (server_ctl, sid) = clone("udp");
+        write(&server_ctl, b"announce 0.0.0.0!41015").expect("announce udp");
+        write(&server_ctl, b"headers").expect("headers");
+        let server = data("udp", sid);
+        let (uclient_ctl, ucid) = clone("udp");
+        write(&uclient_ctl, b"connect 127.0.0.2!41015").expect("connect udp alias");
+        let uclient = data("udp", ucid);
+        write(&uclient, b"query").expect("send");
+        let n = read(&server, &mut buf).expect("recv") as usize;
+        assert_eq!(&buf[UDP_HEADER..n], b"query");
+        assert_eq!(&buf[28..32], &[127, 0, 0, 2], "laddr is the alias");
+        assert_eq!(&buf[44..48], &[127, 0, 0, 2], "ifcaddr is the alias");
+        let mut reply = [0u8; UDP_HEADER + 6];
+        reply[..UDP_HEADER].copy_from_slice(&buf[..UDP_HEADER]);
+        reply[UDP_HEADER..].copy_from_slice(b"answer");
+        write(&server, &reply).expect("reply from alias");
+        let n = read(&uclient, &mut buf).expect("client recv") as usize;
+        assert_eq!(&buf[..n], b"answer");
     }
 }
