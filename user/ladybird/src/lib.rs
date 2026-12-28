@@ -17,6 +17,7 @@
 //! tabs/<id>/history   visited URLs, one per line, current marked *
 //! cookies             the cookie jar, one cookie per line
 //! bookmarks           bookmarked pages, one per line
+//! downloads           write a URL to download; reads as records
 //! ```
 //!
 //! `history` is read-only: each line is two spaces and a URL, or
@@ -30,7 +31,11 @@
 //! are sent on fetch and stored from `Set-Cookie` response headers,
 //! scoped by exact host match only — no domain, path, expiry or
 //! secure semantics yet.  Those are the honest limits of the
-//! minimal semantics.
+//! minimal semantics.  `downloads` reads as `url status bytes`
+//! records; writing a URL downloads it through the same fetch
+//! path (cookies, redirects, response cap) and appends a record,
+//! a failed download errors and records nothing.  Bodies are not
+//! retained and nothing persists across a reboot.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
@@ -485,6 +490,9 @@ pub struct Browser {
     cookies: Vec<(String, String, String)>,
     /// Bookmarks: (url, title), in added order.
     bookmarks: Vec<(String, String)>,
+    /// Downloads: (final url, status, body bytes), in order.
+    /// Bodies themselves are not retained.
+    downloads: Vec<(String, u16, usize)>,
 }
 
 impl Browser {
@@ -495,6 +503,7 @@ impl Browser {
             next_id: 1,
             cookies: Vec::new(),
             bookmarks: Vec::new(),
+            downloads: Vec::new(),
         }
     }
 
@@ -565,7 +574,7 @@ impl Browser {
         &mut self,
         parsed: &Url,
         url: &str,
-    ) -> Result<(String, String, String, String), String> {
+    ) -> Result<(String, String, String, String, u16, usize), String> {
         let mut parsed = parsed.clone();
         let mut url = url.to_string();
         let mut total = 0usize;
@@ -595,7 +604,8 @@ impl Browser {
                 return Err(format!("http {}", response.status));
             }
             let html = String::from_utf8_lossy(&response.body).into_owned();
-            return Ok((page_title(&html), page_text(&html), html, url));
+            let bytes = response.body.len();
+            return Ok((page_title(&html), page_text(&html), html, url, response.status, bytes));
         }
         Err("too many redirects".into())
     }
@@ -605,9 +615,9 @@ impl Browser {
     /// write's, as a browser keeps the old page on a failed load.
     fn navigate(&mut self, id: u64, url: &str) -> Result<(), String> {
         let parsed = parse_url(url)?;
-        let (title, body, html, final_url) = if parsed.scheme == "about" {
+        let (title, body, html, final_url, _, _) = if parsed.scheme == "about" {
             let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-            (format!("about:{}", parsed.path), page_text(&html), html, url.trim().to_string())
+            (format!("about:{}", parsed.path), page_text(&html), html, url.trim().to_string(), 200, 0)
         } else {
             self.fetch_page(&parsed, url.trim())?
         };
@@ -672,6 +682,26 @@ impl Browser {
         Ok(())
     }
 
+    /// A write to `downloads`: one URL, downloaded through the
+    /// same fetch path a navigation uses.  Bounded count, so the
+    /// record list cannot grow without limit.
+    fn download(&mut self, text: &str) -> Result<(), String> {
+        let url = text.trim();
+        if url.contains('\n') {
+            return Err("bad download: one URL per write".into());
+        }
+        if self.downloads.len() >= 64 {
+            return Err("too many downloads".into());
+        }
+        let parsed = parse_url(url)?;
+        if parsed.scheme == "about" {
+            return Err("cannot download about:".into());
+        }
+        let (_, _, _, final_url, status, bytes) = self.fetch_page(&parsed, url)?;
+        self.downloads.push((final_url, status, bytes));
+        Ok(())
+    }
+
     /// A ctl write: back, forward, reload, stop or close, as acme's
     /// ctl takes its verbs.  Stop has nothing in flight to stop —
     /// a fetch is synchronous in the MVP — and says so in the event
@@ -708,9 +738,9 @@ impl Browser {
                 let url = tab.history[to].clone();
                 // Fetch first, move only on success, as navigate does.
                 let parsed = parse_url(&url)?;
-                let (title, body, html, final_url) = if parsed.scheme == "about" {
+                let (title, body, html, final_url, _, _) = if parsed.scheme == "about" {
                     let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-                    (format!("about:{}", parsed.path), page_text(&html), html, url.clone())
+                    (format!("about:{}", parsed.path), page_text(&html), html, url.clone(), 200, 0)
                 } else {
                     self.fetch_page(&parsed, &url)?
                 };
@@ -754,6 +784,7 @@ enum Node {
     Tabs,
     Cookies,
     Bookmarks,
+    Downloads,
     Tab(u64),
     File(u64, &'static str),
 }
@@ -768,6 +799,7 @@ impl Node {
             Node::Tabs => (p9::P9_QTDIR, 2),
             Node::Cookies => (p9::P9_QTFILE, 3),
             Node::Bookmarks => (p9::P9_QTFILE, 4),
+            Node::Downloads => (p9::P9_QTFILE, 5),
             Node::Tab(id) => (p9::P9_QTDIR, 0x100 + id * 16),
             Node::File(id, name) => {
                 let i = TAB_FILES.iter().position(|f| f == name).unwrap_or(0) as u64;
@@ -784,6 +816,7 @@ impl Node {
             Node::Tabs => "tabs".into(),
             Node::Cookies => "cookies".into(),
             Node::Bookmarks => "bookmarks".into(),
+            Node::Downloads => "downloads".into(),
             Node::Tab(id) => format!("{id}"),
             Node::File(_, name) => name.to_string(),
         }
@@ -793,7 +826,7 @@ impl Node {
         match self {
             Node::Root | Node::Tabs | Node::Tab(_) => p9::P9_DMDIR | 0o555,
             Node::New => 0o444,
-            Node::Cookies | Node::Bookmarks => 0o644,
+            Node::Cookies | Node::Bookmarks | Node::Downloads => 0o644,
             Node::File(_, "url" | "ctl") => 0o644,
             Node::File(..) => 0o444,
         }
@@ -840,7 +873,7 @@ impl Server {
     fn content(&self, node: Node, created: Option<u64>) -> Option<Vec<u8>> {
         match node {
             Node::Root => {
-                Some(self.dir_bytes(&[Node::New, Node::Tabs, Node::Cookies, Node::Bookmarks]))
+                Some(self.dir_bytes(&[Node::New, Node::Tabs, Node::Cookies, Node::Bookmarks, Node::Downloads]))
             }
             Node::Tabs => {
                 let nodes: Vec<Node> = self.browser.tabs.iter().map(|t| Node::Tab(t.id)).collect();
@@ -869,6 +902,14 @@ impl Server {
                             if t.is_empty() { format!("{u}\n") } else { format!("{u} {t}\n") }
                         },
                     )
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
+            Node::Downloads => Some(
+                self.browser
+                    .downloads
+                    .iter()
+                    .map(|(u, status, bytes)| format!("{u} {status} {bytes}\n"))
                     .collect::<String>()
                     .into_bytes(),
             ),
@@ -923,6 +964,7 @@ impl Server {
             (Node::Root, "tabs") => Ok(Node::Tabs),
             (Node::Root, "cookies") => Ok(Node::Cookies),
             (Node::Root, "bookmarks") => Ok(Node::Bookmarks),
+            (Node::Root, "downloads") => Ok(Node::Downloads),
             (Node::Tabs, id) => {
                 let id: u64 = id.parse().map_err(|_| "file does not exist".to_string())?;
                 self.browser.tab(id).map(|_| Node::Tab(id)).ok_or("file does not exist".into())
@@ -1029,7 +1071,7 @@ impl Server {
         }
         let access = mode & 3;
         let writable =
-            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
+            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks | Node::Downloads);
         if access != 0 && !writable {
             return err("permission denied");
         }
@@ -1074,6 +1116,7 @@ impl Server {
             Node::File(id, "ctl") => self.browser.ctl(id, &text),
             Node::Cookies => self.browser.write_cookie(&text),
             Node::Bookmarks => self.browser.write_bookmark(&text),
+            Node::Downloads => self.browser.download(&text),
             _ => Err("permission denied".into()),
         };
         match result {
@@ -1388,6 +1431,26 @@ mod tests {
             ),
             "embedded newlines rejected, not stored in the title"
         );
+    }
+
+    #[test]
+    fn downloads_record_and_failures() {
+        let mut s = server();
+        walk(&mut s, 1, &["downloads"]);
+        open(&mut s, 1, 2);
+        assert_eq!(read(&mut s, 1), "");
+        assert!(matches!(write(&mut s, 1, FIXTURE_URL), p9::Rmessage::Write { .. }));
+        let body = parse_response(FIXTURE_RESPONSE).expect("fixture").body.len();
+        assert_eq!(read(&mut s, 1), format!("{FIXTURE_URL} 200 {body}\n"));
+        // A failed download errors and records nothing; about:
+        // and multi-line writes are refused.
+        assert!(matches!(write(&mut s, 1, "http://missing.test/"), p9::Rmessage::Error { .. }));
+        assert!(matches!(write(&mut s, 1, "about:tabs"), p9::Rmessage::Error { .. }));
+        assert!(matches!(
+            write(&mut s, 1, "http://example.test/\nhttp://example.test/two"),
+            p9::Rmessage::Error { .. }
+        ));
+        assert_eq!(read(&mut s, 1), format!("{FIXTURE_URL} 200 {body}\n"));
     }
 
     #[test]
