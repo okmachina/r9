@@ -172,7 +172,9 @@ fn reply_records(packet: &[u8], id: u16, name: &str) -> Result<Vec<String>, &'st
         return Err("bad DNS reply");
     }
     let flags = read_u16(packet, 2)?;
-    if flags & 0xf800 != 0x8000 || flags & 0x0200 != 0 {
+    // QR must be set, opcode zero, and TC clear. AA (0x0400) is
+    // independent: both recursive and authoritative peers are valid.
+    if flags & 0x8000 == 0 || flags & 0x7800 != 0 || flags & 0x0200 != 0 {
         return Err("bad or truncated DNS reply");
     }
     match flags & 15 {
@@ -534,6 +536,25 @@ mod tests {
         r.push(last);
         r[2] |= 2;
         assert!(reply_records(&r, 0x1234, "fixture.r9.test").is_err());
+    }
+
+    #[test]
+    fn authoritative_and_recursive_answers_are_valid() {
+        let q = query("fixture.r9.test", 7);
+        let mut r = answer(&q, 1);
+        rr(&mut r, b"\xc0\x0c", 1, &[192, 0, 2, 1]);
+        for flags in [0x8180u16, 0x8580, 0x8500] {
+            r[2..4].copy_from_slice(&flags.to_be_bytes());
+            assert_eq!(
+                reply_records(&r, 7, "fixture.r9.test").unwrap(),
+                ["fixture.r9.test ip\t192.0.2.1"]
+            );
+        }
+        // QR=0, nonzero opcode, and TC=1 remain invalid even with AA set.
+        for flags in [0x0580u16, 0x8d80, 0x8780] {
+            r[2..4].copy_from_slice(&flags.to_be_bytes());
+            assert!(reply_records(&r, 7, "fixture.r9.test").is_err());
+        }
     }
 
     #[test]
