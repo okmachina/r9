@@ -1,0 +1,12 @@
+cargo-features = ["per-package-target"]
+
+[package]
+name = "ndbdns"
+version = "0.1.0"
+edition = "2024"
+default-target = "aarch64-unknown-none"
+
+[dependencies]
+r9-libc = { path = "../libc" }
+jetstream_9p = { path = "../../vendor/jetstream/components/jetstream_9p", default-features = false, features = ["alloc"] }
+jetstream_wireformat = { path = "../../vendor/jetstream/components/jetstream_wireformat", default-features = false, features = ["alloc"] }
