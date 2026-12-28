@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 45] = [
+const SHELL_INPUT: [&[u8]; 53] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -733,12 +733,21 @@ const SHELL_INPUT: [&[u8]; 45] = [
     // lists), and a redirect to /fd/1 writes through fd 1.
     b"ls /fd\r",
     b"echo through fd > /fd/1\r",
-    // Serve /bin on #s/boot in the background, sleep a second so the
-    // service is created before mounting it, mount the served tree
-    // over /bin, and list it through the mount.  Then chmod a file
-    // through the mount, which the boot tree refuses, and chmod
-    // the service itself, which #s applies, so the shell's last
-    // command succeeds.
+    // Ladybird's tab file system: serve it on #s/ladybird, mount it
+    // over /proc, create a tab by reading new, navigate it to
+    // about:tabs by writing its url, and read the page back as
+    // body and title, then unmount.  No /net yet, so no real fetch
+    // in the guest; about: is served locally, as a browser serves
+    // it.  This runs before /bin is mounted over, so ladybird
+    // execs from the boot tree directly.
+    b"ladybird &\r",
+    b"sleep 1\r",
+    b"mount '#s/ladybird' /proc\r",
+    b"cat /proc/new\r",
+    b"echo about:tabs > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/title\r",
+    b"unmount /proc\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
@@ -794,7 +803,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 51] = [
+const BIND_OUTPUT: [&str; 52] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -818,6 +827,7 @@ const BIND_OUTPUT: [&str; 51] = [
     "echo",
     "exportfs",
     "factor",
+    "ladybird",
     "ls",
     "mount",
     "ps",
@@ -883,14 +893,27 @@ const ENV_OUTPUT: [&str; 25] = [
     "through fd",
 ];
 
-/// What the shell's session prints after `ps`: exportfs serving /bin
+/// What the shell's session prints after `ps`: ladybird's tab
+/// round trip, then exportfs serving /bin
 /// on #s/boot in the background, a second's sleep, the mount of the
 /// served tree over /bin, the listing through the mount, in the
 /// boot order, chmod through the mount refused by the boot tree,
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 21] = [
+const SERVE_OUTPUT: [&str; 34] = [
+    "% ladybird &",
+    "% sleep 1",
+    "% mount '#s/ladybird' /proc",
+    "% cat /proc/new",
+    "1",
+    "% echo about:tabs > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "tabs",
+    "1 about:tabs",
+    "% cat /proc/tabs/1/title",
+    "about:tabs",
+    "% unmount /proc",
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
@@ -901,6 +924,7 @@ const SERVE_OUTPUT: [&str; 21] = [
     "echo",
     "exportfs",
     "factor",
+    "ladybird",
     "ls",
     "mount",
     "ps",
@@ -1455,6 +1479,15 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // ladybird's tab file system is a library, tested on the host.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "ladybird".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // The user library's parsing and math are tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
@@ -1688,9 +1721,9 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 15] = [
-    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ls", "mount",
-    "ps", "rm", "sh", "sleep", "unmount",
+const USER_PROGRAMS: [&str; 16] = [
+    "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ladybird", "ls",
+    "mount", "ps", "rm", "sh", "sleep", "unmount",
 ];
 
 /// Build the user programs for `arch`, and return the directory they're in,
