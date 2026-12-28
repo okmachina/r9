@@ -12,5 +12,17 @@ exclude = ["vendor/jetstream"]
 panic = "abort"
 opt-level = 1
 
+# ladybird is exec'd through a 9P mount in the smoke test, which
+# reads the whole image: its JetStream dependencies' debug info
+# made it 2.5MB and the exec outran the smoke timeout.
+[profile.dev.package.ladybird]
+debug = false
+
+[profile.dev.package.jetstream_9p]
+debug = false
+
+[profile.dev.package.jetstream_wireformat]
+debug = false
+
 [profile.release]
 panic = "abort"
