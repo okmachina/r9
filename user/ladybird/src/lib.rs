@@ -46,6 +46,9 @@
 //! change when the guest services land.  The engine behind it is minimal for the MVP — HTTP fetch and
 //! text extraction — until the Ladybird/Lagom phases of #88 catch up;
 //! `about:` pages are served locally, as a browser serves them.
+//! Chunked bodies are decoded and redirects followed (bounded,
+//! cookies stored per hop); decoded and per-chain bodies count
+//! against one response cap.
 //!
 //! This is the logic apart from its system calls, so it can be
 //! tested on the host; main.rs is the service and the `/net`
@@ -68,10 +71,17 @@ use jetstream_wireformat::{Data, WireFormat};
 pub const MAXRPC: usize = 24 + 8192;
 const IOHDRSZ: u32 = 24;
 
+/// Redirect hops followed before a navigation fails: enough for
+/// real chains, bounded so a loop is an error, not a hang.
+pub const MAX_REDIRECTS: usize = 5;
+
 /// A fetched page: the status line's code and the body bytes.
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The `Location` header, for redirects; the browser follows
+    /// it (bounded), resolving it against the request URL.
+    pub location: Option<String>,
     /// `Set-Cookie` header values, as `name=value` pairs with any
     /// attributes stripped; the browser stores them host-scoped.
     /// A `Secure` cookie is dropped here, not stripped: this
@@ -188,14 +198,15 @@ pub fn write_all_with(
     Ok(())
 }
 
-/// The largest HTTP response read into memory, headers included.
-/// The peer controls how much it sends before closing, and the
-/// guest heap is small (and never freed), so an uncapped read
-/// would let any server exhaust it; the copies parse_response
-/// and page_text make of the body are bounded by this too.
-/// 256 KiB is far over the MVP fixture page and any page the
-/// minimal engine renders usefully, and a larger reply fails
-/// the navigation with an error instead of truncating silently.
+/// The one response budget: the largest HTTP response read into
+/// memory, headers included.  The peer controls how much it sends
+/// before closing, and the guest heap is small (and never freed),
+/// so an uncapped read would let any server exhaust it.  The same
+/// cap bounds a chunked body's decoded bytes and the sum of
+/// bodies across a redirect chain, so neither chunks nor hops
+/// grow memory past what a plain body obeys.  256 KiB is far over
+/// the MVP fixture page; a larger reply fails the navigation
+/// with an error instead of truncating silently.
 pub const MAX_RESPONSE: usize = 256 * 1024;
 
 /// Read through `read` until it reports EOF (zero), as an HTTP/1.0
@@ -235,39 +246,164 @@ pub const FIXTURE_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html
     <body><h1>r9 fixture</h1><p>Fetched through /net.</p></body></html>";
 pub const FIXTURE_TEXT: &str = "r9 fixture\nFetched through /net.\n";
 
-/// A response's status and body from the raw bytes, headers skipped.
-/// A chunked body is not decoded — HTTP/1.0 asks for none — and a
-/// reply with no header end is an error, not a page.
+/// A response's status, body, Set-Cookie pairs and Location from
+/// the raw bytes.  A `Transfer-Encoding: chunked` body is decoded
+/// (chunk extensions and trailers ignored, but the trailer section
+/// must terminate); a malformed chunk, a reply with no header end,
+/// or a decoded body past [`MAX_RESPONSE`] is an error, not a page.
 pub fn parse_response(raw: &[u8]) -> Result<Response, String> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("bad http response")?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad http response")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let raw_body = &raw[split + 4..];
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("bad http status")?;
-    let set_cookies = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            if !name.trim().eq_ignore_ascii_case("set-cookie") {
-                return None;
-            }
-            // name=value only; attributes (Path, Expires, ...) are
-            // not honoured yet, as the module docs say — except
-            // Secure, which is honoured by refusal: this engine is
-            // HTTP-only, so the cookie is dropped whole rather
-            // than stripped and later sent over plaintext.
+    let mut set_cookies = Vec::new();
+    let mut location = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("set-cookie") {
+            // name=value only; attributes (Path, Expires, ...)
+            // are not honoured yet, as the module docs say —
+            // except Secure, which is honoured by refusal: this
+            // engine is HTTP-only, so the cookie is dropped whole
+            // rather than stripped and later sent over plaintext.
             if has_secure_attribute(value) {
-                return None;
+                continue;
             }
-            Some(value.trim().split(';').next().unwrap_or("").trim().to_string())
-        })
-        .filter(|pair| pair.contains('='))
-        .collect();
-    Ok(Response { status, body: body.as_bytes().to_vec(), set_cookies })
+            let pair = value.split(';').next().unwrap_or("").trim();
+            if pair.contains('=') {
+                set_cookies.push(pair.to_string());
+            }
+        } else if name.eq_ignore_ascii_case("location") {
+            location = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+    let body = if chunked { decode_chunked(raw_body)? } else { raw_body.to_vec() };
+    if body.len() > MAX_RESPONSE {
+        return Err("http response too large".into());
+    }
+    Ok(Response { status, body, location, set_cookies })
+}
+
+/// Decode a chunked body: hex size lines (extensions after `;`
+/// ignored), each chunk followed by CRLF, a zero chunk then
+/// trailers to the end.  Anything malformed, or a decoded total
+/// past [`MAX_RESPONSE`], is an error — the cap is checked as
+/// chunks accumulate, before copying a chunk that breaks it.
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n").ok_or("bad chunked body")?;
+        let size_text = String::from_utf8_lossy(&rest[..eol]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "bad chunk size")?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            // The trailer section must terminate: an immediate
+            // CRLF (no trailers) or trailer lines ending in an
+            // empty line.  A body cut off at `0\r\n` is
+            // malformed, not a complete page.
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err("bad chunked body".into());
+        }
+        if size > MAX_RESPONSE - out.len() {
+            return Err("http response too large".into());
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return Err("bad chunked body".into());
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+/// Resolve a redirect `Location` against the URL that produced
+/// it: absolute, scheme-relative (`//host/path`), absolute-path
+/// (`/path`) and relative-path (`page`, `../page`) forms, with
+/// any fragment dropped, as a fragment is never sent.  The result
+/// is a URL string for the next fetch; parse_url judges it.
+pub fn resolve_location(base: &Url, location: &str) -> String {
+    let location = location.trim().split('#').next().unwrap_or("");
+    // An absolute URL has its scheme at the very start; a
+    // relative reference may contain "://" later, e.g. in a
+    // query value (/login?next=http://other.test/).
+    if let Some(scheme_end) = location.find("://") {
+        let scheme = &location[..scheme_end];
+        if !scheme.is_empty()
+            && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return location.to_string();
+        }
+    }
+    let authority =
+        if base.port == 80 { base.host.clone() } else { format!("{}:{}", base.host, base.port) };
+    if location.is_empty() {
+        // An empty or fragment-only reference keeps the base
+        // path and query exactly (RFC 3986 section 5.2.2).
+        return format!("{}://{authority}{}", base.scheme, base.path);
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        return format!("{}://{rest}", base.scheme);
+    }
+    if location.starts_with('/') {
+        return format!("{}://{authority}{location}", base.scheme);
+    }
+    // Relative to the base path's directory, with dot segments
+    // folded so ../ cannot walk above the root.
+    let base_path = base.path.split(['?', '#']).next().unwrap_or("/");
+    let dir = &base_path[..base_path.rfind('/').map_or(1, |i| i + 1)];
+    let mut segments: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let (rel_path, query) = match location.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (location, None),
+    };
+    if rel_path.is_empty() {
+        // A bare ?query keeps the base path.
+        let mut out = format!("{}://{authority}{base_path}", base.scheme);
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(q);
+        }
+        return out;
+    }
+    for seg in rel_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    let mut out = format!("{}://{authority}/{}", base.scheme, segments.join("/"));
+    // A trailing slash, or a terminal . or .. segment, names
+    // a directory: keep the resulting slash.
+    let terminal_dot = rel_path == "."
+        || rel_path == ".."
+        || rel_path.ends_with("/.")
+        || rel_path.ends_with("/..");
+    if (rel_path.ends_with('/') || terminal_dot) && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 /// The page title: the `<title>` element's text, or empty.
@@ -512,17 +648,50 @@ impl Browser {
     }
 
     /// Fetch `url` through the transport with the jar's cookies
-    /// for its host, storing any Set-Cookie pairs back — even on
-    /// a non-2xx reply, as a browser does — and return the page.
-    fn fetch_page(&mut self, parsed: &Url, url: &str) -> Result<(String, String, String), String> {
-        let header = self.cookie_header(&parsed.host);
-        let response = self.transport.fetch(url, &header)?;
-        self.store_cookies(&parsed.host, &response.set_cookies);
-        if !(200..300).contains(&response.status) {
-            return Err(format!("http {}", response.status));
+    /// for each hop's host, storing any Set-Cookie pairs back per
+    /// hop — even on a redirect or non-2xx reply, as a browser
+    /// does.  Redirects (301/302/303/307/308 with a Location) are
+    /// followed up to [`MAX_REDIRECTS`] hops, resolving relative
+    /// Locations; bodies across the chain count against
+    /// [`MAX_RESPONSE`] together.  Returns the page and the final
+    /// URL, which is where the tab stands.
+    fn fetch_page(
+        &mut self,
+        parsed: &Url,
+        url: &str,
+    ) -> Result<(String, String, String, String), String> {
+        let mut parsed = parsed.clone();
+        let mut url = url.to_string();
+        let mut total = 0usize;
+        for hop in 0..=MAX_REDIRECTS {
+            let header = self.cookie_header(&parsed.host);
+            let response = self.transport.fetch(&url, &header)?;
+            self.store_cookies(&parsed.host, &response.set_cookies);
+            total += response.body.len();
+            if total > MAX_RESPONSE {
+                return Err("http response too large".into());
+            }
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                let Some(location) = &response.location else {
+                    return Err(format!("http {} without location", response.status));
+                };
+                if hop == MAX_REDIRECTS {
+                    return Err("too many redirects".into());
+                }
+                url = resolve_location(&parsed, location);
+                parsed = parse_url(&url)?;
+                if parsed.scheme == "about" {
+                    return Err("redirect to about: refused".into());
+                }
+                continue;
+            }
+            if !(200..300).contains(&response.status) {
+                return Err(format!("http {}", response.status));
+            }
+            let html = String::from_utf8_lossy(&response.body).into_owned();
+            return Ok((page_title(&html), page_text(&html), html, url));
         }
-        let html = String::from_utf8_lossy(&response.body).into_owned();
-        Ok((page_title(&html), page_text(&html), html))
+        Err("too many redirects".into())
     }
 
     /// Navigate tab `id` to `url`, fetching the page.  A failed
@@ -530,20 +699,20 @@ impl Browser {
     /// write's, as a browser keeps the old page on a failed load.
     fn navigate(&mut self, id: u64, url: &str) -> Result<(), String> {
         let parsed = parse_url(url)?;
-        let (title, body, html) = if parsed.scheme == "about" {
+        let (title, body, html, final_url) = if parsed.scheme == "about" {
             let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-            (format!("about:{}", parsed.path), page_text(&html), html)
+            (format!("about:{}", parsed.path), page_text(&html), html, url.trim().to_string())
         } else {
             self.fetch_page(&parsed, url.trim())?
         };
         let tab = self.tab_mut(id).ok_or("no such tab")?;
         tab.history.truncate(tab.at + usize::from(!tab.history.is_empty()));
-        tab.history.push(url.trim().to_string());
+        tab.history.push(final_url.clone());
         tab.at = tab.history.len() - 1;
         tab.title = title;
         tab.body = body;
         tab.html = html;
-        tab.events.push_str(&format!("{id} load {}\n", url.trim()));
+        tab.events.push_str(&format!("{id} load {final_url}\n"));
         Ok(())
     }
 
@@ -639,18 +808,19 @@ impl Browser {
                 let url = tab.history[to].clone();
                 // Fetch first, move only on success, as navigate does.
                 let parsed = parse_url(&url)?;
-                let (title, body, html) = if parsed.scheme == "about" {
+                let (title, body, html, final_url) = if parsed.scheme == "about" {
                     let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-                    (format!("about:{}", parsed.path), page_text(&html), html)
+                    (format!("about:{}", parsed.path), page_text(&html), html, url.clone())
                 } else {
                     self.fetch_page(&parsed, &url)?
                 };
                 let tab = self.tab_mut(id).ok_or("no such tab")?;
                 tab.at = to;
+                tab.history[to] = final_url.clone();
                 tab.title = title;
                 tab.body = body;
                 tab.html = html;
-                tab.events.push_str(&format!("{id} load {url}\n"));
+                tab.events.push_str(&format!("{id} load {final_url}\n"));
                 Ok(())
             }
             other => Err(format!("bad ctl verb: {other}")),
@@ -1074,11 +1244,13 @@ mod tests {
                             <p>First page.</p><script>var x=1;</script></body></html>"
                         .to_vec(),
                     set_cookies: Vec::new(),
+                    location: None,
                 }),
                 "http://example.test/two" => Ok(Response {
                     status: 200,
                     body: b"<title>Two</title><p>Second page.</p>".to_vec(),
                     set_cookies: Vec::new(),
+                    location: None,
                 }),
                 _ => Err("dial: no such host".into()),
             }
@@ -1101,7 +1273,12 @@ mod tests {
                 "http://other.test/" => alloc::vec!["session=zzz".into()],
                 _ => Vec::new(),
             };
-            Ok(Response { status: 200, body: b"<title>P</title><p>page</p>".to_vec(), set_cookies })
+            Ok(Response {
+                status: 200,
+                body: b"<title>P</title><p>page</p>".to_vec(),
+                location: None,
+                set_cookies,
+            })
         }
     }
 
@@ -1465,6 +1642,138 @@ mod tests {
             &["session=a\rb".into(), "theme=da\x07rk".into(), "new=x\ny".into()],
         );
         assert_eq!(b.cookie_header("example.test"), "session=abc; theme=dark; extra=1");
+    }
+
+    #[test]
+    fn chunked_decoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n                    5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n";
+        let response = parse_response(raw).expect("chunked");
+        assert_eq!(response.body, b"hello world");
+        // Malformed chunks and oversize decoded bodies error.
+        assert!(
+            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhi\r\n")
+                .is_err()
+        );
+        assert!(
+            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi\r\n")
+                .is_err()
+        );
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            MAX_RESPONSE + 1
+        );
+        assert_eq!(
+            parse_response(big.as_bytes()).err().as_deref(),
+            Some("http response too large")
+        );
+        // Malformed termination: a zero chunk with no final
+        // CRLF/trailer terminator is not a complete body.
+        assert!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+            )
+            .is_err()
+        );
+        assert!(parse_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: t\r\n"
+        )
+        .is_err());
+        // Many tiny chunks still hit the one decoded cap: the
+        // budget is cumulative, not per chunk.
+        let mut tiny = String::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        for _ in 0..=MAX_RESPONSE / 16 {
+            tiny.push_str("10\r\n0123456789abcdef\r\n");
+        }
+        tiny.push_str("0\r\n\r\n");
+        assert_eq!(
+            parse_response(tiny.as_bytes()).err().as_deref(),
+            Some("http response too large")
+        );
+        // Location is captured case-insensitively.
+        let r = parse_response(b"HTTP/1.0 302 Found\r\nlocation: /two\r\n\r\n").expect("redir");
+        assert_eq!(r.location.as_deref(), Some("/two"));
+    }
+
+    #[test]
+    fn location_resolution() {
+        let base = parse_url("http://example.test/a/b/page?x=1").expect("base");
+        assert_eq!(resolve_location(&base, "http://other.test/z"), "http://other.test/z");
+        assert_eq!(resolve_location(&base, "//other.test/z"), "http://other.test/z");
+        assert_eq!(resolve_location(&base, "/top"), "http://example.test/top");
+        assert_eq!(resolve_location(&base, "next"), "http://example.test/a/b/next");
+        assert_eq!(resolve_location(&base, "../up"), "http://example.test/a/up");
+        assert_eq!(resolve_location(&base, "../../root"), "http://example.test/root");
+        assert_eq!(resolve_location(&base, "?y=2"), "http://example.test/a/b/page?y=2");
+        assert_eq!(resolve_location(&base, "next#frag"), "http://example.test/a/b/next");
+        // Empty and fragment-only references keep the base
+        // query; an explicit ?query replaces it (above).
+        assert_eq!(resolve_location(&base, "#section"), "http://example.test/a/b/page?x=1");
+        assert_eq!(resolve_location(&base, ""), "http://example.test/a/b/page?x=1");
+        // A URL in a query value does not make the reference
+        // absolute.
+        assert_eq!(
+            resolve_location(&base, "/login?next=http://other.test/"),
+            "http://example.test/login?next=http://other.test/"
+        );
+        // Terminal dot segments keep the directory slash.
+        assert_eq!(resolve_location(&base, ".."), "http://example.test/a/");
+        assert_eq!(resolve_location(&base, "."), "http://example.test/a/b/");
+        assert_eq!(resolve_location(&base, "../"), "http://example.test/a/");
+        let port = parse_url("http://example.test:8080/a/").expect("port");
+        assert_eq!(resolve_location(&port, "b"), "http://example.test:8080/a/b");
+    }
+
+    /// Redirecting fixture: /old -> relative two (setting a
+    /// cookie), /loop -> itself, /gone -> 404.
+    struct RedirectFixture {
+        seen: alloc::rc::Rc<core::cell::RefCell<Vec<(String, String)>>>,
+    }
+
+    impl Transport for RedirectFixture {
+        fn fetch(&mut self, url: &str, cookie_header: &str) -> Result<Response, String> {
+            self.seen.borrow_mut().push((url.into(), cookie_header.into()));
+            let resp = |status, location: Option<&str>, set_cookies: Vec<String>, body: &[u8]| {
+                Ok(Response {
+                    status,
+                    body: body.to_vec(),
+                    location: location.map(|l| l.to_string()),
+                    set_cookies,
+                })
+            };
+            match url {
+                "http://example.test/old" => {
+                    resp(302, Some("two"), alloc::vec!["hop=1".into()], b"")
+                }
+                "http://example.test/two" => {
+                    resp(200, None, Vec::new(), b"<title>Two</title><p>landed</p>")
+                }
+                "http://example.test/loop" => resp(301, Some("/loop"), Vec::new(), b""),
+                "http://example.test/gone" => resp(404, None, Vec::new(), b"nope"),
+                _ => Err("dial: no such host".into()),
+            }
+        }
+    }
+
+    #[test]
+    fn redirects_followed_with_cookies_per_hop() {
+        let seen = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut b = Browser::new(Box::new(RedirectFixture { seen: seen.clone() }));
+        let id = b.new_tab();
+        b.navigate(id, "http://example.test/old").expect("redirect lands");
+        // The cookie set on the redirect hop is sent on the next.
+        assert_eq!(seen.borrow()[1], ("http://example.test/two".into(), "hop=1".into()));
+        // The tab stands at the final URL, in history and event.
+        let tab = &b.tabs[0];
+        assert_eq!(tab.history[tab.at], "http://example.test/two");
+        assert!(tab.events.contains("load http://example.test/two"));
+        assert_eq!(tab.title, "Two");
+        // A loop is bounded and leaves the tab where it was.
+        assert_eq!(
+            b.navigate(id, "http://example.test/loop").err().as_deref(),
+            Some("too many redirects")
+        );
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://example.test/two");
+        assert_eq!(b.navigate(id, "http://example.test/gone").err().as_deref(), Some("http 404"));
     }
 
     #[test]
