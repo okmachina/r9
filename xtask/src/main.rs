@@ -1509,6 +1509,15 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // ndb/dns's packet validation and 9P fid semantics.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "ndbdns".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
             // The user library's parsing and math are tested on the host.
             all_cmd_args.push(vec![
                 "test".to_string(),
@@ -1742,9 +1751,9 @@ fn workspace() -> PathBuf {
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
 const USER_LIBS: [&str; 1] = ["r9-libc"];
-const USER_PROGRAMS: [&str; 16] = [
+const USER_PROGRAMS: [&str; 17] = [
     "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "ladybird", "ls",
-    "mount", "ps", "rm", "sh", "sleep", "unmount",
+    "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
 ];
 
 /// Build the user programs for `arch`, and return the directory they're in,
