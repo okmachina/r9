@@ -337,14 +337,30 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
 /// is a URL string for the next fetch; parse_url judges it.
 pub fn resolve_location(base: &Url, location: &str) -> String {
     let location = location.trim().split('#').next().unwrap_or("");
-    if location.contains("://") {
-        return location.to_string();
+    // An absolute URL has its scheme at the very start; a
+    // relative reference may contain "://" later, e.g. in a
+    // query value (/login?next=http://other.test/).
+    if let Some(scheme_end) = location.find("://") {
+        let scheme = &location[..scheme_end];
+        if !scheme.is_empty()
+            && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return location.to_string();
+        }
     }
     let authority = if base.port == 80 {
         base.host.clone()
     } else {
         format!("{}:{}", base.host, base.port)
     };
+    if location.is_empty() {
+        // An empty or fragment-only reference keeps the base
+        // path and query exactly (RFC 3986 section 5.2.2).
+        return format!("{}://{authority}{}", base.scheme, base.path);
+    }
     if let Some(rest) = location.strip_prefix("//") {
         return format!("{}://{rest}", base.scheme);
     }
@@ -379,7 +395,11 @@ pub fn resolve_location(base: &Url, location: &str) -> String {
         }
     }
     let mut out = format!("{}://{authority}/{}", base.scheme, segments.join("/"));
-    if rel_path.ends_with('/') && !out.ends_with('/') {
+    // A trailing slash, or a terminal . or .. segment, names
+    // a directory: keep the resulting slash.
+    let terminal_dot = rel_path == "." || rel_path == ".."
+        || rel_path.ends_with("/.") || rel_path.ends_with("/..");
+    if (rel_path.ends_with('/') || terminal_dot) && !out.ends_with('/') {
         out.push('/');
     }
     if let Some(q) = query {
@@ -1644,6 +1664,20 @@ mod tests {
         assert_eq!(resolve_location(&base, "../../root"), "http://example.test/root");
         assert_eq!(resolve_location(&base, "?y=2"), "http://example.test/a/b/page?y=2");
         assert_eq!(resolve_location(&base, "next#frag"), "http://example.test/a/b/next");
+        // Empty and fragment-only references keep the base
+        // query; an explicit ?query replaces it (above).
+        assert_eq!(resolve_location(&base, "#section"), "http://example.test/a/b/page?x=1");
+        assert_eq!(resolve_location(&base, ""), "http://example.test/a/b/page?x=1");
+        // A URL in a query value does not make the reference
+        // absolute.
+        assert_eq!(
+            resolve_location(&base, "/login?next=http://other.test/"),
+            "http://example.test/login?next=http://other.test/"
+        );
+        // Terminal dot segments keep the directory slash.
+        assert_eq!(resolve_location(&base, ".."), "http://example.test/a/");
+        assert_eq!(resolve_location(&base, "."), "http://example.test/a/b/");
+        assert_eq!(resolve_location(&base, "../"), "http://example.test/a/");
         let port = parse_url("http://example.test:8080/a/").expect("port");
         assert_eq!(resolve_location(&port, "b"), "http://example.test:8080/a/b");
     }
