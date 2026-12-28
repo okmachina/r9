@@ -1406,9 +1406,11 @@ mod tests {
     }
 
     /// A process with a data segment over `pages` of user memory,
-    /// so its mem file can be read and written.
-    fn with_mem(info: &Arc<ProcInfo>, pages: Box<[crate::fake::Page]>) -> usize {
-        let base = pages.as_ptr().addr();
+    /// so its mem file can be read and written. FakeProcMem holds only
+    /// the virtual addresses: the caller must retain these pages until
+    /// the process and its memory-file channels are finished.
+    fn with_mem(info: &Arc<ProcInfo>, pages: &mut [crate::fake::Page]) -> usize {
+        let base = pages.as_mut_ptr().addr();
         let n = pages.len() * PAGE_SIZE_4K;
         info.set_segments(vec![UserSegment {
             range: VirtRange::new(base, base + n),
@@ -1466,8 +1468,8 @@ mod tests {
     fn mem_reads_and_writes_a_process() {
         let pid = next_pid();
         let info = make_info(pid);
-        let pages = user_pages(2);
-        let base = with_mem(&info, pages);
+        let mut pages = user_pages(2);
+        let base = with_mem(&info, &mut pages);
         let mem = open_path(&format!("{pid}/mem"), ORDWR).expect("mem");
         // A mem write needs the process stopped.
         info.set_state(State::Stopped);
@@ -1479,6 +1481,8 @@ mod tests {
         PROC.write(&mem, b"!", (base + 2 * PAGE_SIZE_4K - 1) as u64).expect("a write");
         let text = read(&mem, (base + 2 * PAGE_SIZE_4K - 1) as u64, 1).expect("a read");
         assert_eq!(text, b"!");
+        assert_eq!(&pages[0].0[..5], b"hello", "writes reach live backing pages");
+        assert_eq!(pages[1].0[PAGE_SIZE_4K - 1], b'!');
         // Outside a segment, and past the end of the address space,
         // are refused.
         assert_eq!(read(&mem, 0, 1).err(), Some(EBADARG), "below the segment");
@@ -1491,21 +1495,26 @@ mod tests {
         info.set_state(State::Running);
         let mem2 = open_path(&format!("{pid}/mem"), OWRITE).expect("mem, write");
         assert_eq!(PROC.write(&mem2, b"x", base as u64).err(), Some(EBADCTL), "not stopped");
+        drop((mem, mem2));
         proctab::unregister(info.pid);
+        drop(info);
     }
 
     #[test]
     fn mem_write_needs_a_stopped_process() {
         let pid = next_pid();
         let info = make_info(pid);
-        let pages = user_pages(1);
-        let base = with_mem(&info, pages);
+        let mut pages = user_pages(1);
+        let base = with_mem(&info, &mut pages);
         info.set_state(State::Stopped);
         let mem = open_path(&format!("{pid}/mem"), OWRITE).expect("mem");
         PROC.write(&mem, b"ok", base as u64).expect("a write to a stopped process");
         let text = read(&mem, base as u64, 2).expect("a read");
         assert_eq!(text, b"ok");
+        assert_eq!(&pages[0].0[..2], b"ok", "write reaches the live allocation");
+        drop(mem);
         proctab::unregister(info.pid);
+        drop(info);
     }
 
     #[test]
