@@ -630,6 +630,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ladybird"
+version = "0.1.0"
+dependencies = [
+ "jetstream_9p",
+ "jetstream_wireformat",
+ "r9-libc",
+]
+
+[[package]]
 name = "lazy_format"
 version = "2.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

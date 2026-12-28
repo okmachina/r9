@@ -1,0 +1,860 @@
+//! Ladybird's tab file system, after acme's window file system: the
+//! browser serves a 9P tree with a directory per tab, so browsing is
+//! scriptable from rc with cat and echo, and the GUI chrome, when it
+//! comes, is one client of the same tree.
+//!
+//! The tree:
+//!
+//! ```text
+//! new                 open to create a tab; reading it gives the id
+//! tabs/               the open tabs, by id
+//! tabs/<id>/url       read the current URL; write one to navigate
+//! tabs/<id>/title     the page title
+//! tabs/<id>/body      the page as text
+//! tabs/<id>/html      the page source
+//! tabs/<id>/ctl       write back, forward, reload, stop or close
+//! tabs/<id>/event     navigation and load events, one per line
+//! ```
+//!
+//! Fetching goes through a [`Transport`]: in the guest that is Plan 9
+//! networking — dial through `/net` clone/ctl/data files, names
+//! resolved by the DNS file server (`ndb/dns` model) — never sockets
+//! and never an embedded resolver, per the design on r9 #88.  Dot's
+//! `/net` (#89/#94) and DNS server (#90/#95) are not landed yet and
+//! no contract has been posted for them, so the transport is a trait:
+//! the guest implementation speaks the #88 interfaces and fails
+//! honestly until those files exist, tests use a fixture, and the
+//! tab file interface does not change when the real transport plugs
+//! in.  The engine behind it is minimal for the MVP — HTTP fetch and
+//! text extraction — until the Ladybird/Lagom phases of #88 catch up;
+//! `about:` pages are served locally, as a browser serves them.
+//!
+//! This is the logic apart from its system calls, so it can be
+//! tested on the host; main.rs is the service and the `/net`
+//! transport.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use jetstream_9p::core as p9;
+use jetstream_wireformat::{Data, WireFormat};
+
+/// The largest 9P message, as r9's MAXRPC: a header plus the 8192
+/// bytes a read or write carries.
+pub const MAXRPC: usize = 24 + 8192;
+const IOHDRSZ: u32 = 24;
+
+/// A fetched page: the status line's code and the body bytes.
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// How a page is fetched.  The one implementation in the guest dials
+/// through `/net` and asks the DNS file server; a test's fixture
+/// answers from memory.  An error is the string the write to `url`
+/// fails with, as a 9P write carries its error back.
+pub trait Transport {
+    fn fetch(&mut self, url: &str) -> Result<Response, String>;
+}
+
+/// A parsed URL: the scheme, host, port and path a fetch needs.
+/// Only http and about are understood; https waits for TLS in the
+/// Ladybird phases, and says so rather than failing obscurely.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+pub fn parse_url(text: &str) -> Result<Url, String> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix("about:") {
+        return Ok(Url {
+            scheme: "about".into(),
+            host: String::new(),
+            port: 0,
+            path: rest.to_string(),
+        });
+    }
+    let (scheme, rest) = text.split_once("://").ok_or("bad url")?;
+    if scheme == "https" {
+        return Err("https: no TLS yet".into());
+    }
+    if scheme != "http" {
+        return Err(format!("unsupported scheme: {scheme}"));
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err("bad url: no host".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => {
+            (h.to_string(), p.parse::<u16>().map_err(|_| "bad url: bad port")?)
+        }
+        _ => (authority.to_string(), 80),
+    };
+    Ok(Url { scheme: scheme.into(), host, port, path: path.to_string() })
+}
+
+/// The HTTP request for `url`, as HTTP/1.0 with the host named, so a
+/// fixture server and a real one answer the same way.
+pub fn http_request(url: &Url) -> String {
+    format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ladybird-r9\r\n\r\n", url.path, url.host)
+}
+
+/// A response's status and body from the raw bytes, headers skipped.
+/// A chunked body is not decoded — HTTP/1.0 asks for none — and a
+/// reply with no header end is an error, not a page.
+pub fn parse_response(raw: &[u8]) -> Result<Response, String> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, body) = text.split_once("\r\n\r\n").ok_or("bad http response")?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("bad http status")?;
+    Ok(Response { status, body: body.as_bytes().to_vec() })
+}
+
+/// The page title: the `<title>` element's text, or empty.
+pub fn page_title(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let Some(start) = lower.find("<title>") else { return String::new() };
+    let rest = &html[start + 7..];
+    let end = lower[start + 7..].find("</title>").unwrap_or(rest.len());
+    decode_entities(rest[..end].trim())
+}
+
+/// The page as text: tags dropped, script and style with them,
+/// entities decoded, runs of blank lines folded.  The minimal
+/// engine's rendering, until Ladybird's replaces it.
+pub fn page_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut rest = html;
+    loop {
+        let Some(lt) = rest.find('<') else {
+            out.push_str(&decode_entities(rest));
+            break;
+        };
+        out.push_str(&decode_entities(&rest[..lt]));
+        let tag = &rest[lt..];
+        let Some(gt) = tag.find('>') else { break };
+        let name: String = tag[1..gt]
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        rest = &tag[gt + 1..];
+        match name.as_str() {
+            "script" | "style" | "title" if !tag.starts_with("</") => {
+                let close = format!("</{name}>");
+                let lower = rest.to_ascii_lowercase();
+                match lower.find(&close) {
+                    Some(i) => rest = &rest[i + close.len()..],
+                    None => break,
+                }
+            }
+            "p" | "br" | "div" | "li" | "h1" | "h2" | "h3" | "tr" => out.push('\n'),
+            _ => {}
+        }
+    }
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+}
+
+/// One tab: its history, where in it the tab stands, and the page
+/// there, as acme's window holds its body.
+struct Tab {
+    id: u64,
+    history: Vec<String>,
+    at: usize,
+    title: String,
+    body: String,
+    html: String,
+    events: String,
+}
+
+impl Tab {
+    fn new(id: u64) -> Tab {
+        Tab {
+            id,
+            history: Vec::new(),
+            at: 0,
+            title: String::new(),
+            body: String::new(),
+            html: String::new(),
+            events: format!("{id} new\n"),
+        }
+    }
+
+    fn url(&self) -> &str {
+        self.history.get(self.at).map_or("", String::as_str)
+    }
+}
+
+/// The browser: its tabs and the transport pages are fetched
+/// through.  One connection is served at a time, as r9's exportfs
+/// serves one, so the state needs no lock.
+pub struct Browser {
+    transport: Box<dyn Transport>,
+    tabs: Vec<Tab>,
+    next_id: u64,
+}
+
+impl Browser {
+    pub fn new(transport: Box<dyn Transport>) -> Browser {
+        Browser { transport, tabs: Vec::new(), next_id: 1 }
+    }
+
+    fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    fn tab_mut(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Create a tab and return its id, as opening acme's new file
+    /// creates a window.
+    fn new_tab(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab::new(id));
+        id
+    }
+
+    /// Navigate tab `id` to `url`, fetching the page.  A failed
+    /// fetch leaves the tab where it was and the error is the
+    /// write's, as a browser keeps the old page on a failed load.
+    fn navigate(&mut self, id: u64, url: &str) -> Result<(), String> {
+        let parsed = parse_url(url)?;
+        let (title, body, html) = if parsed.scheme == "about" {
+            let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
+            (format!("about:{}", parsed.path), page_text(&html), html)
+        } else {
+            let response = self.transport.fetch(url.trim())?;
+            if !(200..300).contains(&response.status) {
+                return Err(format!("http {}", response.status));
+            }
+            let html = String::from_utf8_lossy(&response.body).into_owned();
+            (page_title(&html), page_text(&html), html)
+        };
+        let tab = self.tab_mut(id).ok_or("no such tab")?;
+        tab.history.truncate(tab.at + usize::from(!tab.history.is_empty()));
+        tab.history.push(url.trim().to_string());
+        tab.at = tab.history.len() - 1;
+        tab.title = title;
+        tab.body = body;
+        tab.html = html;
+        tab.events.push_str(&format!("{id} load {}\n", url.trim()));
+        Ok(())
+    }
+
+    /// A ctl write: back, forward, reload, stop or close, as acme's
+    /// ctl takes its verbs.  Stop has nothing in flight to stop —
+    /// a fetch is synchronous in the MVP — and says so in the event
+    /// log rather than pretending.
+    fn ctl(&mut self, id: u64, verb: &str) -> Result<(), String> {
+        match verb.trim() {
+            "close" => {
+                let pos = self.tabs.iter().position(|t| t.id == id).ok_or("no such tab")?;
+                self.tabs.remove(pos);
+                Ok(())
+            }
+            "stop" => {
+                let tab = self.tab_mut(id).ok_or("no such tab")?;
+                tab.events.push_str(&format!("{id} stop\n"));
+                Ok(())
+            }
+            "back" | "forward" | "reload" => {
+                let tab = self.tab(id).ok_or("no such tab")?;
+                let to = match verb.trim() {
+                    "back" => tab.at.checked_sub(1).ok_or("no back")?,
+                    "forward" => {
+                        if tab.at + 1 >= tab.history.len() {
+                            return Err("no forward".into());
+                        }
+                        tab.at + 1
+                    }
+                    _ => {
+                        if tab.history.is_empty() {
+                            return Err("nothing to reload".into());
+                        }
+                        tab.at
+                    }
+                };
+                let url = tab.history[to].clone();
+                // Fetch first, move only on success, as navigate does.
+                let parsed = parse_url(&url)?;
+                let (title, body, html) = if parsed.scheme == "about" {
+                    let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
+                    (format!("about:{}", parsed.path), page_text(&html), html)
+                } else {
+                    let response = self.transport.fetch(&url)?;
+                    if !(200..300).contains(&response.status) {
+                        return Err(format!("http {}", response.status));
+                    }
+                    let html = String::from_utf8_lossy(&response.body).into_owned();
+                    (page_title(&html), page_text(&html), html)
+                };
+                let tab = self.tab_mut(id).ok_or("no such tab")?;
+                tab.at = to;
+                tab.title = title;
+                tab.body = body;
+                tab.html = html;
+                tab.events.push_str(&format!("{id} load {url}\n"));
+                Ok(())
+            }
+            other => Err(format!("bad ctl verb: {other}")),
+        }
+    }
+}
+
+/// An about: page, served locally: about:tabs lists the open tabs,
+/// anything else is about:blank's empty page.
+fn about_page(name: &str, tabs: &[Tab], current: &str, current_id: u64) -> String {
+    match name {
+        "tabs" => {
+            let mut html =
+                String::from("<html><head><title>tabs</title></head><body><h1>tabs</h1>");
+            for tab in tabs {
+                let shown = if tab.id == current_id { current } else { tab.url() };
+                html.push_str(&format!("<p>{} {}</p>", tab.id, shown));
+            }
+            html.push_str("</body></html>");
+            html
+        }
+        _ => "<html><head><title>about:blank</title></head><body></body></html>".into(),
+    }
+}
+
+/// Where a fid stands in the tree.
+#[derive(Clone, Copy, PartialEq)]
+enum Node {
+    Root,
+    New,
+    Tabs,
+    Tab(u64),
+    File(u64, &'static str),
+}
+
+const TAB_FILES: [&str; 6] = ["url", "title", "body", "html", "ctl", "event"];
+
+impl Node {
+    fn qid(&self) -> p9::Qid {
+        let (ty, path) = match self {
+            Node::Root => (p9::P9_QTDIR, 0),
+            Node::New => (p9::P9_QTFILE, 1),
+            Node::Tabs => (p9::P9_QTDIR, 2),
+            Node::Tab(id) => (p9::P9_QTDIR, 0x100 + id * 16),
+            Node::File(id, name) => {
+                let i = TAB_FILES.iter().position(|f| f == name).unwrap_or(0) as u64;
+                (p9::P9_QTFILE, 0x100 + id * 16 + 1 + i)
+            }
+        };
+        p9::Qid { ty, version: 0, path }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Node::Root => "/".into(),
+            Node::New => "new".into(),
+            Node::Tabs => "tabs".into(),
+            Node::Tab(id) => format!("{id}"),
+            Node::File(_, name) => name.to_string(),
+        }
+    }
+
+    fn mode(&self) -> u32 {
+        match self {
+            Node::Root | Node::Tabs | Node::Tab(_) => p9::P9_DMDIR | 0o555,
+            Node::New => 0o444,
+            Node::File(_, "url" | "ctl") => 0o644,
+            Node::File(..) => 0o444,
+        }
+    }
+}
+
+/// One served connection: the browser, the negotiated message size,
+/// and the fids, as exportfs's Fid table is.  A fid opened on `new`
+/// remembers the tab it created, so reading it gives that id.
+pub struct Server {
+    browser: Browser,
+    msize: u32,
+    fids: Vec<(u32, Node, bool, Option<u64>)>,
+}
+
+impl Server {
+    pub fn new(browser: Browser) -> Server {
+        Server { browser, msize: MAXRPC as u32, fids: Vec::new() }
+    }
+
+    fn fid(&self, fid: u32) -> Result<&(u32, Node, bool, Option<u64>), String> {
+        self.fids.iter().find(|(f, ..)| *f == fid).ok_or_else(|| "Bad fid".into())
+    }
+
+    fn stat_of(&self, node: Node) -> p9::Stat {
+        let length = self.content(node, None).map_or(0, |c| c.len() as u64);
+        p9::Stat {
+            ty: 'L' as u16,
+            dev: 0,
+            qid: node.qid(),
+            mode: node.mode(),
+            atime: 0,
+            mtime: 0,
+            length,
+            name: node.name(),
+            uid: "ladybird".into(),
+            gid: "ladybird".into(),
+            muid: "ladybird".into(),
+        }
+    }
+
+    /// A file's bytes, or a directory's stat records.  `new` reads
+    /// as the id of the tab its open created.
+    fn content(&self, node: Node, created: Option<u64>) -> Option<Vec<u8>> {
+        match node {
+            Node::Root => Some(self.dir_bytes(&[Node::New, Node::Tabs])),
+            Node::Tabs => {
+                let nodes: Vec<Node> = self.browser.tabs.iter().map(|t| Node::Tab(t.id)).collect();
+                Some(self.dir_bytes(&nodes))
+            }
+            Node::Tab(id) => {
+                self.browser.tab(id)?;
+                let nodes: Vec<Node> = TAB_FILES.iter().map(|f| Node::File(id, f)).collect();
+                Some(self.dir_bytes(&nodes))
+            }
+            Node::New => Some(format!("{}\n", created.unwrap_or(0)).into_bytes()),
+            Node::File(id, name) => {
+                let tab = self.browser.tab(id)?;
+                let text = match name {
+                    "url" => format!("{}\n", tab.url()),
+                    "title" => format!("{}\n", tab.title),
+                    "body" => tab.body.clone(),
+                    "html" => tab.html.clone(),
+                    "event" => tab.events.clone(),
+                    _ => String::new(),
+                };
+                Some(text.into_bytes())
+            }
+        }
+    }
+
+    fn dir_bytes(&self, nodes: &[Node]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for node in nodes {
+            let stat = self.stat_of(*node);
+            let mut buf = alloc::vec![0u8; stat.byte_size() as usize];
+            let mut out: &mut [u8] = &mut buf;
+            if stat.encode(&mut out).is_ok() {
+                bytes.extend_from_slice(&buf);
+            }
+        }
+        bytes
+    }
+
+    /// One step of a walk from `node` by `elem`, or the error a
+    /// short walk reports.
+    fn step(&self, node: Node, elem: &str) -> Result<Node, String> {
+        match (node, elem) {
+            (_, "..") => Ok(match node {
+                Node::File(id, _) => Node::Tab(id),
+                Node::Tab(_) => Node::Tabs,
+                _ => Node::Root,
+            }),
+            (Node::Root, "new") => Ok(Node::New),
+            (Node::Root, "tabs") => Ok(Node::Tabs),
+            (Node::Tabs, id) => {
+                let id: u64 = id.parse().map_err(|_| "file does not exist".to_string())?;
+                self.browser.tab(id).map(|_| Node::Tab(id)).ok_or("file does not exist".into())
+            }
+            (Node::Tab(id), name) => TAB_FILES
+                .iter()
+                .find(|f| **f == name)
+                .map(|f| Node::File(id, f))
+                .ok_or("file does not exist".into()),
+            _ => Err("file does not exist".into()),
+        }
+    }
+
+    /// Dispatch one T-message, as exportfs's fcalls table does.
+    pub fn dispatch(&mut self, msg: p9::Tmessage) -> p9::Rmessage {
+        match msg {
+            p9::Tmessage::Version { msize, version } => {
+                if version != p9::VERSION_9P2000 {
+                    return err("Bad 9P2000 version");
+                }
+                if msize < IOHDRSZ {
+                    return err("bad msize");
+                }
+                self.msize = msize.min(MAXRPC as u32);
+                p9::Rmessage::Version { msize: self.msize, version: p9::VERSION_9P2000.into() }
+            }
+            p9::Tmessage::Auth { .. } => err("ladybird: authentication not required"),
+            p9::Tmessage::Flush { .. } => p9::Rmessage::Flush,
+            p9::Tmessage::Attach { fid, .. } => {
+                if self.fid(fid).is_ok() {
+                    return err("Fid already in use");
+                }
+                self.fids.push((fid, Node::Root, false, None));
+                p9::Rmessage::Attach { qid: Node::Root.qid() }
+            }
+            p9::Tmessage::Walk { fid, newfid, wname } => self.walk(fid, newfid, &wname),
+            p9::Tmessage::Open { fid, mode } => self.open(fid, mode),
+            p9::Tmessage::Create { .. } => err("not supported"),
+            p9::Tmessage::Read { fid, offset, count } => self.read(fid, offset, count),
+            p9::Tmessage::Write { fid, offset: _, data } => self.write(fid, &data),
+            p9::Tmessage::Clunk { fid } => match self.fids.iter().position(|(f, ..)| *f == fid) {
+                Some(pos) => {
+                    self.fids.remove(pos);
+                    p9::Rmessage::Clunk
+                }
+                None => err("Bad fid"),
+            },
+            p9::Tmessage::Remove { fid } => self.remove(fid),
+            p9::Tmessage::Stat { fid } => match self.fid(fid) {
+                Ok((_, node, _, _)) => p9::Rmessage::Stat { stat: self.stat_of(*node) },
+                Err(e) => err(&e),
+            },
+            p9::Tmessage::Wstat { .. } => err("not supported"),
+        }
+    }
+
+    fn walk(&mut self, fid: u32, newfid: u32, wname: &[String]) -> p9::Rmessage {
+        let Ok((_, mut node, _, _)) = self.fid(fid).copied() else {
+            return err("Bad fid");
+        };
+        if newfid != fid && self.fid(newfid).is_ok() {
+            return err("Fid already in use");
+        }
+        let mut qids = Vec::new();
+        let mut walk_err = None;
+        for elem in wname.iter().take(16) {
+            match self.step(node, elem) {
+                Ok(next) => {
+                    node = next;
+                    qids.push(node.qid());
+                }
+                Err(e) => {
+                    walk_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if wname.len() > 16 && walk_err.is_none() {
+            walk_err = Some("Too many path elements".into());
+        }
+        if qids.is_empty() && !wname.is_empty() {
+            return err(&walk_err.unwrap_or_else(|| "file does not exist".into()));
+        }
+        if walk_err.is_none() {
+            if newfid == fid {
+                if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
+                    slot.1 = node;
+                    slot.2 = false;
+                    slot.3 = None;
+                }
+            } else {
+                self.fids.push((newfid, node, false, None));
+            }
+        }
+        p9::Rmessage::Walk { qid: qids }
+    }
+
+    fn open(&mut self, fid: u32, mode: u8) -> p9::Rmessage {
+        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+            return err("Bad fid");
+        };
+        if opened {
+            return err("Fid already opened");
+        }
+        let access = mode & 3;
+        let writable = matches!(node, Node::File(_, "url" | "ctl"));
+        if access != 0 && !writable {
+            return err("permission denied");
+        }
+        if node.qid().ty & p9::P9_QTDIR != 0 && access != 0 {
+            return err("is a directory");
+        }
+        // Opening new creates the tab, as acme's does; the fid
+        // remembers it so a read gives its id.
+        let created = if node == Node::New { Some(self.browser.new_tab()) } else { None };
+        if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
+            slot.2 = true;
+            slot.3 = created;
+        }
+        p9::Rmessage::Open { qid: node.qid(), iounit: self.msize - IOHDRSZ }
+    }
+
+    fn read(&mut self, fid: u32, offset: u64, count: u32) -> p9::Rmessage {
+        let Ok((_, node, opened, created)) = self.fid(fid).copied() else {
+            return err("Bad fid");
+        };
+        if !opened {
+            return err("fid not open");
+        }
+        let Some(content) = self.content(node, created) else {
+            return err("file does not exist");
+        };
+        let start = (offset as usize).min(content.len());
+        let end = (start + count.min(self.msize - IOHDRSZ) as usize).min(content.len());
+        p9::Rmessage::Read { data: Data(content[start..end].to_vec()) }
+    }
+
+    fn write(&mut self, fid: u32, data: &Data) -> p9::Rmessage {
+        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+            return err("Bad fid");
+        };
+        if !opened {
+            return err("fid not open");
+        }
+        let text = String::from_utf8_lossy(&data.0).into_owned();
+        let result = match node {
+            Node::File(id, "url") => self.browser.navigate(id, &text),
+            Node::File(id, "ctl") => self.browser.ctl(id, &text),
+            _ => Err("permission denied".into()),
+        };
+        match result {
+            Ok(()) => p9::Rmessage::Write { count: data.0.len() as u32 },
+            Err(e) => err(&e),
+        }
+    }
+
+    fn remove(&mut self, fid: u32) -> p9::Rmessage {
+        let Ok((_, node, _, _)) = self.fid(fid).copied() else {
+            return err("Bad fid");
+        };
+        // Removing a tab's directory closes the tab, as removing an
+        // acme window's does.
+        let Node::Tab(id) = node else {
+            return err("not supported");
+        };
+        match self.browser.ctl(id, "close") {
+            Ok(()) => {
+                if let Some(pos) = self.fids.iter().position(|(f, ..)| *f == fid) {
+                    self.fids.remove(pos);
+                }
+                p9::Rmessage::Remove
+            }
+            Err(e) => err(&e),
+        }
+    }
+}
+
+fn err(e: &str) -> p9::Rmessage {
+    p9::Rmessage::Error { ename: e.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fixture transport: one page, by URL, from memory.  This is
+    /// the stub the MVP tests run against until Dot's /net and DNS
+    /// land; the tab interface above it is the real one.
+    struct Fixture;
+
+    impl Transport for Fixture {
+        fn fetch(&mut self, url: &str) -> Result<Response, String> {
+            match url {
+                "http://example.test/" => Ok(Response {
+                    status: 200,
+                    body: b"<html><head><title>Hello &amp; welcome</title>\
+                            <style>p{}</style></head><body><h1>Hello</h1>\
+                            <p>First page.</p><script>var x=1;</script></body></html>"
+                        .to_vec(),
+                }),
+                "http://example.test/two" => Ok(Response {
+                    status: 200,
+                    body: b"<title>Two</title><p>Second page.</p>".to_vec(),
+                }),
+                _ => Err("dial: no such host".into()),
+            }
+        }
+    }
+
+    fn server() -> Server {
+        let mut s = Server::new(Browser::new(Box::new(Fixture)));
+        assert!(matches!(
+            s.dispatch(p9::Tmessage::Version { msize: MAXRPC as u32, version: "9P2000".into() }),
+            p9::Rmessage::Version { .. }
+        ));
+        assert!(matches!(
+            s.dispatch(p9::Tmessage::Attach {
+                fid: 0,
+                afid: p9::NOFID,
+                uname: "eve".into(),
+                aname: "".into(),
+            }),
+            p9::Rmessage::Attach { .. }
+        ));
+        s
+    }
+
+    fn walk(s: &mut Server, newfid: u32, names: &[&str]) -> p9::Rmessage {
+        s.dispatch(p9::Tmessage::Walk {
+            fid: 0,
+            newfid,
+            wname: names.iter().map(|n| n.to_string()).collect(),
+        })
+    }
+
+    fn read(s: &mut Server, fid: u32) -> String {
+        match s.dispatch(p9::Tmessage::Read { fid, offset: 0, count: 8192 }) {
+            p9::Rmessage::Read { data } => String::from_utf8_lossy(&data.0).into_owned(),
+            other => panic!("not a read: {other:?}"),
+        }
+    }
+
+    fn write(s: &mut Server, fid: u32, text: &str) -> p9::Rmessage {
+        s.dispatch(p9::Tmessage::Write { fid, offset: 0, data: Data(text.as_bytes().to_vec()) })
+    }
+
+    fn open(s: &mut Server, fid: u32, mode: u8) {
+        assert!(
+            matches!(s.dispatch(p9::Tmessage::Open { fid, mode }), p9::Rmessage::Open { .. }),
+            "open fid {fid}"
+        );
+    }
+
+    #[test]
+    fn new_creates_a_tab_and_url_navigates() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        assert_eq!(read(&mut s, 1), "1\n", "opening new creates tab 1");
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        assert!(matches!(write(&mut s, 2, "http://example.test/\n"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 2), "http://example.test/\n");
+        walk(&mut s, 3, &["tabs", "1", "title"]);
+        open(&mut s, 3, 0);
+        assert_eq!(read(&mut s, 3), "Hello & welcome\n");
+        walk(&mut s, 4, &["tabs", "1", "body"]);
+        open(&mut s, 4, 0);
+        assert_eq!(read(&mut s, 4), "Hello\nFirst page.\n", "script and style dropped");
+        walk(&mut s, 5, &["tabs", "1", "event"]);
+        open(&mut s, 5, 0);
+        assert_eq!(read(&mut s, 5), "1 new\n1 load http://example.test/\n");
+    }
+
+    #[test]
+    fn ctl_back_forward_reload_close() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        write(&mut s, 2, "http://example.test/");
+        write(&mut s, 2, "http://example.test/two");
+        walk(&mut s, 3, &["tabs", "1", "ctl"]);
+        open(&mut s, 3, 1);
+        assert!(matches!(write(&mut s, 3, "back"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 2), "http://example.test/\n");
+        assert!(matches!(write(&mut s, 3, "forward"), p9::Rmessage::Write { .. }));
+        assert_eq!(read(&mut s, 2), "http://example.test/two\n");
+        assert!(matches!(write(&mut s, 3, "reload"), p9::Rmessage::Write { .. }));
+        assert!(matches!(write(&mut s, 3, "stop"), p9::Rmessage::Write { .. }));
+        assert!(matches!(write(&mut s, 3, "dance"), p9::Rmessage::Error { .. }));
+        assert!(matches!(write(&mut s, 3, "close"), p9::Rmessage::Write { .. }));
+        // A walk to the closed tab is a short walk: tabs walks, 1
+        // does not, as a 9P walk reports it.
+        let p9::Rmessage::Walk { qid } = walk(&mut s, 4, &["tabs", "1"]) else {
+            panic!("a short walk");
+        };
+        assert_eq!(qid.len(), 1, "the closed tab is gone");
+    }
+
+    #[test]
+    fn failed_navigation_keeps_the_page() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        write(&mut s, 2, "http://example.test/");
+        let reply = write(&mut s, 2, "http://nowhere.test/");
+        assert_eq!(
+            reply,
+            p9::Rmessage::Error { ename: "dial: no such host".into() },
+            "the transport's error is the write's"
+        );
+        assert_eq!(read(&mut s, 2), "http://example.test/\n", "still on the old page");
+        let reply = write(&mut s, 2, "https://example.test/");
+        assert_eq!(reply, p9::Rmessage::Error { ename: "https: no TLS yet".into() });
+    }
+
+    #[test]
+    fn about_tabs_is_served_locally() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &["tabs", "1", "url"]);
+        open(&mut s, 2, 2);
+        assert!(matches!(write(&mut s, 2, "about:tabs"), p9::Rmessage::Write { .. }));
+        walk(&mut s, 3, &["tabs", "1", "body"]);
+        open(&mut s, 3, 0);
+        assert_eq!(read(&mut s, 3), "tabs\n1 about:tabs\n");
+    }
+
+    #[test]
+    fn directories_list_stat_records() {
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, 0);
+        walk(&mut s, 2, &[]);
+        open(&mut s, 2, 0);
+        let root = read(&mut s, 2);
+        assert!(root.contains("new") && root.contains("tabs"), "root lists new and tabs");
+        walk(&mut s, 3, &["tabs"]);
+        open(&mut s, 3, 0);
+        assert!(read(&mut s, 3).contains('1'), "tabs lists tab 1");
+        walk(&mut s, 4, &["tabs", "1"]);
+        open(&mut s, 4, 0);
+        let tab = read(&mut s, 4);
+        for name in TAB_FILES {
+            assert!(tab.contains(name), "tab lists {name}");
+        }
+    }
+
+    #[test]
+    fn url_and_http_parsing() {
+        let url = parse_url("http://example.test:8080/a?b=c").expect("a url");
+        assert_eq!(url.host, "example.test");
+        assert_eq!(url.port, 8080);
+        assert_eq!(url.path, "/a?b=c");
+        assert!(http_request(&url).starts_with("GET /a?b=c HTTP/1.0\r\nHost: example.test\r\n"));
+        let response = parse_response(b"HTTP/1.0 404 Not Found\r\n\r\nnope").expect("a response");
+        assert_eq!(response.status, 404);
+        assert_eq!(response.body, b"nope");
+        assert!(parse_url("example.test").is_err(), "no scheme");
+        assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
+    }
+}

@@ -313,6 +313,9 @@ static UNMOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/unmount"))
 /// mount, built by xtask (user/mount).
 static MOUNT: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/mount"));
 
+/// ladybird, built by xtask (user/ladybird): the tab file system server.
+static LADYBIRD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ladybird"));
+
 /// ls and ps, built by xtask (user/ls and user/ps).
 static LS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ls"));
 static PS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/ps"));
@@ -341,6 +344,7 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
+    BootFile { name: "ladybird", data: LADYBIRD },
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
     BootFile { name: "ps", data: PS },
