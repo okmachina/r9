@@ -13,6 +13,8 @@ mod boottest;
 mod clock;
 mod console;
 mod deviceutil;
+#[cfg(all(feature = "network-smoke", not(test)))]
+mod genet;
 mod gic;
 mod io;
 mod kmap;
@@ -245,6 +247,8 @@ extern "C" fn main9_rest() -> ! {
     clock::start();
     unmask_irqs();
     boottest::run();
+    #[cfg(all(feature = "network-smoke", not(test)))]
+    genet::smoke();
 
     shutdown(run_user())
 }

@@ -123,6 +123,7 @@ impl RustupState {
     }
 }
 
+mod network_peer;
 mod riscv_smoke;
 mod x86_smoke;
 
@@ -191,6 +192,7 @@ fn main() {
                     .default_value("default"),
                 clap::arg!(--verbose "Print commands"),
                 clap::arg!(--semihosting "Lint the kernel with its semihosting feature, as smoke --semihosting builds it"),
+                clap::arg!(--"network-smoke" "Lint opt-in GENET networking smoke"),
             ]),
         )
         .subcommand(clap::Command::new("check").about("Runs check").args(&[
@@ -225,6 +227,7 @@ fn main() {
                         .value_parser(clap::builder::NonEmptyStringValueParser::new())
                         .default_value("default"),
                     clap::arg!(--verbose "Print commands"),
+                    clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
                     ),
@@ -322,11 +325,16 @@ fn semihosting(matches: &clap::ArgMatches) -> bool {
     matches.try_get_one::<bool>("semihosting").ok().flatten().copied().unwrap_or(false)
 }
 
+fn network_smoke(matches: &clap::ArgMatches) -> bool {
+    matches.try_get_one::<bool>("network-smoke").ok().flatten().copied().unwrap_or(false)
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
     semihosting: bool,
+    network_smoke: bool,
     verbose: bool,
 }
 
@@ -336,9 +344,10 @@ impl BuildStep {
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
+        let network_smoke = network_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -365,6 +374,9 @@ impl BuildStep {
         exclude_other_arches(self.arch, &mut cmd);
         if self.semihosting {
             cmd.arg("--features").arg("aarch64/semihosting");
+        }
+        if self.network_smoke {
+            cmd.arg("--features").arg("aarch64/network-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -1069,6 +1081,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// with status 0 only if all succeeded, and that status must be 0 too.
 struct SmokeStep {
     qemu: QemuStep,
+    network_smoke: bool,
 }
 
 impl SmokeStep {
@@ -1084,10 +1097,13 @@ impl SmokeStep {
             semihosting: semihosting(matches),
             verbose: verbose(matches),
         };
-        Self { qemu }
+        Self { qemu, network_smoke: network_smoke(matches) }
     }
 
     fn validate(&self) -> Result<()> {
+        if self.network_smoke && (self.qemu.arch != Arch::Aarch64 || !self.qemu.semihosting) {
+            return Err("network-smoke requires aarch64 and semihosting".into());
+        }
         match self.qemu.arch {
             Arch::Aarch64 => Ok(()),
             Arch::X86_64 | Arch::Riscv64 if !self.qemu.semihosting => Ok(()),
@@ -1103,6 +1119,15 @@ impl SmokeStep {
             Arch::Aarch64 => {}
         }
         let mut cmd = self.qemu.command(false)?;
+        let fixture = if self.network_smoke {
+            // QEMU's on-board GENET; host loopback is the SLIRP
+            // gateway at 10.0.2.2. The fixture is an external test
+            // peer, not an implementation of guest networking.
+            cmd.args(["-nic", "user,mac=52:54:00:12:34:56"]);
+            Some(network_peer::Peer::start()?)
+        } else {
+            None
+        };
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", cmd.get_program().display()))?;
         let stdout = child.stdout.take().ok_or("smoke test: no stdout from QEMU")?;
@@ -1235,6 +1260,10 @@ impl SmokeStep {
             Some("timed out before QEMU exited".to_string())
         } else if self.qemu.semihosting && !matches!(&status, Ok(s) if s.success()) {
             Some(qemu_exited(&status))
+        } else if self.network_smoke
+            && (!has("genet udp peer smoke: ok") || fixture.as_ref().is_none_or(|p| !p.complete()))
+        {
+            Some("real GENET UDP peer exchange did not pass".to_string())
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1292,6 +1321,9 @@ impl SmokeStep {
         };
         match failure {
             None => {
+                if self.network_smoke {
+                    println!("genet udp peer smoke: ok (10 external UDP exchanges, ring wrap)");
+                }
                 println!("smoke test: ok");
                 Ok(())
             }
@@ -1557,6 +1589,7 @@ struct ClippyStep {
     config: Configuration,
     profile: Profile,
     semihosting: bool,
+    network_smoke: bool,
     verbose: bool,
 }
 
@@ -1566,12 +1599,16 @@ impl ClippyStep {
         let config = load_config(arch, matches);
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
+        let network_smoke = network_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
+        if self.network_smoke && (self.arch != Arch::Aarch64 || !self.semihosting) {
+            return Err("network-smoke requires aarch64 and semihosting".into());
+        }
         if self.semihosting && self.arch != Arch::Aarch64 {
             return Err("clippy: only aarch64 has semihosting".into());
         }
@@ -1594,6 +1631,9 @@ impl ClippyStep {
         }
         if self.semihosting {
             cmd.arg("--features").arg("aarch64/semihosting");
+        }
+        if self.network_smoke {
+            cmd.arg("--features").arg("aarch64/network-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
