@@ -78,6 +78,18 @@ pub struct Url {
 
 pub fn parse_url(text: &str) -> Result<Url, String> {
     let text = text.trim();
+    // The authority and path are copied verbatim into the HTTP
+    // request (Host header and request line), so an interior
+    // control or space would inject headers or split the request
+    // line: reject ASCII controls and whitespace anywhere in the
+    // trimmed URL, before any dialing.  ASCII whitespace other
+    // than space is already a control.  Percent-encoded bytes
+    // (%20, %0d%0a) are not decoded and stay allowed.  Checking
+    // the whole URL also keeps controls out of about: names and
+    // the tab event log, which record the URL per line.
+    if text.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err("bad url: control or whitespace".into());
+    }
     if let Some(rest) = text.strip_prefix("about:") {
         return Ok(Url {
             scheme: "about".into(),
@@ -133,8 +145,20 @@ pub fn write_all_with(
     Ok(())
 }
 
+/// The largest HTTP response read into memory, headers included.
+/// The peer controls how much it sends before closing, and the
+/// guest heap is small (and never freed), so an uncapped read
+/// would let any server exhaust it; the copies parse_response
+/// and page_text make of the body are bounded by this too.
+/// 256 KiB is far over the MVP fixture page and any page the
+/// minimal engine renders usefully, and a larger reply fails
+/// the navigation with an error instead of truncating silently.
+pub const MAX_RESPONSE: usize = 256 * 1024;
+
 /// Read through `read` until it reports EOF (zero), as an HTTP/1.0
-/// response ends when the peer closes.
+/// response ends when the peer closes.  A response over
+/// [`MAX_RESPONSE`] is an error, checked before each append so
+/// many short reads cannot grow past the cap either.
 pub fn read_to_end_with(
     mut read: impl FnMut(&mut [u8]) -> Result<usize, String>,
 ) -> Result<Vec<u8>, String> {
@@ -144,7 +168,12 @@ pub fn read_to_end_with(
         match read(&mut buf)? {
             0 => return Ok(out),
             n if n > buf.len() => return Err("read: overlong read".into()),
-            n => out.extend_from_slice(&buf[..n]),
+            n => {
+                if out.len().checked_add(n).is_none_or(|total| total > MAX_RESPONSE) {
+                    return Err(format!("read: response over {MAX_RESPONSE} bytes"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
         }
     }
 }
@@ -907,6 +936,60 @@ mod tests {
         assert!(parse_url("example.test").is_err(), "no scheme");
         assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
     }
+    #[test]
+    fn url_rejects_controls_and_whitespace() {
+        // The authority lands in the Host header and the path in
+        // the request line, verbatim: CR, LF or a space in either
+        // is header/request injection, rejected before dialing.
+        for bad in [
+            "http://fixture.r9.test/a\r\nX-Test: injected",
+            "http://fixture.r9.test/a\nX-Test: injected",
+            "http://fixture.r9.test/a b",
+            "http://fixture.r9.test/a\tb",
+            "http://fix ture.r9.test/",
+            "http://fixture.r9.test\r\nX-Test: injected/",
+            "http://fixture.r9.test:80\r/",
+            "http://fixture.r9.test/\u{7f}",
+            "http://fixture.r9.test/\u{1}",
+            "about:ta bs",
+        ] {
+            assert!(parse_url(bad).is_err(), "rejected: {bad:?}");
+        }
+        // Trailing whitespace is the echo that wrote the url file,
+        // trimmed as before; percent-encoded bytes are not decoded.
+        assert!(parse_url("http://fixture.r9.test/\n").is_ok());
+        let url = parse_url("http://fixture.r9.test/a%20b%0d%0a").expect("encoded bytes");
+        assert_eq!(url.path, "/a%20b%0d%0a");
+    }
+
+    #[test]
+    fn read_to_end_caps_the_response() {
+        // Exactly the cap, in short reads, is a page; one byte
+        // over, however the reads are split, is an error rather
+        // than growth until the guest heap runs out.
+        let mut sent = 0;
+        let raw = read_to_end_with(|buf| {
+            if sent >= MAX_RESPONSE {
+                return Ok(0);
+            }
+            let n = 7.min(buf.len()).min(MAX_RESPONSE - sent);
+            buf[..n].fill(b'x');
+            sent += n;
+            Ok(n)
+        })
+        .expect("a response at the cap");
+        assert_eq!(raw.len(), MAX_RESPONSE);
+        let mut reads = 0;
+        let err = read_to_end_with(|buf| {
+            reads += 1;
+            buf[..7].fill(b'x');
+            Ok(7)
+        })
+        .expect_err("a response over the cap");
+        assert_eq!(err, format!("read: response over {MAX_RESPONSE} bytes"));
+        assert!(reads > MAX_RESPONSE / 7, "many short reads hit the cap: {reads}");
+    }
+
     #[test]
     fn partial_writes_and_reads_loop() {
         // A data file accepting three bytes at a time still gets
