@@ -9,7 +9,7 @@ use crate::chan::{self, Chan, OCEXEC, OEXEC, ORCLOSE, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devenv, devmnt, devpipe, devproc, devroot, devsrv};
+use crate::{devcons, devdup, devenv, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A device's operations for the files it holds, as Plan 9's Device, with
@@ -97,6 +97,7 @@ static DEVS: &[&dyn Dev] = &[
     &devproc::PROC,
     &devsrv::SRV,
     &devenv::ENV,
+    &devdup::DUP,
 ];
 
 /// The device with dc `dc`, as Plan 9's devno scans its table.
@@ -106,7 +107,7 @@ fn devno(dc: char) -> Option<&'static dyn Dev> {
 
 /// The name space root, unopened, as Plan 9's namec walks an absolute
 /// name from the root its name space is built on: #/'s root directory,
-/// which holds bin, dev, env and proc for the binds Plan 9's namespace
+/// which holds bin, dev, env, fd and proc for the binds Plan 9's namespace
 /// file makes (see devroot).  A caller with no current directory of its
 /// own — the kernel opening the console, a test — resolves from here,
 /// and a new process starts here.

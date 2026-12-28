@@ -679,9 +679,10 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// cd back to the root, ls . again; then the process filesystem: ls /proc and ps, which
 /// must list the shell and themselves; then the environment in /env,
 /// and cd into it to read a variable by its relative name, and cd /
-/// back; then serving and mounting /bin and chmod through it; and
+/// back; then the dup device: ls /fd and a redirect through /fd/1;
+/// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 43] = [
+const SHELL_INPUT: [&[u8]; 45] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -727,6 +728,11 @@ const SHELL_INPUT: [&[u8]; 43] = [
     b"cd /env\r",
     b"cat y\r",
     b"cd /\r",
+    // The dup device in /fd: ls lists the shell's descriptors
+    // and their ctls (its own open of /fd is fd 3 while it
+    // lists), and a redirect to /fd/1 writes through fd 1.
+    b"ls /fd\r",
+    b"echo through fd > /fd/1\r",
     // Serve /bin on #s/boot in the background, sleep a second so the
     // service is created before mounting it, mount the served tree
     // over /bin, and list it through the mount.  Then chmod a file
@@ -788,7 +794,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 49] = [
+const BIND_OUTPUT: [&str; 51] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -827,6 +833,7 @@ const BIND_OUTPUT: [&str; 49] = [
     "bin/",
     "dev/",
     "env/",
+    "fd/",
     "proc/",
     "% cd dev",
     "% cd time",
@@ -837,6 +844,7 @@ const BIND_OUTPUT: [&str; 49] = [
     "bin/",
     "dev/",
     "env/",
+    "fd/",
     "proc/",
 ];
 
@@ -844,8 +852,10 @@ const BIND_OUTPUT: [&str; 49] = [
 /// the redirect creating /env/y from $x, cat reading it back, a
 /// command writing /env/z and the next job expanding $z, ls listing
 /// the group in creation order, and cd into /env to cat y by its
-/// relative name, and cd / back to the root.
-const ENV_OUTPUT: [&str; 14] = [
+/// relative name, and cd / back to the root; then the dup device:
+/// ls /fd listing the descriptors and their ctls, ls's own open of
+/// /fd among them as fd 3, and a redirect writing through /fd/1.
+const ENV_OUTPUT: [&str; 25] = [
     "% echo $x > /env/y",
     "% cat /env/y",
     "hello",
@@ -860,6 +870,17 @@ const ENV_OUTPUT: [&str; 14] = [
     "% cat y",
     "hello",
     "% cd /",
+    "% ls /fd",
+    "0",
+    "0ctl",
+    "1",
+    "1ctl",
+    "2",
+    "2ctl",
+    "3",
+    "3ctl",
+    "% echo through fd > /fd/1",
+    "through fd",
 ];
 
 /// What the shell's session prints after `ps`: exportfs serving /bin

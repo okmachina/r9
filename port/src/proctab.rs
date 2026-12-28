@@ -99,8 +99,10 @@ pub struct ProcInfo {
     segments: Lock<Vec<UserSegment>>,
     /// Its bss, as Plan 9's BSEG, mirrored from the process.
     bss: Lock<Option<VirtRange>>,
-    /// Its file descriptors, as Plan 9's p->fgrp.
-    pub fds: Arc<Fds>,
+    /// Its file descriptors, as Plan 9's p->fgrp, mirrored from
+    /// the process: rfork without RFPROC can replace it, so it
+    /// is behind a lock, as its environment is.
+    fds: Lock<Arc<Fds>>,
     /// Its name space, as Plan 9's p->pgrp.
     pub pgrp: Arc<Pgrp>,
     /// Its environment, as Plan 9's p->egrp, mirrored from the
@@ -215,7 +217,7 @@ impl ProcInfo {
             args: Lock::new("proctab args", Vec::new()),
             segments: Lock::new("proctab segments", Vec::new()),
             bss: Lock::new("proctab bss", None),
-            fds,
+            fds: Lock::new("proctab fds", fds),
             pgrp,
             egrp: Lock::new("proctab egrp", egrp),
             waitq,
@@ -329,6 +331,21 @@ impl ProcInfo {
     pub(crate) fn set_egrp(&self, egrp: Arc<crate::devenv::Egrp>) {
         let node = LockNode::new();
         *self.egrp.ilock(&node) = egrp;
+    }
+
+    /// Its descriptors, as the process last mirrored them: what
+    /// #d shows the current process, as dupgen reads up->fgrp,
+    /// and what devproc's fd file lists.
+    pub(crate) fn fds(&self) -> Arc<Fds> {
+        let node = LockNode::new();
+        self.fds.ilock(&node).clone()
+    }
+
+    /// Mirror its descriptors, as rfork without RFPROC does
+    /// when it replaces the caller's table.
+    pub(crate) fn set_fds(&self, fds: Arc<Fds>) {
+        let node = LockNode::new();
+        *self.fds.ilock(&node) = fds;
     }
 
     /// Its memory handle, as a device reaches it, or None until the

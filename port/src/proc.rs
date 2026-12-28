@@ -357,6 +357,7 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
         parent.fds().clone()
     };
     if flags & RFPROC == 0 {
+        parent.info.set_fds(fds.clone());
         parent.fds = Some(fds);
         if flags & (RFNAMEG | RFCNAMEG) != 0 {
             parent.pgrp = child_namespace(parent, flags);
