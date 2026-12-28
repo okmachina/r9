@@ -736,10 +736,18 @@ const SHELL_INPUT: [&[u8]; 53] = [
     // Ladybird's tab file system: serve it on #s/ladybird, mount it
     // over /proc, create a tab by reading new, navigate it to
     // about:tabs by writing its url, and read the page back as
-    // body and title, then unmount.  No /net yet, so no real fetch
-    // in the guest; about: is served locally, as a browser serves
-    // it.  This runs before /bin is mounted over, so ladybird
-    // execs from the boot tree directly.
+    // body and title, then unmount.  No guest /net or DNS yet
+    // (Dot #89/#94, #90/#95), so no real fetch in the guest;
+    // about: is served locally, as a browser serves it.  When
+    // those land and QEMU exposes the deterministic fixture
+    // endpoint, this gains, before the unmount:
+    //   echo http://fixture.r9.test/ > /proc/tabs/1/url
+    //   cat /proc/tabs/1/body   (expects ladybird::FIXTURE_TEXT)
+    // with the name resolved by /net/dns and the fetch dialed
+    // through /net/tcp — the MVP acceptance on #88.  Until then
+    // that fetch cannot run in the guest and is covered on the
+    // host by ladybird's fixture tests.  This runs before /bin is
+    // mounted over, so ladybird execs from the boot tree directly.
     b"ladybird &\r",
     b"sleep 1\r",
     b"mount '#s/ladybird' /proc\r",

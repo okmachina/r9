@@ -19,13 +19,14 @@
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
 //! resolved by the DNS file server (`ndb/dns` model) — never sockets
-//! and never an embedded resolver, per the design on r9 #88.  Dot's
-//! `/net` (#89/#94) and DNS server (#90/#95) are not landed yet and
-//! no contract has been posted for them, so the transport is a trait:
-//! the guest implementation speaks the #88 interfaces and fails
-//! honestly until those files exist, tests use a fixture, and the
-//! tab file interface does not change when the real transport plugs
-//! in.  The engine behind it is minimal for the MVP — HTTP fetch and
+//! and never an embedded resolver, per the design on r9 #88.  The
+//! contracts are posted (#89/#90) and the client side is
+//! libc::net::dial_tcp (#98); Dot's guest `/net` transport
+//! (#89/#94) and DNS server (#90/#95) are not landed yet, so the
+//! transport is a trait: the guest implementation dials through
+//! dial_tcp and fails honestly until those files exist in the
+//! guest, tests use a fixture, and the tab file interface does not
+//! change when the guest services land.  The engine behind it is minimal for the MVP — HTTP fetch and
 //! text extraction — until the Ladybird/Lagom phases of #88 catch up;
 //! `about:` pages are served locally, as a browser serves them.
 //!
@@ -113,6 +114,54 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
 pub fn http_request(url: &Url) -> String {
     format!("GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: ladybird-r9\r\n\r\n", url.path, url.host)
 }
+
+/// Write all of `bytes` through `write`, looping over partial
+/// writes, as a /net data file may accept only part of a write.
+/// A zero write is an error, not a spin.
+pub fn write_all_with(
+    bytes: &[u8],
+    mut write: impl FnMut(&[u8]) -> Result<usize, String>,
+) -> Result<(), String> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        match write(rest)? {
+            0 => return Err("write: zero write".into()),
+            n if n > rest.len() => return Err("write: overlong write".into()),
+            n => rest = &rest[n..],
+        }
+    }
+    Ok(())
+}
+
+/// Read through `read` until it reports EOF (zero), as an HTTP/1.0
+/// response ends when the peer closes.
+pub fn read_to_end_with(
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, String>,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match read(&mut buf)? {
+            0 => return Ok(out),
+            n if n > buf.len() => return Err("read: overlong read".into()),
+            n => out.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+/// The deterministic MVP guest fixture: the page the guest smoke
+/// will fetch once Dot's guest /net (#89/#94) and DNS server
+/// (#90/#95) land and QEMU exposes the fixture endpoint to the
+/// guest (no host-side implementation of guest services).  The
+/// smoke writes FIXTURE_URL to a tab's url and expects
+/// FIXTURE_TEXT in its body.  Until then this is exercised on the
+/// host through the Fixture transport, and the guest smoke covers
+/// about: only — a real fetch cannot run in the guest yet.
+pub const FIXTURE_URL: &str = "http://fixture.r9.test/";
+pub const FIXTURE_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n\
+    <html><head><title>Fixture</title></head>\
+    <body><h1>r9 fixture</h1><p>Fetched through /net.</p></body></html>";
+pub const FIXTURE_TEXT: &str = "r9 fixture\nFetched through /net.\n";
 
 /// A response's status and body from the raw bytes, headers skipped.
 /// A chunked body is not decoded — HTTP/1.0 asks for none — and a
@@ -684,6 +733,7 @@ mod tests {
     impl Transport for Fixture {
         fn fetch(&mut self, url: &str) -> Result<Response, String> {
             match url {
+                FIXTURE_URL => parse_response(FIXTURE_RESPONSE),
                 "http://example.test/" => Ok(Response {
                     status: 200,
                     body: b"<html><head><title>Hello &amp; welcome</title>\
@@ -856,5 +906,41 @@ mod tests {
         assert_eq!(response.body, b"nope");
         assert!(parse_url("example.test").is_err(), "no scheme");
         assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
+    }
+    #[test]
+    fn partial_writes_and_reads_loop() {
+        // A data file accepting three bytes at a time still gets
+        // the whole request; a zero write errors instead of spinning.
+        let mut sent = Vec::new();
+        write_all_with(b"GET / HTTP/1.0\r\n\r\n", |bytes| {
+            let n = bytes.len().min(3);
+            sent.extend_from_slice(&bytes[..n]);
+            Ok(n)
+        })
+        .expect("write all");
+        assert_eq!(sent, b"GET / HTTP/1.0\r\n\r\n");
+        assert!(write_all_with(b"x", |_| Ok(0)).is_err());
+        let mut chunks: &[&[u8]] = &[b"HTTP/1.0 200 OK\r\n\r\n", b"bo", b"dy"];
+        let raw = read_to_end_with(|buf| {
+            let Some((first, rest)) = chunks.split_first() else {
+                return Ok(0);
+            };
+            chunks = rest;
+            buf[..first.len()].copy_from_slice(first);
+            Ok(first.len())
+        })
+        .expect("read to end");
+        assert_eq!(parse_response(&raw).expect("a response").body, b"body");
+    }
+
+    #[test]
+    fn fixture_page_is_the_guest_smoke_page() {
+        // The page the guest smoke will fetch by name once /net and
+        // DNS land in the guest; here the fixture transport serves
+        // it, so the expected body text is pinned either way.
+        let mut fixture = Fixture;
+        let response = fixture.fetch(FIXTURE_URL).expect("the fixture page");
+        assert_eq!(response.status, 200);
+        assert_eq!(page_text(&String::from_utf8_lossy(&response.body)), FIXTURE_TEXT);
     }
 }
