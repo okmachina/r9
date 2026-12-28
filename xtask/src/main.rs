@@ -682,7 +682,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 53] = [
+const SHELL_INPUT: [&[u8]; 58] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -755,6 +755,11 @@ const SHELL_INPUT: [&[u8]; 53] = [
     b"echo about:tabs > /proc/tabs/1/url\r",
     b"cat /proc/tabs/1/body\r",
     b"cat /proc/tabs/1/title\r",
+    b"cat /proc/tabs/1/history\r",
+    b"echo 'about:tabs Open tabs' > /proc/bookmarks\r",
+    b"cat /proc/bookmarks\r",
+    b"echo 'example.test session=abc' > /proc/cookies\r",
+    b"cat /proc/cookies\r",
     b"unmount /proc\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
@@ -909,7 +914,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 34] = [
+const SERVE_OUTPUT: [&str; 42] = [
     "% ladybird &",
     "% sleep 1",
     "% mount '#s/ladybird' /proc",
@@ -921,6 +926,14 @@ const SERVE_OUTPUT: [&str; 34] = [
     "1 about:tabs",
     "% cat /proc/tabs/1/title",
     "about:tabs",
+    "% cat /proc/tabs/1/history",
+    "* about:tabs",
+    "% echo 'about:tabs Open tabs' > /proc/bookmarks",
+    "% cat /proc/bookmarks",
+    "about:tabs Open tabs",
+    "% echo 'example.test session=abc' > /proc/cookies",
+    "% cat /proc/cookies",
+    "example.test session=abc",
     "% unmount /proc",
     "% exportfs boot /bin &",
     "% sleep 1",
