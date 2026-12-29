@@ -158,7 +158,18 @@ class String {
         if (needed < size_) __builtin_trap(); // length overflow
         ensure_capacity(needed);
         if (aliased) src = data() + alias_offset;
-        for (std::size_t i = 0; i < v.length(); ++i) data()[size_ + i] = src[i];
+        // Overlap-safe (memmove) copy: an aliased view may extend
+        // past size_ (e.g. include the terminating NUL), so the
+        // destination range overlaps the source and a forward copy
+        // would overwrite source bytes before reading them. The
+        // destination starts at size_, ahead of an aliased source
+        // starting before it, so copy backwards in that case.
+        if (aliased && alias_offset < size_) {
+            for (std::size_t i = v.length(); i > 0; --i)
+                data()[size_ + i - 1] = src[i - 1];
+        } else {
+            for (std::size_t i = 0; i < v.length(); ++i) data()[size_ + i] = src[i];
+        }
         size_ = needed;
         data()[size_] = '\0';
     }

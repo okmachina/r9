@@ -1181,6 +1181,26 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
         if (alias_grow.length() != 30 ||
             alias_grow.view().substring_view(15) != AK::StringView("0123456789abcde"))
             fail("ak: String SSO-to-heap aliased append wrong");
+        // PR #157 Codex review: aliased append including the
+        // terminating NUL overlaps the destination; the appended
+        // bytes must retain their original values (memmove), with
+        // and without SSO-to-heap growth.
+        AK::String alias_nul("abc");
+        alias_nul.append(AK::StringView(alias_nul.characters(), alias_nul.length() + 1));
+        if (alias_nul.length() != 7 || alias_nul[3] != 'a' || alias_nul[5] != 'c' ||
+            alias_nul[6] != '\0' || alias_nul.characters()[7] != '\0')
+            fail("ak: String aliased append incl NUL wrong");
+        AK::String alias_nul_grow("0123456789abcde"); // 15 bytes: SSO edge
+        alias_nul_grow.append(
+            AK::StringView(alias_nul_grow.characters(), alias_nul_grow.length() + 1));
+        if (alias_nul_grow.length() != 31 || alias_nul_grow[15] != '0' ||
+            alias_nul_grow[29] != 'e' || alias_nul_grow[30] != '\0')
+            fail("ak: String aliased append incl NUL across growth wrong");
+        AK::String alias_partial("abcd");
+        alias_partial.append(AK::StringView(alias_partial.characters() + 2, 3));
+        if (alias_partial.length() != 7 || alias_partial[4] != 'c' ||
+            alias_partial[5] != 'd' || alias_partial[6] != '\0')
+            fail("ak: String aliased partial append incl NUL wrong");
         if (AK::String("same").hash() != AK::String("same").hash() ||
             AK::String("same").hash() == AK::String("diff").hash())
             fail("ak: String hash wrong");
