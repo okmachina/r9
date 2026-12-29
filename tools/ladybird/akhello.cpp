@@ -680,6 +680,51 @@ extern "C" void main(int, char const* const*)
             "LibHTTP collect_an_http_quoted_string");
         print_line("akhello: LibHTTP method/status/token ok");
 
+        // Strict framing regressions (Dot/Codex, #196): malformed
+        // or ambiguous framing refuses deterministically.
+        {
+            using namespace r9::http::detail;
+            auto head = [](StringView method, StringView text) { return parse_head(method, text); };
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nContent-Length: 5"sv).value().framing == Framing::Length,
+                "http framing content-length");
+            expect(head("HEAD"sv, "HTTP/1.1 200 OK\r\nContent-Length: 5"sv).value().framing == Framing::None,
+                "http framing HEAD has no body");
+            expect(head("GET"sv, "HTTP/1.1 204 No Content\r\nContent-Length: 5"sv).value().framing == Framing::None,
+                "http framing 204 has no body");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5"sv).is_error(),
+                "http duplicate Content-Length accepted");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nContent-Length: 5x"sv).is_error(),
+                "http malformed Content-Length accepted");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nTransfer-Encoding: notchunked"sv).is_error(),
+                "http notchunked accepted");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked"sv).is_error(),
+                "http unsupported transfer coding accepted");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"sv).is_error(),
+                "http TE+CL ambiguity accepted");
+            expect(head("GET"sv, "HTTP/1.1 100 Continue"sv).is_error(),
+                "http 1xx accepted");
+            expect(head("GET"sv, "HTTP/1.1 200 OK\nContent-Length: 5"sv).is_error(),
+                "http bare LF head accepted");
+            size_t consumed = 0;
+            bool incomplete = false;
+            auto decoded = decode_chunked("5\r\nhello\r\n0\r\nX-T: 1\r\n\r\n"sv, consumed, incomplete);
+            expect(!decoded.is_error() && StringView(decoded.value()) == "hello"sv && consumed == 23,
+                "http chunked strict decode");
+            expect(decode_chunked("5\r\nhello\r\n0\r\n"sv, consumed, incomplete).is_error() && incomplete,
+                "http chunked missing trailer terminator accepted");
+            expect(decode_chunked("5\nhello\n0\n\n"sv, consumed, incomplete).is_error() && !incomplete,
+                "http chunked LF-only accepted");
+            expect(is_ipv4_literal("127.0.0.1"sv) && !is_ipv4_literal("999.0.0.1"sv)
+                    && !is_ipv4_literal("010.0.0.1"sv),
+                "http ipv4 literal bounds");
+            expect(parse_dns_record("alias.example ip 10.0.0.1"sv).value() == "10.0.0.1",
+                "http dns record parse");
+            expect(parse_dns_record("x ip 999.0.0.1"sv).is_error()
+                    && parse_dns_record("junk 10.0.0.1"sv).is_error(),
+                "http dns bad record accepted");
+            print_line("akhello: LibHTTP strict framing regressions ok");
+        }
+
         auto page = r9::http::fetch("get"sv, "fixture.r9.test"sv, 80, "/"sv);
         expect(!page.is_error(), "LibHTTP fetch fixture /");
         expect(page.value().status_code == 200 && page.value().reason_phrase == "OK",

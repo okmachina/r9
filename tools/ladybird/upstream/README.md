@@ -193,7 +193,7 @@ the `LibCrypto/Rust` crate (RSA, EC, Ed25519/X25519, ML-KEM/
 ML-DSA, hybrid KEM, DER/X509, ciphers — all over OpenSSL FFI).
 Exact gaps: `GAPS.md`, #186/#198 update.
 
-## LibHTTP core closure + /net client (#193)
+## LibHTTP core closure + /net client (#193, gated pending #204)
 
 7 files under `LibHTTP/`, byte-identical to the pinned commit
 (verified by git blob hash against the pin): `Method.h/.cpp`,
@@ -212,8 +212,11 @@ The rest of LibHTTP at this pin is not vendored: `Header`,
 LibRegex — see `GAPS.md`. `HTTP.cpp`'s one Rust call,
 `FFI::http_is_token`, is implemented by the labelled
 `tools/ladybird/http_shim/` (its `LibHTTP/RustFFI.h` stands in for
-the cbindgen header, textcodec_shim-style; same symbol, so the
-real crate is a link change later).
+the cbindgen header; same symbol, so the real crate is a link
+change later). Dot's #204 proves the real pinned crate; until it
+merges and links here the shim is experiment-only
+(`R9_EXPERIMENTAL_HTTP_SHIM`, off by default, no `http_is_token`
+in default akhello) and LibHTTP is unavailable by default.
 
 LibHTTP has no client fetch at this pin — that is LibRequests,
 over LibCore sockets and TLS. Per epic #88's design (networking
@@ -222,7 +225,8 @@ client lives in `http_shim/http_client.h`: resolve through
 `/net/dns`, dial through `/net/tcp/clone` + `ctl` + `data`, no
 sockets, request serialized with upstream `normalize_method`,
 response status checked with upstream `is_valid_status_code`.
-The `akhello` aarch64 guest proof fetches the in-guest fixture
-(`http://fixture.r9.test/` and `/chunked`, plus a 404) through
-those files, asserted in xtask. Plain HTTP only; exact limits in
-`GAPS.md`, #193 update.
+Under the experiment flag the `akhello` guest proof fetches the
+in-guest fixture (`http://fixture.r9.test/` and `/chunked`, plus
+a 404) through those files and runs strict-framing regressions;
+the default guest proof prints LibHTTP unavailable, asserted in
+xtask. Plain HTTP only; exact limits in `GAPS.md`, #193 update.

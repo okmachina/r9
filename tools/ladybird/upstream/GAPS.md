@@ -316,15 +316,23 @@ Exact gaps, categorized:
   real OpenSSL / the Rust crate. Nothing may paper over that
   by enabling the experiment flag in a shipped build.
 
-## Update (#193): LibHTTP core closed, rest of LibHTTP + LibRequests open
+## Update (#193, gated pending #204): LibHTTP vendored, unavailable by default
 
-Pinned upstream `HTTP::is_method`/`normalize_method`/
-`is_cors_safelisted_method`/`is_forbidden_method`, `is_token`,
-`collect_an_http_quoted_string` and the `Status.h` code/reason
-table build and run in the aarch64 guest, and the labelled r9
-client in `tools/ladybird/http_shim/` fetches the in-guest
-fixture through `/net/dns` + `/net/tcp` files. Exact gaps from
-that scoping, categorized:
+Pinned upstream LibHTTP core (Method/HTTP/Status) is vendored
+byte-identical, but `HTTP.cpp` links `FFI::http_is_token` from
+the real `libhttp_rust` crate. Dot's #204 proves that crate in
+the native guest; it is not merged/linkable into akhello yet,
+so the hand-written http_shim stand-in is **off by default**
+(`R9_EXPERIMENTAL_HTTP_SHIM`, like LibCrypto's gate in #192):
+by default the closure/client are not compiled, `akhello`
+contains no `http_is_token` (build-hello.sh asserts this), and
+the guest proof prints LibHTTP unavailable. Under the explicit
+experiment, upstream method/token/status code and the labelled
+r9 client in `tools/ladybird/http_shim/` fetch the in-guest
+fixture through `/net/dns` + `/net/tcp` files, with strict
+framing regressions. Delete the shim stand-in and gate when
+#204's provider links here; do not duplicate Dot's provider.
+Exact gaps from that scoping, categorized:
 
 - **Rest of LibHTTP not vendored.** At the pin, `Header.cpp`,
   `HeaderList`, `HttpRequest`, `Cookie/*`, `Proxy`,
@@ -335,10 +343,11 @@ that scoping, categorized:
   (`HttpRequest` holds a `URL::URL`; Dot's #172), LibIPC codecs
   (`Header` IPC encode/decode, `Cookie.ipc`), LibUnicode and
   LibRegex. Upstream CMake links all of those plus
-  `OpenSSL::Crypto`. The Rust crate needs a Rust std target
-  (#75) and `AK/Rust`, like LibTextCodec's (#176); only its
-  `http_is_token` is shimmed here, with `is_header_name`
-  semantics. Header-list/cookie/proxy behaviour therefore does
+  `OpenSSL::Crypto`. The Rust crate's header FFI is proven by
+  Dot's #204 (real pinned `libhttp_rust`, genuine cbindgen
+  header, no crypto/SQLite symbols linked); only its
+  `http_is_token` is shimmed here, experiment-only, with
+  `is_header_name` semantics. Header-list/cookie/proxy behaviour therefore does
   not exist on r9 yet — the shim client parses headers itself
   (token-validated names, first-match lookup) and that parser is
   r9 code to delete, not upstream behaviour to keep.
@@ -349,16 +358,27 @@ that scoping, categorized:
   real OpenSSL, #186), no redirects, no cookies, no proxy, no
   keep-alive/pooling, no request body, no compression, IPv4
   only (ndb/dns `ip` records; no AAAA), header block capped at
-  64 KiB and body at 4 MiB. Chunked responses are decoded
-  (extensions tolerated, trailers dropped, not surfaced);
-  `Content-Length` is honoured and truncation is an error.
+  64 KiB and body at 4 MiB. Framing is strict and bounded:
+  header block read first, body read exactly as framed without
+  waiting for EOF on a correctly framed response, HEAD/204/304
+  have no body, 1xx is refused, duplicate/malformed
+  Content-Length, Transfer-Encoding with Content-Length,
+  unsupported transfer codings, LF-only chunk framing, missing
+  trailer termination and trailing bytes are all errors.
+  Chunked extensions are tolerated, trailers validated then
+  dropped, not surfaced. No read deadline exists (/net/tcp has
+  no timeout ctl yet): a peer stalling mid-response blocks the
+  caller, with allocations/reads bounded regardless.
 - **URL parsing is not LibURL.** The shim takes method/host/
   port/path separately and refuses non-origin-form paths and
   control/whitespace bytes rather than parsing a URL; callers
   with a URL string still need LibURL (#172) or the tab file
   system's existing parser. IDNA/punycode hosts are refused by
   the DNS-name check, not converted.
-- **DNS is one A record.** The client reads the first
-  `/net/dns` record and uses its IPv4 address; no Happy Eyeballs,
+- **DNS is one A record.** The client seeks to offset 0 after
+  the query write (ndbdns reads replies at the shared offset; a
+  shorter CNAME owner would otherwise be skipped into), parses
+  exactly `<owner> ip <ipv4>` with bounded octets, and uses that
+  address; no Happy Eyeballs,
   no caching, no TTL handling — that belongs to ndb/dns and
   LibDNS, neither vendored.
