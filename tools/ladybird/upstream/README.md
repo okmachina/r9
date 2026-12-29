@@ -112,3 +112,37 @@ freestanding C++ headers `<concepts>`, `<limits>`, `<bit>`,
 wrapper headers. `akhello` guest proof now covers AK::String,
 StringBuilder, Utf8View and AK::Format (`String::formatted` with
 zmij float output), asserted in aarch64 smoke.
+
+## LibGC cell/pointer header closure (#209)
+
+11 files under `LibGC/`, byte-identical to the pinned commit
+(verified by `cmp` against the checksum-verified pinned tarball,
+same SHA-256 as `../ak-rust/build.sh`): `Forward.h`,
+`HoldsNoCellEdges.h`, `Internals.h`, `HeapRegion.h`,
+`CompressedPointer.h`, `Ptr.h`, `Member.h`, `NanBoxedValue.h`,
+`Cell.h`, `CAPI.h` and `CMakeLists.txt` (provenance: it shows
+upstream's `generate_export_header(LibGC EXPORT_MACRO_NAME GC_API
+EXPORT_FILE_NAME "Export.h")` and the LibCore/LibThreading/
+`libgc_rust` link surface). BSD-2-Clause, same `LICENSE` as AK;
+every file keeps its copyright header. This is the closure the
+LibJS probe hit first (`LibGC/Export.h` missing, #197).
+
+r9-side surface, hand-written and labelled in `../libgc_shim/`:
+`LibGC/Export.h` (CMake generated-header stand-in, `GC_API`
+empty for a static LibGC, mirroring `libcore_shim/` in #191) and
+`libgc_shim.cpp` (the pre-region state upstream itself defines
+in `BlockAllocator.cpp`: `js_heap_region_base = 0`,
+`HeapRegionBaseCopyRegistration` list, single-threaded;
+`gc_card_table` null, so Member assignment (the write barrier)
+is unsupported and must never be called — it is undefined
+behaviour until the actual card table exists (#210), not a
+guaranteed trap; the shim is isolated to the akhello guest
+fixture with no production collector linkage;
+`gc_cell_identity_hash` aborts, reachable only for a moved cell
+and no collector exists). `akhello` guest proof covers a derived
+`GC::Cell` through upstream `Ptr`/`Ref`/null `Member` and
+compressed-pointer/`NanBoxedValue` encoding arithmetic at a
+synthetic in-region offset (a real Member round-trip truncates
+pre-region; see GAPS.md), asserted in aarch64 smoke with the
+pre-region state (base 0, null card table) asserted explicitly. No heap region,
+allocation or collection yet — see `GAPS.md`.
