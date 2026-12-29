@@ -35,6 +35,7 @@
 #include <compare>
 #include <errno.h>
 #include <limits>
+#include <pthread.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -399,6 +400,87 @@ extern "C" void main(int, char const* const*)
         expect(!cond_mutex.try_lock(), "ConditionVariable wait_for lost the mutex");
         cond_mutex.unlock();
 
+        // Dot/Codex #217 regression, raw pthread surface: a default
+        // cond selects CLOCK_REALTIME, which r9's clock_gettime
+        // cannot read yet (ENOSYS, no RTC). timedwait must return
+        // that ENOSYS — not ETIMEDOUT for a deadline far in the
+        // future — with the mutex reacquired at its full recursive
+        // count and the caller's errno untouched. MONOTONIC must
+        // not be silently substituted for the default clock.
+        {
+            pthread_condattr_t attr;
+            expect(pthread_condattr_init(&attr) == 0, "condattr_init failed");
+            clockid_t attr_clock = -1;
+            expect(pthread_condattr_getclock(&attr, &attr_clock) == 0
+                    && attr_clock == CLOCK_REALTIME,
+                "default condattr clock is not CLOCK_REALTIME");
+            expect(pthread_condattr_setclock(&attr, 999) == EINVAL,
+                "condattr_setclock accepted an unsupported clock");
+            expect(pthread_condattr_getclock(&attr, &attr_clock) == 0
+                    && attr_clock == CLOCK_REALTIME,
+                "failed condattr_setclock changed the clock");
+            expect(pthread_condattr_destroy(&attr) == 0, "condattr_destroy failed");
+
+            pthread_mutexattr_t mutex_attr;
+            expect(pthread_mutexattr_init(&mutex_attr) == 0, "mutexattr_init failed");
+            expect(pthread_mutexattr_settype(&mutex_attr, PTHREAD_MUTEX_RECURSIVE) == 0,
+                "mutexattr_settype recursive failed");
+            pthread_mutex_t raw_mutex;
+            expect(pthread_mutex_init(&raw_mutex, &mutex_attr) == 0, "raw mutex_init failed");
+            expect(pthread_mutexattr_destroy(&mutex_attr) == 0, "mutexattr_destroy failed");
+            pthread_cond_t default_cond;
+            expect(pthread_cond_init(&default_cond, nullptr) == 0, "default cond_init failed");
+            expect(pthread_mutex_lock(&raw_mutex) == 0
+                    && pthread_mutex_lock(&raw_mutex) == 0,
+                "raw recursive mutex lock failed");
+            struct timespec far_future { 4102444800L, 0 }; // 2100-01-01
+            errno = EAGAIN;
+            expect(pthread_cond_timedwait(&default_cond, &raw_mutex, &far_future) == ENOSYS,
+                "default cond timedwait did not propagate clock ENOSYS");
+            expect(errno == EAGAIN, "cond timedwait clobbered caller errno");
+            // Still held at count 2: one unlock leaves it locked,
+            // so destroy must refuse with EBUSY.
+            expect(pthread_mutex_unlock(&raw_mutex) == 0, "raw mutex unlock after ENOSYS failed");
+            expect(pthread_mutex_destroy(&raw_mutex) == EBUSY,
+                "default cond timedwait lost the recursive count");
+            expect(pthread_mutex_unlock(&raw_mutex) == 0, "raw mutex final unlock failed");
+            expect(pthread_mutex_destroy(&raw_mutex) == 0, "raw mutex_destroy failed");
+            expect(pthread_cond_destroy(&default_cond) == 0, "default cond_destroy failed");
+        }
+        // Raw monotonic cond: deadline honoured, ETIMEDOUT only
+        // once it has actually elapsed, mutex reacquired.
+        {
+            pthread_condattr_t attr;
+            expect(pthread_condattr_init(&attr) == 0, "monotonic condattr_init failed");
+            expect(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0,
+                "condattr_setclock monotonic failed");
+            pthread_cond_t monotonic_cond;
+            expect(pthread_cond_init(&monotonic_cond, &attr) == 0, "monotonic cond_init failed");
+            expect(pthread_condattr_destroy(&attr) == 0, "monotonic condattr_destroy failed");
+            pthread_mutex_t raw_mutex;
+            expect(pthread_mutex_init(&raw_mutex, nullptr) == 0, "monotonic mutex_init failed");
+            expect(pthread_mutex_lock(&raw_mutex) == 0, "monotonic mutex lock failed");
+            struct timespec deadline {};
+            expect(clock_gettime(CLOCK_MONOTONIC, &deadline) == 0, "monotonic clock read failed");
+            deadline.tv_nsec += 20 * 1000 * 1000;
+            if (deadline.tv_nsec >= 1000000000L) {
+                deadline.tv_nsec -= 1000000000L;
+                ++deadline.tv_sec;
+            }
+            auto raw_before = AK::MonotonicTime::now();
+            errno = EAGAIN;
+            expect(pthread_cond_timedwait(&monotonic_cond, &raw_mutex, &deadline) == ETIMEDOUT,
+                "monotonic cond timedwait did not time out");
+            expect(errno == EAGAIN, "monotonic cond timedwait clobbered caller errno");
+            expect(AK::MonotonicTime::now() - raw_before >= AK::Duration::from_milliseconds(20),
+                "monotonic cond timedwait returned before its deadline");
+            expect(pthread_mutex_trylock(&raw_mutex) == EBUSY,
+                "monotonic cond timedwait lost the mutex");
+            expect(pthread_mutex_unlock(&raw_mutex) == 0, "monotonic mutex unlock failed");
+            expect(pthread_mutex_destroy(&raw_mutex) == 0, "monotonic mutex_destroy failed");
+            expect(pthread_cond_destroy(&monotonic_cond) == 0, "monotonic cond_destroy failed");
+        }
+
         // Threading::Thread: construct/name/state/formatter are
         // upstream; try_start runs upstream ThreadPOSIX.cpp, whose
         // pthread_create fails closed ENOSYS, so the thread stays
@@ -425,7 +507,7 @@ extern "C" void main(int, char const* const*)
             "Thread not back to Startable after failed try_start");
         expect(!action_ran, "Thread action ran without a thread");
     }
-    print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, Thread try_start ENOSYS (no thread started)");
+    print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread try_start ENOSYS (no thread started)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

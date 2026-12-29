@@ -1154,7 +1154,7 @@ const SERVE_OUTPUT: [&str; 135] = [
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).
-    "akhello: LibThreading Mutex/ConditionVariable/Queue ok, Thread try_start ENOSYS (no thread started)",
+    "akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread try_start ENOSYS (no thread started)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

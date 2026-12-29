@@ -13,9 +13,15 @@
 //    no-ops (correct POSIX), timedwait releases the mutex, honours
 //    its absolute deadline on the cond's clock, reacquires the
 //    mutex and returns ETIMEDOUT (no other thread can signal, so
-//    timeout is the only possible outcome). There is no sleep
-//    primitive in the C ABI yet, so the wait polls clock_gettime;
-//    recorded in upstream/GAPS.md.
+//    timeout is the only possible outcome on a readable clock).
+//    A clock_gettime failure is propagated as its errno after
+//    reacquiring the mutex, never reported as ETIMEDOUT: the
+//    default cond clock is CLOCK_REALTIME, which r9 cannot read
+//    yet (clock_gettime ENOSYS, no RTC), so a default cond's
+//    timedwait fails closed ENOSYS instead of pretending its
+//    deadline elapsed, and MONOTONIC is never substituted for it.
+//    There is no sleep primitive in the C ABI yet, so the wait
+//    polls clock_gettime; recorded in upstream/GAPS.md.
 //  - pthread_cond_wait with no deadline can never be signalled
 //    single-threaded: that is a certain deadlock, so it fails
 //    closed (message + abort) instead of hanging the guest.
@@ -267,22 +273,33 @@ extern "C" int pthread_cond_timedwait(pthread_cond_t* cond, pthread_mutex_t* mut
         return EPERM;
     // Release fully (recursive count included), wait out the
     // deadline — nobody can signal — then reacquire with the same
-    // count, as POSIX requires. Polls clock_gettime: the C ABI has
-    // no sleep primitive yet (GAPS.md).
+    // count, as POSIX requires, on every return path. Polls
+    // clock_gettime: the C ABI has no sleep primitive yet
+    // (GAPS.md). A clock failure (e.g. ENOSYS for the default
+    // CLOCK_REALTIME, which r9 cannot read yet) is returned as
+    // that error, not ETIMEDOUT: the deadline was never shown to
+    // have elapsed. pthread functions report errors by return
+    // value, so the caller's errno is restored either way.
+    int saved_errno = errno;
     unsigned count = mutex->__count;
     mutex->__owner = 0;
     mutex->__count = 0;
+    int result = ETIMEDOUT;
     for (;;) {
         struct timespec now {};
-        if (clock_gettime(cond->__clock, &now) != 0)
+        if (clock_gettime(cond->__clock, &now) != 0) {
+            int clock_error = errno;
+            result = clock_error > 0 ? clock_error : EIO;
             break;
+        }
         if (now.tv_sec > deadline->tv_sec
             || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec))
             break;
     }
     mutex->__owner = pthread_self();
     mutex->__count = count;
-    return ETIMEDOUT;
+    errno = saved_errno;
+    return result;
 }
 
 // LibCore QoS FFI (upstream LibCore/Platform/ThreadQoS.cpp calls

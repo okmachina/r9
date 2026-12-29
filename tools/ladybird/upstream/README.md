@@ -137,10 +137,12 @@ starting 4 worker threads, and r9 has no user threads yet (#143).
 
 r9-side surface, hand-written and labelled
 (`tools/ladybird/libthreading_shim/` + `cabi/include/pthread.h`):
-single-thread pthread mutex/cond/attr with real POSIX semantics
-for the one thread that exists (errorcheck/recursive, EBUSY/
-EDEADLK/EPERM, cond signal/broadcast, timedwait honouring its
-monotonic deadline), `pthread_create`/`join`/`detach`/`setname_np`
+single-thread pthread mutex/cond/attr covering the one-thread
+subset for the one thread that exists (errorcheck/recursive,
+EBUSY/EDEADLK/EPERM, cond signal/broadcast, timedwait honouring
+its monotonic deadline; a default CLOCK_REALTIME cond's
+timedwait returns ENOSYS, mutex reacquired, since r9 cannot read
+that clock yet), `pthread_create`/`join`/`detach`/`setname_np`
 failing closed ENOSYS so upstream `Thread::try_start()` returns a
 real `AK::Error` and stays Startable, `LibCore/Export.h` standing
 in for CMake `generate_export_header` output (static LibCore;

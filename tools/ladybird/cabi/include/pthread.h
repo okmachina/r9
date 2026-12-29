@@ -1,11 +1,15 @@
 /* SPDX-License-Identifier: MIT
  * pthread.h subset (#170 for AK/Format.cpp, #214 for LibThreading):
  * r9 has no user threads yet (Dot #143/#156), so there is exactly
- * one thread. The mutex/condition-variable surface below is real
- * single-thread POSIX semantics (implemented in
- * libthreading_shim.cpp): errorcheck/recursive mutex types,
- * EBUSY/EDEADLK/EPERM, cond signal/broadcast with no waiters, and
- * timedwait honouring its monotonic deadline. Thread creation is
+ * one thread. The mutex/condition-variable surface below is the
+ * single-thread subset of POSIX that is meaningful here
+ * (implemented in libthreading_shim.cpp): errorcheck/recursive
+ * mutex types, EBUSY/EDEADLK/EPERM, cond signal/broadcast with
+ * no waiters, and timedwait honouring its monotonic deadline.
+ * The default cond clock is CLOCK_REALTIME, which r9 cannot read
+ * yet, so a default cond's timedwait returns ENOSYS (mutex
+ * reacquired) rather than ETIMEDOUT; MONOTONIC is not
+ * substituted. Thread creation is
  * NOT theatre: pthread_create/join/detach/setname_np fail closed
  * with ENOSYS, which upstream Thread::try_start() already turns
  * into a real AK::Error. pthread_getname_np likewise ENOSYS, which

@@ -208,15 +208,21 @@ limits, nothing stubbed silently:
   `ak_release_idle_thread_memory`/`ak_kmalloc_collect`). Linking
   it waits on #143; `ladybird_thread_pool_submit` does not exist
   in the guest yet.
-- Single-thread pthread semantics only: mutex/cond behaviour is
-  real POSIX for one thread, but there is no contention, no
+- Single-thread pthread semantics only: mutex/cond behaviour
+  covers the one-thread subset, but there is no contention, no
   waiter queue, and no priority inheritance. `pthread_cond_wait`
   (no deadline) is a certain deadlock single-threaded and fails
   closed (message + abort) rather than hanging.
-  `pthread_cond_timedwait` honours its deadline by polling
-  `clock_gettime` — the C ABI has no sleep/yield primitive yet —
-  and always returns ETIMEDOUT, the only possible outcome with
-  no signaller.
+  `pthread_cond_timedwait` honours a monotonic deadline by
+  polling `clock_gettime` — the C ABI has no sleep/yield
+  primitive yet — and returns ETIMEDOUT once it elapses, the
+  only possible outcome with no signaller. A clock read failure
+  is propagated as that errno after reacquiring the mutex, never
+  as ETIMEDOUT: the default cond clock is `CLOCK_REALTIME`,
+  which `clock_gettime` cannot read yet (ENOSYS, no RTC), so a
+  default cond's timedwait fails closed ENOSYS and MONOTONIC is
+  not substituted for it. AK's `ConditionVariable` selects
+  MONOTONIC explicitly, so `wait_for` is unaffected.
 - QoS: `core_set_current_thread_qos` returns ENOSYS (no QoS
   classes on r9); upstream `ThreadPOSIX.cpp` ignores that result.
   Thread naming (`pthread_setname_np`/`getname_np`) is ENOSYS.
