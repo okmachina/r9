@@ -189,8 +189,22 @@ int getpid()
 
 ErrorOr<void> sleep_ms(u32 milliseconds)
 {
-    if (::usleep(milliseconds * 1000) < 0)
-        return Error::from_syscall("sleep_ms"sv, errno);
+    // usleep takes 32-bit microseconds, so a single
+    // milliseconds * 1000 overflows above ~71.6 minutes and
+    // would sleep a fraction of the request while reporting
+    // success. Sleep in bounded chunks whose microsecond
+    // count fits, propagating any error; the total slept is
+    // the requested duration at every representable input.
+    constexpr u32 chunk_ms = 4'000'000;
+    static_assert(chunk_ms * 1000ULL <= 0xffff'ffffULL, "chunk fits usleep");
+    static_assert((0xffff'ffffULL + chunk_ms - 1) / chunk_ms == 1074, "max duration chunks");
+    u64 remaining = milliseconds;
+    while (remaining > 0) {
+        u32 chunk = remaining > chunk_ms ? chunk_ms : static_cast<u32>(remaining);
+        if (::usleep(chunk * 1000) < 0)
+            return Error::from_syscall("sleep_ms"sv, errno);
+        remaining -= chunk;
+    }
     return {};
 }
 

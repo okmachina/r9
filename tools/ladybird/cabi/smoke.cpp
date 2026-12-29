@@ -419,6 +419,19 @@ void fd_flags_test() {
         while (filled > 0)
             check(close(fillers[--filled]) == 0, "filler close");
     }
+    // Append on a nonseekable descriptor: opening the
+    // console O_APPEND and enabling append with F_SETFL both
+    // succeed, and writes land without an EOF seek (the
+    // console has no stat to seek by).
+    fd = open("/dev/cons", O_WRONLY | O_APPEND);
+    check(fd >= 3, "append console open");
+    check(write(fd, "cabi: append console write ok\n", 30) == 30, "append console write");
+    check(close(fd) == 0, "append console close");
+    fd = open("/dev/cons", O_WRONLY);
+    check(fd >= 3 && fcntl(fd, F_SETFL, O_APPEND) == 0, "append console setfl");
+    check(write(fd, "cabi: append console setfl write ok\n", 36) == 36,
+          "append console setfl write");
+    check(close(fd) == 0, "append console setfl close");
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
     // OCEXEC), opens the sentinel without it as a control, and

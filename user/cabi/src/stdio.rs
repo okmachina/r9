@@ -324,9 +324,15 @@ mod native {
         let append = crate::fd::append_flag(s.fd).unwrap_or(s.mode.append);
         #[cfg(not(target_os = "none"))]
         let append = s.mode.append;
+        // Append on a nonseekable descriptor (console, pipe)
+        // needs no EOF seek; seeking would fail the write.
+        #[cfg(target_os = "none")]
+        let append_seek = append && crate::fd::append_needs_seek(s.fd);
+        #[cfg(not(target_os = "none"))]
+        let append_seek = append;
         let mut done = 0;
         while done < total {
-            if append && seek_end(s.fd, 0) < 0 {
+            if append_seek && seek_end(s.fd, 0) < 0 {
                 s.fail(EIO);
                 break;
             }

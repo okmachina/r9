@@ -384,6 +384,21 @@ mod native {
         }
     }
 
+    /// Whether an append write on `fd` must seek to the live
+    /// end first: only seekable regular trees (boot, env and
+    /// mounted files, whose length fstat reports). On a
+    /// console, pipe or other nonseekable device append is
+    /// already the semantics — every write lands at the end
+    /// — so seeking would only fail the write (the console
+    /// has no stat to seek by). Unknown descriptors seek, so
+    /// a real seek failure is reported, not masked.
+    pub fn append_needs_seek(fd: c_int) -> bool {
+        match dup_info(fd) {
+            Some((_, dev, _)) => dev == b'/' as u16 || dev == b'e' as u16 || dev == b'M' as u16,
+            None => true,
+        }
+    }
+
     fn track_open(fd: c_int, plan: &super::OpenPlan) -> Result<c_int, c_int> {
         if (plan.append || plan.path_only || plan.nonblocking) && !in_table(fd) {
             libc::close(fd);
@@ -727,7 +742,8 @@ mod native {
             return fail(EBADF, -1);
         }
         // SAFETY: single-threaded ABI.
-        if unsafe { fd_flag(&raw mut APPEND_FDS, fd) } && lseek(fd, 0, 2) < 0 {
+        if unsafe { fd_flag(&raw mut APPEND_FDS, fd) } && append_needs_seek(fd) && lseek(fd, 0, 2) < 0
+        {
             return -1;
         }
         // SAFETY: caller contract above; pwrite_raw forms no slice.
@@ -1069,7 +1085,7 @@ mod native {
     }
 }
 #[cfg(target_os = "none")]
-pub(super) use native::{append_flag, forget_fd, track_stdio_fd};
+pub(super) use native::{append_flag, append_needs_seek, forget_fd, track_stdio_fd};
 
 #[cfg(test)]
 mod tests {
