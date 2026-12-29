@@ -69,10 +69,17 @@ jobs:
   # 10.2, and 24.04 has 8.2, so this names 26.04 rather than ubuntu-latest.
   smoke-aarch64:
     runs-on: ubuntu-26.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      # The headless raspi4b smoke does not need the optional desktop,
+      # audio and GUI packages. A slow apt mirror must not block CI
+      # indefinitely (see #244); still fail visibly on installation error.
       - name: Install QEMU and clang
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld cmake
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-arm clang lld cmake
       - name: Smoke test
         run: cargo xtask smoke --arch aarch64 --semihosting --verbose
 
