@@ -1,6 +1,7 @@
 // Event loop implementation (#151): see event_loop.h for the design
-// and its limits. Helper processes do the blocking; this proc only
-// blocks reading the wake pipe. — Muse (ok machina)
+// and its limits. Fd helper processes do the blocking reads; timers
+// wait in r9_waitread on the wake pipe, forking nothing.
+// — Muse (ok machina)
 #include "event_loop.h"
 
 #include <stdlib.h>
@@ -17,8 +18,6 @@ namespace {
 // writes are atomic well past this size; qio MAXATOMIC is 64 KiB).
 constexpr std::uint32_t kFrameData = 1;
 constexpr std::uint32_t kFrameEof = 2; // EOF or read error on the fd
-constexpr std::uint32_t kFrameTimer = 3;
-constexpr std::uint32_t kFrameSentinel = 4; // busy-loop fd service bound
 // Bounded dispatch per exec() iteration: a callback that re-posts
 // itself, adds zero-delay timers, or overruns a repeating period can
 // delay fd delivery by at most one batch plus one frame service,
@@ -26,30 +25,20 @@ constexpr std::uint32_t kFrameSentinel = 4; // busy-loop fd service bound
 constexpr std::size_t kMaxDeferredPerIteration = 64;
 constexpr std::size_t kMaxTimersPerIteration = 64;
 constexpr std::size_t kChunk = 256;
-// Longest single r9_sleep: the kernel converts ms to counter counts
-// (saturating at u64::MAX) and adds the current counter unchecked
-// (#159), so a representable-but-huge delay (LONG_MAX/2 ms) would
-// overflow that add and panic the debug kernel. One day of counts
-// overflows only at a counter frequency above ~2e14 Hz or within a
-// day of counter wrap, neither of which r9's clocks approach;
-// longer waits chunk (Codex/Dot review on #153).
-constexpr long kMaxSleepChunkMs = 24L * 60 * 60 * 1000;
-
-// Sleep at least sleep_ms, in kernel-safe chunks. r9_sleep sleeps at
-// least its argument, so subtracting whole chunks never wakes early;
-// per-chunk overshoot only delays a >1-day deadline slightly, and
-// exec() rechecks the deadline when the frame arrives.
-void sleep_chunked(long sleep_ms) {
-    while (sleep_ms > 0) {
-        long chunk = sleep_ms < kMaxSleepChunkMs ? sleep_ms : kMaxSleepChunkMs;
-        r9_sleep(chunk);
-        sleep_ms -= chunk;
-    }
-}
+// Longest single r9_waitread timeout: the kernel caps it at
+// UINT32_MAX ms and converts to counter counts with a checked add
+// (#152), so a representable-but-huge deadline (LONG_MAX/2 ms away)
+// must chunk and recompute the remainder instead of passing the
+// whole span (#159). One day of counts overflows the checked add
+// only at a counter frequency above ~2e14 Hz or within a day of
+// counter wrap, neither of which r9's clocks approach. A chunk
+// elapsing is not a firing: exec() rechecks the deadline against
+// the monotonic clock and waits again for what remains.
+constexpr long kMaxWaitChunkMs = 24L * 60 * 60 * 1000;
 
 struct FrameHeader {
     std::uint32_t kind;
-    std::int32_t id; // watcher id, or timer generation
+    std::int32_t id; // watcher id
     std::uint32_t len;
 };
 static_assert(sizeof(FrameHeader) == 12);
@@ -117,19 +106,6 @@ void close_all_except(int keep_a, int keep_b) {
     }
 }
 
-// Timer helper body: sleep to the deadline, wake the loop, exit. If
-// the loop has moved on (generation superseded, loop destroyed), the
-// wake is ignored or the write fails; either way this proc ends. The
-// sentinel variant (sleep 0, kFrameSentinel) bounds a busy loop's
-// fd-frame service wait without touching timer generations.
-[[noreturn]] void timer_helper(int wake_write, std::uint32_t kind, std::int32_t id,
-                               long sleep_ms) {
-    close_all_except(wake_write, -1);
-    sleep_chunked(sleep_ms);
-    write_frame(wake_write, kind, id, nullptr, 0);
-    _Exit(0);
-}
-
 } // namespace
 
 EventLoop::EventLoop() {
@@ -141,8 +117,9 @@ EventLoop::EventLoop() {
 }
 
 EventLoop::~EventLoop() {
-    // Helpers blocked on a source fd linger until its EOF, then their
-    // frame write fails against the closed wake pipe and they exit.
+    // Fd helpers blocked on a source fd linger until its EOF, then
+    // their frame write fails against the closed wake pipe and they
+    // exit. Timers hold no process or descriptor to clean up.
     if (wake_read_ >= 0) r9_close(wake_read_);
     if (wake_write_ >= 0) r9_close(wake_write_);
 }
@@ -204,27 +181,11 @@ bool EventLoop::unwatch_fd(int id) {
     return false;
 }
 
-bool EventLoop::arm_timer_helper(long deadline_ms) {
-    if (armed_deadline_ms_ == deadline_ms) return true; // helper already sleeping to it
-    long now = now_ms();
-    if (now < 0) return false;
-    std::uint32_t generation = ++timer_generation_;
-    int pid = r9_fork();
-    if (pid < 0) return false;
-    if (pid == 0)
-        timer_helper(wake_write_, kFrameTimer, static_cast<std::int32_t>(generation),
-                     deadline_ms - now);
-    armed_deadline_ms_ = deadline_ms;
-    return true;
-}
-
-bool EventLoop::arm_sentinel_helper() {
-    if (sentinel_pending_) return true; // one already bounds the wait
-    int pid = r9_fork();
-    if (pid < 0) return false;
-    if (pid == 0) timer_helper(wake_write_, kFrameSentinel, 0, 0);
-    sentinel_pending_ = true;
-    return true;
+int EventLoop::wait_readable(long timeout_ms) {
+    if (wake_read_ < 0 || wake_read_ >= 64) return -1;
+    long ready = r9_waitread(1ULL << wake_read_, timeout_ms);
+    if (ready < 0) return -1;
+    return ready != 0 ? 1 : 0;
 }
 
 void EventLoop::reclaim_inactive() {
@@ -238,22 +199,13 @@ void EventLoop::reclaim_inactive() {
     watchers_.resize(keep);
 }
 
-int EventLoop::wait_for_frame() {
+int EventLoop::read_frame() {
     FrameHeader header;
     if (!read_exact(wake_read_, &header, sizeof(header))) return -1;
     if (header.len > kChunk) return -1; // corrupt frame; cannot resync
     char buf[kChunk];
     if (header.len > 0 && !read_exact(wake_read_, buf, header.len)) return -1;
 
-    if (header.kind == kFrameTimer) {
-        if (static_cast<std::uint32_t>(header.id) == timer_generation_)
-            armed_deadline_ms_ = -1; // the live helper is spent
-        return 0; // stale generations are simply ignored
-    }
-    if (header.kind == kFrameSentinel) {
-        sentinel_pending_ = false;
-        return 0;
-    }
     if (header.kind != kFrameData && header.kind != kFrameEof) return 0;
     for (auto& w : watchers_) {
         if (w.id != header.id || !w.active) continue;
@@ -377,26 +329,45 @@ int EventLoop::exec() {
             // Work is ready now, so do not block waiting for fd
             // data — but do service one already-queued frame
             // before the next batch, or self-posting/zero-delay
-            // work would starve fd delivery forever. A sentinel
-            // helper bounds the wait when no frame is queued;
-            // pipe FIFO delivers earlier fd frames first, and any
-            // fd frame is reached within a bounded number of
-            // iterations (one frame consumed per iteration).
+            // work would starve fd delivery forever. A zero-timeout
+            // waitread snapshot says whether a frame is queued
+            // without forking a sentinel or blocking. If no frame
+            // is queued yet, yield once so the watcher helper can
+            // run and queue one, then snapshot again: a busy loop
+            // that never yields could otherwise spin through many
+            // batches before the helper is scheduled, and the
+            // frame's delay would be scheduler luck, not a bound.
+            // One frame consumed per iteration bounds the rest.
             if (have_watcher) {
-                if (!arm_sentinel_helper()) return -1;
-                if (wait_for_frame() < 0) return -1;
+                int readable = wait_readable(0);
+                if (readable < 0) return -1;
+                if (readable == 0) {
+                    r9_sleep(0); // yield to the watcher helper
+                    readable = wait_readable(0);
+                    if (readable < 0) return -1;
+                }
+                if (readable > 0 && read_frame() < 0) return -1;
             }
             continue;
         }
 
+        // Nothing ready: wait in the kernel until a frame queues
+        // or the nearest deadline arrives, whichever is first.
+        // No timer helper is forked, so cancelling even a
+        // LONG_MAX/2 timer (from a callback, after an fd wake)
+        // leaves no process or pipe reference behind. Far
+        // deadlines wait one bounded chunk at a time; the loop
+        // recomputes the remainder from the monotonic clock, so a
+        // chunk elapsing never fires a timer early. Watchers with
+        // no timer wait indefinitely.
+        long timeout_ms = -1;
         if (have_timer) {
-            if (!arm_timer_helper(nearest)) {
-                if (have_watcher) return -1;
-                sleep_chunked(nearest - now); // timers-only fallback
-                continue;
-            }
+            long remaining = nearest - now; // > 0: none due here
+            timeout_ms = remaining < kMaxWaitChunkMs ? remaining : kMaxWaitChunkMs;
         }
-        if (wait_for_frame() < 0) return -1;
+        int readable = wait_readable(timeout_ms);
+        if (readable < 0) return -1;
+        if (readable > 0 && read_frame() < 0) return -1;
     }
     reclaim_inactive();
     return 0;

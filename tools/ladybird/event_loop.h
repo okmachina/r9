@@ -1,25 +1,27 @@
 // LibCore-shaped event loop for Ladybird on r9 (#151, epic #88):
 // deferred calls, timers and fd watchers, the Plan 9 way.
 //
-// r9 has no poll, no alarm and no user rendezvous (sys/src/lib.rs:
-// blocking read/write, pipe, rfork and sleep are the whole waiting
-// toolbox), so this loop waits the way Plan 9 programs always have:
-// helper processes. One wake pipe; a helper proc per watched fd
-// blocking-reads it and frames chunks to the wake pipe; a short-lived
-// timer proc sleeps to the nearest deadline and wakes the loop. The
-// loop itself only ever blocks reading the wake pipe. When the kernel
-// grows a readiness primitive (#152, Dot/@codex), the helpers go away
+// Timers wait on the native readiness primitive (#152): the loop
+// r9_waitreads its wake pipe with a timeout to the nearest deadline
+// (chunked and recomputed for far deadlines), so arming or cancelling
+// a timer forks nothing and leaks nothing, however huge the delay.
+// Fd watchers still use a helper process per watched fd, the Plan 9
+// way: the helper blocking-reads the fd and frames chunks to the
+// wake pipe, and the loop reads a frame only once waitread says one
+// is queued. When /net grows readiness, the fd helpers go away too
 // and this API stays.
 //
 // Honest limits, v1:
 // - Watchers deliver DATA, not readiness: the helper consumes bytes
 //   and forwards them in chunks of at most 256 bytes, backpressured
 //   by the wake pipe. LibCore Notifier semantics (owner reads) need
-//   #152. Do not watch an fd whose reads have side effects beyond
+//   readiness on the watched fd itself (/net). Do not watch an fd
+//   whose reads have side effects beyond
 //   consuming data.
 // - unwatch_fd stops delivery but cannot interrupt a helper blocked
 //   reading an fd that never reaches EOF; it lingers until EOF/error.
-// - One fork per watcher and per timer (re)arm. Single-threaded:
+//   Timers have no such limit: no helper, cancel is immediate.
+// - One fork per watcher, none per timer. Single-threaded:
 //   post() is same-process only, there is no cross-proc wakeup, and
 //   callbacks are function pointer + context (no <functional> on main
 //   yet). No note/signal integration.
@@ -125,13 +127,12 @@ class EventLoop {
         bool active;
     };
 
-    bool arm_timer_helper(long deadline_ms);
-    // Fork a zero-sleep helper that frames a sentinel wake, so a
-    // busy iteration can service one queued fd frame without
-    // blocking if none is queued (the sentinel bounds the wait;
-    // pipe FIFO means earlier fd frames are read first).
-    bool arm_sentinel_helper();
-    int wait_for_frame(); // 0 ok, -1 wake pipe failed
+    // Wait until a wake-pipe frame is queued or timeout_ms elapses
+    // (r9_waitread on the wake pipe; -1 waits indefinitely, 0 is a
+    // readiness snapshot). 1: frame queued, 0: timed out,
+    // -1: wait failed.
+    int wait_readable(long timeout_ms);
+    int read_frame(); // 0 ok, -1 wake pipe failed
     // Erase inactive timer/watcher records. Callback-safe only:
     // never while a callback is running (no pointers are held
     // across callbacks, but ids in a dispatch snapshot must keep
@@ -144,13 +145,7 @@ class EventLoop {
     int wake_read_ = -1;
     int wake_write_ = -1;
     int next_id_ = 1;
-    // Timer-helper generation: each arm bumps it and the helper tags
-    // its wake frame; stale generations (superseded arms, cancelled
-    // timers) are ignored when they eventually arrive.
-    std::uint32_t timer_generation_ = 0;
-    long armed_deadline_ms_ = -1; // deadline the live helper sleeps to
-    bool sentinel_pending_ = false; // a sentinel frame is on its way
-    int callback_depth_ = 0;       // >0 while a callback runs
+    int callback_depth_ = 0; // >0 while a callback runs
     bool quit_ = false;
 };
 

@@ -286,10 +286,10 @@ unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
 
 // --- Native Plan 9 fd surface for the LibCore event loop (#151) --------
 // Deliberately r9_-named, not POSIX: pipe ends are bidirectional Plan 9
-// ends, fork is rfork, and there is no poll/alarm/rendezvous to expose
-// (the kernel has none; readiness is Dot/@codex's #152). The event loop
-// in tools/ladybird/event_loop.cpp is the consumer; errors are coarse
-// (EIO, or EBADF/EINVAL for arguments this layer can check itself).
+// ends, fork is rfork, and readiness is the native waitread (#152), not
+// poll. The event loop in tools/ladybird/event_loop.cpp is the consumer;
+// errors are coarse (EIO, or EBADF/EINVAL for arguments this layer can
+// check itself).
 
 /// Make a pipe, as Plan 9's pipe: two bidirectional ends in `fds`.
 #[unsafe(no_mangle)]
@@ -387,4 +387,23 @@ extern "C" fn r9_fork() -> c_int {
 #[unsafe(no_mangle)]
 extern "C" fn r9_sleep(ms: c_long) -> c_long {
     libc::sleep(ms) as c_long
+}
+
+/// Wait for read readiness without consuming data, over the native
+/// waitread (#152): bit n of `mask` names descriptor n. A zero
+/// `timeout_ms` takes a snapshot, -1 waits indefinitely, and a
+/// positive timeout is bounded by the kernel (at most u32::MAX ms;
+/// callers chunk longer waits and recompute the remainder). Return
+/// the ready subset of `mask`, 0 on timeout, or -1 on error (empty
+/// or out-of-range mask, bad timeout, a descriptor not open for
+/// reading, or a device with no readiness yet — pipe data files are
+/// the supported case). Readiness is advisory: it reserves no bytes
+/// against another reader.
+#[unsafe(no_mangle)]
+extern "C" fn r9_waitread(mask: u64, timeout_ms: c_long) -> c_long {
+    let ready = libc::waitread(mask, timeout_ms);
+    if ready < 0 {
+        set_errno(EINVAL);
+    }
+    ready as c_long
 }

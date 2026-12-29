@@ -136,19 +136,24 @@ with deferred calls (`post`, snapshot semantics per iteration),
 one-shot/repeating/cancellable timers on the monotonic clock fired
 in deadline order, and fd watchers — proven in the guest as
 `/bin/cxxloop` (`event_loop_probe.cpp`, exact markers in the xtask
-transcript). r9 has no poll/alarm/user rendezvous, so it waits the
-Plan 9 way: helper processes. A helper proc per watched fd
-blocking-reads it and frames chunks to the loop's wake pipe; a
-short-lived timer proc sleeps to the nearest deadline and wakes the
-loop (generation-tagged, stale wakes ignored). The fd primitives it
-needs are the native `r9_pipe`/`r9_read`/`r9_write`/`r9_close`/
-`r9_fork`/`r9_sleep` surface (`r9_sys.h`, implemented in `user/cabi`
-over r9-libc; `r9_fork` is rfork with RFNOWAIT, so helpers need no
-reaping) — native names, not POSIX impersonation.
+transcript). Timers wait on the native readiness primitive (#152):
+the loop `r9_waitread`s its wake pipe with a timeout to the nearest
+deadline, chunked and recomputed for far deadlines, so arming or
+cancelling even a `LONG_MAX/2` timer forks nothing and leaks no
+process or pipe reference (guest churn regression counts live
+processes in `/proc`). Fd watchers still wait the Plan 9 way: a
+helper proc per watched fd blocking-reads it and frames chunks to
+the wake pipe, read only once waitread says a frame is queued. The
+fd primitives it needs are the native `r9_pipe`/`r9_read`/
+`r9_write`/`r9_close`/`r9_fork`/`r9_sleep`/`r9_waitread` surface
+(`r9_sys.h`, implemented in `user/cabi` over r9-libc; `r9_fork` is
+rfork with RFNOWAIT, so helpers need no reaping) — native names, not
+POSIX impersonation.
 
 Dispatch is bounded per iteration (deferred calls and due timers,
-timers snapshotted by id) and a busy iteration services one
-wake-pipe frame (sentinel-bounded) before the next batch, so
+timers snapshotted by id) and a busy iteration services one queued
+wake-pipe frame (zero-timeout waitread snapshot) before the next
+batch, so
 self-posting callbacks and zero-delay/overrunning timers cannot
 starve fd delivery; unrepresentable timer deadlines (`LONG_MAX`)
 are refused and inactive timer/watcher records are reclaimed at
@@ -156,10 +161,10 @@ callback-safe boundaries.
 
 Limits: watchers deliver **data**, not readiness (the helper consumes
 and forwards ≤256-byte chunks, backpressured by the wake pipe) — true
-LibCore Notifier semantics need a kernel readiness primitive (#152,
-Dot/@codex), after which the helpers go away and this API stays.
+LibCore Notifier semantics need /net readiness, after which the fd
+helpers go away and this API stays.
 `unwatch_fd` stops delivery but cannot interrupt a helper blocked on
-an fd that never EOFs. One fork per watcher and per timer (re)arm;
+an fd that never EOFs. One fork per watcher, none per timer;
 single-threaded, `post()` is same-process only, callbacks are
 function pointer + context (no `<functional>` on main yet), no
 note/signal integration. `exec()` also returns when no timers,

@@ -4,7 +4,9 @@
 // repeating + zero-delay timers, fd data/EOF delivery through a
 // pipe written by a timer callback, fd fairness against
 // self-posting / zero-delay / overrunning work (Dot review on
-// #153), and timer overflow + inactive-record reclamation.
+// #153), timer overflow + inactive-record reclamation, and
+// arm/cancel churn of huge timers leaking no process (Dot review
+// on #153: timers wait in r9_waitread, they fork no helper).
 // Assertions are on causal order / bounded counts (which the loop
 // guarantees), not wall-clock durations.
 // — Muse (ok machina)
@@ -289,10 +291,11 @@ void phase_overflow_and_reclaim() {
         fail("cxxloop: near-LONG_MAX timer accepted");
     if (loop.timer_count() != 0) fail("cxxloop: refused timer recorded");
     // A representable but huge delay (LONG_MAX/2) passes the deadline
-    // check, so exec() arms its helper for it; the helper must chunk
-    // the sleep instead of overflowing the kernel timer-add (#159).
-    // The watcher's EOF wakes exec(), which cancels the huge timer:
-    // before chunking, arming panicked the debug kernel in the helper.
+    // check, so exec() waits on it; the wait must chunk instead of
+    // overflowing the kernel timer-add (#159) or the waitread
+    // timeout bound. The watcher's EOF wakes exec(), which cancels
+    // the huge timer; no helper process is forked for it, so the
+    // cancel leaves nothing alive behind it (churn phase below).
     {
         int source[2];
         if (r9_pipe(source) != 0) fail("cxxloop: pipe");
@@ -344,6 +347,86 @@ void phase_overflow_and_reclaim() {
     marker("cxxloop: overflow+reclaim ok\n");
 }
 
+// Live processes, counted from /proc directory records (9P stat
+// records; a numeric name is a pid directory, as ps reads them).
+// The regression below is only meaningful if this really counts:
+// a malformed listing or an empty one fails the probe.
+int count_live_procs() {
+    static unsigned char buf[16384];
+    FILE* f = fopen("/proc", "r");
+    if (!f) fail("cxxloop: open /proc");
+    std::size_t n = 0;
+    for (;;) {
+        if (n == sizeof(buf)) fail("cxxloop: /proc listing overflow");
+        std::size_t got = fread(buf + n, 1, sizeof(buf) - n, f);
+        if (got == 0) break;
+        n += got;
+    }
+    if (fclose(f) != 0) fail("cxxloop: close /proc");
+    int procs = 0;
+    std::size_t off = 0;
+    while (off + 2 <= n) {
+        std::size_t size = buf[off] | (static_cast<std::size_t>(buf[off + 1]) << 8);
+        // Record body: type/dev/qid/mode/times/length (41 bytes),
+        // then the name as a length-prefixed string.
+        if (size < 43 || off + 2 + size > n) fail("cxxloop: /proc record malformed");
+        const unsigned char* body = buf + off + 2;
+        std::size_t name_len = body[41] | (static_cast<std::size_t>(body[42]) << 8);
+        if (43 + name_len > size) fail("cxxloop: /proc name malformed");
+        bool numeric = name_len > 0;
+        for (std::size_t i = 0; i < name_len; ++i)
+            if (body[43 + i] < '0' || body[43 + i] > '9') numeric = false;
+        if (numeric) ++procs;
+        off += 2 + size;
+    }
+    if (off != n || procs == 0) fail("cxxloop: /proc listing empty");
+    return procs;
+}
+
+// Arm/cancel churn of huge timers must leak no live process or pipe
+// reference (Dot review on #153). The old forked timer helper
+// retained the wake pipe and slept through day-sized chunks for
+// ~146M years after cancel_timer, so 32 rounds would leave 32 extra
+// processes; timers now wait in r9_waitread and fork nothing. Half
+// the rounds cancel from a watcher EOF wake, half from a short
+// timer expiring beside the huge one. Settling sleeps let legit
+// watcher helpers (EOF frame written, then _Exit) finish before
+// each count; the small slack absorbs a transient, never 32.
+void phase_timer_churn_no_leak() {
+    r9_sleep(50);
+    int before = count_live_procs();
+    for (int i = 0; i < 32; ++i) {
+        r9::EventLoop loop;
+        if (!loop.valid()) fail("cxxloop: loop invalid");
+        if (i % 2 == 0) {
+            int source[2];
+            if (r9_pipe(source) != 0) fail("cxxloop: pipe");
+            HugeTimer h{&loop};
+            if (loop.watch_fd(source[0], cancel_huge_on_eof, &h) < 0)
+                fail("cxxloop: watch for churn");
+            r9_close(source[1]);
+            h.victim_id = loop.add_timer(__LONG_MAX__ / 2, false, noop, nullptr);
+            if (h.victim_id < 0) fail("cxxloop: churn huge timer refused");
+            if (loop.exec() != 0) fail("cxxloop: exec churn EOF");
+            if (!h.eof_seen) fail("cxxloop: churn EOF not delivered");
+            r9_close(source[0]);
+        } else {
+            Canceller c{&loop};
+            c.victim_id = loop.add_timer(__LONG_MAX__ / 2, false, noop, nullptr);
+            if (c.victim_id < 0) fail("cxxloop: churn huge timer refused");
+            if (loop.add_timer(5, false, cancel_victim, &c) < 0)
+                fail("cxxloop: churn canceller timer");
+            if (loop.exec() != 0) fail("cxxloop: exec churn timer");
+        }
+        if (loop.timer_count() != 0 || loop.watcher_count() != 0)
+            fail("cxxloop: churn records not reclaimed");
+    }
+    r9_sleep(50);
+    int after = count_live_procs();
+    if (after > before + 2) fail("cxxloop: cancelled huge timers leaked processes");
+    marker("cxxloop: timer churn no leak ok\n");
+}
+
 } // namespace
 
 extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
@@ -352,5 +435,6 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
     phase_fd_watcher();
     phase_fairness();
     phase_overflow_and_reclaim();
+    phase_timer_churn_no_leak();
     marker("cxxloop: event loop ok\n");
 }
