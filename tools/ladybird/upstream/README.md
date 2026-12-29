@@ -239,6 +239,42 @@ case-insensitive, unknown/empty -> Auto) and fly-string
 round-trip in the aarch64 guest smoke. No CSSOM or preference
 plumbing runs â see GAPS.md (#228).
 
+## LibWebCommon PixelUnits + SystemColor (#266)
+
+Five more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`; git blob SHAs
+verified against the pin), BSD-2-Clause with their upstream
+copyright headers intact:
+
+    LibWebCommon/PixelUnits.h    (fc9423ff088bcf92cdc534e77feffddb766542f6)
+    LibWebCommon/PixelUnits.cpp  (81e829f829931248720d9375eb4b6ab397008bf3)
+    LibWebCommon/PixelUnits.ipc  (99f9711707f80c969e4ec4b1f0feeadee75993cb)
+    LibWebCommon/CSS/SystemColor.h   (7c150f5dae769e6cd83297006af752d2e9c8b2fc)
+    LibWebCommon/CSS/SystemColor.cpp (06b87b3455a506f92920110e1345ec7089f545de)
+
+These are upstream `Libraries/LibWebCommon/PixelUnits.{h,cpp,ipc}`
+and `Libraries/LibWebCommon/CSS/SystemColor.{h,cpp}` — the
+CSSPixels (1/64 fixed-point) / DevicePixels types every layout
+and painting file is written against, plus the CSS system
+colours (canvas/canvas_text/inactive_highlight/selection) over
+vendored LibGfx Color and PreferredColorScheme (#228).
+`PixelUnits.h` includes `<LibWebCommon/PixelUnitsCodecs.h>`,
+which does not exist in the upstream tree: upstream
+`compile_ipc(PixelUnits.ipc PixelUnitsCodecs.h)` generates it
+with `Meta/Generators/generate_ipc_definitions.py`. The akhello
+build runs that same recorded generation step (pinned generator,
+`--library LibWebCommon --export-macro=WEBCOMMON_API`, as
+upstream's `LADYBIRD_EXPORT_MACRO` target property supplies)
+into the build tree; the generated header is never checked in
+or hand-edited. `akhello` asserts CSSPixels rounding/saturation/
+fraction arithmetic, CSSPixelRect rounding, DevicePixels
+geometry, AK::Format, and the SystemColor light/dark values and
+selection blend in the aarch64 guest smoke. `PixelUnits.cpp`
+and the generated DevicePixel* codec implementations are
+vendored/generated but not linked in akhello — see GAPS.md
+(#266). No layout, style computation, painting or rendering
+runs.
+
 ## LibThreading closure (#214)
 
 Byte-identical at the same pin (verified by `cmp` against

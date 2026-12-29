@@ -178,6 +178,36 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCod
 add_custom_target(libhttp_cookie_codecs DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h)
 add_dependencies(akhello libhttp_cookie_codecs)
+# LibWebCommon PixelUnits codecs (#266): upstream
+# LibWebCommon/CMakeLists.txt runs compile_ipc(PixelUnits.ipc
+# PixelUnitsCodecs.h); same recorded step here with the pinned
+# generator and inputs. LibWebCommon is EXPLICIT_SYMBOL_EXPORT, so
+# compile_ipc receives --export-macro=WEBCOMMON_API (the
+# LADYBIRD_EXPORT_MACRO target property upstream). PixelUnits.h
+# includes the generated header; only its declarations are consumed
+# in akhello. The generated DevicePixel* codec implementations and
+# PixelUnits.cpp (CSSPixelPoint encode/decode, includes LibIPC
+# Encoder/Decoder) are NOT linked here: that closure exists only in
+# the stdipc lane (#216/#235). Upstream codecs are compatibility
+# payload only; r9 IPC is 9P file resources (#242).
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibWebCommon)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h
+        ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.cpp
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE} ${R9_IPC_GENERATOR}
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWebCommon/PixelUnits.ipc
+        --output ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h
+        --implementation ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.cpp
+        --header-name PixelUnitsCodecs.h --library LibWebCommon
+        --export-macro=WEBCOMMON_API
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWebCommon/PixelUnits.ipc
+        ${R9_IPC_GENERATOR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+add_custom_target(libwebcommon_pixel_units_codecs DEPENDS
+    ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h)
+add_dependencies(akhello libwebcommon_pixel_units_codecs)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
@@ -191,8 +221,16 @@ generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
 # EXPORT_MACRO_NAME WEBCOMMON_API. Same recorded step here, into
 # generated/LibWebCommon/Export.h â never hand-written. Only the
 # preferred-color-scheme name mapping; no CSSOM/preference plumbing.
+# CSS/SystemColor.cpp (#266) joins the same OBJECT library: canvas/
+# canvas_text/inactive_highlight/selection colours over vendored
+# LibGfx Color + PreferredColorScheme. PixelUnits.h (#266) is
+# header-only in akhello (CSSPixels/DevicePixels arithmetic);
+# PixelUnits.cpp is vendored but not linked (LibIPC Encoder/Decoder
+# closure, see the PixelUnitsCodecs generation above). No layout,
+# style computation, painting or rendering runs yet.
 add_library(libwebcommon_preferred_color_scheme OBJECT
-    upstream/LibWebCommon/CSS/PreferredColorScheme.cpp)
+    upstream/LibWebCommon/CSS/PreferredColorScheme.cpp
+    upstream/LibWebCommon/CSS/SystemColor.cpp)
 generate_export_header(libwebcommon_preferred_color_scheme
     EXPORT_MACRO_NAME WEBCOMMON_API
     EXPORT_FILE_NAME generated/LibWebCommon/Export.h)

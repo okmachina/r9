@@ -37,6 +37,17 @@
 #include <LibThreading/ThreadPool.h>
 #include <LibWeb/DOM/MutationType.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
+// LibWebCommon rendering prerequisites (#266): PixelUnits.h
+// (CSSPixels fixed-point + DevicePixels + CSSPixel geometry over
+// vendored LibGfx Point/Rect/Size; PixelUnitsCodecs.h is generated
+// by the pinned compile_ipc step, declarations only here —
+// PixelUnits.cpp and the generated codec implementations need the
+// LibIPC Encoder/Decoder closure and are not linked in akhello)
+// and CSS/SystemColor.cpp (real TU, canvas/selection colours over
+// LibGfx Color + PreferredColorScheme). No layout, style
+// computation, painting or rendering runs yet — upstream/GAPS.md.
+#include <LibWebCommon/CSS/SystemColor.h>
+#include <LibWebCommon/PixelUnits.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -784,6 +795,116 @@ extern "C" void main(int, char const* const*)
             "PreferredColorScheme round-trip wrong");
     }
     print_line("akhello: LibWebCommon PreferredColorScheme ok (generated Export.h, no CSSOM)");
+
+    // LibWebCommon PixelUnits + SystemColor (#266): pinned upstream
+    // CSSPixels (1/64 fixed-point) / DevicePixels arithmetic and
+    // the SystemColor TU. Exact upstream values, including
+    // saturation, tie-to-even multiplication rounding and the
+    // selection-colour blend loop. This is not layout or painting:
+    // no box, style or pixel is produced.
+    {
+        using Web::CSSPixels;
+        using Web::DevicePixels;
+        expect(CSSPixels(3).raw_value() == 192 && CSSPixels(3).to_int() == 3
+                && CSSPixels::smallest_positive_value().to_double() == 1.0 / 64,
+            "CSSPixels fixed-point scale wrong");
+        expect(CSSPixels::nearest_value_for(1.5).raw_value() == 96
+                && CSSPixels::nearest_value_for(-1.5).raw_value() == -96
+                && CSSPixels::floored_value_for(1.99).raw_value() == 127
+                && CSSPixels::truncated_value_for(-1.99).raw_value() == -127,
+            "CSSPixels float rounding wrong");
+        expect(CSSPixels(100000000).might_be_saturated()
+                && CSSPixels(100000000) == CSSPixels::max()
+                && CSSPixels(-100000000) == CSSPixels::min()
+                && CSSPixels::max() + CSSPixels(1) == CSSPixels::max()
+                && CSSPixels::min() - CSSPixels(1) == CSSPixels::min(),
+            "CSSPixels saturation wrong");
+        expect(CSSPixels(3) * CSSPixels(2) == CSSPixels(6)
+                && CSSPixels::nearest_value_for(1.5) * CSSPixels(2) == CSSPixels(3)
+                && CSSPixels::from_raw(1) * CSSPixels::from_raw(32)
+                    == CSSPixels::from_raw(0)
+                && CSSPixels::from_raw(3) * CSSPixels::from_raw(32)
+                    == CSSPixels::from_raw(2),
+            "CSSPixels multiplication rounding wrong");
+        expect(CSSPixels(CSSPixels(1) / CSSPixels(3)).raw_value() == 21
+                && (CSSPixels(10) / CSSPixels(4)).to_double() == 2.5
+                && CSSPixels(10).scaled(1.5f) == CSSPixels(15),
+            "CSSPixels fraction/scale wrong");
+        expect(floor(CSSPixels::nearest_value_for(1.5)) == CSSPixels(1)
+                && ceil(CSSPixels::nearest_value_for(1.5)) == CSSPixels(2)
+                && floor(CSSPixels::nearest_value_for(-1.5)) == CSSPixels(-2)
+                && ceil(CSSPixels::nearest_value_for(-1.5)) == CSSPixels(-1)
+                && round(CSSPixels::nearest_value_for(1.5)) == CSSPixels(2)
+                && round(CSSPixels::nearest_value_for(-1.5)) == CSSPixels(-2),
+            "CSSPixels floor/ceil/round wrong");
+        Web::CSSPixelRect rect { CSSPixels::nearest_value_for(1.5),
+            CSSPixels::nearest_value_for(2.4), CSSPixels::nearest_value_for(3.6),
+            CSSPixels::nearest_value_for(4.5) };
+        auto rounded = rect.to_rounded<CSSPixels>();
+        expect(rounded.x() == CSSPixels(2) && rounded.y() == CSSPixels(2)
+                && rounded.width() == CSSPixels(4)
+                && rounded.height() == CSSPixels(5),
+            "CSSPixelRect to_rounded wrong");
+        expect(square_distance_between(Web::CSSPixelPoint { CSSPixels(0), CSSPixels(0) },
+                   Web::CSSPixelPoint { CSSPixels(3), CSSPixels(4) })
+                == CSSPixels(25),
+            "CSSPixelPoint square_distance_between wrong");
+        expect(DevicePixels(7) + DevicePixels(2) == DevicePixels(9)
+                && DevicePixels(7) * 3 == DevicePixels(21)
+                && DevicePixels(7) > 6 && DevicePixels(7) == 7,
+            "DevicePixels arithmetic wrong");
+        Web::DevicePixelRect device_rect { DevicePixels(1), DevicePixels(2),
+            DevicePixels(4), DevicePixels(3) };
+        expect(device_rect.width() == DevicePixels(4)
+                && device_rect.height() == DevicePixels(3)
+                && device_rect.right() == DevicePixels(5)
+                && device_rect.bottom() == DevicePixels(5),
+            "DevicePixelRect geometry wrong");
+        auto formatted = AK::String::formatted("{:.2f}",
+            CSSPixels::nearest_value_for(1.5));
+        expect(!formatted.is_error() && formatted.value() == "1.50"sv,
+            "CSSPixels AK::Format wrong");
+        expect(AK::Traits<CSSPixels>::hash(CSSPixels(3))
+                == AK::Traits<CSSPixels>::hash(CSSPixels(3)),
+            "CSSPixels Traits hash wrong");
+
+        using Web::CSS::PreferredColorScheme;
+        namespace SystemColor = Web::CSS::SystemColor;
+        expect(SystemColor::canvas(PreferredColorScheme::Light) == Gfx::Color(255, 255, 255)
+                && SystemColor::canvas(PreferredColorScheme::Dark) == Gfx::Color(28, 28, 30)
+                && SystemColor::canvas(PreferredColorScheme::Auto) == Gfx::Color(255, 255, 255),
+            "SystemColor canvas wrong");
+        expect(SystemColor::canvas_text(PreferredColorScheme::Light) == Gfx::Color(0, 0, 0)
+                && SystemColor::canvas_text(PreferredColorScheme::Dark)
+                    == Gfx::Color(255, 255, 255),
+            "SystemColor canvas_text wrong");
+        expect(SystemColor::inactive_highlight(PreferredColorScheme::Light)
+                == Gfx::Color(0xd4, 0xd4, 0xd4)
+                && SystemColor::inactive_highlight(PreferredColorScheme::Dark)
+                    == Gfx::Color(0x60, 0x60, 0x60),
+            "SystemColor inactive_highlight wrong");
+        expect(SystemColor::transform_selection_background_color(
+                   Gfx::Color(10, 20, 30, 128), PreferredColorScheme::Light)
+                == Gfx::Color(10, 20, 30, 128),
+            "SystemColor selection translucent passthrough wrong");
+        expect(SystemColor::transform_selection_background_color(
+                   Gfx::Color(10, 20, 30), PreferredColorScheme::Dark)
+                == Gfx::Color(10, 20, 30, 204),
+            "SystemColor selection dark wrong");
+        expect(SystemColor::transform_selection_background_color(
+                   Gfx::Color(255, 255, 255), PreferredColorScheme::Light)
+                == Gfx::Color(255, 255, 255, 153),
+            "SystemColor selection light white wrong");
+        expect(SystemColor::transform_selection_background_color(
+                   Gfx::Color(128, 128, 128), PreferredColorScheme::Light)
+                == Gfx::Color(43, 43, 43, 153),
+            "SystemColor selection light grey wrong");
+        expect(SystemColor::transform_selection_background_color(
+                   Gfx::Color(0, 0, 0), PreferredColorScheme::Light)
+                == Gfx::Color(0, 0, 0, 204),
+            "SystemColor selection light black wrong");
+    }
+    print_line("akhello: LibWebCommon PixelUnits + SystemColor ok (no layout/painting yet)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —
