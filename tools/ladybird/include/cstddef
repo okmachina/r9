@@ -8,3 +8,6 @@ using ptrdiff_t = __PTRDIFF_TYPE__;
 using nullptr_t = decltype(nullptr);
 enum class byte : unsigned char {};
 } // namespace std
+#ifndef SIZE_MAX
+#define SIZE_MAX __SIZE_MAX__
+#endif

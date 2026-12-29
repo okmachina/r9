@@ -1,0 +1,6 @@
+// Freestanding C++ subset for r9 (#170): feature-test macros for what
+// r9's hand-written headers actually provide. __cpp_lib_span is set
+// because <span> exists here; atomic_ref/text_encoding are not
+// provided and stay undefined. Not libc++.
+#pragma once
+#define __cpp_lib_span 202002L

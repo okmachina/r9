@@ -34,4 +34,18 @@ template <typename T> struct iterator_traits<const T*> {
     using reference = const T&;
     using iterator_category = contiguous_iterator_tag;
 };
+template <typename It> constexpr auto distance(It first, It last) {
+    typename iterator_traits<It>::difference_type n = 0;
+    for (; first != last; ++first) ++n;
+    return n;
+}
+template <typename It> constexpr It next(It it, typename iterator_traits<It>::difference_type n = 1) {
+    while (n > 0) { ++it; --n; }
+    while (n < 0) { --it; ++n; }
+    return it;
+}
+template <typename It> constexpr It prev(It it, typename iterator_traits<It>::difference_type n = 1) {
+    return next(it, -n);
+}
+template <typename It, typename Diff> constexpr void advance(It& it, Diff n) { it = next(it, n); }
 } // namespace std

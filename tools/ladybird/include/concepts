@@ -1,0 +1,17 @@
+// Freestanding C++ subset for r9 (#170): minimal <concepts> for
+// vendored simdutf/AK. Hand-written, not libc++.
+#pragma once
+#include <type_traits>
+#include <utility>
+namespace std {
+template <typename A, typename B>
+concept same_as = is_same_v<A, B> && is_same_v<B, A>;
+template <typename From, typename To>
+concept convertible_to = __is_convertible(From, To) && requires { static_cast<To>(declval<From>()); };
+template <typename T>
+concept integral = is_integral_v<T>;
+template <typename T>
+concept signed_integral = integral<T> && T(-1) < T(0);
+template <typename T>
+concept unsigned_integral = integral<T> && !signed_integral<T>;
+} // namespace std

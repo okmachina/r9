@@ -11,3 +11,32 @@ using uint64_t = __UINT64_TYPE__;
 using intptr_t = __INTPTR_TYPE__;
 using uintptr_t = __UINTPTR_TYPE__;
 } // namespace std
+// Global aliases (#170): <cstdint> consumers like vendored simdutf
+// use the C99 global names, which real libc++ also exposes.
+using std::int8_t; using std::int16_t; using std::int32_t; using std::int64_t;
+using std::uint8_t; using std::uint16_t; using std::uint32_t; using std::uint64_t;
+using std::intptr_t; using std::uintptr_t;
+#ifndef INT8_C
+#define INT8_C(v) v
+#endif
+#ifndef INT16_C
+#define INT16_C(v) v
+#endif
+#ifndef INT32_C
+#define INT32_C(v) v
+#endif
+#ifndef INT64_C
+#define INT64_C(v) v##L
+#endif
+#ifndef UINT8_C
+#define UINT8_C(v) v
+#endif
+#ifndef UINT16_C
+#define UINT16_C(v) v
+#endif
+#ifndef UINT32_C
+#define UINT32_C(v) v##U
+#endif
+#ifndef UINT64_C
+#define UINT64_C(v) v##UL
+#endif

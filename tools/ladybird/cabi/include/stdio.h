@@ -2,6 +2,7 @@
 #ifndef R9_CABI_STDIO_H
 #define R9_CABI_STDIO_H
 #include <stddef.h>
+#include <stdarg.h>
 #define EOF (-1)
 #define SEEK_SET 0
 #define SEEK_CUR 1
@@ -33,6 +34,11 @@ int ferror(FILE*);
 void clearerr(FILE*);
 int fileno(FILE*);
 int fflush(FILE*);
+/* printf subset (#170): implemented in ak_shim.cpp; %s %c %d %i %u %x %X %p %% with width/zero-pad/length modifiers. */
+int printf(const char*, ...);
+int fprintf(FILE*, const char*, ...);
+int snprintf(char*, size_t, const char*, ...);
+int vsnprintf(char*, size_t, const char*, va_list);
 #ifdef __cplusplus
 }
 #endif

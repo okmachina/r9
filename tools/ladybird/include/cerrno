@@ -1,0 +1,3 @@
+// Freestanding C++ subset for r9 (#170): C header in std::, hand-written wrapper, not libc++.
+#pragma once
+#include <errno.h>
