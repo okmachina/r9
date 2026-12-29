@@ -6,8 +6,16 @@ use ak::{
 };
 use r9_native as _;
 
+#[path = "compress-probe.rs"]
+mod compress_probe;
+#[path = "gc-probe.rs"]
+mod gc_probe;
 #[path = "getrandom-r9.rs"]
 mod getrandom_backend;
+#[path = "parser-probe.rs"]
+mod parser_probe;
+#[path = "unicode-identifier-r9.rs"]
+mod unicode_identifier;
 
 fn main() {
     assert_eq!(address_space_size(), 1usize << 47);
@@ -144,6 +152,9 @@ fn main() {
         "r9 actual AK Rust: native zone decommit/recommit, zeroed memory, secondary stack, Unicode decode, monotonic clock ok"
     );
     libjs_abi_probe();
+    libjs_parser_probe();
+    gc_probe::gc_region_probe();
+    compress_probe::compress_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
@@ -419,5 +430,34 @@ fn url_probe() {
         assert_eq!(waited.pid, pid);
         assert_eq!(waited.msg(), format!("stdak {pid}: std program error").as_bytes());
         println!("r9 actual LibURL Rust: unseeded opaque origin rejected");
+    }
+}
+
+// Use a real AK secondary stack with a mapped guard, not the much smaller
+// initial native thread stack. Pass its low address to upstream's parser.
+fn libjs_parser_probe() {
+    struct ParseContext {
+        child_sp: usize,
+        caller_sp: usize,
+        stack_limit: usize,
+    }
+    unsafe extern "C" fn parse_entry(context: *mut core::ffi::c_void) -> ! {
+        let context = context.cast::<ParseContext>();
+        // SAFETY: the caller owns a live context until the stack returns.
+        parser_probe::parse_fixture(unsafe { (*context).stack_limit });
+        // SAFETY: both saved stack pointers and the context outlive this switch.
+        unsafe {
+            switch_stacks(&raw mut (*context).child_sp, &raw const (*context).caller_sp);
+        }
+        unreachable!()
+    }
+    let mut stack = Stack::new(1 << 20).expect("native parser secondary stack");
+    let mut context =
+        ParseContext { child_sp: 0, caller_sp: 0, stack_limit: stack.lowest_address() };
+    let ctx = &raw mut context;
+    // SAFETY: newly prepared stack; context remains live and child is not resumed.
+    unsafe {
+        (*ctx).child_sp = stack.prepare(parse_entry, ctx.cast());
+        switch_stacks(&raw mut (*ctx).caller_sp, &raw const (*ctx).child_sp);
     }
 }

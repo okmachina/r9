@@ -151,8 +151,8 @@ algebra, `HelperCall::values_input`, direct-getter field and node
 class-id descriptors) with `black_box` inputs, and xtask asserts the
 resulting line in the aarch64 std-smoke. Honest limit: this proves
 the ABI crate compiles, links and runs on native r9 — no JavaScript
-executes, and there is no parser, runtime, GC or C++ LibJS API yet.
-Next LibJS closure is `libjs_parser` (`ak` + `libunicode_rust`, #199).
+executes, and the runtime, GC and C++ LibJS API are not integrated.
+The separate parser proof below extends this closure.
 
 ## Actual LibURL Rust host parser and opaque origins (#172)
 
@@ -190,3 +190,92 @@ URLPattern/Unicode regular expressions, or the full URL parser and
 C++ AK::String boundary. Those require real dependencies, and the
 linked ELF is checked not to contain substitute C++ URL hooks. #172
 remains open until the whole URL parsing/serializing path is proven.
+
+## Actual LibJS Rust parser (#207, #202)
+
+The native guest links the pinned upstream `Libraries/LibJS/Parser/Rust`
+crate. It invokes the original parser and inspects actual AST tags,
+interned identifiers and error diagnostics. The fixture uses a native
+AK Zone and an AK secondary stack with a guarded lower boundary passed
+to upstream's parser. The valid script includes Greek, combining and
+supplementary Unicode identifiers, a function, class, template literal
+and await expression; invalid syntax and an invalid identifier must
+produce diagnostics. The scratch overlay has one newer-Clippy
+mechanical capture-loop update, preserving bounds checking and order.
+
+The parser's two Unicode identifier C ABI hooks use ICU4X
+`icu_properties` 2.2.0 compiled ID_Start/ID_Continue data. Upstream
+LibUnicode uses ICU 78.3 for those exact properties. The host build
+compares the same adapter linked into the guest against the
+checksum-pinned ICU 78.3 Unicode 17 DerivedCoreProperties reference for
+all 1,114,112 code points, requiring zero differences (145,916 ID_Start
+and 149,240 ID_Continue members) and rejecting out-of-range inputs.
+The native ELF must contain exactly one definition of each hook.
+This is evidence for these two properties only, not a general ICU4C
+replacement.
+
+The embedding regex callback explicitly rejects regex literals with an
+unsupported diagnostic; a fixture checks that refusal. No substitute
+regex validator is used. JS execution, bytecode compilation, runtime,
+GC, C++ parser entry points and complete Unicode/regex/Intl support
+remain separate work. CI requires the guest's actual parser marker in
+both native std-smoke lanes.
+
+## Actual LibGC Rust region and block pool (#210, partial)
+
+The pinned upstream `Libraries/LibGC/Rust` crate builds using actual
+LibAllocator and the pinned Crossbeam dependencies. The scratch overlay
+adds the r9 OS backend, uses allocator-api2's existing no_std alloc
+feature, and opts only those three Crossbeam crates into restricted std
+on the native target. This opt-in is not evidence of working worker
+threads. The pinned nightly's atomic method rename is mechanical.
+
+The Rust guest reserves 64 GiB of sparse native address space, aligns a
+32 GiB region inside it, and passes that region to upstream
+`rust_gc_heap_region_init`. Native VM release currently permits only a
+whole reservation, so the unused alignment padding stays reserved and
+unmapped (as upstream does on Windows). The upstream 4 GiB low and 2 MiB
+high guards stay uncommitted and the guest checks real child protection
+faults at both boundaries. This does not allocate 64 GiB of RAM.
+
+The original LibGC descriptor-table constructor reserves the real 64 MiB
+card-table address space and corresponding sparse descriptor/external
+byte tables. The r9 backend rounds metadata commits to 4 KiB and tracks
+committed intervals so overlapping requests commit only holes without
+zeroing the live neighbors. Heap chunks use native commit. The upstream
+block pool hands out 129 actual 16 KiB blocks across two 2 MiB chunks;
+the fixture checks block addresses, initial zeroes, direct writes to
+their corresponding actual card bytes, preservation of earlier cards,
+and the upstream committed frontier. The full region lives until process
+teardown. The ELF must contain the genuine upstream region, descriptor,
+card and block-allocation entry points, not replacements.
+
+This is the native Rust block pool and real sparse metadata proof,
+**not** the C++ HeapRegion/BlockAllocator publication, registered base
+copies, Member barrier, collection, concurrent marking or background
+decommit worker. Those need their real C++ and native threading
+dependencies before integration; no fake base, card table or worker
+is installed. The aarch64 guest executes this proof. The x86-64 page
+table model admits 128 TiB user VA, but its native userspace VM syscall
+execution is not demonstrated by this test; RISC-V has no userspace VM
+implementation in the checked boot path. #210 remains open for the
+actual C++ publication/barrier closure.
+
+## Actual LibCompress Rust (#213)
+
+The guest links the pinned original `Libraries/LibCompress/Rust` crate
+and real Brotli 9.1.3 and flate2 1.1.11 with zlib-rs 0.6.8. The lock uses
+the upstream checksums; unused miniz/crc optional dependencies are not
+selected. The only source overlay opts LibCompress into restricted std;
+the compiler wrapper scopes the same opt-in to the exact pinned
+compression dependencies requiring std on r9. No codecs are replaced.
+
+For each of Brotli, zlib, raw deflate and gzip the guest decodes
+independent wire fixtures (system libbrotlienc and Python zlib/gzip),
+using three-byte input pieces and seven-byte bounded output. It streams
+compression with original Compressor, decodes back, verifies trailing
+unconsumed bytes, and rejects invalid framing/reserved deflate block or
+Brotli's unsupported large-window extension. Truncated input must not
+report end-of-stream. Both native lanes require the actual marker before
+stdak exit. This is the original Rust codec closure, not the C++ wrapper,
+LibWeb content decoding or an integrated JavaScript runtime.
