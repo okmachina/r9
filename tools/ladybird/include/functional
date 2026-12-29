@@ -35,6 +35,19 @@ template <> struct hash<string> { size_t operator()(const string& v) const noexc
 template <typename T> struct less { constexpr bool operator()(const T& a, const T& b) const { return a < b; } };
 template <typename T> struct equal_to { constexpr bool operator()(const T& a, const T& b) const { return a == b; } };
 
+namespace detail {
+// Null function pointers construct an empty
+// std::function (standard semantics); detect them by type so the
+// constructor can check the value before installing an ops table
+// that would call through null.
+template <typename T> struct is_function_pointer : false_type {};
+template <typename R, typename... A> struct is_function_pointer<R (*)(A...)> : true_type {};
+template <typename R, typename... A> struct is_function_pointer<R (*)(A...) noexcept> : true_type {};
+template <typename T> struct is_function_type : false_type {};
+template <typename R, typename... A> struct is_function_type<R(A...)> : true_type {};
+template <typename R, typename... A> struct is_function_type<R(A...) noexcept> : true_type {};
+} // namespace detail
+
 // std::function with 32-byte small buffer; larger callables heap-allocate.
 // Copyable when the callable is; move leaves source empty.
 template <typename Sig> class function;
@@ -75,9 +88,16 @@ public:
     template <typename F, typename = enable_if_t<!is_same_v<remove_cv_t<remove_reference_t<F>>, function>>>
     function(F&& f) {
         using Fn = remove_cv_t<remove_reference_t<F>>;
-        ops_ = ops_for<Fn>();
-        if (ops_->heap) { heap_ = operator new(sizeof(Fn), align_val_t(alignof(Fn))); new (heap_) Fn(forward<F>(f)); }
-        else new (buf_) Fn(forward<F>(f));
+        // A typed null function pointer is an empty function, not a
+        // callable that crashes when invoked.
+        if constexpr (detail::is_function_pointer<Fn>::value) {
+            if (f == nullptr) return;
+        }
+        // A bare function decays to a function pointer for storage.
+        using Stored = conditional_t<detail::is_function_type<Fn>::value, Fn*, Fn>;
+        ops_ = ops_for<Stored>();
+        if (ops_->heap) { heap_ = operator new(sizeof(Stored), align_val_t(alignof(Stored))); new (heap_) Stored(forward<F>(f)); }
+        else new (buf_) Stored(forward<F>(f));
     }
     function(const function& o) : ops_(o.ops_) {
         if (!ops_) return;
