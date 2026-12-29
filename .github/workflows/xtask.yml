@@ -174,8 +174,13 @@ jobs:
   smoke-std-aarch64:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - name: Install QEMU and clang
         timeout-minutes: 5
         run: |
@@ -187,3 +192,56 @@ jobs:
         run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --verbose
       - name: Native secure entropy guest smoke
         run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --entropy-smoke --verbose
+      - name: Upload native guest PNG screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: r9-std-aarch64-guest-png-screenshots
+          path: target/r9-screenshots/aarch64-*/*.png
+          if-no-files-found: error
+
+  # Keep the write token out of the guest build/test job. The publisher
+  # downloads only image evidence and never checks out or executes PR code.
+  publish-guest-screenshots:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    needs: smoke-std-aarch64
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r9-std-aarch64-guest-png-screenshots
+          path: screenshots
+      - name: Publish exact-head guest PNG report in the PR Artifacts tab
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official GitHub extension v0.5.1, Linux AMD64 release, checksum verified.
+          publisher="$RUNNER_TEMP/gh-pr-artifact"
+          curl --fail --location --retry 3 --connect-timeout 30 --max-time 120 \
+            https://github.com/github/gh-pr-artifact/releases/download/v0.5.1/linux-amd64 \
+            -o "$publisher"
+          echo "36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126  $publisher" | sha256sum --check
+          chmod 0700 "$publisher"
+          report=guest-screenshots.md
+          printf '# Native r9 guest capture\n\nCommit: `%s`\n\nActual 2×2 guest Bitmap/PNGWriter fixtures; not a rendered web page. Both native std smoke lanes validate the pixels.\n\n' "$PR_HEAD" > "$report"
+          attachments=()
+          for lane in aarch64-unseeded aarch64-seeded; do
+            printf '## %s\n\n' "$lane" >> "$report"
+            for image in bitmap-rgba bitmap-bgra; do
+              file="screenshots/$lane/$image.png"
+              test -s "$file"
+              test ! -L "$file"
+              printf '![%s %s](./%s)\n\n' "$lane" "$image" "$file" >> "$report"
+              attachments+=(--attach "./$file")
+            done
+          done
+          "$publisher" publish "$PR_URL" --name "Native guest screenshots" \
+            --commit "$PR_HEAD" --body-file "$report" "${attachments[@]}"

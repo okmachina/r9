@@ -18,10 +18,6 @@ mod getrandom_backend;
 mod html_probe;
 #[path = "parser-probe.rs"]
 mod parser_probe;
-// Pinned archive source, not a replacement renderer or a port of all LibGfx.
-mod png_encoder {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../Libraries/LibGfx/Rust/src/png_encoder.rs"));
-}
 #[path = "png-probe.rs"]
 mod png_probe;
 #[path = "unicode-identifier-r9.rs"]

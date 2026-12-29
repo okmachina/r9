@@ -457,7 +457,8 @@ fn run_user() -> bool {
         && run_program("stdak", stdak_start)
         && run_program("stdcodec", stdcodec_start)
         && run_program("stdipc", stdipc_start)
-        && run_program("stdhttp", stdhttp_start);
+        && run_program("stdhttp", stdhttp_start)
+        && run_program("stdgfx", stdgfx_start);
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -616,6 +617,13 @@ static STDHTTP: &[u8] = include_bytes!(env!("R9_HTTP_PROBE"));
 #[cfg(feature = "std-smoke")]
 fn stdhttp_start() {
     exec(STDHTTP, &[b"stdhttp"]);
+}
+
+#[cfg(feature = "std-smoke")]
+static STDGFX: &[u8] = include_bytes!(env!("R9_GFX_PROBE"));
+#[cfg(feature = "std-smoke")]
+fn stdgfx_start() {
+    exec(STDGFX, &[b"stdgfx"]);
 }
 
 #[cfg(feature = "std-smoke")]

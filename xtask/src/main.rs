@@ -443,6 +443,7 @@ impl BuildStep {
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
             cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
             cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
+            cmd.env("R9_GFX_PROBE", probe.with_file_name("stdgfx"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -1426,6 +1427,39 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
+const GUEST_PNG_NAMES: [&str; 2] = ["bitmap-rgba", "bitmap-bgra"];
+
+/// Read only the two named guest captures emitted by stdgfx before exit.
+/// These are actual PNG bytes from the previously decoded and asserted
+/// native Bitmap fixture, not host-created screenshots.
+fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
+    let end =
+        lines.iter().position(|line| line == "stdgfx: exited").ok_or("missing stdgfx exit")?;
+    let prefix = format!("r9 guest-png {name} ");
+    let mut records = lines[..end].iter().filter_map(|line| line.strip_prefix(&prefix));
+    let encoded = records.next().ok_or("missing guest PNG capture")?;
+    if records.next().is_some() || encoded.len() > 8192 || encoded.len() % 2 != 0 {
+        return Err("ambiguous or oversized guest PNG capture".into());
+    }
+    let bytes = encoded
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let high = char::from(pair[0]).to_digit(16).ok_or("invalid guest PNG hex")?;
+            let low = char::from(pair[1]).to_digit(16).ok_or("invalid guest PNG hex")?;
+            Ok((high * 16 + low) as u8)
+        })
+        .collect::<std::result::Result<Vec<_>, &str>>()?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || !bytes.ends_with(b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    {
+        return Err("invalid or incomplete guest PNG capture".into());
+    }
+    Ok(bytes)
+}
+
 struct SmokeStep {
     qemu: QemuStep,
     network_smoke: bool,
@@ -1470,6 +1504,21 @@ impl SmokeStep {
     }
 
     fn run(mut self) -> Result<()> {
+        let screenshot_dir = workspace().join("target/r9-screenshots").join(format!(
+            "{}-{}",
+            self.qemu.arch.to_string().to_lowercase(),
+            if self.entropy_smoke { "seeded" } else { "unseeded" }
+        ));
+        // Never upload a stale screenshot from an earlier local/CI run.
+        if self.std_smoke {
+            for name in GUEST_PNG_NAMES {
+                match std::fs::remove_file(screenshot_dir.join(format!("{name}.png"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         if self.entropy_smoke {
             // QEMU's ARM loader randomizes existing rng-seed properties
             // from qemu_guest_getrandom_nofail on reset. This file contains
@@ -1832,6 +1881,13 @@ impl SmokeStep {
             Some("actual LibGfx PNG encoder guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual C++ PNGWriter: Bitmap, generated Rust FFI, decoded pixels, metadata and native close ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual C++ PNGWriter guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1943,6 +1999,18 @@ impl SmokeStep {
         };
         match failure {
             None => {
+                if self.std_smoke {
+                    let captures = GUEST_PNG_NAMES
+                        .iter()
+                        .map(|name| guest_png_capture(&lines, name))
+                        .collect::<Result<Vec<_>>>()?;
+                    std::fs::create_dir_all(&screenshot_dir)?;
+                    for (name, bytes) in GUEST_PNG_NAMES.iter().zip(captures) {
+                        let path = screenshot_dir.join(format!("{name}.png"));
+                        std::fs::write(&path, bytes)?;
+                        println!("guest PNG artifact: {}", path.display());
+                    }
+                }
                 if self.network_smoke {
                     println!("genet udp peer smoke: ok (10 raw external UDP exchanges, ring wrap)");
                     println!(
@@ -2007,6 +2075,7 @@ impl SmokeStep {
                         "actual LibGfx PNG encoding guest smoke: ok (pixel readback; no rasterization)"
                     );
 
+                    println!("actual C++ PNGWriter native guest smoke: ok");
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     println!("actual LibGC generated FFI guest smoke: ok");
                     if self.entropy_smoke {
@@ -2352,6 +2421,7 @@ impl ClippyStep {
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
             cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
             cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
+            cmd.env("R9_GFX_PROBE", probe.with_file_name("stdgfx"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -2692,6 +2762,41 @@ mod external_smoke_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_png_capture_requires_unique_bounded_complete_record_before_exit() {
+        // Parser unit test only: sentinel PNG signature and IEND; actual
+        // image correctness is independently decoded in the guest.
+        let record =
+            "r9 guest-png bitmap-rgba 89504e470d0a1a0a0000000049454e44ae426082".to_string();
+        let exit = "stdgfx: exited".to_string();
+        let image = guest_png_capture(&[record.clone(), exit.clone()], "bitmap-rgba").unwrap();
+        assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(guest_png_capture(&[exit.clone(), record.clone()], "bitmap-rgba").is_err());
+        assert!(
+            guest_png_capture(&[record.clone(), record.clone(), exit.clone()], "bitmap-rgba")
+                .is_err()
+        );
+        assert!(guest_png_capture(&[record.clone(), exit.clone()], "bitmap-bgra").is_err());
+        assert!(
+            guest_png_capture(&["r9 guest-png bitmap-rgba 0g".into(), exit.clone()], "bitmap-rgba")
+                .is_err()
+        );
+        assert!(
+            guest_png_capture(
+                &[format!("r9 guest-png bitmap-rgba {}", "00".repeat(4097)), exit.clone()],
+                "bitmap-rgba"
+            )
+            .is_err()
+        );
+        assert!(
+            guest_png_capture(
+                &["r9 guest-png bitmap-rgba 89504e470d0a1a0a".into(), exit],
+                "bitmap-rgba"
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn smoke_deadline_is_bounded_by_suite() {

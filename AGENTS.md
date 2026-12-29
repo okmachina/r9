@@ -88,9 +88,14 @@ interactive shell/boot behaviour where there is observable output.
   of a passing CI badge is not evidence of a rendered guest.
 - Generate screenshots in the relevant QEMU/guest CI job and upload them as
   named GitHub Actions artifacts (including the architecture/test scenario).
-  Link the artifacts or embed the screenshots in the PR for reviewers. Use
-  a deterministic test scene; include before/after screenshots for visual
-  changes whenever a baseline exists.
+  Publish a Markdown report with the actual PNG attachments in GitHub's
+  [PR Artifacts tab](https://docs.github.com/en/pull-requests/reference/pull-request-artifacts),
+  associated with the exact PR head commit. The Actions archive is a backup,
+  not a substitute for the PR artifact. Use a deterministic test scene;
+  include before/after screenshots for visual changes whenever a baseline
+  exists. Keep publishing credentials out of guest build/test jobs; do not
+  enable privileged fork workflows. For fork PRs, a trusted reviewer must
+  publish verified screenshots for the exact head before visual acceptance.
 - Keep the automated assertions and CI checks; screenshots complement,
   never replace, regression tests. For rendering, assert the expected
   pixels or other deterministic visual result as applicable.

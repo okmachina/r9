@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Build actual PNGWriter + generated PNG-only LibGfx FFI over native std."""
+from pathlib import Path
+import argparse
+import filecmp
+import subprocess
+
+root = Path(__file__).resolve().parents[3]
+here = root / "tools/ladybird"
+parser = argparse.ArgumentParser(description=__doc__)
+for name in ("mixed-archive", "mixed-generated", "source", "cxx-cache", "ak-headers", "output"):
+    parser.add_argument("--" + name, type=Path, required=True)
+args = parser.parse_args()
+
+def require(path):
+    if not path.is_file():
+        parser.error(f"missing {path}")
+    return path.resolve()
+
+archive = require(args.mixed_archive)
+source = args.source.resolve()
+generated = args.mixed_generated.resolve()
+ak_headers = args.ak_headers.resolve()
+rust_ffi = require(generated / "LibGfx/RustFFI.h").read_text()
+assert "cbindgen:0.29.2" in rust_ffi.replace(" ", "")
+assert "PNGEncodeOptions" in rust_ffi and "png_rust_encode" in rust_ffi
+for relative in ["LibGfx/ImageFormats/PNGWriter.cpp", "LibGfx/ImageFormats/PNGWriter.h",
+                 "LibMediaCodecs/Color/CodingIndependentCodePoints.cpp", "LibMediaCodecs/Color/CodingIndependentCodePoints.h"]:
+    assert filecmp.cmp(here / "upstream" / relative, source / "Libraries" / relative, shallow=False), relative
+output = args.output.resolve()
+objects = output.parent / "gfx" / "obj"
+objects.mkdir(parents=True, exist_ok=True)
+compiler = next(line.split("=", 1)[1] for line in require(args.cxx_cache).read_text().splitlines()
+                if line.startswith("R9_CLANG:") and "=" in line)
+cxx = [compiler, "--driver-mode=g++"]
+resource = subprocess.check_output(cxx + ["-print-resource-dir"], text=True).strip()
+flags = ["--target=aarch64-unknown-none", "-ffreestanding", "-fno-exceptions", "-frtti", "-fno-stack-protector",
+         "-std=c++23", "-nostdinc", "-nostdinc++", "-isystem", resource + "/include", "-O2",
+         "-ffunction-sections", "-fdata-sections", "-femulated-tls", "-Wall", "-Wextra", "-Werror",
+         "-Wno-user-defined-literals", "-Wno-unknown-warning-option", "-DSIMDUTF_NO_THREADS=1"]
+for path in [generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
+             here / "include", here / "cabi/include", here / "upstream/simdutf", here / "upstream/zmij",
+             here / "upstream", source, source / "Libraries"]:
+    flags.append("-I" + str(path))
+sources = [here / "ak-rust/gfx-probe.cpp", here / "upstream/LibGfx/ImageFormats/PNGWriter.cpp",
+           here / "upstream/LibGfx/Bitmap.cpp", here / "upstream/LibGfx/Point.cpp", here / "upstream/LibGfx/Rect.cpp",
+           here / "upstream/LibGfx/Size.cpp", here / "upstream/LibCore/AnonymousBuffer.cpp", here / "upstream/LibCore/Handle.cpp",
+           here / "libcore_shim/libcore_shim.cpp", here / "libthreading_shim/libthreading_shim.cpp",
+           here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp"]
+sources.extend(here / f"upstream/AK/{name}.cpp" for name in ["Error", "kmalloc", "String", "StringBase",
+    "StringBuilder", "ByteString", "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
+    "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString", "Format", "LexicalPath", "ThreadID", "Time", "StringConversions"])
+sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+compiled = []
+for i, path in enumerate(sources):
+    obj = objects / f"{i}-{path.name}.o"
+    extra = ["-w"] if path.name in {"zmij.cc", "simdutf.cpp"} else []
+    subprocess.run(cxx + flags + extra + ["-c", str(path), "-o", str(obj)], check=True)
+    compiled.append(str(obj))
+temporary = output.with_name(output.name + ".tmp")
+subprocess.run(cxx + ["--target=aarch64-unknown-none", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,-m,aarch64elf",
+    "-Wl,-zmax-page-size=4096", "-Wl,--gc-sections", "-Wl,-u,_start", "-Wl,--strip-debug", "-T" + str(root / "user/lib/user.ld")]
+    + compiled + [str(archive), "-o", str(temporary)], check=True)
+headers = subprocess.check_output(["readelf", "-h", "-l", str(temporary)], text=True)
+assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
+symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
+for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback"):
+    assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
+assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
+assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
+temporary.replace(output)
+print("actual upstream C++ PNGWriter + generated FFI: ET_EXEC AArch64")

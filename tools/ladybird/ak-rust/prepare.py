@@ -48,7 +48,7 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -79,7 +79,8 @@ libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
 libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
 libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
-# Real upstream LibGfx PNG translation unit, without the unrelated font/IPC crate closure.
+# Upstream LibGfx PNG-only native closure and separate decode path.
+libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
 png = "=0.18.1"
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
@@ -234,6 +235,30 @@ pub fn abort_on_panic<F: FnOnce() -> R, R>(f: F) -> R { f() }
 #[cfg(not(all(target_os = "r9", panic = "abort")))]
 #[allow(dead_code)]
 pub fn abort_on_panic''')
+# Real LibGfx crate, limited to the unchanged PNG module while HarfBuzz,
+# LibCore/LibIPC and the compositor are not ported. Keep its crate name,
+# original PNG dependency and genuine cbindgen configuration. Only the
+# platform-independent PNG module is exposed; no fabricated font endpoints.
+gfx = source / "Libraries/LibGfx/Rust"
+original_manifest = (gfx / "Cargo.toml").read_text()
+assert 'name = "libgfx_rust"' in original_manifest and 'png = "0.18"' in original_manifest
+(gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[dependencies]
+ak = { path = "../../../AK/Rust" }
+png = "0.18"
+[build-dependencies]
+ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
+[lints]
+workspace = true
+''')
+original_lib = (gfx / "src/lib.rs").read_text()
+assert original_lib.count("pub mod png_encoder;") == 1
+(gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
+    '#![cfg_attr(target_os = "r9", feature(restricted_std))]\npub mod png_encoder;\n')
+original_build = (gfx / "build.rs").read_text()
+assert original_build.count('ladybird_build_support::generate_crate_ffi_header("RustFFI.h");') == 1
+(gfx / "build.rs").write_text(original_build.split("use std::env;")[0] +
+    'fn main() {\n    ladybird_build_support::generate_crate_ffi_header("RustFFI.h");\n}\n')
+
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
 (mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes())
@@ -247,6 +272,8 @@ crate-type = ["staticlib"]
 r9-cabi = {{ path = "{(native.parent / "cabi").as_posix()}" }}
 libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
+libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
+png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
 ak = {{ path = "../AK/Rust" }}

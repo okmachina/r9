@@ -115,6 +115,14 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/LibGfx/Size.cpp
     upstream/LibCore/AnonymousBuffer.cpp)
 include(GenerateExportHeader)
+# PNGWriter includes LibMediaCodecs' real color metadata header. Run the
+# original CMake export-header mechanism; the CICP IPC TU is provenance
+# only, never compiled/linked into this data-only graphics fixture.
+add_library(libmediacodecs_cicp OBJECT EXCLUDE_FROM_ALL
+    upstream/LibMediaCodecs/Color/CodingIndependentCodePoints.cpp)
+generate_export_header(libmediacodecs_cicp EXPORT_MACRO_NAME MEDIACODECS_API
+    EXPORT_FILE_NAME generated/LibMediaCodecs/Export.h)
+
 # Geometry's original compile_ipc inputs and Python generator are
 # pinned verbatim (#235). Use the same library/export arguments as
 # Meta/CMake/code_generators.cmake; generate into the build tree.
