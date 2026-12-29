@@ -257,7 +257,13 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   remembered by the shim (no fd-relative open, nameless
   channels); openat on an adopted fd is ENOSYS. Truncate is
   fwstat's length field, so it works only on trees that
-  implement wstat length; on #e it is ENOSYS.
+  implement wstat length; on #e it is ENOSYS. Before that
+  fwstat, cabi proves writable, non-path-only access from
+  the kernel's #d metadata: a read-only or O_PATH
+  descriptor (or unknown access metadata) refuses EBADF
+  and touches nothing, since Plan 9 metadata operations
+  do not themselves enforce POSIX truncate restrictions
+  on a mounted length-changing tree.
 - `AK::fill_with_random` reads the native secure random device
   (#c/random via libc::secure_random, #174/#201) and aborts if
   entropy is unavailable rather than supply predictable bytes.

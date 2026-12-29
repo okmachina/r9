@@ -484,6 +484,24 @@ extern "C" void main(int, char const* const*)
                 && truncate_result.error().code() == ENOSYS,
             "File truncate on #e not ENOSYS");
         truncating.value()->close();
+        // A read-only File must not truncate at all: cabi
+        // proves writable access from kernel #d metadata
+        // before fwstat, so this is EBADF (not the tree's
+        // ENOSYS) and the contents survive whole. On a
+        // mounted length-changing tree the same gate is
+        // what stops the destructive fwstat.
+        auto readonly = Core::File::open(path, Core::File::OpenMode::Read);
+        expect(!readonly.is_error(), "File reopen readonly for truncate errored");
+        auto readonly_truncate = readonly.value()->truncate(0);
+        expect(readonly_truncate.is_error()
+                && readonly_truncate.error().code() == EBADF,
+            "File readonly truncate not EBADF");
+        auto readonly_contents = readonly.value()->read_until_eof();
+        expect(!readonly_contents.is_error()
+                && AK::StringView { readonly_contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "File readonly truncate damaged contents");
+        readonly.value()->close();
         expect(remove("/env/akhello-libcore") == 0, "remove LibCore file");
         print_line("akhello: LibCore MustBeNew + truncate honestly unsupported ok");
 

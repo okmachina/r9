@@ -343,6 +343,39 @@ void fd_flags_test() {
     check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
               memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
           "sentinel survives path/create refusals");
+    // ftruncate proves writable, non-path-only access from
+    // kernel #d metadata before its destructive fwstat: a
+    // read-only descriptor, a path-only descriptor (even
+    // opened O_WRONLY behind the flag), and a closed
+    // descriptor all refuse EBADF and touch nothing, while
+    // a writable descriptor passes the gate and reaches
+    // the tree — #e has no wstat, so its answer is ENOSYS,
+    // and the sentinel survives that too.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3, "ftruncate readonly open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate readonly refused");
+    check(close(fd) == 0, "ftruncate readonly close");
+    fd = open(path, O_WRONLY | O_PATH);
+    check(fd >= 3, "ftruncate path-only open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate path-only refused");
+    check(close(fd) == 0, "ftruncate path-only close");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "ftruncate closed setup");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate closed refused");
+    fd = open(path, O_RDWR);
+    check(fd >= 3, "ftruncate writable open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == ENOSYS, "ftruncate writable reaches tree");
+    errno = 0;
+    check(ftruncate(fd, -1) == -1 && errno == EINVAL, "ftruncate negative refused");
+    check(close(fd) == 0, "ftruncate writable close");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives ftruncate refusals");
     // r9_secure_random(NULL, 0) is a no-op, not UB.
     check(r9_secure_random(nullptr, 0) == 0, "secure random null zero");
     errno = 0;

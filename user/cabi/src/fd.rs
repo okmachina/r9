@@ -228,6 +228,23 @@ pub(super) fn cloexec_from_dup_mode(mode: u32) -> bool {
     mode & 0o1000 != 0
 }
 
+/// Whether ftruncate may issue its fwstat length change:
+/// only a descriptor the kernel proves open for writing
+/// (access 1 or 2 from #d metadata) and that is not
+/// path-only. Plan 9 metadata operations do not enforce
+/// POSIX truncate restrictions — a mounted tree that
+/// honours length changes would truncate through a
+/// read-only descriptor — so the proof comes first, and
+/// unknown access metadata rejects rather than guesses.
+/// EBADF, as POSIX gives a descriptor not open for
+/// writing. Pure, host-testable.
+pub(super) fn ftruncate_gate(access: Option<i32>, path_only: bool) -> Result<(), i32> {
+    match access {
+        Some(1 | 2) if !path_only => Ok(()),
+        _ => Err(9), // EBADF
+    }
+}
+
 /// Map a Plan 9 error string onto the errno LibCore checks for.
 /// r9 name errors quote the offending name before the device error,
 /// so match on the suffix, as stdio's missing check does.
@@ -257,7 +274,7 @@ pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
 mod native {
     use super::{
         EACCES, EISDIR, ENOTDIR, FdInfo, access_from_dup_mode, errno_from_errstr, fd_listing_info,
-        nonblocking_supported, plan_open,
+        ftruncate_gate, nonblocking_supported, plan_open,
     };
     use crate::native::{EBADF, EINVAL, EIO, ENOSYS, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
@@ -926,6 +943,18 @@ mod native {
         if length < 0 {
             return fail(EINVAL, -1);
         }
+        // Prove writable, non-path-only access from the
+        // kernel's #d metadata before the destructive
+        // fwstat: a read-only or path-only descriptor on a
+        // mounted length-changing tree must not truncate,
+        // and a failed metadata lookup is not proof of
+        // write access. Nothing is touched on refusal.
+        let access = dup_info(fd).map(|(access, _, _)| access);
+        // SAFETY: single-threaded ABI.
+        let path_only = unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) };
+        if let Err(error) = ftruncate_gate(access, path_only) {
+            return fail(error, -1);
+        }
         // Plan 9 truncates through fwstat's length field; whether a
         // given file tree honours growing is the tree's answer.
         let record = libc::nulldir_length(length as u64);
@@ -1181,6 +1210,22 @@ mod tests {
         assert!(cloexec_from_dup_mode(0o1400));
         assert!(!cloexec_from_dup_mode(0o400));
         assert_eq!(access_from_dup_mode(0o1600), Some(2));
+    }
+
+    #[test]
+    fn ftruncate_requires_proven_writable_non_path_access() {
+        // Writable and read-write descriptors may truncate;
+        // read-only, path-only (even with a writable native
+        // open behind it), and unknown access metadata all
+        // refuse EBADF before any fwstat is issued.
+        assert_eq!(ftruncate_gate(Some(1), false), Ok(()));
+        assert_eq!(ftruncate_gate(Some(2), false), Ok(()));
+        assert_eq!(ftruncate_gate(Some(0), false), Err(9));
+        assert_eq!(ftruncate_gate(Some(1), true), Err(9));
+        assert_eq!(ftruncate_gate(Some(2), true), Err(9));
+        assert_eq!(ftruncate_gate(Some(0), true), Err(9));
+        assert_eq!(ftruncate_gate(None, false), Err(9));
+        assert_eq!(ftruncate_gate(None, true), Err(9));
     }
 
     #[test]
