@@ -484,3 +484,51 @@ encoder are unmodified, checked against the pinned archive. The
 existing Bitmap, geometry, AnonymousBuffer declarations/destructor and
 AK closure are used without altering the pinned implementation.
 No shared bitmap, no transport and no Skia compositor yet.
+
+## LibTextCodec C++ wrappers over genuine libtextcodec_rust (#176)
+
+Verbatim upstream sources from pin `0c23a87c218d70221dbcd3380a990470c8609e74`
+(checksum-verified tarball, `cmp`-verified, BSD-2-Clause, original
+copyright headers intact):
+
+    LibTextCodec/Forward.h      (blob 68841c04b9e43478d47d5c15f2c11191cc57b46e)
+    LibTextCodec/Decoder.h      (blob 1b3fb6dd7825ad2b150bfe2ffa7666a5bbe00698)
+    LibTextCodec/Decoder.cpp    (blob bef410636e463a52cf0705aa580ae6720b8cb724)
+    LibTextCodec/Encoder.h      (blob d8c32b344c56a58bd8f0e73a97d9bc69cc267e71)
+    LibTextCodec/Encoder.cpp    (blob 28788bc4914e8f08c0ef9a32fe9637c4e7173619)
+    LibTextCodec/CMakeLists.txt (blob 865a16f8c642d083d2135310dc81067bc69c321d, provenance)
+
+That is the whole C++ side of LibTextCodec at this pin: upstream
+`CMakeLists.txt` lists exactly `Decoder.cpp`/`Encoder.cpp`, links
+`libtextcodec_rust` privately, and declares
+`ladybird_lib(LibTextCodec textcodec EXPLICIT_SYMBOL_EXPORT)`.
+`LibTextCodec/Export.h` therefore does not exist in the upstream
+tree: the akhello CMake build runs the same recorded
+GenerateExportHeader step (`EXPORT_MACRO_NAME TEXTCODEC_API`) into
+the build tree; the generated header is never checked in or
+hand-edited. The Rust crate sources are not vendored here: they are
+built from the checksum-verified pinned archive by
+`ak-rust/build.sh` (#194), which also extracts the genuine cbindgen
+`RustFFI.h` the wrappers include.
+
+The `stdtextcodec` guest (`ak-rust/textcodec-cpp-probe.cpp`,
+labelled r9 fixture; `ak-rust/build-textcodec.py` mirroring
+`build-http.py`) links these TUs against that mixed native-std
+archive and asserts, in the aarch64 std-smoke: standardized labels
+(incl. Utf16View labels, unknown rejected), UTF-8 multibyte
+decode to UTF-8/UTF-16, invalid sequences to U+FFFD and fatal-mode
+errors, Shift_JIS decode/encode with unmappable-code-point
+reporting, WHATWG BOM-sniffing `decode_to_utf8`/`decode_to_utf16`,
+output-encoding rules (UTF-16/replacement encode as UTF-8),
+`on_bytes` error propagation, and isomorphic encode/decode
+identity including bytes/code points >= 0x80 — the
+`isomorphic_encode` LibHTTP Header needs (#250). The build
+requires each `textcodec_rust_*` provider symbol defined exactly
+once and the genuine `TextCodec::` wrapper symbols present; no
+handwritten codec or FFI stand-in exists anywhere.
+
+Not claimed: the wrappers run only in this aarch64 mixed-std
+guest (not akhello, whose lane has no Rust std/`RustFFI.h`, and
+not other architectures); upstream's `allocator` feature for
+`libtextcodec_rust` is still not enabled (#194 boundary); Header/
+HeaderList themselves remain #250. See GAPS.md.
