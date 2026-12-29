@@ -125,21 +125,31 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
     if text.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return Err("bad url: control or whitespace".into());
     }
-    if let Some(rest) = text.strip_prefix("about:") {
+    // A scheme prefix (RFC 3986: ALPHA *( ALPHA / DIGIT / "+" /
+    // "-" / "." ) ":") before any '/', '?' or '#' makes this an
+    // absolute URI, however it is spelled: about:tabs and
+    // mailto:someone@example.test are schemes, not relative
+    // paths, and are judged here rather than merged against a
+    // base.  Schemes are case-insensitive and stored lowercase.
+    let Some(scheme) = scheme_prefix(text) else {
+        return Err("bad url".into());
+    };
+    let after_scheme = &text[scheme.len() + 1..];
+    if scheme.eq_ignore_ascii_case("about") {
         return Ok(Url {
             scheme: "about".into(),
             host: String::new(),
             port: 0,
-            path: rest.to_string(),
+            path: after_scheme.to_string(),
         });
     }
-    let (scheme, rest) = text.split_once("://").ok_or("bad url")?;
-    if scheme == "https" {
+    if scheme.eq_ignore_ascii_case("https") {
         return Err("https: no TLS yet".into());
     }
-    if scheme != "http" {
+    if !scheme.eq_ignore_ascii_case("http") {
         return Err(format!("unsupported scheme: {scheme}"));
     }
+    let rest = after_scheme.strip_prefix("//").ok_or("bad url: http needs //authority")?;
     // The authority ends at the first '/' or '?': a query-only
     // URL (http://host?x=1, as a redirect Location may supply)
     // has no path segment, so the request path is "/" with the
@@ -158,7 +168,29 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
         }
         _ => (authority, 80),
     };
-    Ok(Url { scheme: scheme.into(), host, port, path })
+    Ok(Url { scheme: scheme.to_ascii_lowercase(), host, port, path })
+}
+
+/// The scheme of an absolute URI or scheme-prefixed reference:
+/// the text before the first ':', when it is a valid RFC 3986
+/// scheme and the ':' comes before any '/', '?' or '#'.  A
+/// relative reference has none: its first segment may not
+/// contain a ':', so `a:b` is scheme `a`, while `./a:b`,
+/// `a/b:c` and `?next=a:b` are relative.
+fn scheme_prefix(text: &str) -> Option<&str> {
+    let colon = text.find(':')?;
+    if text[..colon].find(['/', '?', '#']).is_some() {
+        return None;
+    }
+    let scheme = &text[..colon];
+    if !scheme.is_empty()
+        && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(scheme)
+    } else {
+        None
+    }
 }
 
 /// The HTTP request for `url`, as HTTP/1.0 with the host named, so a
@@ -404,20 +436,21 @@ fn normalize_authority_url(prefix: &str, rest: &str) -> String {
 /// result is a URL string for the next fetch; parse_url judges it.
 pub fn resolve_location(base: &Url, location: &str) -> String {
     let location = location.trim().split('#').next().unwrap_or("");
-    // An absolute URL has its scheme at the very start; a
-    // relative reference may contain "://" later, e.g. in a
-    // query value (/login?next=http://other.test/).
-    if let Some(scheme_end) = location.find("://") {
-        let scheme = &location[..scheme_end];
-        if !scheme.is_empty()
-            && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return normalize_authority_url(
-                &location[..scheme_end + 3],
-                &location[scheme_end + 3..],
-            );
+    // A scheme prefix at the very start makes the reference
+    // absolute, with or without "//": about:tabs, mailto:...
+    // and data:... are never merged as relative paths against
+    // the base (which would fetch them from the base host and
+    // bypass parse_url's about/unsupported-scheme refusal).
+    // Authority forms get dot-segment removal; opaque forms
+    // are returned as spelled for parse_url to judge.  A
+    // relative reference may still contain "://" or a ':'
+    // later, e.g. in a query value (/login?next=http://x/).
+    if let Some(scheme) = scheme_prefix(location) {
+        let after_scheme = &location[scheme.len() + 1..];
+        if let Some(rest) = after_scheme.strip_prefix("//") {
+            return normalize_authority_url(&location[..scheme.len() + 3], rest);
         }
+        return location.to_string();
     }
     let authority =
         if base.port == 80 { base.host.clone() } else { format!("{}:{}", base.host, base.port) };
@@ -1873,6 +1906,36 @@ mod tests {
             resolve_location(&base, "?next=/a//../b"),
             "http://example.test/a/b/page?next=/a//../b"
         );
+        // A scheme prefix without "//" is absolute, never a
+        // relative path merged against the base host: it is
+        // returned as spelled for parse_url to judge (about
+        // refused on redirect, the rest unsupported).
+        assert_eq!(resolve_location(&base, "about:tabs"), "about:tabs");
+        assert_eq!(resolve_location(&base, "About:tabs"), "About:tabs");
+        assert_eq!(
+            resolve_location(&base, "mailto:someone@example.test"),
+            "mailto:someone@example.test"
+        );
+        assert_eq!(resolve_location(&base, "data:text/plain,hi"), "data:text/plain,hi");
+        assert_eq!(resolve_location(&base, "a+b-c.d:thing"), "a+b-c.d:thing");
+        assert_eq!(resolve_location(&base, "http:other.test/z"), "http:other.test/z");
+        // A ':' later in the reference is not a scheme: after
+        // '/', '?' or a leading "./" it stays relative.
+        assert_eq!(resolve_location(&base, "./a:b"), "http://example.test/a/b/a:b");
+        assert_eq!(resolve_location(&base, "a/b:c"), "http://example.test/a/b/a/b:c");
+        assert_eq!(resolve_location(&base, "?next=a:b"), "http://example.test/a/b/page?next=a:b");
+        // parse_url judges the scheme-prefixed forms directly.
+        assert_eq!(parse_url("about:tabs").expect("about").scheme, "about");
+        assert_eq!(parse_url("About:tabs").expect("about, any case").scheme, "about");
+        assert_eq!(
+            parse_url("mailto:someone@example.test").err().as_deref(),
+            Some("unsupported scheme: mailto")
+        );
+        assert_eq!(
+            parse_url("data:text/plain,hi").err().as_deref(),
+            Some("unsupported scheme: data")
+        );
+        assert!(parse_url("http:other.test/z").is_err(), "http needs an authority");
     }
 
     /// Redirecting fixture: /old -> relative two (setting a
@@ -1901,6 +1964,16 @@ mod tests {
                 }
                 "http://example.test/loop" => resp(301, Some("/loop"), Vec::new(), b""),
                 "http://example.test/gone" => resp(404, None, Vec::new(), b"nope"),
+                // Scheme-prefixed Locations without "//": about
+                // and mailto must be refused, not fetched from
+                // example.test as relative paths.
+                "http://example.test/to-about" => resp(302, Some("about:tabs"), Vec::new(), b""),
+                "http://example.test/to-mailto" => {
+                    resp(302, Some("mailto:someone@example.test"), Vec::new(), b"")
+                }
+                "http://example.test/to-data" => {
+                    resp(302, Some("data:text/plain,hi"), Vec::new(), b"")
+                }
                 // Query-only authority Locations, absolute and
                 // scheme-relative: the next fetch is the raw
                 // resolved URL, which parse_url must read as
@@ -1947,6 +2020,28 @@ mod tests {
         b.navigate(id, "http://example.test/query-rel").expect("scheme-relative query-only");
         assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://other.test:8080?x=1");
         assert_eq!(b.tabs[0].title, "Query");
+        // Scheme-prefixed redirect Locations (about:, mailto:,
+        // data:) are refused by scheme, with no second fetch:
+        // the only request each navigation makes is its own.
+        // Merging them as relative paths would fetch
+        // http://example.test/about:tabs and friends instead.
+        for (from, err) in [
+            ("http://example.test/to-about", "redirect to about: refused"),
+            ("http://example.test/to-mailto", "unsupported scheme: mailto"),
+            ("http://example.test/to-data", "unsupported scheme: data"),
+        ] {
+            let before = seen.borrow().len();
+            assert_eq!(b.navigate(id, from).err().as_deref(), Some(err), "{from}");
+            {
+                let seen_now = seen.borrow();
+                assert_eq!(seen_now.len(), before + 1, "no unexpected fetch for {from}");
+                assert_eq!(seen_now[before].0, from);
+            }
+            assert_eq!(
+                b.tabs[0].history[b.tabs[0].at], "http://other.test:8080?x=1",
+                "tab unmoved by {from}"
+            );
+        }
     }
 
     #[test]
