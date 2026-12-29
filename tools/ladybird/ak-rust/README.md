@@ -102,3 +102,30 @@ Non-ASCII character-property operations still call original C++ ICU
 functions: #202 tracks that native closure for JS/Regex. No non-ASCII
 lexical correctness, IDNA, C++ Intl, collation, timezone data, full
 JS/parser or browser readiness is claimed by this isolated proof.
+
+
+## Actual pinned LibHTTP Rust header FFI (#195)
+
+The standalone native std AK executable also builds actual upstream
+`libhttp_rust` with its `cpp` feature, no allocator, disk-cache or
+link-header feature. The broader cpp feature compiles the genuine
+`libcrypto_rust` declarations for disk-cache keys, but the isolated
+header fixture never calls those routines, and the linker drops them.
+The build asserts that no EVP/OpenSSL, RAND, CRYPTO or SQLite symbols
+are present in the executable. No crypto shim or invented HTTP FFI
+header/symbol is provided. All 105 registry package checksums in this
+pruned workspace lockfile match the original pinned Ladybird lock.
+The genuine generated `LibHTTP/RustFFI.h` is checked from the exact
+Cargo build; the native ELF includes the original header FFI symbols.
+
+The actual Rust guest calls that FFI using AK's original Span and copies
+lent values via native callbacks: token and header bytes, normalization
+offset/length, forbidden request/response names, valid and malformed
+extraction, parsed ranges, duplicate Content-Length extraction and
+sorted header combination preserving separate Set-Cookie values.
+The Fetch length API returns Null for malformed digits; the actual
+transport still must distinguish a missing header from invalid framing
+and enforce its own HTTP message rules. No C++ Cookie/Header/HeaderList
+or IPC wrapper closure, full parser/client integration, OpenSSL,
+disk caching, connection reuse or TLS is claimed. This is the genuine
+Rust provider for those later C++ wrappers (#193/#196).
