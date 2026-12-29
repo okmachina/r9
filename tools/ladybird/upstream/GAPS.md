@@ -310,3 +310,45 @@ The original LibAllocator collections-only System allocator backend
 uses the native shared heap without enabling a second native allocator.
 This validates tokenization, attributes, incremental entity expansion
 and malformed reference recovery, not DOM/tree-building or rendering.
+
+## LibThreading at the pin (#214)
+
+Vendored and linked as described in `README.md` here. Honest
+limits, nothing stubbed silently:
+
+- **No thread has ever started on r9.** `pthread_create` fails
+  closed ENOSYS until kernel threads/TLS (Dot #143/#156);
+  upstream `Thread::try_start()` therefore returns `Error(ENOSYS)`
+  and the thread stays Startable. `Thread::start()` (`MUST`) would
+  abort. The akhello proof asserts exactly this, so real thread
+  creation cannot arrive unnoticed.
+- `ThreadPool.cpp` is vendored byte-identical but not linked: its
+  ctor `MUST`s `start()` on 4 workers (and needs
+  `ak_release_idle_thread_memory`/`ak_kmalloc_collect`). Linking
+  it waits on #143; `ladybird_thread_pool_submit` does not exist
+  in the guest yet.
+- Single-thread pthread semantics only: mutex/cond behaviour
+  covers the one-thread subset, but there is no contention, no
+  waiter queue, and no priority inheritance. `pthread_cond_wait`
+  (no deadline) is a certain deadlock single-threaded and fails
+  closed (message + abort) rather than hanging.
+  `pthread_cond_timedwait` honours a monotonic deadline by
+  polling `clock_gettime` — the C ABI has no sleep/yield
+  primitive yet — and returns ETIMEDOUT once it elapses, the
+  only possible outcome with no signaller. A clock read failure
+  is propagated as that errno after reacquiring the mutex, never
+  as ETIMEDOUT: the default cond clock is `CLOCK_REALTIME`,
+  which `clock_gettime` cannot read yet (ENOSYS, no RTC), so a
+  default cond's timedwait fails closed ENOSYS and MONOTONIC is
+  not substituted for it. AK's `ConditionVariable` selects
+  MONOTONIC explicitly, so `wait_for` is unaffected.
+- QoS: `core_set_current_thread_qos` returns ENOSYS (no QoS
+  classes on r9); upstream `ThreadPOSIX.cpp` ignores that result.
+  Thread naming (`pthread_setname_np`/`getname_np`) is ENOSYS.
+- LibCore here is two headers + ThreadQoS only: `EventReceiver`
+  is header-only (its `.cpp`, EventLoop and timers are #191/#184),
+  and `LibCore/Export.h` is the labelled generated-header shim
+  (deduplicate with #191's `libcore_shim/` copy when it lands).
+- Next honest step is Dot's #143 (shared-memory procs, TPIDR_EL0,
+  rendezvous/futex); after it, `pthread_create` becomes real,
+  ThreadPool links, and this section shrinks.
