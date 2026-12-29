@@ -1,18 +1,19 @@
 # Native C ABI for Lagom (#132, epic #88)
 
-This is the first **Rust-backed** C ABI slice, not a Linux libc or a
+This is the **Rust-backed** C ABI foundation, not a Linux libc or a
 complete Ladybird runtime. The archive is built from `user/cabi` and
 r9's existing `user/libc`; it uses the native Plan 9 syscall ABI,
 `#c/time` and inherited file descriptors. It does not translate a second
-copy of Plan 9's C subsystems. Following C2RUST.md, the new C ABI boundary
-is hand-written glue over the existing Rust libc/math and compiler
-builtins, not raw C2Rust output or a new heap implementation.
+copy of Plan 9's C subsystems. Following C2RUST.md, the C ABI boundary
+is hand-written glue over the Rust libc/math and compiler builtins,
+including the reclaiming Plan 9-inspired shared heap (#137), not a
+second C subsystem or raw C2Rust output.
 
 ## Build and guest acceptance
 
 ```sh
 # clang (C++23), lld and pinned r9 Rust toolchain required.
-cargo build --locked -p r9-cabi --target aarch64-unknown-none
+cargo build --locked -p r9-cabi --features guest-test --target aarch64-unknown-none
 tools/ladybird/cabi/build-smoke.sh \
   target/aarch64-unknown-none/debug/libr9_cabi.a /tmp/cabismoke
 cargo xtask smoke --arch aarch64 --semihosting --verbose
@@ -36,8 +37,8 @@ script and lld, never the host's libc or C++ runtime.
 |---|---|
 | `string.h` | `memcpy`, `memmove`, `memset`, `memcmp` (Rust compiler-builtins); `memchr`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strerror` |
 | `stdio.h` | Opaque inherited `stdin`/ `stdout`/ `stderr` descriptors; unbuffered output via `fwrite`, `fputs`, `fputc`, `puts`, `putchar`, with `ferror`, `clearerr`, `fileno`, `fflush`. Writes loop on short native writes; report complete items, mark errors on failure or overflow. Input is not supported. |
-| `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `EINVAL`, `ENOSYS`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
-| `stdlib.h` | Immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); no ISO C `exit` or atexit behavior. |
+| `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `ENOMEM`, `EINVAL`, `ENOSYS`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
+| `stdlib.h` | Immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); no ISO C `exit` or atexit behavior. |
 | `math.h` | `sqrt`, `modf` over existing Rust math, including signed zero/infinity/NaN adaptation; compiler classification macros. Not a libm. No errno/fenv math signaling. |
 | `time.h` | `clock_gettime(CLOCK_MONOTONIC)` reads one native clock snapshot and computes normalized seconds/nanoseconds from count/frequency, not adjustable wall-time fields. `CLOCK_REALTIME` explicitly returns ENOSYS until UTC is trustworthy; unknown IDs EINVAL. |
 | `unistd.h`, `sys/types.h` | `sysconf(_SC_PAGESIZE)` is r9's 4096-byte user ELF page size; all other selectors fail EINVAL. `ssize_t` only. |
@@ -64,12 +65,14 @@ Remaining gaps from actual upstream source: `AK/Format.cpp` needs broader
 stdio, formatting and platform process-name access; `AK/Time.h` and
 `AK/Time.cpp` need `sys/time.h`, clocks/timezone conversion; LibCore
 files, event loops and platform functions need native file/resource
-APIs, env, threads/TLS and time; allocation needs a real shared
-`malloc/calloc/realloc/free` implementation. Rust's current r9-libc
-allocator is bump-only, so this archive does **not** expose it as C
-malloc/free. It includes Rust libc's `_start` and allocator. Integration
-with #127/#131 must choose one runtime entry, one allocator, and a common
-C/C++ allocation ABI, not link the two independent runtimes together.
+APIs, env, threads/TLS and time. #137 now exposes C allocation from
+the same reclaiming native Rust heap (see [user heap](../../../docs/user-heap.md)).
+The fixture-only `guest-test` feature links a Rust allocation/deallocation
+probe to the C/C++ caller, verifying cross-language reuse. Normal archive
+builds omit those test symbols. It includes Rust libc's `_start` and
+allocator. Integration with #127/#131 must choose one runtime entry and
+direct actual C++ operators to this common allocation ABI, not link two
+independent runtimes together.
 Exceptions, constructors, TLS, POSIX sockets, general libc++, full Lagom,
 LibWeb and rendering are not claimed by this slice. Networking remains
 native `/net` and mounted DNS.

@@ -8,6 +8,17 @@
 #include <time.h>
 #include <unistd.h>
 
+// Fixture-only C++ allocation entry points: no separate C++ heap.
+void* operator new(size_t n) {
+    if (void* p = malloc(n)) return p;
+    abort();
+}
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
+
+extern "C" void* r9_heap_test_rust_alloc(size_t);
+extern "C" void r9_heap_test_rust_free(void*, size_t);
+
 namespace {
 [[noreturn]] void fail(const char* detail) {
     fputs("cabi: ", stderr);
@@ -19,6 +30,80 @@ namespace {
 void check(bool ok, const char* detail) {
     if (!ok)
         fail(detail);
+}
+
+void heap_test() {
+    // Force the C and Rust APIs to exchange ownership of blocks.
+    // Repeated cross-free should reuse the same address without
+    // growing a second break.
+    void* c = malloc(128);
+    check(c && (reinterpret_cast<__UINTPTR_TYPE__>(c) % 16 == 0), "malloc alignment");
+    r9_heap_test_rust_free(c, 128);
+    void* r = r9_heap_test_rust_alloc(128);
+    check(r == c && static_cast<unsigned char*>(r)[127] == 0x79, "Rust reuses C block");
+    free(r);
+    void* cpp = ::operator new(128);
+    check(cpp == c, "C++ reuses Rust block");
+    ::operator delete(cpp);
+
+    auto* p = static_cast<unsigned char*>(calloc(31, 7));
+    check(p != nullptr, "calloc");
+    for (size_t i = 0; i < 217; ++i) {
+        check(p[i] == 0, "calloc zero");
+        p[i] = static_cast<unsigned char>(i);
+    }
+    auto* grown = static_cast<unsigned char*>(realloc(p, 8000));
+    check(grown != nullptr, "realloc grow");
+    for (size_t i = 0; i < 217; ++i)
+        check(grown[i] == static_cast<unsigned char>(i), "realloc preserve");
+    volatile size_t huge = static_cast<size_t>(-1);
+    errno = 0;
+    check(realloc(grown, huge) == nullptr && errno == ENOMEM, "realloc overflow");
+    check(grown[216] == 216, "failed realloc preserves old data");
+    // A valid layout that cannot fit in the guest's brk segment:
+    // the kernel rejects this before allocating physical pages.
+    volatile size_t unavailable = static_cast<size_t>(1) << 40;
+    errno = 0;
+    check(realloc(grown, unavailable) == nullptr && errno == ENOMEM, "native brk OOM");
+    check(grown[216] == 216, "native OOM preserves old data");
+    auto* shrunk = static_cast<unsigned char*>(realloc(grown, 128));
+    check(shrunk != nullptr, "realloc shrink");
+    for (size_t i = 0; i < 128; ++i)
+        check(shrunk[i] == static_cast<unsigned char>(i), "shrink preserves prefix");
+    check(realloc(shrunk, 0) == nullptr, "realloc zero releases");
+    void* initial = realloc(nullptr, 128);
+    check(initial != nullptr, "realloc null allocates");
+    free(initial);
+    errno = 0;
+    check(calloc(huge, 2) == nullptr && errno == ENOMEM, "calloc overflow");
+    check(aligned_alloc(3, 96) == nullptr && errno == EINVAL, "bad alignment");
+    check(aligned_alloc(64, 63) == nullptr && errno == EINVAL, "bad aligned size");
+    void* aligned = aligned_alloc(4096, 4096);
+    check(aligned && reinterpret_cast<__UINTPTR_TYPE__>(aligned) % 4096 == 0, "page alignment");
+    free(aligned);
+    void* z = malloc(0);
+    check(z != nullptr, "zero malloc");
+    free(z);
+    free(nullptr);
+
+    // Repeated reuse plus adjacent coalescing should not require a break
+    // request proportional to iteration count.
+    for (int i = 0; i < 128; ++i) {
+        auto* a = static_cast<unsigned char*>(malloc(1600));
+        auto* b = static_cast<unsigned char*>(malloc(1600));
+        check(a && b && a != b, "heap split");
+        a[1599] = 0x35;
+        b[1599] = 0x59;
+        check(a[1599] == 0x35 && b[1599] == 0x59, "live blocks disjoint");
+        free(a);
+        free(b);
+        auto* merged = static_cast<unsigned char*>(malloc(3200));
+        check(merged != nullptr, "heap coalesce");
+        memset(merged, 0x42, 3200);
+        check(merged[3199] == 0x42, "coalesced payload");
+        free(merged);
+    }
+    check(puts("cabi: shared Rust/C/C++ heap ok") >= 0, "heap smoke marker");
 }
 
 bool valid(timespec t) {
@@ -33,6 +118,7 @@ bool not_before(timespec a, timespec b) {
 // r9-libc's _start invokes the C ABI main then expects an explicit exit.
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
+    heap_test();
     const char source[] = "abcabc";
     char buffer[12];
     check(memset(buffer, 0xA5, sizeof buffer) == buffer, "memset result");
