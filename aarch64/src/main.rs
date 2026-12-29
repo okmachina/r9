@@ -359,6 +359,7 @@ static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 /// The programs in #/boot, and so in /bin.
 static BOOT: &[BootFile] = &[
     BootFile { name: "bind", data: BIND },
+    BootFile { name: "cabismoke", data: CABISMOKE },
     BootFile { name: "cat", data: CAT },
     BootFile { name: "chmod", data: CHMOD },
     BootFile { name: "cxxhello", data: CXXHELLO },

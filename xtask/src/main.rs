@@ -900,7 +900,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 57] = [
+const BIND_OUTPUT: [&str; 58] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -919,6 +919,7 @@ const BIND_OUTPUT: [&str; 57] = [
     "% cd /bin",
     "% ls .",
     "bind",
+    "cabismoke",
     "cat",
     "chmod",
     "cxxhello",
@@ -1007,7 +1008,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 117] = [
+const SERVE_OUTPUT: [&str; 118] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1105,6 +1106,7 @@ const SERVE_OUTPUT: [&str; 117] = [
     "% mount '#s/boot' /bin",
     "% ls /bin",
     "bind",
+    "cabismoke",
     "cat",
     "chmod",
     "cxxhello",
@@ -1524,6 +1526,10 @@ impl SmokeStep {
             } else {
                 "the serve round-trip isn't right".to_string()
             })
+        } else if !before("cabi: static TLS exec reset ok", "cabi: static TLS fork and exec ok")
+            || !before("cabi: static TLS fork and exec ok", "cabi: shared Rust/C/C++ heap ok")
+        {
+            Some("static ELF TLS guest smoke did not complete".to_string())
         } else if !before(
             "cabi: shared Rust/C/C++ heap ok",
             "cabi: C++ string, stdio, math and native monotonic clock ok",
@@ -1580,6 +1586,9 @@ impl SmokeStep {
                 println!("sleep deadline guest smoke: ok (overflow rejection and normal wake)");
                 println!(
                     "loopback /net readiness guest smoke: ok (UDP wake, TCP accept/data/reset)"
+                );
+                println!(
+                    "static ELF TLS guest smoke: ok (C++ constructor, fork, failed exec, exec reset)"
                 );
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");

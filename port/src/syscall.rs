@@ -550,9 +550,7 @@ fn sysexec<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let name = user_name::<A>(args[0] as usize)?;
     let regs = exec::sysexec::<A>(name, args[1] as usize)?;
     A::fp_restore(&A::Fp::default());
-    // Only a successful exec resets the thread pointer. Before this
-    // point the old image can still resume on failure.
-    A::user_tp_write(0);
+    // exec installed the new image's thread pointer (zero without TLS).
     // SAFETY: this is the process's syscall, which holds nothing, and exec
     // mapped the program's text and stack.
     unsafe { A::enter_user(&regs) }

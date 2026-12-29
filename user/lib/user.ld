@@ -7,6 +7,7 @@ PHDRS {
 	text PT_LOAD FLAGS(5);		/* R+X */
 	rodata PT_LOAD FLAGS(4);	/* R */
 	data PT_LOAD FLAGS(6);		/* R+W */
+	tls PT_TLS FLAGS(4);
 }
 
 SECTIONS {
@@ -19,6 +20,8 @@ SECTIONS {
 	.data : { *(.data*) *(.got .got.*) } :data
 	.preinit_array : { PROVIDE(__preinit_array_start = .); KEEP(*(.preinit_array*)) PROVIDE(__preinit_array_end = .); } :data
 	.init_array : { PROVIDE(__init_array_start = .); KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) .init_array)) PROVIDE(__init_array_end = .); } :data
+	.tdata : { *(.tdata .tdata.* .gnu.linkonce.td.*) } :data :tls
+	.tbss : { *(.tbss .tbss.* .gnu.linkonce.tb.*) *(.tcommon) } :data :tls
 	.bss : { *(.bss*) *(COMMON) } :data
 	PROVIDE(end = .);
 	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }

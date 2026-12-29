@@ -127,6 +127,7 @@ fn image() -> (&'static [u8], Elf<'static>) {
     // SAFETY: the assembly labels delimit one static read-only byte array.
     let bytes = unsafe { core::slice::from_raw_parts(start, end.addr() - start.addr()) };
     let elf = elf::parse_for(bytes, Machine::X86_64).expect("invalid built-in x86-64 ELF probe");
+    assert!(elf.tls().is_none(), "x86-64 probe does not support ELF TLS yet");
     (bytes, elf)
 }
 

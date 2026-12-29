@@ -193,7 +193,7 @@ pub trait ProcArch: MMU + Sized + 'static {
     /// live while a process runs and saved in Proc while it is inactive.
     fn user_tp_read() -> u64;
 
-    /// Install a user thread pointer; zero is the initial/exec state.
+    /// Install a user thread pointer; zero means no user TLS.
     fn user_tp_write(value: u64);
 
     /// Wait for an interrupt, with IRQs masked: a pending IRQ ends the wait
