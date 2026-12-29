@@ -4,6 +4,8 @@
 #![cfg_attr(target_os = "r9", feature(restricted_std, rt))]
 #[cfg(target_os = "r9")]
 mod mixed;
+#[cfg(target_os = "r9")]
+mod net;
 
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod env;

@@ -394,6 +394,8 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "rm", data: RM },
     BootFile { name: "sh", data: SH },
     BootFile { name: "sleep", data: SLEEP },
+    #[cfg(feature = "std-smoke")]
+    BootFile { name: "stdhttp", data: STDHTTP },
     BootFile { name: "unmount", data: UNMOUNT },
 ];
 

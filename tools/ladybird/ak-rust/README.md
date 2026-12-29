@@ -446,9 +446,10 @@ SQLite symbols. The guest asserts token/quoted-string/method/status/
 structured-fields behaviour including malformed input, and xtask
 requires its exact line before `stdhttp: exited` in std-smoke.
 
-Header/HeaderList closure landed with #250 (below); client fetch
-over Plan 9 `/net` files (#251) is a separate slice; no transport,
-TLS, cookies or cache are claimed here.
+Header/HeaderList closure landed with #250 (below); the r9-side
+plain HTTP client and strict framing (#251) are described in
+[http-net.md](http-net.md). No TLS, cookies, cache or integrated
+WebContent fetch is claimed.
 
 ## Actual pinned LibHTTP Header/HeaderList over libhttp_rust (#250)
 
