@@ -51,10 +51,25 @@ cargo_bin="$(dirname "$RUSTC")/cargo"
 unset LADYBIRD_STATIC_FLY_STRINGS LADYBIRD_LINKS_AK LADYBIRD_BUILDS_AK
 "$cargo_bin" -Zjson-target-spec -Zbuild-std=std,panic_abort \
     -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_probe \
-    --target "$root/tools/rust-std/aarch64-unknown-r9.json"
+    --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
+    --message-format=json-render-diagnostics > "$cache/unicode-build.json"
+# Confirm the actual upstream build script generated the calendar FFI header
+# for this exact build; no guessed declarations or unrelated cache entries.
+python3 - "$cache/unicode-build.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+items = []
+for line in Path(sys.argv[1]).read_text().splitlines():
+    entry = json.loads(line)
+    if entry.get("reason") == "build-script-executed" and "libunicode_rust" in entry.get("package_id", ""):
+        items.append(Path(entry["out_dir"]) / "RustFFI.h")
+assert len(items) == 1 and items[0].is_file(), items
+header = items[0].read_text()
+assert "icu_iso_date_to_calendar_date" in header and "icu_calendar_date_to_iso_date" in header
+PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
@@ -62,6 +77,10 @@ readelf -h -l "$cache/stdak.tmp" > "$cache/stdak.readelf"
 grep -q "Type:.*EXEC" "$cache/stdak.readelf"
 grep -q "Machine:.*AArch64" "$cache/stdak.readelf"
 grep -q "LOAD" "$cache/stdak.readelf"
+readelf -sW "$cache/stdak.tmp" > "$cache/stdak.symbols"
+for symbol in _start main icu_iso_date_to_calendar_date icu_calendar_date_to_iso_date; do
+    awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdak.symbols"
+done
 mv "$cache/stdak.tmp" "$cache/stdak"
 
 # A single native std/C ABI/AK/LibTextCodec static archive. The generated

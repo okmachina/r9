@@ -77,3 +77,28 @@ streaming decoder split sequence/final fatal error/reuse. This is
 the actual Rust FFI boundary, not another implementation of codecs.
 The C++ LibTextCodec wrappers and AK string ownership/FFI still
 must be integrated when Muse's #175 lands and #177 shim is deleted.
+
+
+## Actual pinned LibUnicode Rust (#199)
+
+The same native std AK executable now builds the real upstream
+`Libraries/LibUnicode/Rust` crate (without allocator or IDNA) and
+ICU4X `icu_calendar` 2.4.0 with its compiled data and
+`calendrical_calculations` 0.2.4. Every registry dependency in the
+pruned lockfile retains the original pinned upstream version and checksum.
+The isolated target enables ICU provider's original `logging` feature
+to use its no_std log facade instead of the debug-only `std::eprintln`
+fallback, retaining debug assertions and the actual calendar algorithms.
+The upstream cbindgen header is generated and checked from the exact
+build message. The native executable contains the two actual calendar
+FFI symbols, not replacements.
+
+The guest exercises Gregorian leap dates, upstream overflow normalization and invalid dates, Persian Nowruz and
+roundtrip via the actual C ABI functions, the compiled-data Chinese
+calendar and roundtrip, and upstream ASCII identifier property paths
+using runtime values restricted to ASCII. The existing AK region,
+stack, Unicode decode, clock and LibTextCodec checks remain separate.
+Non-ASCII character-property operations still call original C++ ICU
+functions: #202 tracks that native closure for JS/Regex. No non-ASCII
+lexical correctness, IDNA, C++ Intl, collation, timezone data, full
+JS/parser or browser readiness is claimed by this isolated proof.

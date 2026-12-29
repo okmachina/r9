@@ -1655,6 +1655,13 @@ impl SmokeStep {
             Some("actual AK/Rust native guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibUnicode Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibTextCodec Rust/C++ FFI: Shift_JIS callbacks and streaming ok",
                 "stdcodec: exited",
             )
@@ -1733,6 +1740,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual AK/Rust native guest smoke: ok (zone, secondary stack, Unicode decode, monotonic clock)"
+                    );
+                    println!(
+                        "actual LibUnicode Rust guest smoke: ok (ICU4X calendars, ASCII identifier properties)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {
