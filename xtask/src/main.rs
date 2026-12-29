@@ -1517,6 +1517,11 @@ impl SmokeStep {
         ) {
             Some("the shared native heap smoke did not complete".to_string())
         } else if !before(
+            "cabi: native file stdio ok",
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+        ) {
+            Some("the native file stdio smoke did not complete".to_string())
+        } else if !before(
             "cabi: C++ string, stdio, math and native monotonic clock ok",
             "cabismoke: exited",
         ) || !before("cabismoke: exited", SHELL_OUTPUT[0])
@@ -1540,6 +1545,7 @@ impl SmokeStep {
                     );
                 }
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
+                println!("native file stdio guest smoke: ok");
                 println!("C ABI guest smoke: ok (C++ caller, native Plan 9 clock and stdio)");
                 println!("smoke test: ok");
                 Ok(())

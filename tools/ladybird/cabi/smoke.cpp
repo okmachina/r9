@@ -106,6 +106,80 @@ void heap_test() {
     check(puts("cabi: shared Rust/C/C++ heap ok") >= 0, "heap smoke marker");
 }
 
+void file_stdio_test() {
+    // An existing read-only boot file must never be replaced on a
+    // failed update open. Host decision tests assert no create call.
+    const char readonly_path[] = "/bin/echo";
+    unsigned char before[4], after[4];
+    FILE* ro = fopen(readonly_path, "r");
+    check(ro && fread(before, 1, sizeof before, ro) == sizeof before && fclose(ro) == 0,
+          "read boot file before refused append");
+    // The root device intentionally permits opening boot files for
+    // write but refuses the actual write (and never truncates them).
+    // Directories instead refuse the update open itself.
+    check(fopen("/bin", "a+") == nullptr && fopen("/bin", "w+") == nullptr,
+          "refuse update open on existing boot directory");
+    const char* update_modes[] = {"a+", "w+"};
+    for (const char* mode : update_modes) {
+        ro = fopen(readonly_path, mode);
+        check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
+              "refuse write on existing boot file");
+    }
+    ro = fopen(readonly_path, "r");
+    check(ro && fread(after, 1, sizeof after, ro) == sizeof after &&
+          memcmp(before, after, sizeof before) == 0 && fclose(ro) == 0,
+          "failed update leaves original boot bytes");
+    const char path[] = "#e/r9-cabi-file-test";
+    remove(path);
+    check(fopen(path, "r") == nullptr, "fopen missing file");
+    check(fopen(path, "nonsense") == nullptr && errno == EINVAL, "invalid fopen mode");
+    FILE* f = fopen(path, "wb+");
+    check(f && fileno(f) >= 3, "fopen create update");
+    const unsigned char data[] = {0x41, 0, 0x42, 0x80, 0xff};
+    check(fwrite(data, 1, sizeof data, f) == sizeof data && fflush(f) == 0,
+          "file write including NUL");
+    check(ftell(f) == 5 && fseek(f, -2, SEEK_END) == 0 && ftell(f) == 3,
+          "seek live file length");
+    check(fgetc(f) == 0x80 && fgetc(f) == 0xff && !feof(f),
+          "file read unsigned bytes");
+    check(fgetc(f) == EOF && feof(f) && !ferror(f), "file EOF indicator");
+    check(fseek(f, 0, SEEK_SET) == 0 && !feof(f), "seek clears EOF");
+    unsigned char actual[8];
+    check(fread(actual, 2, 4, f) == 2 && feof(f) && !ferror(f) &&
+          memcmp(actual, data, sizeof data) == 0, "partial item and native binary read");
+    clearerr(f);
+    check(!feof(f) && !ferror(f), "clearerr clears both flags");
+    check(fclose(f) == 0, "fclose update");
+    f = fopen(path, "a+");
+    check(f && fseek(f, 0, SEEK_SET) == 0 && fputc('X', f) == 'X' &&
+          fputc('Y', f) == 'Y' && ftell(f) == 7, "append after seek twice");
+    check(fclose(f) == 0, "fclose append");
+    f = fopen(path, "rb");
+    check(f && fread(actual, 1, sizeof actual, f) == 7 && feof(f) &&
+          memcmp(actual, data, sizeof data) == 0 && actual[5] == 'X' &&
+          actual[6] == 'Y', "reopen and read append bytes");
+    check(fwrite(data, 1, 1, f) == 0 && ferror(f) && errno == EBADF,
+          "read-only write refused");
+    clearerr(f);
+    check(!ferror(f) && !feof(f), "clear file indicators");
+    check(fread(actual, static_cast<size_t>(-1), 2, f) == 0 &&
+          ferror(f) && errno == EOVERFLOW, "fread overflow");
+    check(fclose(f) == 0, "fclose read");
+    f = fopen(path, "w");
+    check(f && fread(actual, 1, 1, f) == 0 && ferror(f) && errno == EBADF,
+          "write-only read refused");
+    check(fwrite(data, 1, 0, f) == 0 && fclose(f) == 0, "fclose truncated file");
+    f = fopen(path, "r");
+    check(f && fgetc(f) == EOF && feof(f) && fclose(f) == 0, "w truncated file");
+    // Repeated open/close must release both descriptor and FILE slot.
+    for (int i = 0; i < 100; ++i) {
+        f = fopen(path, "r");
+        check(f && fclose(f) == 0, "stdio slot reuse");
+    }
+    check(remove(path) == 0 && fopen(path, "r") == nullptr, "remove file");
+    check(puts("cabi: native file stdio ok") >= 0, "file stdio smoke marker");
+}
+
 bool valid(timespec t) {
     return t.tv_sec >= 0 && t.tv_nsec >= 0 && t.tv_nsec < 1000000000;
 }
@@ -119,6 +193,7 @@ bool not_before(timespec a, timespec b) {
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
     heap_test();
+    file_stdio_test();
     const char source[] = "abcabc";
     char buffer[12];
     check(memset(buffer, 0xA5, sizeof buffer) == buffer, "memset result");

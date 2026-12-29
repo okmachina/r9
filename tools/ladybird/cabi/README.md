@@ -36,18 +36,18 @@ script and lld, never the host's libc or C++ runtime.
 | Header | Implemented |
 |---|---|
 | `string.h` | `memcpy`, `memmove`, `memset`, `memcmp` (Rust compiler-builtins); `memchr`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strerror` |
-| `stdio.h` | Opaque inherited `stdin`/ `stdout`/ `stderr` descriptors; unbuffered output via `fwrite`, `fputs`, `fputc`, `puts`, `putchar`, with `ferror`, `clearerr`, `fileno`, `fflush`. Writes loop on short native writes; report complete items, mark errors on failure or overflow. Input is not supported. |
-| `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `ENOMEM`, `EINVAL`, `ENOSYS`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
+| `stdio.h` | Opaque inherited streams plus `fopen`/`fclose`, `fread`/`fwrite`, `fgetc`/`getchar`, `fputs`, `fputc`, `puts`, `putchar`, `feof`/`ferror`/`clearerr`, `fileno`, `fflush`, `fseek`/`ftell`/`rewind`, `remove`. Unbuffered native I/O, complete items, separate EOF/error and checked counts; see [native file stdio](../../../docs/user-stdio.md). |
+| `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `ENOMEM`, `EINVAL`, `EMFILE`, `ENOSYS`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
 | `stdlib.h` | Immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); no ISO C `exit` or atexit behavior. |
 | `math.h` | `sqrt`, `modf` over existing Rust math, including signed zero/infinity/NaN adaptation; compiler classification macros. Not a libm. No errno/fenv math signaling. |
 | `time.h` | `clock_gettime(CLOCK_MONOTONIC)` reads one native clock snapshot and computes normalized seconds/nanoseconds from count/frequency, not adjustable wall-time fields. `CLOCK_REALTIME` explicitly returns ENOSYS until UTC is trustworthy; unknown IDs EINVAL. |
 | `unistd.h`, `sys/types.h` | `sysconf(_SC_PAGESIZE)` is r9's 4096-byte user ELF page size; all other selectors fail EINVAL. `ssize_t` only. |
 
 The C headers use C signatures (no C++ standard-library overload layer).
-Only inherited output streams are supported; flush is a successful no-op
-for unbuffered output, while input flush fails explicitly. `stdin` exists
-for descriptor identity and rejects writes. Other functions are
-**absent**, not fake success stubs.
+File streams support r/w/a, optional b and +, with live-end append and
+seek, EOF/error indicators and native descriptors. Flush is a successful
+no-op for unbuffered output, while input-only flush fails explicitly.
+Other functions are **absent**, not fake success stubs.
 
 ## Upstream audit
 

@@ -1,0 +1,59 @@
+# Native C file stdio
+
+Issue #140 (part one). The C ABI uses r9's native Plan 9 file
+descriptors, not a POSIX syscall layer or host libc.
+
+## Source and translation
+
+The Plan 9 Foundation tree at commit
+`ed1a9c21e3297d7497a48053d33683375c75fbb4`,
+`sys/src/ape/lib/ap/stdio/` provides the APE ISO C stdio implementation.
+For this port, the original `fopen.c`, `freopen.c`, `fread.c`,
+`fwrite.c`, `fclose.c`, `fseek.c`, `ftell.c`, `feof.c`,
+`ferror.c`, `clearerr.c` and `fflush.c` were copied to a scratch
+directory with the real local `iolib.h` and headers from the same tree
+(`sys/include/ape`, `386/include/ape`, including the original
+stdio, stdarg, stddef, stdlib, sys/types, unistd, fcntl and string
+headers). Clang 18.1.8 parsed all eleven sources using
+`-target i386-unknown-linux-gnu -D_POSIX_SOURCE -nostdinc` and those
+include directories; no stub headers or source modifications.
+C2Rust 0.22.1 built with Rust 1.79.0 transpiled the corresponding
+`compile_commands.json` successfully into 718 lines of Rust. Representative
+raw translation SHA-256 checksums:
+
+| Output | SHA-256 |
+|---|---|
+| fopen.rs | 4d54ad3fa1089b98dfe92fc99aa020a6e74555e4358894486bc6ee7a5df5948a |
+| freopen.rs | 311846c81b4f2496f4f29ab5f2f9e21f3db1d51ec9fd6c89e2f7adb91e9eb78f |
+| fread.rs | 50bc7a4f5d0d7b9547c0b7fa6e8f95ffed25c9f8e1876d337de1398d209fb3ba |
+| fwrite.rs | 821aba0c8d4e2b9306f233f5fba695fae9e511cef2fef80ba4e9f0dcc063016f |
+
+We do not commit the generated translation or a second libc. The
+translated static stream search, mode dispatch, read/write progress and
+complete-item count, close/reset, and seek/indicator behavior inform
+`user/cabi/src/stdio.rs`. C ABI signatures remain at the actual C
+boundary; internal state uses Rust flags, checked arithmetic and slices.
+Native `open`, `create`, `pread_raw`, `pwrite_raw`, `fstat`,
+`seek` and `close` replace the APE POSIX calls. `pread_raw` accepts
+uninitialized C output storage without forming a Rust reference.
+`stat_length` uses the existing native 9P stat parser; native SEEK_END
+currently sees the channel's open-time length, so file stdio obtains the
+live stat length and seeks absolutely. This keeps append/SEEK_END correct
+after writes without caching another file length.
+
+Differences from APE are intentional: no buffering, string streams,
+flush allocation or unrestricted variadic functions, independent EOF and
+error indicators, strict supported mode spelling, overflow-checked
+transfer lengths, and validated opaque stream pointers. Standard streams
+and 87 recyclable file slots are static and single-threaded; no
+allocation or duplicate descriptor table. Append seeks to live EOF
+before each write; it is not atomic across processes. Only the usual
+r/w/a, optional b and optional + mode spellings are supported; exclusive
+open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
+fails, output fflush is a no-op, and fclose always releases its slot.
+After failed open, create fallback is permitted only for positively
+confirmed missing native stat, never permission/I/O failure or an existing
+file; this prevents an append/update from truncating a pre-existing file.
+Check-then-create is not atomic across arbitrary remote 9P servers.
+Native syscall failures map coarsely to EIO. C thread/TLS, signal-handler
+reentrancy, getenv/setenv and common C/C++ atexit remain follow-ups.
