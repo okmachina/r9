@@ -193,6 +193,112 @@ nothing). Headlines, so this file stays the one gap list:
   drags it into every JS process: Intl is the largest external
   dependency in the graph and is undecided, not stubbed.
 
+
+## Update (#179): LibCore File/ElapsedTimer closed, EventLoop open
+
+Pinned upstream `Core::File`, `Core::Handle` and
+`Core::ElapsedTimer` build and run in the aarch64 guest over
+r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
+
+- Event loop: `Core::EventLoop`/`EventLoopImplementationUnix`
+  (poll, Notifier, Timer, ThreadEventQueue, Promise) is not
+  vendored. `Core::System::poll` is declared (System.h) but not
+  linkable; the r9 mapping is waitread/helper procs (#151, #167),
+  and that slice is Dot's next piece (see #179's follow-up issue).
+  ElapsedTimer + `System::sleep_ms` are the timer pieces that run.
+- `LibCore/System.cpp` is not vendored; `libcore_shim.cpp`
+  implements only the System subset File/Handle need (open,
+  openat, close, read, write, lseek, ftruncate, stat, lstat,
+  fstat, fstatat, dup, set_socket_blocking, getpid, sleep_ms).
+  Declared in System.h but not linkable: sockets and getaddrinfo
+  (/net + ndb/dns are the r9 shapes), posix_spawn (rfork/exec),
+  mmap/munmap/anon_create and the memory-reservation family,
+  sigaction/signal/kill (Plan 9 notes), ioctl, tcgetattr/tcsetattr,
+  chmod/chown/fchown, link/symlink/readlink, mkdir/rmdir/chdir/
+  getcwd/rename/unlink/utimensat/access/mkstemp at the System
+  layer (cabi has unlink; File does not use the rest), waitpid,
+  resource limits, pipe2/socketpair, current_executable_path,
+  hardware_concurrency, physical_memory_bytes, isatty,
+  terminal_size, set_close_on_exec, is_socket.
+- POSIX fd semantics Plan 9 cannot honour, failing honestly and
+  touching nothing first: O_EXCL|O_CREAT (MustBeNew,
+  create_temporary) is ENOSYS — Plan 9 create truncates an
+  existing writable file and r9 has no atomic create-exclusive
+  primitive yet, so no stat-then-create substitute is offered.
+  O_NONBLOCK becomes the kernel's ONONBLOCK, honoured only on
+  the kernel's own seekable regular trees (boot tree, /env),
+  whose I/O never blocks, which is what upstream
+  `File::open_regular_file_or_directory` needs. Name resolution
+  refuses it before any device open, create or truncation and
+  before crossing into a mounted tree, because a 9P server
+  supplies the stat record and can claim '/' or a directory
+  for a rendezvous file: no stat-then-open in user space can
+  prove the ordering. Mounted trees are therefore ENOSYS, as
+  are devices whose I/O may block, at open and at fcntl
+  F_SETFL (where the opened channel's kernel device letter,
+  or its validated cache, is the proof), and
+  `set_blocking(false)` is ENOSYS. Plain O_CREAT's create
+  fallback is non-atomic against a concurrent creator (a file
+  created and written in the window would be truncated by
+  create); exclusion is only ever the ENOSYS above, never
+  approximated. fcntl F_GETFD reports the kernel-proven
+  close-on-exec bit from #d metadata; F_SETFD is ENOSYS
+  (OCEXEC is chosen at open/create and cannot be changed per
+  descriptor), and dup/dup2 of a close-on-exec descriptor
+  refuse ENOSYS rather than create a duplicate that would
+  inherit close-on-exec through the shared channel, until
+  per-descriptor flag state exists. F_SETFL status flags are shared across
+  dup aliases of one open description. flock is
+  ENOSYS, so `File::try_lock_until_closed` errors. O_NOFOLLOW is
+  a no-op (no symlinks in a namespace; lstat is stat). O_APPEND
+  becomes the kernel's OAPPEND channel flag, for the same
+  reason O_NONBLOCK does: appending is selecting the live end
+  and writing there as one operation, and a user-space seek to
+  the end first races across processes (fork shares the
+  environment group, so two appenders on one /env file could
+  both select the same end and overwrite each other while
+  reporting success). The kernel honours it only where the
+  atomicity is the device's to give — the environment tree,
+  whose write holds the group lock across both, and the
+  offset-ignoring console and pipe — and refuses it ENOSYS
+  before any device open, create or truncation and before
+  crossing into a mounted tree, at open and at fcntl F_SETFL
+  (which toggles the kernel flag through fdctl; F_GETFL reads
+  it back from #d metadata). Append on a mounted or boot-tree
+  file is therefore unsupported, not approximated.
+  `File::tell()` after an append write reports File's own
+  offset, not the append position. O_PATH opens OREAD with
+  read/write refused EBADF in cabi. openat/fstatat join paths
+  remembered by the shim (no fd-relative open, nameless
+  channels); openat on an adopted fd is ENOSYS. Truncate is
+  fwstat's length field, so it works only on trees that
+  implement wstat length; on #e it is ENOSYS. Before that
+  fwstat, cabi proves writable, non-path-only access from
+  the kernel's #d metadata: a read-only or O_PATH
+  descriptor (or unknown access metadata) refuses EBADF
+  and touches nothing, since Plan 9 metadata operations
+  do not themselves enforce POSIX truncate restrictions
+  on a mounted length-changing tree. fchmod's fwstat is
+  gated likewise except that read-only is allowed where
+  the tree permits; O_PATH and unknown/closed refuse.
+- `AK::fill_with_random` reads the native secure random device
+  (#c/random via libc::secure_random, #174/#201) and aborts if
+  entropy is unavailable rather than supply predictable bytes.
+  `File::create_temporary` remains unsupported, but on
+  MustBeNew (ENOSYS above), not entropy. `get_random_uniform`,
+  UUID generation and XorShift128PlusRNG are declared in
+  Random.h but not linkable.
+- errno mapping is coarse: cabi maps Plan 9 error strings to
+  ENOENT/EACCES/EEXIST/ENOTDIR/EISDIR/ENOSYS, everything else
+  EIO.
+- struct stat is r9's own layout (mode/size/atime/mtime/ino from
+  the Dir record); no uid/gid, blocks, or nanosecond times.
+- Rest of LibCore not vendored: Directory/DirIterator, Socket/
+  TCPServer/UDPServer/LocalServer, Process, ConfigFile,
+  ArgsParser, StandardPaths, Environment, MappedFile,
+  AnonymousBuffer, Resource, FileWatcher, TimeZone, CrashHandler,
+  and the Rust crate under LibCore/Rust.
+
 ## Update (#209): LibGC cell/pointer headers vendored, no collector
 
 Vendored byte-identical at the pin: `LibGC/{Forward,

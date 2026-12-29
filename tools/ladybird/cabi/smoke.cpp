@@ -2,6 +2,7 @@
 // plus the production C++ runtime (#146): operator new/delete from
 // ../cxx_runtime.cpp on the same shared heap, one _start in the archive.
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,24 @@ extern "C" int r9_tls_test_fork();
 extern "C" bool r9_tls_test_wait(int);
 extern "C" int r9_tls_test_exec(bool);
 extern "C" [[noreturn]] void r9_tls_test_exit();
+extern "C" int r9_fd_test_fork();
+extern "C" bool r9_fd_test_wait(int);
+extern "C" int r9_fd_test_exec_cloexec(int, int);
+extern "C" [[noreturn]] void r9_fd_test_exit();
+extern "C" int r9_secure_random(void*, size_t);
+// cabi's fchmod/stat (fd.rs); no sys/stat.h in the cabi
+// headers, and struct stat is r9's own layout (mode, size,
+// atime, mtime, ino — keep in sync with fd.rs).
+extern "C" int fchmod(int, unsigned);
+extern "C" int stat(const char*, void*);
+struct r9_stat {
+    unsigned st_mode;
+    long st_size;
+    long st_atime;
+    long st_mtime;
+    unsigned long st_ino;
+};
+extern "C" int r9_fd_test_pipe(int*, int*);
 
 namespace {
 [[noreturn]] void fail(const char* detail) {
@@ -123,24 +142,40 @@ void file_stdio_test() {
           "read boot file before refused append");
     // The root device intentionally permits opening boot files for
     // write but refuses the actual write (and never truncates them).
-    // Directories instead refuse the update open itself.
+    // Directories instead refuse the update open itself. Append is
+    // refused at the open: the boot tree cannot append atomically,
+    // so fopen "a+" fails honestly rather than seek-and-write.
     check(fopen("/bin", "a+") == nullptr && fopen("/bin", "w+") == nullptr,
           "refuse update open on existing boot directory");
-    const char* update_modes[] = {"a+", "w+"};
-    for (const char* mode : update_modes) {
-        ro = fopen(readonly_path, mode);
-        check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
-              "refuse write on existing boot file");
-    }
+    // The refusal is ENOSYS (append cannot be atomic here),
+    // reported as it happened, not a generic EIO; and it is
+    // decided from the failed open's own error, with no stat
+    // probe re-entering the refused tree.
+    errno = 0;
+    check(fopen(readonly_path, "a+") == nullptr && errno == ENOSYS,
+          "refuse append open on boot file");
+    errno = 0;
+    check(fopen(readonly_path, "a") == nullptr && errno == ENOSYS,
+          "refuse append-only open on boot file");
+    ro = fopen(readonly_path, "w+");
+    check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
+          "refuse write on existing boot file");
     ro = fopen(readonly_path, "r");
     check(ro && fread(after, 1, sizeof after, ro) == sizeof after &&
           memcmp(before, after, sizeof before) == 0 && fclose(ro) == 0,
           "failed update leaves original boot bytes");
     const char path[] = "#e/r9-cabi-file-test";
     remove(path);
-    check(fopen(path, "r") == nullptr, "fopen missing file");
+    errno = 0;
+    check(fopen(path, "r") == nullptr && errno == ENOENT, "fopen missing file");
+    // Append of a missing name in a tree that can append
+    // creates it: the failed open's ENOENT is what authorizes
+    // the create fallback.
+    FILE* f = fopen(path, "a");
+    check(f && fputc('A', f) == 'A' && fclose(f) == 0, "fopen append creates missing");
+    check(remove(path) == 0, "remove append-created file");
     check(fopen(path, "nonsense") == nullptr && errno == EINVAL, "invalid fopen mode");
-    FILE* f = fopen(path, "wb+");
+    f = fopen(path, "wb+");
     check(f && fileno(f) >= 3, "fopen create update");
     const unsigned char data[] = {0x41, 0, 0x42, 0x80, 0xff};
     check(fwrite(data, 1, sizeof data, f) == sizeof data && fflush(f) == 0,
@@ -187,6 +222,591 @@ void file_stdio_test() {
     check(puts("cabi: native file stdio ok") >= 0, "file stdio smoke marker");
 }
 
+
+// The POSIX fd surface (#179/#191) in the guest: exclusive
+// create refused without touching an existing file, O_NONBLOCK
+// honoured only where I/O cannot block, and a descriptor
+// created O_CLOEXEC closed across exec while a control
+// descriptor survives.
+void fd_flags_test() {
+    const char path[] = "/env/r9-cabi-fd-flags";
+    remove(path);
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    check(fd >= 3, "fd open create");
+    check(write(fd, "sentinel", 8) == 8 && close(fd) == 0, "fd sentinel write");
+    // The destructive combination: O_CREAT|O_EXCL|O_TRUNC on an
+    // existing file must refuse (ENOSYS, no atomic
+    // create-exclusive yet) and leave the contents intact.
+    errno = 0;
+    check(open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0600) == -1 && errno == ENOSYS,
+          "exclusive truncating open refused");
+    fd = open(path, O_RDONLY);
+    char bytes[16] = {};
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 8 &&
+              memcmp(bytes, "sentinel", 8) == 0 && close(fd) == 0,
+          "sentinel survives exclusive refusal");
+    // Exclusive create of a missing name refuses too, and
+    // creates nothing.
+    const char missing[] = "/env/r9-cabi-fd-missing";
+    remove(missing);
+    errno = 0;
+    check(open(missing, O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == ENOSYS,
+          "exclusive create refused");
+    errno = 0;
+    check(open(missing, O_RDONLY) == -1 && errno == ENOENT,
+          "exclusive refusal created nothing");
+    // O_NONBLOCK on a regular file is honoured (it cannot
+    // block) and reported by F_GETFL; on the console it is
+    // refused before opening, and F_SETFL cannot set it there.
+    fd = open(path, O_RDONLY | O_NONBLOCK);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0, "nonblock regular file");
+    check(read(fd, bytes, sizeof bytes) == 8 && close(fd) == 0, "nonblock read");
+    errno = 0;
+    check(open("/dev/cons", O_RDONLY | O_NONBLOCK) == -1 && errno == ENOSYS,
+          "nonblock console refused");
+    fd = open("/dev/cons", O_RDONLY);
+    check(fd >= 3, "console open");
+    errno = 0;
+    check(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == ENOSYS,
+          "fcntl nonblock console refused");
+    // The console has no stat; fcntl must still tell a valid
+    // descriptor from a bad one (kernel fd listing, not fstat),
+    // and F_GETFD/F_SETFD refuse rather than pretend a
+    // close-on-exec state the kernel cannot query or set.
+    check(fcntl(fd, F_GETFL) == 0, "fcntl getfl console");
+    check(fcntl(fd, F_GETFD) == 0, "fcntl getfd console clear");
+    errno = 0;
+    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 && errno == ENOSYS,
+          "fcntl setfd refused");
+    errno = 0;
+    check(fcntl(200, F_GETFL) == -1 && errno == EBADF, "fcntl bad fd");
+    check(close(fd) == 0, "console close");
+    // F_SETFL status flags are shared by dup aliases of one
+    // open description: enabling O_APPEND through the original
+    // makes a write through the duplicate append, not overwrite
+    // at the shared offset.
+    fd = open(path, O_RDWR);
+    int alias = dup(fd);
+    check(fd >= 3 && alias >= 3, "append alias dup");
+    check(fcntl(fd, F_SETFL, O_APPEND) == 0, "append alias setfl");
+    check((fcntl(alias, F_GETFL) & O_APPEND) != 0, "append alias getfl shared");
+    check(lseek(alias, 0, SEEK_SET) == 0 && write(alias, "!", 1) == 1,
+          "append alias write");
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0,
+          "append alias appended");
+    check(close(alias) == 0 && close(fd) == 0, "append alias close");
+    // A closed low descriptor is EBADF to fcntl immediately:
+    // the lookup must not mistake its own descriptor, reusing
+    // the freed number, for the closed one. And dup2 to
+    // itself succeeds on the console (which has no stat) and
+    // refuses a closed descriptor.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "closed-fd setup");
+    errno = 0;
+    check(fcntl(fd, F_GETFL) == -1 && errno == EBADF, "fcntl closed low fd");
+    errno = 0;
+    check(dup2(fd, fd) == -1 && errno == EBADF, "dup2 closed to itself");
+    fd = open("/dev/cons", O_RDONLY);
+    check(fd >= 3 && dup2(fd, fd) == fd, "dup2 console to itself");
+    check((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY, "getfl console access");
+    check(close(fd) == 0, "console self-dup close");
+    // dup2 to a negative target refuses without allocating:
+    // native dup reads -1 as "lowest free", so the wrapper
+    // must reject it before the native call, or a descriptor
+    // slot leaks. The next open reusing the freed number
+    // proves no slot was consumed.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "dup2 negative setup");
+    errno = 0;
+    check(dup(fd) == -1 && errno == EBADF, "dup closed fd refused");
+    errno = 0;
+    check(dup2(fd, 1) == -1 && errno == EBADF, "dup2 closed source refused");
+    errno = 0;
+    check(dup2(1, -1) == -1 && errno == EBADF, "dup2 negative target refused");
+    errno = 0;
+    check(dup2(-1, 1) == -1 && errno == EBADF, "dup2 negative source refused");
+    int reopened = open(path, O_RDONLY);
+    check(reopened == fd && close(reopened) == 0, "dup2 negative leaked no slot");
+    // F_GETFL reports the access mode, not only status flags.
+    fd = open(path, O_RDWR);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR, "getfl rdwr access");
+    check(close(fd) == 0, "getfl rdwr close");
+    fd = open(path, O_WRONLY);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "getfl wronly access");
+    check(close(fd) == 0, "getfl wronly close");
+    // O_DIRECTORY|O_TRUNC on a regular file refuses before
+    // truncating it; O_DIRECTORY on a directory succeeds, and
+    // on a regular file is ENOTDIR.
+    errno = 0;
+    check(open(path, O_WRONLY | O_TRUNC | O_DIRECTORY) == -1 && errno == EISDIR,
+          "directory truncating open refused");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives directory refusal");
+    fd = open("/env", O_RDONLY | O_DIRECTORY);
+    check(fd >= 3 && close(fd) == 0, "directory open");
+    errno = 0;
+    check(open(path, O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR,
+          "directory open of file refused");
+    // Destructive O_PATH combinations and O_CREAT|O_DIRECTORY
+    // refuse before touching anything: the existing sentinel
+    // survives, and a missing name stays missing.
+    errno = 0;
+    check(open(path, O_WRONLY | O_TRUNC | O_DIRECTORY | O_PATH) == -1 && errno == EISDIR,
+          "path directory truncating open refused");
+    errno = 0;
+    check(open(path, O_RDONLY | O_CREAT | O_DIRECTORY, 0600) == -1 && errno == EINVAL,
+          "create directory open refused");
+    const char missing_dir[] = "/env/r9-cabi-fd-missing-dir";
+    remove(missing_dir);
+    errno = 0;
+    check(open(missing_dir, O_RDONLY | O_CREAT | O_DIRECTORY, 0600) == -1 && errno == EINVAL,
+          "create missing directory refused");
+    errno = 0;
+    check(open(missing_dir, O_RDONLY) == -1 && errno == ENOENT,
+          "create directory refusal created nothing");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives path/create refusals");
+    // ftruncate proves writable, non-path-only access from
+    // kernel #d metadata before its destructive fwstat: a
+    // read-only descriptor, a path-only descriptor (even
+    // opened O_WRONLY behind the flag), and a closed
+    // descriptor all refuse EBADF and touch nothing, while
+    // a writable descriptor passes the gate and reaches
+    // the tree — #e has no wstat, so its answer is ENOSYS,
+    // and the sentinel survives that too.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3, "ftruncate readonly open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate readonly refused");
+    check(close(fd) == 0, "ftruncate readonly close");
+    fd = open(path, O_WRONLY | O_PATH);
+    check(fd >= 3, "ftruncate path-only open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate path-only refused");
+    check(close(fd) == 0, "ftruncate path-only close");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "ftruncate closed setup");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate closed refused");
+    fd = open(path, O_RDWR);
+    check(fd >= 3, "ftruncate writable open");
+    errno = 0;
+    check(ftruncate(fd, 0) == -1 && errno == ENOSYS, "ftruncate writable reaches tree");
+    errno = 0;
+    check(ftruncate(fd, -1) == -1 && errno == EINVAL, "ftruncate negative refused");
+    check(close(fd) == 0, "ftruncate writable close");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives ftruncate refusals");
+    // fchmod gates differently from ftruncate: a path-only
+    // or closed descriptor refuses EBADF before fwstat (an
+    // O_PATH fwstat on a proc file would reach devproc's
+    // procmode change), while an ordinary read-only
+    // descriptor may change the mode where the tree
+    // permits. #p/<pid>/ctl's stat mode is the procmode,
+    // so the change — and its absence — are observable.
+    {
+        // No getpid/snprintf in the cabi archive: read the
+        // pid from #c/pid and build "#p/<pid>/ctl" by hand.
+        char ctl_path[64] = "#p/";
+        fd = open("#c/pid", O_RDONLY);
+        check(fd >= 3, "fchmod pid open");
+        char pid_text[32] = {};
+        int pid_len = read(fd, pid_text, sizeof pid_text - 1);
+        check(pid_len > 0 && close(fd) == 0, "fchmod pid read");
+        int at = 3;
+        // #c/pid is right-aligned in NUMSIZE with a trailing
+        // space (devcons): copy the digits, skip the padding.
+        for (int i = 0; i < pid_len; ++i)
+            if (pid_text[i] >= '0' && pid_text[i] <= '9')
+                ctl_path[at++] = pid_text[i];
+        check(at > 3, "fchmod pid digits");
+        for (const char* suffix = "/ctl"; *suffix; ++suffix)
+            ctl_path[at++] = *suffix;
+        ctl_path[at] = '\0';
+        r9_stat before {};
+        check(stat(ctl_path, &before) == 0, "fchmod ctl stat before");
+        unsigned procmode = before.st_mode & 0777;
+        fd = open(ctl_path, O_RDONLY | O_PATH);
+        check(fd >= 3, "fchmod path-only open");
+        errno = 0;
+        check(fchmod(fd, 0600) == -1 && errno == EBADF, "fchmod path-only refused");
+        check(close(fd) == 0, "fchmod path-only close");
+        r9_stat after {};
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == procmode,
+              "fchmod path-only changed procmode");
+        fd = open(ctl_path, O_RDONLY);
+        check(fd >= 3 && close(fd) == 0, "fchmod closed setup");
+        errno = 0;
+        check(fchmod(fd, 0600) == -1 && errno == EBADF, "fchmod closed refused");
+        fd = open(ctl_path, O_RDONLY);
+        check(fd >= 3, "fchmod readonly open");
+        check(fchmod(fd, 0640) == 0, "fchmod readonly allowed");
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == 0640,
+              "fchmod readonly procmode applied");
+        check(fchmod(fd, procmode) == 0 && close(fd) == 0, "fchmod restore procmode");
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == procmode,
+              "fchmod procmode restored");
+    }
+    // r9_secure_random(NULL, 0) is a no-op, not UB.
+    check(r9_secure_random(nullptr, 0) == 0, "secure random null zero");
+    errno = 0;
+    check(r9_secure_random(nullptr, 1) == -1 && errno == EINVAL,
+          "secure random null nonzero");
+    // Stdio descriptor reuse: O_APPEND set through
+    // fcntl(fileno(stream)) dies with fclose, so the next
+    // fopen reusing the number writes at its offset.
+    {
+        FILE* stream = fopen(path, "r+");
+        check(stream != nullptr, "stdio reuse fopen");
+        int stream_fd = fileno(stream);
+        check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio reuse set append");
+        check(fclose(stream) == 0, "stdio reuse fclose");
+        stream = fopen(path, "r+");
+        check(stream != nullptr && fileno(stream) == stream_fd, "stdio reuse same fd");
+        check((fcntl(stream_fd, F_GETFL) & O_APPEND) == 0, "stdio reuse append forgotten");
+        check(lseek(stream_fd, 0, SEEK_SET) == 0 && write(stream_fd, "S", 1) == 1,
+              "stdio reuse write at offset");
+        check(fclose(stream) == 0, "stdio reuse second fclose");
+        // F_SETFL append governs fwrite, not only write():
+        // seek to the start, set append through fcntl, and a
+        // fwrite lands at the end.
+        stream = fopen(path, "r+");
+        check(stream != nullptr && fseek(stream, 0, SEEK_SET) == 0, "stdio append fopen");
+        check(fcntl(fileno(stream), F_SETFL, O_APPEND) == 0, "stdio append setfl");
+        check(fwrite("Z", 1, 1, stream) == 1, "stdio append fwrite");
+        check(fcntl(fileno(stream), F_SETFL, 0) == 0, "stdio append clear");
+        check(fclose(stream) == 0, "stdio append fclose");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 10 &&
+                  memcmp(bytes, "Sentinel!Z", 10) == 0 && close(fd) == 0,
+              "stdio fwrite appended under F_SETFL");
+        // Restore the nine-byte sentinel for the tests below
+        // (devenv refuses ftruncate, so recreate it).
+        check(remove(path) == 0, "stdio append remove");
+        fd = open(path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "Sentinel!", 9) == 9 && close(fd) == 0,
+              "stdio append restore");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+                  memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,
+              "stdio reuse overwrote, not appended");
+    }
+    // A path-only descriptor dup2'd under a live FILE is
+    // not open for I/O, whatever the stream's open-time
+    // mode says: fread/fwrite/fseek/ftell and lseek all
+    // refuse EBADF before any native transfer, the
+    // destination bytes and the file
+    // are untouched, and restoring the saved descriptor
+    // makes the stream usable again. The sentinel here
+    // is the nine-byte "Sentinel!" restored above.
+    {
+        FILE* stream = fopen(path, "r");
+        check(stream != nullptr, "stdio path-only read fopen");
+        int stream_fd = fileno(stream);
+        int saved = dup(stream_fd);
+        check(saved >= 3, "stdio path-only read save");
+        int path_fd = open(path, O_RDONLY | O_PATH);
+        check(path_fd >= 3, "stdio path-only read open");
+        check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only read dup2");
+        check(close(path_fd) == 0, "stdio path-only read close source");
+        char buf[9];
+        memset(buf, '?', sizeof buf);
+        errno = 0;
+        check(fread(buf, 1, sizeof buf, stream) == 0 && ferror(stream) && errno == EBADF,
+              "stdio fread path-only refused");
+        check(memcmp(buf, "?????????", 9) == 0, "stdio fread path-only touched buffer");
+        errno = 0;
+        check(fgetc(stream) == EOF && errno == EBADF, "stdio fgetc path-only refused");
+        errno = 0;
+        check(fseek(stream, 0, SEEK_SET) == -1 && errno == EBADF,
+              "stdio fseek path-only refused");
+        errno = 0;
+        check(ftell(stream) == -1 && errno == EBADF, "stdio ftell path-only refused");
+        errno = 0;
+        check(lseek(stream_fd, 0, SEEK_SET) == -1 && errno == EBADF,
+              "lseek path-only refused");
+        errno = 0;
+        check(lseek(stream_fd, 0, SEEK_END) == -1 && errno == EBADF,
+              "lseek end path-only refused");
+        check(dup2(saved, stream_fd) == stream_fd, "stdio path-only read restore");
+        check(close(saved) == 0, "stdio path-only read close saved");
+        clearerr(stream);
+        check(fseek(stream, 0, SEEK_SET) == 0 &&
+                  fread(buf, 1, sizeof buf, stream) == sizeof buf &&
+                  memcmp(buf, "Sentinel!", 9) == 0,
+              "stdio path-only read restored stream reads");
+        check(fclose(stream) == 0, "stdio path-only read fclose");
+    }
+    {
+        FILE* stream = fopen(path, "r+");
+        check(stream != nullptr, "stdio path-only write fopen");
+        int stream_fd = fileno(stream);
+        int saved = dup(stream_fd);
+        check(saved >= 3, "stdio path-only write save");
+        // O_RDWR behind the flag: the access mode alone
+        // would permit the write; only O_PATH refuses it.
+        int path_fd = open(path, O_RDWR | O_PATH);
+        check(path_fd >= 3, "stdio path-only write open");
+        check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only write dup2");
+        check(close(path_fd) == 0, "stdio path-only write close source");
+        // Append set on the path-only descriptor must not
+        // make the write land either.
+        check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio path-only write set append");
+        errno = 0;
+        check(fwrite("X", 1, 1, stream) == 0 && ferror(stream) && errno == EBADF,
+              "stdio fwrite path-only refused");
+        errno = 0;
+        check(fputc('X', stream) == EOF && errno == EBADF, "stdio fputc path-only refused");
+        errno = 0;
+        check(fseek(stream, 0, SEEK_SET) == -1 && errno == EBADF,
+              "stdio fseek writable path-only refused");
+        errno = 0;
+        check(ftell(stream) == -1 && errno == EBADF, "stdio ftell writable path-only refused");
+        check(dup2(saved, stream_fd) == stream_fd, "stdio path-only write restore");
+        check(close(saved) == 0, "stdio path-only write close saved");
+        clearerr(stream);
+        check(fclose(stream) == 0, "stdio path-only write fclose");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+                  memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,
+              "sentinel survives stdio path-only refusals");
+    }
+    // Full descriptor table: fcntl still answers for a valid
+    // descriptor (no spare descriptor needed), F_SETFL
+    // append and proven-nonblock both work, and an
+    // O_NONBLOCK open taking the final slot succeeds.
+    {
+        int fillers[32];
+        int filled = 0;
+        for (;;) {
+            int filler = open(path, O_RDONLY);
+            if (filler < 0)
+                break;
+            check(filled < 32, "filler table bound");
+            fillers[filled++] = filler;
+        }
+        check(filled > 0, "filled descriptor table");
+        int valid = fillers[0];
+        check((fcntl(valid, F_GETFL) & O_ACCMODE) == O_RDONLY, "getfl full table");
+        check(fcntl(valid, F_SETFL, O_APPEND) == 0, "setfl append full table");
+        check((fcntl(valid, F_GETFL) & O_APPEND) != 0, "getfl append full table");
+        check(fcntl(valid, F_SETFL, O_NONBLOCK) == 0, "setfl nonblock full table");
+        check((fcntl(valid, F_GETFL) & O_NONBLOCK) != 0, "getfl nonblock full table");
+        check(fcntl(valid, F_SETFL, 0) == 0, "setfl clear full table");
+        // Free one slot; the nonblocking open takes it, as
+        // the final descriptor, and still succeeds.
+        check(close(fillers[--filled]) == 0, "free final slot");
+        fd = open(path, O_RDONLY | O_NONBLOCK);
+        check(fd >= 3, "nonblock open final slot");
+        check((fcntl(fd, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == O_NONBLOCK,
+              "getfl nonblock final slot");
+        check(close(fd) == 0, "nonblock final slot close");
+        while (filled > 0)
+            check(close(fillers[--filled]) == 0, "filler close");
+    }
+    // Append on a nonseekable descriptor: opening the
+    // console O_APPEND and enabling append with F_SETFL both
+    // succeed, and writes land without an EOF seek (the
+    // console has no stat to seek by).
+    fd = open("/dev/cons", O_WRONLY | O_APPEND);
+    check(fd >= 3, "append console open");
+    check(write(fd, "cabi: append console write ok\n", 30) == 30, "append console write");
+    check(close(fd) == 0, "append console close");
+    fd = open("/dev/cons", O_WRONLY);
+    check(fd >= 3 && fcntl(fd, F_SETFL, O_APPEND) == 0, "append console setfl");
+    check(write(fd, "cabi: append console setfl write ok\n", 36) == 36,
+          "append console setfl write");
+    check(close(fd) == 0, "append console setfl close");
+    // Append on a pipe likewise: F_SETFL succeeds and the
+    // write lands without a seek, read back whole.
+    {
+        int pipe_read = -1;
+        int pipe_write = -1;
+        check(r9_fd_test_pipe(&pipe_read, &pipe_write) == 0 && pipe_read >= 3 &&
+                  pipe_write >= 3,
+              "append pipe create");
+        check(fcntl(pipe_write, F_SETFL, O_APPEND) == 0, "append pipe setfl");
+        check(write(pipe_write, "pipe-append", 11) == 11, "append pipe write");
+        char pipe_bytes[16] = {};
+        check(read(pipe_read, pipe_bytes, sizeof pipe_bytes) == 11 &&
+                  memcmp(pipe_bytes, "pipe-append", 11) == 0,
+              "append pipe read back");
+        check(close(pipe_read) == 0 && close(pipe_write) == 0, "append pipe close");
+    }
+    // Append where it cannot be atomic refuses before
+    // touching anything: the boot tree at open (even with
+    // O_CREAT over the existing file, and O_TRUNC), at
+    // create of a missing name, and at F_SETFL. The boot
+    // file's bytes survive every refusal.
+    errno = 0;
+    check(open("/bin/echo", O_WRONLY | O_APPEND | O_TRUNC) == -1 && errno == ENOSYS,
+          "append truncating boot open refused");
+    errno = 0;
+    check(open("/bin/echo", O_WRONLY | O_CREAT | O_APPEND, 0600) == -1 && errno == ENOSYS,
+          "append create over boot file refused");
+    errno = 0;
+    check(open("/bin/r9-append-created", O_WRONLY | O_CREAT | O_APPEND, 0600) == -1 &&
+              errno == ENOSYS,
+          "append create in boot tree refused");
+    errno = 0;
+    check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+          "append refusal created nothing");
+    fd = open("/bin/echo", O_RDWR);
+    check(fd >= 3, "boot fd for append setfl");
+    errno = 0;
+    check(fcntl(fd, F_SETFL, O_APPEND) == -1 && errno == ENOSYS,
+          "append setfl boot refused");
+    check((fcntl(fd, F_GETFL) & O_APPEND) == 0, "append setfl refusal left flag clear");
+    check(close(fd) == 0, "boot append fd close");
+    // Concurrent appenders across processes: parent and
+    // child each open the same /env file independently with
+    // O_APPEND (fork shares the environment group, so it is
+    // one file to both) and write fifty 16-byte records
+    // each without synchronising. Kernel OAPPEND selects
+    // the live end and writes under the device lock, so
+    // every record lands whole exactly once; the old
+    // user-space seek-to-end-then-write could select the
+    // same end in both processes and lose records while
+    // both writes reported success.
+    {
+        const char race_path[] = "/env/r9-cabi-append-race";
+        remove(race_path);
+        fd = open(race_path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "base\n", 5) == 5 && close(fd) == 0,
+              "append race base write");
+        int parent_fd = open(race_path, O_WRONLY | O_APPEND);
+        check(parent_fd >= 3 && (fcntl(parent_fd, F_GETFL) & O_APPEND) != 0,
+              "append race parent open");
+        auto write_records = [](int out, char who) {
+            for (int i = 0; i < 50; ++i) {
+                char record[16];
+                memset(record, who, sizeof record);
+                record[1] = static_cast<char>('0' + i / 10);
+                record[2] = static_cast<char>('0' + i % 10);
+                record[15] = '\n';
+                check(write(out, record, sizeof record) == 16, "append race record write");
+            }
+        };
+        int race_pid = r9_fd_test_fork();
+        check(race_pid >= 0, "append race fork");
+        if (race_pid == 0) {
+            int child_fd = open(race_path, O_WRONLY | O_APPEND);
+            check(child_fd >= 3, "append race child open");
+            write_records(child_fd, 'c');
+            check(close(child_fd) == 0, "append race child close");
+            r9_fd_test_exit();
+        }
+        write_records(parent_fd, 'p');
+        check(close(parent_fd) == 0, "append race parent close");
+        check(r9_fd_test_wait(race_pid), "append race child did not complete");
+        fd = open(race_path, O_RDONLY);
+        static char whole[2048];
+        int total = 0;
+        for (;;) {
+            int n = read(fd, whole + total, sizeof whole - total);
+            check(n >= 0, "append race read back");
+            if (n == 0)
+                break;
+            total += n;
+        }
+        check(close(fd) == 0, "append race read close");
+        check(total == 5 + 100 * 16 && memcmp(whole, "base\n", 5) == 0,
+              "append race total length");
+        bool seen_child[50] = {};
+        bool seen_parent[50] = {};
+        for (int at = 5; at + 16 <= total; at += 16) {
+            char who = whole[at];
+            check((who == 'c' || who == 'p') && whole[at + 15] == '\n',
+                  "append race record shape");
+            int index = (whole[at + 1] - '0') * 10 + (whole[at + 2] - '0');
+            check(index >= 0 && index < 50, "append race record index");
+            for (int i = 3; i < 15; ++i)
+                check(whole[at + i] == who, "append race record torn");
+            bool* seen = who == 'c' ? seen_child : seen_parent;
+            check(!seen[index], "append race record duplicated");
+            seen[index] = true;
+        }
+        for (int i = 0; i < 50; ++i)
+            check(seen_child[i] && seen_parent[i], "append race record lost");
+        check(remove(race_path) == 0, "append race cleanup");
+        check(puts("cabi: append atomic across processes ok") >= 0, "append race marker");
+    }
+    // Bounded indivisible append: a valid append past the
+    // 256-byte chunk lands whole in one device call, and an
+    // append past the environment bound (16300) is refused
+    // whole (EFBIG) before the kernel reserves or copies a
+    // buffer of the caller's chosen length, leaving bytes
+    // and offset exactly as they were.
+    {
+        const char big_path[] = "/env/r9-cabi-append-big";
+        remove(big_path);
+        fd = open(big_path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "base", 4) == 4 && close(fd) == 0,
+              "append big base write");
+        fd = open(big_path, O_WRONLY | O_APPEND);
+        check(fd >= 3, "append big open");
+        static char chunk[300];
+        memset(chunk, 'z', sizeof chunk);
+        check(write(fd, chunk, sizeof chunk) == 300, "append past chunk whole");
+        check(lseek(fd, 0, SEEK_CUR) == 304, "append big offset at new end");
+        static char oversized[16301];
+        memset(oversized, 'y', sizeof oversized);
+        errno = 0;
+        check(write(fd, oversized, sizeof oversized) == -1 && errno == EFBIG,
+              "oversized append refused");
+        check(lseek(fd, 0, SEEK_CUR) == 304, "oversized append left offset intact");
+        check(close(fd) == 0, "append big close");
+        fd = open(big_path, O_RDONLY);
+        static char whole[512];
+        check(fd >= 3 && read(fd, whole, sizeof whole) == 304 &&
+                  memcmp(whole, "base", 4) == 0,
+              "oversized append left bytes intact");
+        for (int i = 4; i < 304; ++i)
+            check(whole[i] == 'z', "append big bytes whole");
+        check(close(fd) == 0 && remove(big_path) == 0, "append big cleanup");
+    }
+    // Create-with-CLOEXEC then exec: the child creates a new
+    // file O_CLOEXEC (the creation path that used to drop
+    // OCEXEC), opens the sentinel without it as a control, and
+    // execs cabismoke in cloexec-check mode, which proves the
+    // created descriptor is closed and the control survived.
+    const char created[] = "/env/r9-cabi-fd-cloexec";
+    remove(created);
+    int pid = r9_fd_test_fork();
+    check(pid >= 0, "fd fork");
+    if (pid == 0) {
+        int cloexec_fd = open(created, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        int control_fd = open(path, O_RDONLY);
+        check(cloexec_fd >= 3 && control_fd >= 3 && cloexec_fd != control_fd,
+              "child create cloexec and control");
+        // F_GETFD reports the kernel close-on-exec state, and
+        // dup/dup2 of the cloexec descriptor refuse ENOSYS
+        // rather than create a duplicate that would also
+        // close on exec; the dup2 target is untouched. The
+        // exec below then proves the original still closes
+        // and the control still survives.
+        check(fcntl(cloexec_fd, F_GETFD) == FD_CLOEXEC, "getfd cloexec set");
+        check(fcntl(control_fd, F_GETFD) == 0, "getfd control clear");
+        errno = 0;
+        check(dup(cloexec_fd) == -1 && errno == ENOSYS, "dup cloexec refused");
+        errno = 0;
+        check(dup2(cloexec_fd, control_fd) == -1 && errno == ENOSYS,
+              "dup2 cloexec refused");
+        check(lseek(control_fd, 0, SEEK_CUR) >= 0, "dup2 refusal left target intact");
+        r9_fd_test_exec_cloexec(cloexec_fd, control_fd);
+        fail("cloexec child exec returned");
+    }
+    check(r9_fd_test_wait(pid), "cloexec child did not complete exec");
+    check(remove(created) == 0 && remove(path) == 0, "fd flags cleanup");
+    check(puts("cabi: fd open flags ok") >= 0, "fd flags marker");
+}
 
 void env_test() {
     const char name[] = "r9-cabi-env";
@@ -312,6 +932,93 @@ bool not_before(timespec a, timespec b) {
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
     check(compiler_ctor_ran && !manual_callbacks_done, "production C++ constructor");
+    if (argc == 2 && strcmp(argv[1], "nonblock-mount") == 0) {
+        // Run after exportfs is mounted over /bin (xtask serve
+        // smoke): the served stat claims the boot tree's '/',
+        // but the channel is a mount, so O_NONBLOCK must refuse
+        // on the kernel device letter, while a plain open of
+        // the same file works.
+        errno = 0;
+        check(open("/bin/echo", O_RDONLY | O_NONBLOCK) == -1 && errno == ENOSYS,
+              "nonblock mounted file accepted on server metadata");
+        // The truncating combination refuses before touching
+        // the mounted file, and a nonblocking create in the
+        // mounted tree refuses before creating anything: the
+        // kernel will not cross into the mount for ONONBLOCK,
+        // whatever regular-file metadata the server claims.
+        errno = 0;
+        check(open("/bin/echo", O_WRONLY | O_TRUNC | O_NONBLOCK) == -1 && errno == ENOSYS,
+              "nonblock truncating mounted open accepted");
+        errno = 0;
+        check(open("/bin/r9-nonblock-created", O_RDWR | O_CREAT | O_NONBLOCK, 0600) == -1 &&
+                  errno == ENOSYS,
+              "nonblock create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-nonblock-created", O_RDONLY) == -1 && errno == ENOENT,
+              "nonblock refusal created a file");
+        // Append refuses the same way: a mounted tree's
+        // server cannot select-and-write atomically, so
+        // O_APPEND (truncating or creating) and F_SETFL
+        // append on a mounted descriptor are ENOSYS before
+        // anything is touched, whatever metadata is claimed.
+        errno = 0;
+        check(open("/bin/echo", O_WRONLY | O_TRUNC | O_APPEND) == -1 && errno == ENOSYS,
+              "append truncating mounted open accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDWR | O_CREAT | O_APPEND, 0600) == -1 &&
+                  errno == ENOSYS,
+              "append create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+              "append refusal created a file");
+        int fd = open("/bin/echo", O_RDONLY);
+        check(fd >= 3, "mounted fd for append setfl");
+        errno = 0;
+        check(fcntl(fd, F_SETFL, O_APPEND) == -1 && errno == ENOSYS,
+              "append setfl mounted accepted");
+        check((fcntl(fd, F_GETFL) & O_APPEND) == 0, "append setfl refusal left flag clear");
+        // fopen append refuses the same way, ENOSYS as it
+        // happened: the decision rests on the failed open's
+        // own error, with no stat probe re-entering the
+        // mounted server the kernel refused to cross into
+        // (a stat here would be an RPC that can rendezvous),
+        // and a missing mounted name is not created either.
+        errno = 0;
+        check(fopen("/bin/echo", "a") == nullptr && errno == ENOSYS,
+              "fopen append mounted accepted");
+        errno = 0;
+        check(fopen("/bin/echo", "a+") == nullptr && errno == ENOSYS,
+              "fopen append-update mounted accepted");
+        errno = 0;
+        check(fopen("/bin/r9-append-created", "a") == nullptr && errno == ENOSYS,
+              "fopen append create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+              "fopen append refusal created a file");
+        char magic[4] = {};
+        check(read(fd, magic, sizeof magic) == 4 &&
+                  magic[0] == 0x7f && magic[1] == 'E' && close(fd) == 0,
+              "mounted file intact after refusals");
+        check(puts("cabi: nonblock mount refused ok") >= 0, "nonblock mount marker");
+        _Exit(0);
+    }
+    if (argc == 4 && strcmp(argv[1], "cloexec-check") == 0) {
+        auto parse_fd = [](const char* text) {
+            int value = 0;
+            for (; *text >= '0' && *text <= '9'; ++text)
+                value = value * 10 + (*text - '0');
+            return *text == '\0' ? value : -1;
+        };
+        int cloexec_fd = parse_fd(argv[2]);
+        int control_fd = parse_fd(argv[3]);
+        errno = 0;
+        check(cloexec_fd >= 3 && lseek(cloexec_fd, 0, SEEK_CUR) == -1 && errno == EBADF,
+              "created O_CLOEXEC descriptor survived exec");
+        check(control_fd >= 3 && lseek(control_fd, 0, SEEK_CUR) >= 0,
+              "control descriptor closed by exec");
+        check(puts("cabi: create CLOEXEC closed on exec ok") >= 0, "cloexec marker");
+        r9_fd_test_exit();
+    }
     if (argc == 2 && strcmp(argv[1], "tls-reset") == 0) {
         check_tls_initial();
         check(puts("cabi: static TLS exec reset ok") >= 0, "TLS reset marker");
@@ -320,6 +1027,7 @@ extern "C" void main(int argc, const char* const* argv) {
     tls_test();
     heap_test();
     file_stdio_test();
+    fd_flags_test();
     env_test();
     const char source[] = "abcabc";
     char buffer[12];

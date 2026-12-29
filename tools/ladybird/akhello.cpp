@@ -10,6 +10,7 @@
 #include <AK/Checked.h>
 #include <AK/Error.h>
 #include <AK/Optional.h>
+#include <AK/Random.h>
 #include <AK/Format.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
@@ -19,6 +20,9 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibCore/ElapsedTimer.h>
+#include <LibCore/File.h>
+#include <LibCore/System.h>
 // LibThreading closure (#214): upstream Thread/ThreadPOSIX and AK
 // Mutex/ConditionVariable/Queue over the single-thread pthread
 // shim. No thread is started — try_start must fail closed ENOSYS
@@ -69,6 +73,10 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/stat.h>
+
+// cabi secure-random entry (user/cabi/src/fd.rs, #c/random).
+extern "C" int r9_secure_random(void*, size_t);
 
 namespace {
 
@@ -429,6 +437,195 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    // AK::fill_with_random over #c/random (#174/#201). The
+    // ordinary smoke boot is unseeded by design and entropy
+    // fails closed there; the entropy-smoke lane boots seeded.
+    // Probe availability through cabi first (calling
+    // fill_with_random unseeded would abort, as it should):
+    // unseeded, assert the refusal; seeded, two fills are
+    // neither all-zero nor equal (equality of two honest
+    // 32-byte fills is a 2^-256 event, not a flake). xtask
+    // expects the line matching the lane.
+    {
+        u8 probe[32] = {};
+        if (r9_secure_random(probe, sizeof(probe)) != 0) {
+            print_line("akhello: AK::fill_with_random unavailable unseeded (fail closed) ok");
+        } else {
+            u8 first[32] = {};
+            u8 second[32] = {};
+            AK::fill_with_random({ first, sizeof(first) });
+            AK::fill_with_random({ second, sizeof(second) });
+            bool any_nonzero = false;
+            bool differ = false;
+            for (size_t i = 0; i < sizeof(first); ++i) {
+                any_nonzero |= first[i] != 0;
+                differ |= first[i] != second[i];
+            }
+            expect(any_nonzero && differ, "fill_with_random predictable or empty");
+            print_line("akhello: AK::fill_with_random #c/random ok");
+        }
+    }
+
+    // LibCore closure (#179): pinned upstream Core::File/Handle/
+    // ElapsedTimer over r9-cabi's Plan 9 fd surface. The writable
+    // regular tree in the guest is /env (#e): /bin is the
+    // read-only boot tree, where create is refused. A fixed name
+    // is used, removed first: File::create_temporary is honestly
+    // unsupported until r9 has an entropy device (#174, its
+    // get_random aborts fail-closed) and an atomic
+    // create-exclusive primitive (MustBeNew is ENOSYS, asserted
+    // below), so no predictable name generator stands in for it.
+    {
+        auto timer = Core::ElapsedTimer::start_new();
+        expect(timer.is_valid(), "ElapsedTimer not valid");
+        expect(!Core::System::sleep_ms(20).is_error(), "System::sleep_ms errored");
+        expect(timer.elapsed_milliseconds() >= 1, "ElapsedTimer did not advance");
+        print_line("akhello: LibCore ElapsedTimer + sleep_ms ok");
+
+        constexpr auto path = "/env/akhello-libcore"sv;
+        (void)remove("/env/akhello-libcore");
+        auto opened = Core::File::open(path, Core::File::OpenMode::ReadWrite);
+        expect(!opened.is_error(), "File::open create errored");
+        auto& file = *opened.value();
+        expect(file.is_open(), "created File not open");
+        constexpr auto payload = "ladybird on r9\nsecond line\n"sv;
+        expect(!file.write_until_depleted(payload).is_error(),
+            "File write_until_depleted errored");
+        auto tell = file.tell();
+        expect(!tell.is_error() && tell.value() == payload.length(),
+            "File tell after write");
+        auto stat = file.stat();
+        expect(!stat.is_error()
+                && stat.value().st_size == static_cast<off_t>(payload.length())
+                && S_ISREG(stat.value().st_mode),
+            "File stat size/mode");
+        auto seeked = file.seek(0, AK::SeekMode::SetPosition);
+        expect(!seeked.is_error() && seeked.value() == 0, "File seek to start");
+        u8 buffer[64] = {};
+        auto read = file.read_some({ buffer, sizeof(buffer) });
+        expect(!read.is_error() && AK::StringView { read.value() } == payload,
+            "File read_some contents");
+        // Upstream sets is_eof only on a zero-byte read: reading
+        // the last bytes does not itself report EOF.
+        expect(!file.is_eof(), "File is_eof before empty read");
+        auto eof_read = file.read_some({ buffer, sizeof(buffer) });
+        expect(!eof_read.is_error() && eof_read.value().is_empty(),
+            "File read_some at EOF not empty");
+        expect(file.is_eof(), "File is_eof after empty read");
+        print_line("akhello: LibCore File write/read/seek/stat ok");
+
+        // Append through a reopened File (O_APPEND is the
+        // kernel's OAPPEND channel flag; Plan 9 has no append
+        // mode of its own), then buffered line
+        // reads. Truncate goes through fwstat's length field,
+        // which #e does not implement: it must fail honestly
+        // (ENOSYS) and leave the contents alone, asserted below
+        // with the other unsupported semantics.
+        file.close();
+        auto appended = Core::File::open(path,
+            Core::File::OpenMode::Write | Core::File::OpenMode::Append);
+        expect(!appended.is_error(), "File open append errored");
+        expect(!appended.value()->write_until_depleted("third\n"sv).is_error(),
+            "File append write errored");
+        appended.value()->close();
+        auto reopened = Core::File::open(path, Core::File::OpenMode::ReadWrite);
+        expect(!reopened.is_error(), "File reopen errored");
+        auto contents = reopened.value()->read_until_eof();
+        expect(!contents.is_error()
+                && AK::StringView { contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "File read_until_eof after append");
+        expect(!reopened.value()->seek(0, AK::SeekMode::SetPosition).is_error(),
+            "File seek after append");
+        auto buffered = Core::InputBufferedFile::create(move(reopened.value()));
+        expect(!buffered.is_error(), "InputBufferedFile::create errored");
+        u8 line_buffer[64] = {};
+        auto line = buffered.value()->read_line({ line_buffer, sizeof(line_buffer) });
+        expect(!line.is_error() && line.value() == "ladybird on r9"sv,
+            "InputBufferedFile read_line");
+        buffered.value()->close();
+        print_line("akhello: LibCore File append/buffered ok");
+
+        // Unsupported semantics fail honestly and touch nothing:
+        // MustBeNew (with Truncate, the combination that used to
+        // truncate an existing file before reporting EEXIST) is
+        // ENOSYS and the sentinel contents survive; MustBeNew on
+        // a missing name creates nothing; truncate on #e is
+        // ENOSYS. No atomic create-exclusive primitive exists
+        // yet, and a stat-then-create race is not a substitute.
+        auto must_be_new = Core::File::open(path,
+            Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew
+                | Core::File::OpenMode::Truncate);
+        expect(must_be_new.is_error() && must_be_new.error().code() == ENOSYS,
+            "File MustBeNew|Truncate not ENOSYS");
+        auto sentinel = Core::File::open(path, Core::File::OpenMode::Read);
+        expect(!sentinel.is_error(), "File reopen after MustBeNew errored");
+        auto sentinel_contents = sentinel.value()->read_until_eof();
+        expect(!sentinel_contents.is_error()
+                && AK::StringView { sentinel_contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "MustBeNew refusal damaged existing file");
+        sentinel.value()->close();
+        constexpr auto missing_path = "/env/akhello-libcore-missing"sv;
+        (void)remove("/env/akhello-libcore-missing");
+        auto must_be_new_missing = Core::File::open(missing_path,
+            Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew);
+        expect(must_be_new_missing.is_error()
+                && must_be_new_missing.error().code() == ENOSYS,
+            "File MustBeNew on missing not ENOSYS");
+        auto still_missing = Core::File::open(missing_path,
+            Core::File::OpenMode::Read);
+        expect(still_missing.is_error()
+                && still_missing.error().code() == ENOENT,
+            "MustBeNew refusal created the file");
+        auto truncating = Core::File::open(path, Core::File::OpenMode::ReadWrite);
+        expect(!truncating.is_error(), "File reopen for truncate errored");
+        auto truncate_result = truncating.value()->truncate(15);
+        expect(truncate_result.is_error()
+                && truncate_result.error().code() == ENOSYS,
+            "File truncate on #e not ENOSYS");
+        truncating.value()->close();
+        // A read-only File must not truncate at all: cabi
+        // proves writable access from kernel #d metadata
+        // before fwstat, so this is EBADF (not the tree's
+        // ENOSYS) and the contents survive whole. On a
+        // mounted length-changing tree the same gate is
+        // what stops the destructive fwstat.
+        auto readonly = Core::File::open(path, Core::File::OpenMode::Read);
+        expect(!readonly.is_error(), "File reopen readonly for truncate errored");
+        auto readonly_truncate = readonly.value()->truncate(0);
+        expect(readonly_truncate.is_error()
+                && readonly_truncate.error().code() == EBADF,
+            "File readonly truncate not EBADF");
+        auto readonly_contents = readonly.value()->read_until_eof();
+        expect(!readonly_contents.is_error()
+                && AK::StringView { readonly_contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "File readonly truncate damaged contents");
+        readonly.value()->close();
+        expect(remove("/env/akhello-libcore") == 0, "remove LibCore file");
+        print_line("akhello: LibCore MustBeNew + truncate honestly unsupported ok");
+
+        // open_regular_file_or_directory walks components through
+        // System::openat/fstatat (path-joining shim; Plan 9 has no
+        // fd-relative open), and its final open carries
+        // O_NONBLOCK, honoured for the regular boot tree.
+        // /bin/akhello is this very binary.
+        auto self = Core::File::open_regular_file_or_directory("/bin/akhello"sv);
+        expect(!self.is_error(), "open_regular_file_or_directory errored");
+        u8 magic[4] = {};
+        auto magic_read = self.value()->read_some({ magic, sizeof(magic) });
+        expect(!magic_read.is_error() && magic_read.value().size() == 4
+                && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L'
+                && magic[3] == 'F',
+            "open_regular_file_or_directory ELF magic");
+        auto missing = Core::File::open("/bin/akhello-no-such-file"sv,
+            Core::File::OpenMode::Read);
+        expect(missing.is_error() && missing.error().code() == ENOENT,
+            "File open missing is ENOENT");
+        print_line("akhello: LibCore open_regular_file_or_directory ok");
+    }
 
     // Pinned upstream LibGC (#209): Cell/Ptr/Ref/Member,
     // compressed-pointer and NanBoxedValue encoding, all

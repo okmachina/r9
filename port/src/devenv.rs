@@ -330,18 +330,55 @@ impl Dev for EnvDev {
     /// Etoobig past Maxenvsize, Enonexist for a variable
     /// removed since it was opened, and the value grown to
     /// the write's end, zero-filled past its old end where
-    /// Plan 9's smalloc left it uninitialised.
+    /// Plan 9's smalloc left it uninitialised. On an OAPPEND
+    /// channel the offset is ignored and the value's live
+    /// length is the offset, selected under the group lock
+    /// in the same operation as the write: two processes
+    /// appending to one variable each land whole, in some
+    /// order, and neither overwrites the other — the
+    /// atomicity a user-space seek to the end first cannot
+    /// give, since both seekers can read the same length
+    /// before either writes. The channel's offset is left
+    /// at the new end, where the write left it.
     fn write(&self, c: &Arc<Chan>, buf: &[u8], offset: u64) -> crate::Result<u64> {
+        // A direct caller captures the channel's append state
+        // once, here; the syscall layer passes its own capture
+        // to write_append. Either way the write below reads
+        // the flag no second time, so a concurrent fdctl on a
+        // shared channel cannot split the end selection from
+        // the offset update.
+        self.write_append(c, buf, offset, c.append())
+    }
+
+    /// An environment append is indivisible up to Maxenvsize:
+    /// no append longer than that can ever land (the value
+    /// itself is at most Maxenvsize), so the syscall layer
+    /// refuses it before reserving a buffer of that length.
+    fn append_limit(&self, _c: &Arc<Chan>) -> Option<usize> {
+        Some(MAXENVSIZE as usize)
+    }
+
+    fn write_append(
+        &self,
+        c: &Arc<Chan>,
+        buf: &[u8],
+        offset: u64,
+        append: bool,
+    ) -> crate::Result<u64> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if offset > MAXENVSIZE || buf.len() as u64 > MAXENVSIZE - offset {
+        if !append && (offset > MAXENVSIZE || buf.len() as u64 > MAXENVSIZE - offset) {
             return Err(ETOOBIG);
         }
         let eg = envgrp(c).ok_or(ENONEXIST)?;
         let node = LockNode::new();
         let mut state = eg.state.lock(&node);
         let e = state.ent.iter_mut().find(|e| e.path == c.qid().path).ok_or(ENONEXIST)?;
+        let offset = if append { e.value.len() as u64 } else { offset };
+        if buf.len() as u64 > MAXENVSIZE - offset.min(MAXENVSIZE) {
+            return Err(ETOOBIG);
+        }
         let end = offset as usize + buf.len();
         if end > e.value.len() {
             e.value.resize(end, 0);
@@ -349,6 +386,9 @@ impl Dev for EnvDev {
         e.value[offset as usize..end].copy_from_slice(buf);
         e.vers += 1;
         state.vers += 1;
+        if append {
+            c.set_offset(end as u64);
+        }
         Ok(buf.len() as u64)
     }
 
@@ -553,6 +593,59 @@ mod tests {
         let y = ENV.create(&root, "y", OWRITE, 0o666).expect("create y");
         drop(y);
         assert_eq!(eg.get("y").as_deref(), Some(b"".as_slice()), "still there");
+    }
+
+    #[test]
+    fn append_is_bounded_and_one_decision() {
+        let (eg, root) = root();
+        let x = ENV.create(&root, "x", OWRITE, 0o666).expect("create x");
+        ENV.write(&x, b"base", 0).expect("a write");
+        // The declared bound is Maxenvsize, so the syscall
+        // layer refuses a longer append before reserving or
+        // copying a buffer of the caller's chosen length.
+        assert_eq!(ENV.append_limit(&x), Some(MAXENVSIZE as usize), "the append bound");
+        // The captured decision governs, not the channel flag
+        // re-read: a write the syscall layer decided appends
+        // lands at the live end and leaves the offset there,
+        // even if a concurrent fdctl has since cleared the
+        // flag on the shared channel.
+        x.set_offset(0);
+        assert!(!x.append(), "flag clear");
+        assert_eq!(ENV.write_append(&x, b"+more", 0, true), Ok(5), "captured append");
+        assert_eq!(eg.get("x").as_deref(), Some(b"base+more".as_slice()), "at the live end");
+        assert_eq!(x.offset(), 9, "offset at the new end");
+        // And a write decided non-append writes at its offset
+        // and leaves the channel offset alone, flag or not.
+        x.set_append(true);
+        assert_eq!(ENV.write_append(&x, b"BASE", 0, false), Ok(4), "captured non-append");
+        assert_eq!(eg.get("x").as_deref(), Some(b"BASE+more".as_slice()), "at the offset");
+        assert_eq!(x.offset(), 9, "offset untouched");
+        x.set_append(false);
+        // An oversized append is Etoobig whole: bytes and
+        // offset exactly as they were, nothing partially
+        // appended. (The syscall layer refuses past the bound
+        // before copying; the device refuses past the live
+        // end's room the same way.)
+        assert_eq!(
+            ENV.write_append(&x, &alloc::vec![b'y'; MAXENVSIZE as usize + 1], 0, true),
+            Err(ETOOBIG),
+            "past the bound"
+        );
+        assert_eq!(
+            ENV.write_append(&x, &alloc::vec![b'y'; MAXENVSIZE as usize], 0, true),
+            Err(ETOOBIG),
+            "past the live end's room"
+        );
+        assert_eq!(eg.get("x").as_deref(), Some(b"BASE+more".as_slice()), "bytes intact");
+        assert_eq!(x.offset(), 9, "offset intact");
+        // A valid append past the old 256-byte chunk lands
+        // whole in the one device call.
+        let big = alloc::vec![b'z'; 1000];
+        assert_eq!(ENV.write_append(&x, &big, 0, true), Ok(1000), "a >256-byte append");
+        let value = eg.get("x").expect("x");
+        assert_eq!(value.len(), 1009, "grown by the whole append");
+        assert!(value[9..].iter().all(|&b| b == b'z'), "appended whole");
+        assert_eq!(x.offset(), 1009, "offset at the new end");
     }
 
     #[test]

@@ -84,19 +84,37 @@ fn stat_root() -> Stat {
 /// dupgen gives it: the ctl is 0400, and the file's permission
 /// is the descriptor's access, 0400 read, 0200 write, 0600
 /// both.  None if the descriptor isn't open, as dupgen skips a
-/// closed one.
-fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<Stat> {
-    let mode = fds.with(|table| {
+/// closed one.  The record's device letter, returned beside
+/// it, is the descriptor channel's own for the file — not
+/// 'd' — so statting #d/<fd> is a kernel-proven, spare-free
+/// query of what the descriptor is on (a mounted file is 'M'
+/// whatever its server claimed), which the POSIX fd surface
+/// rests its O_NONBLOCK proof on.  The file's mode also
+/// carries 01000 when the channel is close-on-exec, so the
+/// same stat answers F_GETFD honestly and lets a POSIX dup
+/// refuse a source whose duplicate would wrongly inherit
+/// close-on-exec through the shared channel, and 02000 when
+/// the channel appends, so F_GETFL reports the kernel's
+/// OAPPEND state rather than a user-space mirror of it.
+/// The ctl and the root keep 'd', as dupgen gives them.
+fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
+    let (dc, mode) = fds.with(|table| {
         let chan = table.get(fd)?.as_ref()?;
         Some(if ctl {
-            0o400
+            ('d', 0o400)
         } else {
-            // dupgen's perm table, by the channel's mode.
-            [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3]
+            // dupgen's perm table, by the channel's mode, plus
+            // the close-on-exec bit above.
+            (
+                chan.dev().dc(),
+                [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3]
+                    | if chan.cexec() { 0o1000 } else { 0 }
+                    | if chan.append() { 0o2000 } else { 0 },
+            )
         })
     })?;
     let name: String = if ctl { format!("{fd}ctl") } else { format!("{fd}") };
-    Some(Stat {
+    Some((dc, Stat {
         qid: Qid { path: path_of(fd, ctl), kind: QTFILE },
         vers: 0,
         mode,
@@ -107,7 +125,7 @@ fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<Stat> {
         uid: USER.into(),
         gid: USER.into(),
         muid: USER.into(),
-    })
+    }))
 }
 
 /// Read the root directory as 9P stat records, as devenv's
@@ -117,8 +135,8 @@ fn read_dir(fds: &Fds, buf: &mut [u8], offset: u64) -> u64 {
     let mut bytes = Vec::new();
     for fd in 0..crate::chan::NOPEN {
         for ctl in [false, true] {
-            if let Some(stat) = stat_for(fds, fd, ctl) {
-                bytes.extend_from_slice(&stat.encode('d'));
+            if let Some((dc, stat)) = stat_for(fds, fd, ctl) {
+                bytes.extend_from_slice(&stat.encode(dc));
             }
         }
     }
@@ -157,7 +175,7 @@ impl Dev for DupDev {
             let found = (0..crate::chan::NOPEN).find_map(|fd| {
                 [false, true]
                     .into_iter()
-                    .find(|&ctl| stat_for(&fds, fd, ctl).is_some_and(|s| s.name == *elem))
+                    .find(|&ctl| stat_for(&fds, fd, ctl).is_some_and(|(_, s)| s.name == *elem))
                     .map(|ctl| path_of(fd, ctl))
             });
             let path = found.ok_or(ENONEXIST)?;
@@ -173,7 +191,7 @@ impl Dev for DupDev {
             return Ok(('d', stat_root()));
         };
         let fds = current_fds().ok_or(ENONEXIST)?;
-        stat_for(&fds, fd, ctl).map(|s| ('d', s)).ok_or(ENONEXIST)
+        stat_for(&fds, fd, ctl).ok_or(ENONEXIST)
     }
 
     /// Open as dupopen does: the root OREAD only, a ctl as
@@ -308,10 +326,15 @@ mod tests {
         // file carries its access as its permission.
         let (dc, s) = DUP.stat(&root).expect("stat #d");
         assert_eq!((dc, s.name.as_str(), s.mode), ('d', "#d", DMDIR | 0o555));
-        for (name, mode) in [("0", 0o400), ("0ctl", 0o400), ("1", 0o200), ("3", 0o600)] {
+        // A descriptor's file stats with its channel's device
+        // letter ('c' here), the kernel-proven capability a
+        // #d/<fd> stat query rests on; its ctl keeps 'd'.
+        for (name, dc_want, mode) in
+            [("0", 'c', 0o400), ("0ctl", 'd', 0o400), ("1", 'c', 0o200), ("3", 'c', 0o600)]
+        {
             let c = DUP.walk(&root, &[name]).expect("walk");
             let (dc, s) = DUP.stat(&c).expect("stat");
-            assert_eq!((dc, s.name.as_str(), s.mode, s.uid.as_str()), ('d', name, mode, "eve"));
+            assert_eq!((dc, s.name.as_str(), s.mode, s.uid.as_str()), (dc_want, name, mode, "eve"));
         }
         // A closed descriptor, a leading zero and a name that
         // isn't a descriptor are no file; past a file is

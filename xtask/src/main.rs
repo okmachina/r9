@@ -727,7 +727,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 90] = [
+const SHELL_INPUT: [&[u8]; 91] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -856,6 +856,10 @@ const SHELL_INPUT: [&[u8]; 90] = [
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
+    // O_NONBLOCK through the mount: exportfs stat claims the
+    // boot tree's '/', the kernel channel is a mount, so cabi
+    // must refuse on the kernel device letter (#191).
+    b"cabismoke nonblock-mount\r",
     b"ls /bin\r",
     b"chmod 600 /bin/echo\r",
     b"chmod 600 '#s/boot'\r",
@@ -1044,7 +1048,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 139] = [
+const SERVE_OUTPUT: [&str; 147] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1151,6 +1155,12 @@ const SERVE_OUTPUT: [&str; 139] = [
     "akhello: AK::Format ok",
     "akhello: posix_memalign + partial_ordering regressions ok",
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
+    "akhello: AK::fill_with_random unavailable unseeded (fail closed) ok",
+    "akhello: LibCore ElapsedTimer + sleep_ms ok",
+    "akhello: LibCore File write/read/seek/stat ok",
+    "akhello: LibCore File append/buffered ok",
+    "akhello: LibCore MustBeNew + truncate honestly unsupported ok",
+    "akhello: LibCore open_regular_file_or_directory ok",
     "akhello: LibGC Cell/Ptr/Member/NanBoxedValue ok (pre-region, no heap/collector yet)",
     "akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)",
     "akhello: LibWebCommon PreferredColorScheme ok (generated Export.h, no CSSOM)",
@@ -1165,6 +1175,8 @@ const SERVE_OUTPUT: [&str; 139] = [
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
+    "% cabismoke nonblock-mount",
+    "cabi: nonblock mount refused ok",
     "% ls /bin",
     "akhello",
     "bind",
@@ -1191,8 +1203,19 @@ const SERVE_OUTPUT: [&str; 139] = [
     "% sh: exited",
 ];
 
-fn smoke_serve_output(network: bool) -> Vec<&'static str> {
+fn smoke_serve_output(network: bool, entropy: bool) -> Vec<&'static str> {
     let mut output = SERVE_OUTPUT.to_vec();
+    if entropy {
+        // Seeded boot: akhello's fill_with_random regression
+        // takes the seeded branch (see akhello.cpp).
+        let at = output
+            .iter()
+            .position(|&line| {
+                line == "akhello: AK::fill_with_random unavailable unseeded (fail closed) ok"
+            })
+            .expect("fill_with_random smoke output");
+        output[at] = "akhello: AK::fill_with_random #c/random ok";
+    }
     if network {
         let dns = output
             .iter()
@@ -1532,7 +1555,7 @@ impl SmokeStep {
             (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
                 .then_some(p + ENV_OUTPUT.len())
         });
-        let serve_output = smoke_serve_output(self.network_smoke);
+        let serve_output = smoke_serve_output(self.network_smoke, self.entropy_smoke);
         let serve_ok = env_at.is_some_and(|p| {
             lines.len() >= p + serve_output.len()
                 && lines[p..p + serve_output.len()] == serve_output
@@ -1772,6 +1795,13 @@ impl SmokeStep {
             "cabi: C++ string, stdio, math and native monotonic clock ok",
         ) {
             Some("the native file stdio smoke did not complete".to_string())
+        } else if !before("cabi: create CLOEXEC closed on exec ok", "cabi: fd open flags ok")
+            || !before(
+                "cabi: fd open flags ok",
+                "cabi: C++ string, stdio, math and native monotonic clock ok",
+            )
+        {
+            Some("the native fd open-flags smoke did not complete".to_string())
         } else if !before(
             "cabi: native environment ok",
             "cabi: C++ string, stdio, math and native monotonic clock ok",
@@ -2510,9 +2540,9 @@ mod external_smoke_tests {
     #[test]
     fn external_sequence_preserves_normal_smoke() {
         assert_eq!(smoke_input(false), SHELL_INPUT);
-        assert_eq!(smoke_serve_output(false), SERVE_OUTPUT);
+        assert_eq!(smoke_serve_output(false, false), SERVE_OUTPUT);
         let input = smoke_input(true);
-        let output = smoke_serve_output(true);
+        let output = smoke_serve_output(true, false);
         assert_eq!(input.len(), SHELL_INPUT.len() + 5);
         assert_eq!(output.len(), SERVE_OUTPUT.len() + 15);
         assert!(input.contains(&b"ndbdns 10.0.2.2 15354 &\r".as_slice()));

@@ -38,23 +38,33 @@ Native `open`, `create`, `pread_raw`, `pwrite_raw`, `fstat`,
 uninitialized C output storage without forming a Rust reference.
 `stat_length` uses the existing native 9P stat parser; native SEEK_END
 currently sees the channel's open-time length, so file stdio obtains the
-live stat length and seeks absolutely. This keeps append/SEEK_END correct
-after writes without caching another file length.
+live stat length and seeks absolutely. This keeps SEEK_END correct
+after writes without caching another file length. Append is the
+kernel's OAPPEND channel flag: the device selects the live end and
+writes under its lock, atomically across processes, and refuses the
+open where it cannot (a mounted or boot tree).
 
 Differences from APE are intentional: no buffering, string streams,
 flush allocation or unrestricted variadic functions, independent EOF and
 error indicators, strict supported mode spelling, overflow-checked
 transfer lengths, and validated opaque stream pointers. Standard streams
 and 87 recyclable file slots are static and single-threaded; no
-allocation or duplicate descriptor table. Append seeks to live EOF
-before each write; it is not atomic across processes. Only the usual
+allocation or duplicate descriptor table. Only the usual
 r/w/a, optional b and optional + mode spellings are supported; exclusive
 open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
 fails, output fflush is a no-op, and fclose always releases its slot.
-After failed open, create fallback is permitted only for positively
-confirmed missing native stat, never permission/I/O failure or an existing
-file; this prevents an append/update from truncating a pre-existing file.
-Check-then-create is not atomic across arbitrary remote 9P servers.
-Native syscall failures map coarsely to EIO. C thread/TLS, signal-handler
+After failed open, what permits the create fallback depends on the
+mode, because native create may replace an existing file on some
+mounted trees. Append (a/a+) rests on the failed open's own error
+alone: the kernel refuses OAPPEND before crossing into a mounted
+tree, so its ENOENT is kernel-proven absence and its ENOSYS is the
+unsupported-append refusal, and no stat probe re-enters a mounted
+tree the kernel refused to cross into. Ordinary w/w+ opens can reach
+a 9P server, whose ENOENT-like error is not kernel-proven absence,
+so there only a stat probe's positive "missing" permits create; a
+present or unknown probe never creates over an existing file. The
+fallback is not atomic against a concurrent creator.
+fopen reports the refusal it met (ENOSYS, ENOENT, EACCES, ...), not a
+blanket EIO. C thread/TLS, signal-handler
 reentrancy remain follow-ups. See [native environment and exit](user-env-exit.md)
 for getenv/setenv and common C/C++ atexit.

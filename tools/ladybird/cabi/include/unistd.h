@@ -17,6 +17,17 @@ long sysconf(int);
 #define STDERR_FILENO 2
 int getpid(void);
 ssize_t write(int, const void*, size_t);
+/* #179, for LibCore: real Plan 9 fds, implemented in r9-cabi
+ * (fd.rs) over the Plan 9 syscalls. write (above) moved there too,
+ * replacing ak_shim.cpp's stdout/stderr-only version. */
+ssize_t read(int, void*, size_t);
+int close(int);
+long lseek(int, long, int);
+int dup(int);
+int dup2(int, int);
+int ftruncate(int, long);
+int unlink(const char*);
+int usleep(unsigned int);
 #ifdef __cplusplus
 }
 #endif

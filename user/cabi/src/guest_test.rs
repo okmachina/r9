@@ -51,3 +51,57 @@ extern "C" fn r9_tls_test_exec(valid: bool) -> i32 {
 extern "C" fn r9_tls_test_exit() -> ! {
     libc::exits("")
 }
+
+// The fd-flag guest regression (#191): fork, then exec cabismoke
+// in its cloexec-check mode naming the descriptor that was
+// created O_CLOEXEC and a control descriptor opened without it,
+// so the exec'd program can prove the first is closed and the
+// second survived. Same reason as the TLS hooks above: no
+// incomplete POSIX fork/exec/wait in the production C library.
+#[unsafe(no_mangle)]
+extern "C" fn r9_fd_test_fork() -> i32 {
+    libc::fork()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_fd_test_wait(pid: i32) -> bool {
+    libc::wait().is_some_and(|w| w.pid == pid && w.msg().is_empty())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_fd_test_exec_cloexec(cloexec_fd: i32, control_fd: i32) -> i32 {
+    use alloc::ffi::CString;
+    use alloc::format;
+    let (Ok(cloexec), Ok(control)) =
+        (CString::new(format!("{cloexec_fd}")), CString::new(format!("{control_fd}")))
+    else {
+        return -1;
+    };
+    libc::exec(c"/bin/cabismoke", &[c"cabismoke", c"cloexec-check", &cloexec, &control])
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_fd_test_exit() -> ! {
+    libc::exits("")
+}
+
+/// A native pipe for the append regression: no incomplete
+/// POSIX pipe() in the production C library, same reason as
+/// the fork/exec hooks above. Writes the read and write
+/// descriptors through the out pointers, 0 on success.
+///
+/// # Safety
+/// Both pointers are writable ints.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_fd_test_pipe(read_fd: *mut i32, write_fd: *mut i32) -> i32 {
+    let mut fds = [-1; 2];
+    if libc::pipe(&mut fds) < 0 {
+        return -1;
+    }
+    // SAFETY: caller contract above.
+    unsafe {
+        read_fd.write(fds[0]);
+        write_fd.write(fds[1]);
+    }
+    0
+}

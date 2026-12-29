@@ -18,6 +18,23 @@
 #define ENOSYS 38
 #define ERANGE 34
 #define EOVERFLOW 75
+/* #179, for LibCore: values are the usual Linux numbers; r9-cabi
+ * maps Plan 9 error strings onto ENOENT/EACCES/EEXIST/EIO only
+ * (fd.rs), the rest name errors LibCore code checks for. */
+#define EACCES 13
+#define EFAULT 14
+#define EEXIST 17
+#define ENOTDIR 20
+#define EISDIR 21
+#define EFBIG 27
+#define ENOSPC 28
+#define EPIPE 32
+#define ENAMETOOLONG 36
+#define ENOTEMPTY 39
+#define ELOOP 40
+#define EWOULDBLOCK EAGAIN
+#define EMSGSIZE 90
+#define ENOTCONN 107
 #ifdef __cplusplus
 extern "C" {
 #endif
