@@ -786,6 +786,50 @@ mod native {
         if n < 0 { fail_from_errstr(-1) } else { n }
     }
 
+    /// # Safety
+    /// `buf` describes `count` writable bytes.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn pread(fd: c_int, buf: *mut c_void, count: usize, offset: c_long) -> isize {
+        if buf.is_null() && count > 0 {
+            return fail(EINVAL, -1);
+        }
+        if offset < 0 {
+            return fail(EINVAL, -1);
+        }
+        if path_only_flag(fd) {
+            return fail(EBADF, -1);
+        }
+        // Plan 9 pread at an explicit offset does not move the
+        // channel offset, which is exactly POSIX pread (#239,
+        // LibCore/AnonymousBuffer snapshot).
+        // SAFETY: caller contract above; pread_raw forms no slice.
+        let n = unsafe { libc::pread_raw(fd, buf.cast(), count, offset) };
+        if n < 0 { fail_from_errstr(-1) } else { n }
+    }
+
+    /// # Safety
+    /// `buf` describes `count` readable bytes.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn pwrite(
+        fd: c_int,
+        buf: *const c_void,
+        count: usize,
+        offset: c_long,
+    ) -> isize {
+        if buf.is_null() && count > 0 {
+            return fail(EINVAL, -1);
+        }
+        if offset < 0 {
+            return fail(EINVAL, -1);
+        }
+        if path_only_flag(fd) {
+            return fail(EBADF, -1);
+        }
+        // SAFETY: caller contract above; pwrite_raw forms no slice.
+        let n = unsafe { libc::pwrite_raw(fd, buf.cast(), count, offset) };
+        if n < 0 { fail_from_errstr(-1) } else { n }
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn lseek(fd: c_int, offset: c_long, whence: c_int) -> c_long {
         if path_only_flag(fd) {

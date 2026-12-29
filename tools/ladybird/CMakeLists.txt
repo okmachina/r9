@@ -98,9 +98,23 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     # RasterizerData.cpp is byte-identical at the pin; its closure
     # is AK Atomic/Once/NonnullOwnPtr/kmalloc (vendored). Color.h
     # is header-only here: Color.cpp needs LibIPC Encoder/Decoder
-    # (Dot #216), and Point/Rect/Size need generated IPC codecs
-    # (compile_ipc in upstream/LibGfx/CMakeLists.txt) — GAPS.md.
-    upstream/LibGfx/RasterizerData.cpp)
+    # (Dot #216) — GAPS.md.
+    upstream/LibGfx/RasterizerData.cpp
+    # LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
+    # LibCore/AnonymousBuffer, byte-identical at the pin.
+    # Point/Rect/Size headers include generated *Codecs.h
+    # (compile_ipc); libgfx_shim/ carries labelled absence headers
+    # declaring no encode/decode until Dot's LibIPC #216/#235 lands
+    # the real generated codecs — no wire format is faked here.
+    # ShareableBitmap.cpp is not vendored (LibIPC Encoder/Decoder/
+    # File), so Bitmap::to_shareable_bitmap is not linkable, and
+    # anon_create/mmap are ENOSYS shims, so create_shareable fails
+    # closed — GAPS.md.
+    upstream/LibGfx/Bitmap.cpp
+    upstream/LibGfx/Point.cpp
+    upstream/LibGfx/Rect.cpp
+    upstream/LibGfx/Size.cpp
+    upstream/LibCore/AnonymousBuffer.cpp)
 include(GenerateExportHeader)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
@@ -123,6 +137,7 @@ generate_export_header(libwebcommon_preferred_color_scheme
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
+    ${CMAKE_CURRENT_SOURCE_DIR}/libgfx_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/libthreading_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf

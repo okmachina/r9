@@ -21,6 +21,11 @@ ssize_t write(int, const void*, size_t);
  * (fd.rs) over the Plan 9 syscalls. write (above) moved there too,
  * replacing ak_shim.cpp's stdout/stderr-only version. */
 ssize_t read(int, void*, size_t);
+/* #239, for LibCore/AnonymousBuffer: Plan 9 pread/pwrite at an
+ * explicit offset (r9-cabi fd.rs over the native syscalls). */
+typedef long off_t;
+ssize_t pread(int, void*, size_t, off_t);
+ssize_t pwrite(int, const void*, size_t, off_t);
 int close(int);
 long lseek(int, long, int);
 int dup(int);

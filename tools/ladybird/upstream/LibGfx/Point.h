@@ -1,0 +1,198 @@
+/*
+ * Copyright (c) 2018-2021, Andreas Kling <andreas@ladybird.org>
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#pragma once
+
+#include <AK/Format.h>
+#include <AK/StdLibExtras.h>
+#include <LibGfx/Forward.h>
+#include <math.h>
+
+namespace Gfx {
+
+template<typename T>
+class Point {
+public:
+    Point() = default;
+
+    constexpr Point(T x, T y)
+        : m_x(x)
+        , m_y(y)
+    {
+    }
+
+    template<typename U>
+    constexpr Point(U x, U y)
+        : m_x(x)
+        , m_y(y)
+    {
+    }
+
+    template<typename U>
+    explicit Point(Point<U> const& other)
+        : m_x(other.x())
+        , m_y(other.y())
+    {
+    }
+
+    [[nodiscard]] constexpr ALWAYS_INLINE T x() const { return m_x; }
+    [[nodiscard]] constexpr ALWAYS_INLINE T y() const { return m_y; }
+
+    ALWAYS_INLINE void set_x(T x) { m_x = x; }
+    ALWAYS_INLINE void set_y(T y) { m_y = y; }
+
+    [[nodiscard]] ALWAYS_INLINE bool is_zero() const { return m_x == 0 && m_y == 0; }
+
+    void translate_by(T dx, T dy)
+    {
+        m_x += dx;
+        m_y += dy;
+    }
+
+    ALWAYS_INLINE void translate_by(T dboth) { translate_by(dboth, dboth); }
+    ALWAYS_INLINE void translate_by(Point<T> const& delta) { translate_by(delta.x(), delta.y()); }
+
+    void scale_by(T dx, T dy)
+    {
+        m_x *= dx;
+        m_y *= dy;
+    }
+
+    ALWAYS_INLINE void scale_by(T dboth) { scale_by(dboth, dboth); }
+    ALWAYS_INLINE void scale_by(Point<T> const& delta) { scale_by(delta.x(), delta.y()); }
+
+    [[nodiscard]] Point<T> translated(Point<T> const& delta) const
+    {
+        Point<T> point = *this;
+        point.translate_by(delta);
+        return point;
+    }
+
+    [[nodiscard]] Point<T> translated(T dx, T dy) const
+    {
+        Point<T> point = *this;
+        point.translate_by(dx, dy);
+        return point;
+    }
+
+    [[nodiscard]] Point<T> translated(T dboth) const
+    {
+        Point<T> point = *this;
+        point.translate_by(dboth, dboth);
+        return point;
+    }
+
+    [[nodiscard]] Point<T> scaled(T dboth) const
+    {
+        Point<T> point = *this;
+        point.scale_by(dboth);
+        return point;
+    }
+
+    [[nodiscard]] Point<T> scaled(Point<T> const& delta) const
+    {
+        Point<T> point = *this;
+        point.scale_by(delta);
+        return point;
+    }
+
+    [[nodiscard]] Point<T> scaled(T sx, T sy) const
+    {
+        Point<T> point = *this;
+        point.scale_by(sx, sy);
+        return point;
+    }
+
+    template<class U>
+    [[nodiscard]] bool operator==(Point<U> const& other) const
+    {
+        return x() == other.x() && y() == other.y();
+    }
+
+    [[nodiscard]] Point<T> operator+(Point<T> const& other) const { return { m_x + other.m_x, m_y + other.m_y }; }
+
+    Point<T>& operator+=(Point<T> const& other)
+    {
+        m_x += other.m_x;
+        m_y += other.m_y;
+        return *this;
+    }
+
+    [[nodiscard]] Point<T> operator-() const { return { -m_x, -m_y }; }
+
+    [[nodiscard]] Point<T> operator-(Point<T> const& other) const { return { m_x - other.m_x, m_y - other.m_y }; }
+
+    Point<T>& operator-=(Point<T> const& other)
+    {
+        m_x -= other.m_x;
+        m_y -= other.m_y;
+        return *this;
+    }
+
+    [[nodiscard]] Point<T> operator*(T factor) const { return { m_x * factor, m_y * factor }; }
+
+    Point<T>& operator*=(T factor)
+    {
+        m_x *= factor;
+        m_y *= factor;
+        return *this;
+    }
+
+    [[nodiscard]] Point<T> operator/(T factor) const { return { m_x / factor, m_y / factor }; }
+
+    Point<T>& operator/=(T factor)
+    {
+        m_x /= factor;
+        m_y /= factor;
+        return *this;
+    }
+
+    template<typename U>
+    requires(!IsSame<T, U>)
+    [[nodiscard]] Point<U> to_type() const
+    {
+        return Point<U>(*this);
+    }
+
+    template<typename U>
+    [[nodiscard]] Point<U> to_rounded() const
+    {
+        return Point<U>(roundf(x()), roundf(y()));
+    }
+
+    [[nodiscard]] ByteString to_byte_string() const;
+
+private:
+    T m_x { 0 };
+    T m_y { 0 };
+};
+using IntPoint = Point<int>;
+using FloatPoint = Point<float>;
+
+}
+
+namespace AK {
+
+template<typename T>
+struct Formatter<Gfx::Point<T>> : Formatter<FormatString> {
+    ErrorOr<void> format(FormatBuilder& builder, Gfx::Point<T> const& value)
+    {
+        return Formatter<FormatString>::format(builder, "[{},{}]"sv, value.x(), value.y());
+    }
+};
+
+}
+
+#include <LibGfx/PointCodecs.h>
+
+template<typename T>
+struct AK::Traits<Gfx::Point<T>> : public AK::DefaultTraits<Gfx::Point<T>> {
+    static constexpr bool is_trivial() { return false; }
+    static unsigned hash(Gfx::Point<T> const& point)
+    {
+        return pair_int_hash(AK::Traits<T>::hash(point.x()), AK::Traits<T>::hash(point.y()));
+    }
+};

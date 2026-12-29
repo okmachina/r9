@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -208,7 +209,31 @@ ErrorOr<void> sleep_ms(u32 milliseconds)
     return {};
 }
 
+ErrorOr<int> anon_create(size_t, int, AllowSealing)
+{
+    // No anonymous shared-memory object on r9 yet (no memfd/segment
+    // device): AnonymousBuffer::create_with_size, and with it
+    // Bitmap::create_shareable, fails closed ENOSYS rather than
+    // returning a heap buffer dressed as shareable memory (#239).
+    return Error::from_syscall("anon_create"sv, ENOSYS);
+}
+
 } // namespace Core::System
+
+// No mmap on r9 yet (#239): AnonymousBufferImpl::create surfaces
+// this as an Error; a heap allocation here would silently break
+// the sharing contract the mapping exists for.
+extern "C" void* mmap(void*, size_t, int, int, int, off_t)
+{
+    errno = ENOSYS;
+    return MAP_FAILED;
+}
+
+extern "C" int munmap(void*, size_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
 
 // No file locking on r9: File::try_lock_until_closed surfaces this
 // as an error, honestly, instead of a lock that locks nothing.
