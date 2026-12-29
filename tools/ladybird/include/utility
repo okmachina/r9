@@ -29,4 +29,6 @@ template <typename A, typename B> struct pair {
     template <typename U, typename V> constexpr pair(const pair<U, V>& o) : first(o.first), second(o.second) {}
 };
 template <typename A, typename B> constexpr pair<A, B> make_pair(A a, B b) { return pair<A, B>(move(a), move(b)); }
+template <typename T> T&& declval() noexcept;
+[[noreturn]] inline void unreachable() { __builtin_unreachable(); }
 } // namespace std

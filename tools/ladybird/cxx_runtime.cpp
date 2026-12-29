@@ -470,3 +470,38 @@ extern "C" void r9_cxx_init() {
 extern "C" void r9_cxx_fini() {
     __cxa_finalize(nullptr);
 }
+
+// Emulated TLS (#170): upstream AK uses thread_local (ThreadID,
+// Format windows_errors cache). r9 user programs have no PT_TLS /
+// TPIDR setup yet (Dot #156 owns real TLS); until then -femulated-tls
+// plus this single-threaded __emutls_get_address gives correct
+// semantics for the one thread that exists. When real TLS lands,
+// drop -femulated-tls and this function.
+namespace {
+struct EmutlsControl {
+    unsigned long long size;
+    unsigned long long align;
+    void* object; // offset or pointer, per ABI: if object != 0 after
+                  // first call it holds the allocated address
+    void* templ;
+};
+} // namespace
+extern "C" void* __emutls_get_address(void* control_ptr)
+{
+    auto* control = static_cast<EmutlsControl*>(control_ptr);
+    if (!control->object) {
+        size_t align = control->align ? static_cast<size_t>(control->align) : alignof(void*);
+        size_t alloc_align = align < sizeof(void*) ? sizeof(void*) : align;
+        size_t alloc_size = control->size ? static_cast<size_t>(control->size) : 1;
+        alloc_size = (alloc_size + alloc_align - 1) / alloc_align * alloc_align;
+        void* mem = aligned_alloc(alloc_align, alloc_size);
+        if (!mem)
+            abort();
+        if (control->templ)
+            __builtin_memcpy(mem, control->templ, static_cast<size_t>(control->size));
+        else
+            __builtin_memset(mem, 0, static_cast<size_t>(control->size));
+        control->object = mem;
+    }
+    return control->object;
+}

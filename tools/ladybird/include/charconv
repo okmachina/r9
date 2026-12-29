@@ -1,0 +1,13 @@
+// Freestanding C++ subset for r9 (#170): chars_format/to_chars_result
+// types for vendored zmij (which provides the actual conversions).
+// Hand-written, not libc++; std::to_chars itself is not provided.
+#pragma once
+#include <system_error>
+namespace std {
+enum class chars_format { scientific = 1, fixed = 2, hex = 4, general = fixed | scientific };
+struct to_chars_result {
+    char* ptr;
+    errc ec;
+    friend bool operator==(to_chars_result const&, to_chars_result const&) = default;
+};
+} // namespace std

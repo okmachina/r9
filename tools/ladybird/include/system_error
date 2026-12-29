@@ -1,0 +1,18 @@
+// Freestanding C++ subset for r9 (#170): std::errc values matching
+// cabi errno.h numbering, for vendored zmij. Hand-written, not libc++.
+#pragma once
+namespace std {
+enum class errc {
+    success = 0,
+    no_such_file_or_directory = 2,
+    interrupted = 4,
+    io_error = 5,
+    resource_unavailable_try_again = 11,
+    not_enough_memory = 12,
+    invalid_argument = 22,
+    too_many_files_open = 24,
+    result_out_of_range = 34,
+    function_not_supported = 38,
+    value_too_large = 75,
+};
+} // namespace std
