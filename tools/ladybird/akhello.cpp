@@ -10,6 +10,7 @@
 #include <AK/Checked.h>
 #include <AK/Error.h>
 #include <AK/Optional.h>
+#include <AK/Random.h>
 #include <AK/Format.h>
 #include <AK/String.h>
 #include <AK/StringBuilder.h>
@@ -332,6 +333,24 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    // AK::fill_with_random over #c/random (#174/#201): two
+    // fills are neither all-zero nor equal. (Equality of two
+    // honest 32-byte fills is a 2^-256 event, not a flake.)
+    {
+        u8 first[32] = {};
+        u8 second[32] = {};
+        AK::fill_with_random({ first, sizeof(first) });
+        AK::fill_with_random({ second, sizeof(second) });
+        bool any_nonzero = false;
+        bool differ = false;
+        for (size_t i = 0; i < sizeof(first); ++i) {
+            any_nonzero |= first[i] != 0;
+            differ |= first[i] != second[i];
+        }
+        expect(any_nonzero && differ, "fill_with_random predictable or empty");
+        print_line("akhello: AK::fill_with_random #c/random ok");
+    }
 
     // LibCore closure (#179): pinned upstream Core::File/Handle/
     // ElapsedTimer over r9-cabi's Plan 9 fd surface. The writable

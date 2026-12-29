@@ -4,9 +4,11 @@
  * open/create. O_* values are the usual Linux numbers, matching
  * libcore_shim/fcntl.h. Semantics Plan 9 cannot honour fail
  * honestly: O_CREAT|O_EXCL is ENOSYS (no atomic create-exclusive
- * primitive yet), and O_NONBLOCK is accepted only for
- * directories and the seekable regular trees, ENOSYS for devices
- * whose I/O may block. O_NOFOLLOW is a no-op (Plan 9 namespaces
+ * primitive yet), and O_NONBLOCK is accepted only on the
+ * kernel's seekable regular trees (boot, /env — verified by
+ * kernel device letter, not stat metadata), ENOSYS for devices
+ * whose I/O may block and for mounted trees. F_GETFD/F_SETFD
+ * are ENOSYS (no per-descriptor cloexec query/change). O_NOFOLLOW is a no-op (Plan 9 namespaces
  * have no symlinks). */
 #ifndef R9_CABI_FCNTL_H
 #define R9_CABI_FCNTL_H

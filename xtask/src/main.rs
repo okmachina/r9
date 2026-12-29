@@ -727,7 +727,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 90] = [
+const SHELL_INPUT: [&[u8]; 91] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -856,6 +856,10 @@ const SHELL_INPUT: [&[u8]; 90] = [
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
+    // O_NONBLOCK through the mount: exportfs stat claims the
+    // boot tree's '/', the kernel channel is a mount, so cabi
+    // must refuse on the kernel device letter (#191).
+    b"cabismoke nonblock-mount\r",
     b"ls /bin\r",
     b"chmod 600 /bin/echo\r",
     b"chmod 600 '#s/boot'\r",
@@ -1044,7 +1048,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 139] = [
+const SERVE_OUTPUT: [&str; 142] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1151,6 +1155,7 @@ const SERVE_OUTPUT: [&str; 139] = [
     "akhello: AK::Format ok",
     "akhello: posix_memalign + partial_ordering regressions ok",
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
+    "akhello: AK::fill_with_random #c/random ok",
     "akhello: LibCore ElapsedTimer + sleep_ms ok",
     "akhello: LibCore File write/read/seek/stat ok",
     "akhello: LibCore File append/buffered ok",
@@ -1160,6 +1165,8 @@ const SERVE_OUTPUT: [&str; 139] = [
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
+    "% cabismoke nonblock-mount",
+    "cabi: nonblock mount refused ok",
     "% ls /bin",
     "akhello",
     "bind",

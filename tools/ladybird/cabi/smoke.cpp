@@ -239,7 +239,34 @@ void fd_flags_test() {
     errno = 0;
     check(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == ENOSYS,
           "fcntl nonblock console refused");
+    // The console has no stat; fcntl must still tell a valid
+    // descriptor from a bad one (kernel fd listing, not fstat),
+    // and F_GETFD/F_SETFD refuse rather than pretend a
+    // close-on-exec state the kernel cannot query or set.
+    check(fcntl(fd, F_GETFL) == 0, "fcntl getfl console");
+    errno = 0;
+    check(fcntl(fd, F_GETFD) == -1 && errno == ENOSYS, "fcntl getfd refused");
+    errno = 0;
+    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 && errno == ENOSYS,
+          "fcntl setfd refused");
+    errno = 0;
+    check(fcntl(200, F_GETFL) == -1 && errno == EBADF, "fcntl bad fd");
     check(close(fd) == 0, "console close");
+    // F_SETFL status flags are shared by dup aliases of one
+    // open description: enabling O_APPEND through the original
+    // makes a write through the duplicate append, not overwrite
+    // at the shared offset.
+    fd = open(path, O_RDWR);
+    int alias = dup(fd);
+    check(fd >= 3 && alias >= 3, "append alias dup");
+    check(fcntl(fd, F_SETFL, O_APPEND) == 0, "append alias setfl");
+    check((fcntl(alias, F_GETFL) & O_APPEND) != 0, "append alias getfl shared");
+    check(lseek(alias, 0, SEEK_SET) == 0 && write(alias, "!", 1) == 1,
+          "append alias write");
+    check(lseek(fd, 0, SEEK_SET) == 0 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0,
+          "append alias appended");
+    check(close(alias) == 0 && close(fd) == 0, "append alias close");
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
     // OCEXEC), opens the sentinel without it as a control, and
@@ -386,6 +413,20 @@ bool not_before(timespec a, timespec b) {
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
     check(compiler_ctor_ran && !manual_callbacks_done, "production C++ constructor");
+    if (argc == 2 && strcmp(argv[1], "nonblock-mount") == 0) {
+        // Run after exportfs is mounted over /bin (xtask serve
+        // smoke): the served stat claims the boot tree's '/',
+        // but the channel is a mount, so O_NONBLOCK must refuse
+        // on the kernel device letter, while a plain open of
+        // the same file works.
+        errno = 0;
+        check(open("/bin/echo", O_RDONLY | O_NONBLOCK) == -1 && errno == ENOSYS,
+              "nonblock mounted file accepted on server metadata");
+        int fd = open("/bin/echo", O_RDONLY);
+        check(fd >= 3 && close(fd) == 0, "mounted file plain open");
+        check(puts("cabi: nonblock mount refused ok") >= 0, "nonblock mount marker");
+        _Exit(0);
+    }
     if (argc == 4 && strcmp(argv[1], "cloexec-check") == 0) {
         auto parse_fd = [](const char* text) {
             int value = 0;
