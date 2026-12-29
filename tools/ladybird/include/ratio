@@ -1,0 +1,11 @@
+// Freestanding C++ subset for r9 (#138): ratio without reduction
+// arithmetic (only the periods chrono uses).
+#pragma once
+#include <cstdint>
+namespace std { using intmax_t = long long; }
+namespace std {
+template <intmax_t N, intmax_t D = 1> struct ratio {
+    static constexpr intmax_t num = N;
+    static constexpr intmax_t den = D;
+};
+} // namespace std

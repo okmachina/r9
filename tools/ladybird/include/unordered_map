@@ -1,0 +1,183 @@
+// Freestanding C++ subset for r9 (#138). Open addressing, linear
+// probing, power-of-two table, tombstones, rehash at 70% load.
+// Growth is driven by live load only: tombstone-heavy churn
+// rehashes at the existing capacity instead of doubling forever.
+// Iterators invalidated by insert/rehash/erase. No allocator.
+#pragma once
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+#include <stdio.h>
+#include <stdlib.h>
+namespace std {
+namespace detail {
+// Checked capacity arithmetic for unordered_map::reserve: the
+// largest power-of-two table whose slots fit in size_t, the usable
+// (70% load) element count of a table, and the table size a reserve
+// request needs -- 0 when the request is impossible, so reserve can
+// abort explicitly instead of doubling cap until it wraps to zero
+// and looping forever. constexpr so the overflow case is testable
+// at compile time (the abort itself cannot run in the guest).
+constexpr size_t unordered_map_usable(size_t cap) noexcept {
+    return cap / 10 * 7 + (cap % 10) * 7 / 10;
+}
+constexpr size_t unordered_map_max_capacity(size_t slot_size) noexcept {
+    size_t limit = static_cast<size_t>(-1) / slot_size;
+    size_t cap = 8;
+    if (cap > limit) return 0;
+    while (cap <= limit / 2) cap *= 2;
+    return cap;
+}
+constexpr size_t unordered_map_capacity_for(size_t n, size_t slot_size) noexcept {
+    size_t max_cap = unordered_map_max_capacity(slot_size);
+    if (max_cap == 0 || n > unordered_map_usable(max_cap)) return 0;
+    size_t cap = 8;
+    while (unordered_map_usable(cap) < n) cap *= 2;
+    return cap;
+}
+// What an insert of a new key must do about the table, given the
+// occupied-slot count (live + tombstones), the live count and the
+// capacity. Tombstones alone never grow the table: when used slots
+// reach the 70% bound but the live load still fits, rehashing at
+// the existing capacity drops the tombstones and the insert
+// proceeds -- including at the maximum capacity, where doubling is
+// impossible but a same-capacity rehash is not. The table doubles
+// only when the live load itself reaches the bound, and overflow
+// is reported only when even that is impossible. constexpr so the
+// maximum-capacity cases are testable without allocating them.
+enum class unordered_map_insert_action { none, rehash_same, grow, overflow };
+constexpr unordered_map_insert_action unordered_map_insert_plan(
+    size_t used, size_t live, size_t cap, size_t slot_size) noexcept {
+    if (used < unordered_map_usable(cap))
+        return unordered_map_insert_action::none;
+    if (live < unordered_map_usable(cap))
+        return unordered_map_insert_action::rehash_same;
+    if (cap > unordered_map_max_capacity(slot_size) / 2)
+        return unordered_map_insert_action::overflow;
+    return unordered_map_insert_action::grow;
+}
+} // namespace detail
+template <typename K, typename V, typename Hash = hash<K>, typename Eq = equal_to<K>>
+class unordered_map {
+    using Node = pair<const K, V>;
+    struct Slot { unique_ptr<Node> node; bool tomb = false; };
+    vector<Slot> slots_;
+    size_t size_ = 0, used_ = 0;
+    Hash hash_{}; Eq eq_{};
+    size_t mask() const noexcept { return slots_.size() - 1; }
+    void rehash(size_t cap) {
+        vector<Slot> old; old.swap(slots_);
+        slots_.resize(cap);
+        used_ = size_;
+        for (auto& s : old) if (s.node) place(move(s.node));
+    }
+    void place(unique_ptr<Node> n) {
+        size_t i = hash_(n->first) & mask();
+        while (slots_[i].node) i = (i + 1) & mask();
+        slots_[i].node = move(n); slots_[i].tomb = false;
+    }
+    Slot* find_slot(const K& k) {
+        if (slots_.empty()) return nullptr;
+        size_t i = hash_(k) & mask();
+        while (true) {
+            Slot& s = slots_[i];
+            if (s.node && eq_(s.node->first, k)) return &s;
+            if (!s.node && !s.tomb) return nullptr;
+            i = (i + 1) & mask();
+        }
+    }
+    const Slot* find_slot(const K& k) const { return const_cast<unordered_map*>(this)->find_slot(k); }
+public:
+    using key_type = K; using mapped_type = V; using value_type = Node; using size_type = size_t;
+    struct iterator {
+        Slot* p = nullptr; Slot* last = nullptr;
+        Node& operator*() const { return *p->node; }
+        Node* operator->() const { return p->node.get(); }
+        iterator& operator++() { do { ++p; } while (p != last && !p->node); return *this; }
+        iterator operator++(int) { auto t = *this; ++*this; return t; }
+        bool operator==(iterator o) const { return p == o.p; }
+        bool operator!=(iterator o) const { return p != o.p; }
+    };
+    struct const_iterator {
+        const Slot* p = nullptr; const Slot* last = nullptr;
+        const Node& operator*() const { return *p->node; }
+        const Node* operator->() const { return p->node.get(); }
+        const_iterator& operator++() { do { ++p; } while (p != last && !p->node); return *this; }
+        const_iterator operator++(int) { auto t = *this; ++*this; return t; }
+        bool operator==(const_iterator o) const { return p == o.p; }
+        bool operator!=(const_iterator o) const { return p != o.p; }
+    };
+    unordered_map() = default;
+    // Hash/Eq state travels with the bucket storage in every copy,
+    // move and swap: a stateful hasher's bucket mapping is part of
+    // the table's invariant, so transferring slots without the
+    // functors that placed them makes lookup miss existing keys.
+    unordered_map(const unordered_map& o) : hash_(o.hash_), eq_(o.eq_) { for (auto& kv : o) insert(kv); }
+    unordered_map(unordered_map&& o) noexcept : slots_(move(o.slots_)), size_(o.size_), used_(o.used_), hash_(move(o.hash_)), eq_(move(o.eq_)) { o.size_ = o.used_ = 0; }
+    unordered_map& operator=(const unordered_map& o) { if (this != &o) { unordered_map t(o); swap(t); } return *this; }
+    unordered_map& operator=(unordered_map&& o) noexcept { if (this != &o) { slots_ = move(o.slots_); size_ = o.size_; used_ = o.used_; hash_ = move(o.hash_); eq_ = move(o.eq_); o.size_ = o.used_ = 0; } return *this; }
+    void swap(unordered_map& o) noexcept { slots_.swap(o.slots_); std::swap(size_, o.size_); std::swap(used_, o.used_); std::swap(hash_, o.hash_); std::swap(eq_, o.eq_); }
+    size_type size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+    size_type bucket_count() const noexcept { return slots_.size(); }
+    void clear() noexcept { for (auto& s : slots_) { s.node.reset(); s.tomb = false; } size_ = used_ = 0; }
+    size_type max_size() const noexcept {
+        return detail::unordered_map_usable(detail::unordered_map_max_capacity(sizeof(Slot)));
+    }
+    void reserve(size_type n) {
+        size_t cap = detail::unordered_map_capacity_for(n, sizeof(Slot));
+        if (cap == 0) { ::fputs("cxx: unordered_map reserve size overflow""\n", stderr); ::abort(); }
+        if (cap > slots_.size()) rehash(cap);
+    }
+    iterator begin() noexcept { iterator it{slots_.data(), slots_.data() + slots_.size()}; while (it.p != it.last && !it.p->node) ++it.p; return it; }
+    iterator end() noexcept { return {slots_.data() + slots_.size(), slots_.data() + slots_.size()}; }
+    const_iterator begin() const noexcept { const_iterator it{slots_.data(), slots_.data() + slots_.size()}; while (it.p != it.last && !it.p->node) ++it.p; return it; }
+    const_iterator end() const noexcept { return {slots_.data() + slots_.size(), slots_.data() + slots_.size()}; }
+    iterator find(const K& k) { Slot* s = find_slot(k); return s ? iterator{s, slots_.data() + slots_.size()} : end(); }
+    const_iterator find(const K& k) const { const Slot* s = find_slot(k); return s ? const_iterator{s, slots_.data() + slots_.size()} : end(); }
+    bool contains(const K& k) const { return find_slot(k) != nullptr; }
+    pair<iterator, bool> insert(const value_type& v) {
+        if (Slot* s = find_slot(v.first)) return {iterator{s, slots_.data() + slots_.size()}, false};
+        if (slots_.empty()) rehash(8);
+        else if (used_ >= detail::unordered_map_usable(slots_.size())) {
+            // used_ counts tombstones: churn must not double the
+            // table when the live load still fits (see
+            // detail::unordered_map_insert_plan). Rehashing at the
+            // same capacity clears the tombstones; doubling is for
+            // live load only.
+            using detail::unordered_map_insert_action;
+            switch (detail::unordered_map_insert_plan(
+                        used_, size_, slots_.size(), sizeof(Slot))) {
+            case unordered_map_insert_action::rehash_same:
+                rehash(slots_.size());
+                break;
+            case unordered_map_insert_action::grow:
+                rehash(slots_.size() * 2);
+                break;
+            case unordered_map_insert_action::overflow:
+                ::fputs("cxx: unordered_map size overflow""\n", stderr);
+                ::abort();
+            case unordered_map_insert_action::none:
+                break;
+            }
+        }
+        size_t i = hash_(v.first) & mask();
+        while (slots_[i].node) i = (i + 1) & mask();
+        if (!slots_[i].tomb) ++used_;
+        slots_[i].tomb = false;
+        slots_[i].node = make_unique<Node>(v.first, v.second);
+        ++size_;
+        return {iterator{&slots_[i], slots_.data() + slots_.size()}, true};
+    }
+    template <typename... A> pair<iterator, bool> emplace(A&&... a) { return insert(Node(forward<A>(a)...)); }
+    V& operator[](const K& k) { return insert(Node(k, V{})).first->second; }
+    size_type erase(const K& k) {
+        Slot* s = find_slot(k);
+        if (!s) return 0;
+        s->node.reset(); s->tomb = true; --size_;
+        return 1;
+    }
+};
+} // namespace std

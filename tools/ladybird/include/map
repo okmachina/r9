@@ -1,0 +1,85 @@
+// Freestanding C++ subset for r9 (#138). Sorted-vector map: O(log n)
+// lookup, O(n) insert/erase. Iterators invalidated by insert/erase
+// (documented; AK HashMap-style use only). No allocator/exceptions.
+#pragma once
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+namespace std {
+template <typename K, typename V, typename Compare = less<K>>
+class map {
+    using Node = pair<const K, V>;
+    vector<unique_ptr<Node>> items_;
+    Compare cmp_{};
+    size_t lower(const K& k) const {
+        size_t lo = 0, hi = items_.size();
+        while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (cmp_(items_[mid]->first, k)) lo = mid + 1; else hi = mid; }
+        return lo;
+    }
+    bool equiv(const K& a, const K& b) const { return !cmp_(a, b) && !cmp_(b, a); }
+public:
+    using key_type = K; using mapped_type = V; using value_type = Node; using size_type = size_t;
+    struct iterator {
+        Node** p = nullptr;
+        Node& operator*() const { return **p; }
+        Node* operator->() const { return *p; }
+        iterator& operator++() { ++p; return *this; }
+        iterator operator++(int) { auto t = *this; ++p; return t; }
+        iterator& operator--() { --p; return *this; }
+        bool operator==(iterator o) const { return p == o.p; }
+        bool operator!=(iterator o) const { return p != o.p; }
+    };
+    struct const_iterator {
+        Node* const* p = nullptr;
+        const Node& operator*() const { return **p; }
+        const Node* operator->() const { return *p; }
+        const_iterator& operator++() { ++p; return *this; }
+        const_iterator operator++(int) { auto t = *this; ++p; return t; }
+        bool operator==(const_iterator o) const { return p == o.p; }
+        bool operator!=(const_iterator o) const { return p != o.p; }
+    };
+    map() = default;
+    explicit map(const Compare& cmp) : cmp_(cmp) {}
+    // Comparator state is part of the ordering invariant: the nodes
+    // are sorted under o's cmp_, so a copy must carry that cmp_, not
+    // a default-constructed one, or lower()/contains() search under
+    // a different order than the storage was sorted by.
+    map(const map& o) : cmp_(o.cmp_) { for (auto& n : o.items_) items_.push_back(make_unique<Node>(n->first, n->second)); }
+    map(map&&) noexcept = default;
+    map& operator=(const map& o) {
+        if (this != &o) { map t(o); items_.swap(t.items_); swap(cmp_, t.cmp_); }
+        return *this;
+    }
+    map& operator=(map&&) noexcept = default;
+    size_type size() const noexcept { return items_.size(); }
+    bool empty() const noexcept { return items_.empty(); }
+    void clear() noexcept { items_.clear(); }
+    iterator begin() noexcept { return {reinterpret_cast<Node**>(items_.data())}; }
+    iterator end() noexcept { return {reinterpret_cast<Node**>(items_.data()) + items_.size()}; }
+    const_iterator begin() const noexcept { return {reinterpret_cast<Node* const*>(items_.data())}; }
+    const_iterator end() const noexcept { return {reinterpret_cast<Node* const*>(items_.data()) + items_.size()}; }
+    iterator find(const K& k) { size_t i = lower(k); return i < size() && equiv(items_[i]->first, k) ? iterator{begin().p + i} : end(); }
+    const_iterator find(const K& k) const { size_t i = lower(k); return i < size() && equiv(items_[i]->first, k) ? const_iterator{begin().p + i} : end(); }
+    bool contains(const K& k) const { return find(k) != end(); }
+    size_type count(const K& k) const { return contains(k) ? 1 : 0; }
+    pair<iterator, bool> insert(const value_type& v) {
+        size_t i = lower(v.first);
+        if (i < size() && equiv(items_[i]->first, v.first)) return {iterator{begin().p + i}, false};
+        items_.push_back(nullptr);
+        for (size_t j = size() - 1; j > i; --j) items_[j] = move(items_[j - 1]);
+        items_[i] = make_unique<Node>(v.first, v.second);
+        return {iterator{begin().p + i}, true};
+    }
+    template <typename... A> pair<iterator, bool> emplace(A&&... a) { return insert(Node(forward<A>(a)...)); }
+    V& operator[](const K& k) { auto r = insert(Node(k, V{})); return r.first->second; }
+    size_type erase(const K& k) {
+        size_t i = lower(k);
+        if (i >= size() || !equiv(items_[i]->first, k)) return 0;
+        for (size_t j = i; j + 1 < size(); ++j) items_[j] = move(items_[j + 1]);
+        items_.pop_back();
+        return 1;
+    }
+};
+} // namespace std
