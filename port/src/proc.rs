@@ -660,6 +660,36 @@ pub(crate) fn qunlock<A: ProcArch>(q: &QLock) {
 /// the process's own timer wakes it at the deadline.  A process can't exit
 /// while it's here, so the timer is always removed before it's reaped.
 pub fn tsleep<A: ProcArch>(r: &Rendez, cond: impl Fn() -> bool, d: Duration) {
+    try_tsleep::<A>(r, cond, d).expect("kernel sleep deadline is outside the clock range");
+}
+
+/// The fallible relative variant for a duration supplied by userspace.
+pub fn try_tsleep<A: ProcArch>(
+    r: &Rendez,
+    cond: impl Fn() -> bool,
+    d: Duration,
+) -> crate::Result<()> {
+    sleep_with_timer::<A>(r, cond, Mode::Relative(d))
+}
+
+/// Wait until an already-validated absolute deadline, or the condition.
+/// A deadline that has passed between the scan and the arm returns promptly.
+pub fn tsleep_until<A: ProcArch>(
+    r: &Rendez,
+    cond: impl Fn() -> bool,
+    deadline: u64,
+) -> crate::Result<()> {
+    if crate::clock::now().ok_or(crate::error::ENOTSUP)? >= deadline {
+        return Ok(());
+    }
+    sleep_with_timer::<A>(r, cond, Mode::Absolute(deadline))
+}
+
+fn sleep_with_timer<A: ProcArch>(
+    r: &Rendez,
+    cond: impl Fn() -> bool,
+    mode: Mode,
+) -> crate::Result<()> {
     let up = A::up();
     assert!(!up.is_null(), "tsleep: no current process");
     // SAFETY: up is the running process, set by schedule, which resumes it
@@ -667,14 +697,20 @@ pub fn tsleep<A: ProcArch>(r: &Rendez, cond: impl Fn() -> bool, d: Duration) {
     // process is asleep, and only its own timer's twakeup touches them.
     unsafe {
         (*up).trend = r;
-        (*up).timer = Timer::with_arg(Mode::Relative(d), twakeup::<A>, up as *mut ());
+        (*up).timer = Timer::with_arg(mode, twakeup::<A>, up as *mut ());
         // SAFETY: the process can't exit before the timer's removed, so the
         // timer is removed before up is freed.
-        timer::add_unowned(&(*up).timer);
+        if let Err(err) = timer::add_unowned(&(*up).timer) {
+            (*up).trend = ptr::null();
+            return Err(err);
+        }
         // SAFETY: as above.
         sleep::<A>(r, || (*up).trend.is_null() || cond());
         timer::remove(&(*up).timer);
+        // The timer can no longer dereference the caller's Rendez.
+        (*up).trend = ptr::null();
     }
+    Ok(())
 }
 
 /// Wake the process the timer `arg` is set to wake, as Plan 9's twakeup:
@@ -1170,6 +1206,25 @@ mod tests {
         // returns without sleeping, and leaves its timeout unqueued.
         tsleep::<Fake>(&R, || true, Duration::from_millis(10));
         assert_eq!(ARMED.with(|a| a.get()), None, "tsleep's timer is still queued");
+        Fake::set_up(ptr::null_mut());
+        // SAFETY: nothing runs in the fake process.
+        unsafe { reap(*p) };
+    }
+
+    #[test]
+    fn rejected_sleep_leaves_no_timer_or_dangling_rendez() {
+        crate::clock::init(&CLOCK);
+        let r = Rendez::new();
+        let mut p = newproc::<Fake>(start).unwrap();
+        Fake::set_up(&mut *p);
+        // Fake cannot switch: rejection must occur before sleeping.
+        assert_eq!(try_tsleep::<Fake>(&r, || false, Duration::MAX), Err(EBADARG));
+        assert!(p.trend.is_null());
+        assert_eq!(ARMED.with(|a| a.get()), None);
+        try_tsleep::<Fake>(&r, || true, Duration::from_millis(10)).unwrap();
+        assert!(p.trend.is_null());
+        assert_eq!(ARMED.with(|a| a.get()), None);
+        tsleep_until::<Fake>(&r, || false, 0).unwrap();
         Fake::set_up(ptr::null_mut());
         // SAFETY: nothing runs in the fake process.
         unsafe { reap(*p) };

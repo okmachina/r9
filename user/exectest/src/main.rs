@@ -22,6 +22,7 @@ use core::ptr;
 use libc::{OCEXEC, OWRITE, close, exec, exits, fork, open, rerrstr, sleep, wait};
 use sys::EXEC;
 
+mod clock_sleep;
 mod namespace;
 mod pipe;
 
@@ -218,6 +219,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
         exits("exectest: failed exec cleared thread pointer");
     }
     the_child();
+    clock_sleep::smoke();
     pipe::smoke();
     namespace::smoke();
     exec(c"/bin/echo", &[c"echo", c"exec", c"ok"]);

@@ -20,7 +20,7 @@ use crate::error::{
 use crate::exec;
 use crate::pgrp::Pgrp;
 use crate::println;
-use crate::proc::{deliver, pexit, pwait, rfork, tsleep, yield_now};
+use crate::proc::{deliver, pexit, pwait, rfork, try_tsleep, tsleep_until, yield_now};
 use crate::qio::MAXATOMIC;
 use crate::segment::ibrk;
 use crate::timer;
@@ -764,8 +764,10 @@ fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let deadline = if timeout > 0 {
         let hz = crate::clock::frequency().ok_or(crate::error::ENOTSUP)?;
         let now = crate::clock::now().ok_or(crate::error::ENOTSUP)?;
-        let counts = crate::clock::to_counts(Duration::from_millis(timeout as u64), hz);
-        Some((now.checked_add(counts).ok_or(EBADARG)?, hz))
+        Some(
+            crate::clock::checked_deadline(now, Duration::from_millis(timeout as u64), hz)
+                .ok_or(EBADARG)?,
+        )
     } else {
         None
     };
@@ -783,16 +785,14 @@ fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         if ready != 0 || timeout == 0 {
             return Ok(ready);
         }
-        if let Some((deadline, hz)) = deadline {
+        if let Some(deadline) = deadline {
             let now = crate::clock::now().ok_or(crate::error::ENOTSUP)?;
             if now >= deadline {
                 return Ok(0);
             }
-            // Round up the residual duration to keep a sub-nanosecond
-            // clock tick from becoming a zero-length spinning timeout.
-            let duration = crate::clock::to_duration(deadline - now, hz)
-                .saturating_add(Duration::from_nanos(1));
-            tsleep::<A>(watch.rendez(), || watch.changed(), duration);
+            // Arm the original counter deadline, not a relative
+            // duration rounded and added to a later clock reading.
+            tsleep_until::<A>(watch.rendez(), || watch.changed(), deadline)?;
         } else {
             crate::proc::sleep::<A>(watch.rendez(), || watch.changed());
         }
@@ -800,7 +800,8 @@ fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 }
 
 /// sleep(ms): yield if zero or negative, else sleep at least one tick, as
-/// Plan 9's syssleep.  Only its timeout wakes it, and it returns 0.
+/// Plan 9's syssleep. Only its timeout wakes it, and it returns 0.
+/// A delay outside the monotonic counter's range is a bad argument.
 fn syssleep<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let up = A::up();
     assert!(!up.is_null(), "syssleep: no current process");
@@ -812,7 +813,7 @@ fn syssleep<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         // it here.  Its sleep Rendez is its own, and its syscalls run one at
         // a time.
         let r = unsafe { &(*up).sleep };
-        tsleep::<A>(r, || false, Duration::from_millis(n as u64).max(TICK));
+        try_tsleep::<A>(r, || false, Duration::from_millis(n as u64).max(TICK))?;
     }
     Ok(0)
 }
