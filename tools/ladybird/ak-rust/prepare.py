@@ -48,12 +48,12 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -78,6 +78,7 @@ libjs_parser = {{ path = "../Libraries/LibJS/Parser/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
 libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
+libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
 getrandom = "=0.4.2"
@@ -188,6 +189,33 @@ assert body.count("Some(0x2F) | Some(0x3E) | None") == 2
 tokenizer.write_text(body.replace("Some(0x2F) | Some(0x3E) | None", "Some(0x2F | 0x3E) | None"))
 replace(tokenizer, "Some(0x78) | Some(0x58)", "Some(0x78 | 0x58)")
 replace(html / "src/token_dump.rs", "for attribute in attributes.iter() {", "for attribute in attributes {")
+# CSS Syntax needs only the real WebCommon infra character helpers.
+# Keep the original default full module graph for other consumers while
+# CSS opts into the actual infra-only feature boundary. No IPC stubs,
+# C++ fly-string substitutes, or new tokenizer implementation.
+common = source / "Libraries/LibWebCommon/Rust"
+for crate, old in [
+    ("libhttp_rust", 'libhttp_rust = { path = "../../LibHTTP/Rust" }'),
+    ("libipc_rust", 'libipc_rust = { path = "../../LibIPC/Rust" }'),
+    ("liburl_rust", 'liburl_rust = { path = "../../LibURL/Rust", default-features = false }'),
+]:
+    replace(common / "Cargo.toml", old, old[:-2] + ", optional = true }")
+replace(common / "Cargo.toml", 'rustc-demangle = "0.1"', 'rustc-demangle = { version = "0.1", optional = true }')
+replace(common / "Cargo.toml", 'default = []\nallocator = ["dep:ladybird_allocator"]',
+        'default = ["full"]\nfull = ["dep:libhttp_rust", "dep:libipc_rust", "dep:liburl_rust", "dep:rustc-demangle"]\nallocator = ["full", "dep:ladybird_allocator"]')
+replace(common / "src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
+for module in ["fetch", "high_resolution_time", "html", "indexed_db", "loader", "mime_sniff", "referrer_policy", "web_extensions"]:
+    replace(common / "src/lib.rs", f"pub mod {module};", f'#[cfg(feature = "full")]\npub mod {module};')
+for path in ["RustDemangle.rs", "RustPanic.rs"]:
+    replace(common / "src/lib.rs", f'#[path = "../../../{path}"]',
+            f'#[cfg(feature = "full")]\n#[path = "../../../{path}"]')
+replace(common / "src/lib.rs", "#[cfg(test)]\nmod ffi_test_stubs;", '#[cfg(all(test, feature = "full"))]\nmod ffi_test_stubs;')
+replace(common / "build.rs", '    ladybird_build_support::generate_crate_ffi_header("RustFFI.h");',
+        '    if std::env::var_os("CARGO_FEATURE_FULL").is_some() {\n        ladybird_build_support::generate_crate_ffi_header("RustFFI.h");\n    }')
+css = source / "Libraries/LibWeb/CSS/Syntax/Rust"
+replace(css / "Cargo.toml", 'libwebcommon_rust = { path = "../../../../LibWebCommon/Rust" }',
+        'libwebcommon_rust = { path = "../../../../LibWebCommon/Rust", default-features = false }')
+replace(css / "src/lib.rs", "pub mod block;", '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\npub mod block;')
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
 # and remain unlinked in this isolated Rust executable.
