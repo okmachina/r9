@@ -151,8 +151,8 @@ algebra, `HelperCall::values_input`, direct-getter field and node
 class-id descriptors) with `black_box` inputs, and xtask asserts the
 resulting line in the aarch64 std-smoke. Honest limit: this proves
 the ABI crate compiles, links and runs on native r9 — no JavaScript
-executes, and there is no parser, runtime, GC or C++ LibJS API yet.
-Next LibJS closure is `libjs_parser` (`ak` + `libunicode_rust`, #199).
+executes, and the runtime, GC and C++ LibJS API are not integrated.
+The separate parser proof below extends this closure.
 
 ## Actual LibURL Rust host parser and opaque origins (#172)
 
@@ -190,3 +190,33 @@ URLPattern/Unicode regular expressions, or the full URL parser and
 C++ AK::String boundary. Those require real dependencies, and the
 linked ELF is checked not to contain substitute C++ URL hooks. #172
 remains open until the whole URL parsing/serializing path is proven.
+
+## Actual LibJS Rust parser (#207, #202)
+
+The native guest links the pinned upstream `Libraries/LibJS/Parser/Rust`
+crate. It invokes the original parser and inspects actual AST tags,
+interned identifiers and error diagnostics. The fixture uses a native
+AK Zone and an AK secondary stack with a guarded lower boundary passed
+to upstream's parser. The valid script includes Greek, combining and
+supplementary Unicode identifiers, a function, class, template literal
+and await expression; invalid syntax and an invalid identifier must
+produce diagnostics. The scratch overlay has one newer-Clippy
+mechanical capture-loop update, preserving bounds checking and order.
+
+The parser's two Unicode identifier C ABI hooks use ICU4X
+`icu_properties` 2.2.0 compiled ID_Start/ID_Continue data. Upstream
+LibUnicode uses ICU 78.3 for those exact properties. The host build
+compares the same adapter linked into the guest against the
+checksum-pinned ICU 78.3 Unicode 17 DerivedCoreProperties reference for
+all 1,114,112 code points, requiring zero differences (145,916 ID_Start
+and 149,240 ID_Continue members) and rejecting out-of-range inputs.
+The native ELF must contain exactly one definition of each hook.
+This is evidence for these two properties only, not a general ICU4C
+replacement.
+
+The embedding regex callback explicitly rejects regex literals with an
+unsupported diagnostic; a fixture checks that refusal. No substitute
+regex validator is used. JS execution, bytecode compilation, runtime,
+GC, C++ parser entry points and complete Unicode/regex/Intl support
+remain separate work. CI requires the guest's actual parser marker in
+both native std-smoke lanes.

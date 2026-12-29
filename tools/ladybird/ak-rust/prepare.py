@@ -48,11 +48,23 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs"]:
+    (probe / "src" / name).write_bytes((here / name).read_bytes())
+parity = source / "r9-unicode-id-parity"
+(parity / "src").mkdir(parents=True, exist_ok=True)
+(parity / "src/main.rs").write_bytes((here / "parity-reference.rs").read_bytes())
+(parity / "src/unicode-identifier-r9.rs").write_bytes((here / "unicode-identifier-r9.rs").read_bytes())
+(parity / "Cargo.toml").write_text(
+    '[package]\nname = "r9_icu_id_parity"\nversion = "0.1.0"\nedition = "2024"\n'
+    '[dependencies]\nicu_properties = { version = "=2.2.0", default-features = false, features = ["compiled_data"] }\n'
+    '[lints]\nworkspace = true\n'
+)
+
 (probe / "Cargo.toml").write_text(f'''[package]
 name = "r9_ak_probe"
 version = "0.1.0"
@@ -62,6 +74,8 @@ ak = {{ path = "../AK/Rust" }}
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
 libjs_abi = {{ path = "../Libraries/LibJS/ABI" }}
+libjs_parser = {{ path = "../Libraries/LibJS/Parser/Rust" }}
+icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
 getrandom = "=0.4.2"
 # ICU provider's debug fallback pulls std::eprintln on non-none targets.
@@ -112,6 +126,11 @@ replace(url_src / "url/parser/path.rs", "segments & segments.wrapping_neg()", "s
 replace(source / "Libraries/LibURL/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
 replace(source / "Libraries/LibRegex/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
 replace(source / "Libraries/LibCrypto/Rust/src/lib.rs", 'use core::ffi::{CStr, c_int, c_uint};', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\nuse core::ffi::{CStr, c_int, c_uint};')
+# The pinned parser's newer-Clippy needless_range_loop warning: preserve
+# capture order and bounds checking with the indexed slice.
+replace(source / "Libraries/LibJS/Parser/Rust/src/base.rs",
+        "        for i in captures..captures + capture_count {\n            let capture = index.capture_names[i];",
+        "        for &capture in &index.capture_names[captures..captures + capture_count] {")
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
 # and remain unlinked in this isolated Rust executable.
