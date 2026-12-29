@@ -280,3 +280,59 @@ signal/broadcast/`wait_for` timeout, Queue, and Thread
 construct/name/state/formatter + `try_start` ENOSYS with the action
 never run — asserted in aarch64 smoke. **No thread was started**;
 limits in `GAPS.md`.
+
+## LibGfx groundwork (#233)
+
+23 more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`; git blob SHA of each
+vendored file verified against the pin), BSD-2-Clause with their
+upstream copyright headers intact:
+
+    AK/Math.h                 (blob f612b24ad8b94d730b8ad8a5958baf0aebb7e2aa)
+    AK/FloatingPoint.h        (blob 09ebe95754b5f3f4dc40d0cf1861f623f3ccc026)
+    AK/MathFunctions.h        (blob bb728ca6f7a23c11d80bb1f8dbf32122e016c8da)
+    AK/Once.h                 (blob 0c035950bda4349ad4f05b603f1fdc43d8d51173)
+    LibIPC/Forward.h          (blob 4acad2576dbb7f6dc5f58e6cfd1968b236dae29e)
+    LibGfx/Forward.h          (blob de8ec74f0e3a459c81a947df3860b47d17653033)
+    LibGfx/Color.h            (blob 961854fbbc9780d5e5e9e1ac7fbafbeb7158e95d)
+    LibGfx/RasterizerData.h   (blob 38d9e7a2838ba64691bcf80fbbdb65ef4c1438f3)
+    LibGfx/RasterizerData.cpp (blob 7c636fa8ca0b111a0d57fadb8074680ef0f44c30)
+    LibGfx/AffineTransform.h  (blob aa949abfb4710e0a6039056a566e713525c6c37c)
+    LibGfx/Matrix4x4.h        (blob 35c5fb9cdcaeee6c1fcd6dcc53eb7f8cd9e564ab)
+    LibGfx/Vector3.h          (blob 5529f5ec8f264f73ba8627cfc29f3ff2f67ee19e)
+    LibGfx/FourCC.h           (blob 23aa0097736ca2c8b12ec4ce6694b0077c92a401)
+    LibGfx/PixelRange.h       (blob 9a4b409a8077c9afc6b950e22258f7a6eacea646)
+    LibGfx/ScalingMode.h      (blob d315ba9e978dcb320ef1d611ae4d747c545a9fe0)
+    LibGfx/WindingRule.h      (blob ebf398190af12c1251badb943da2353a4f00439f)
+    LibGfx/StrokeStyle.h      (blob 7778ab880ada80befc616e75ca5cd1c651cbc1df)
+    LibGfx/GradientInterpolation.h
+                              (blob bd084819ab9b067ce9c00c86f18410c141c208fc)
+    LibGfx/InterpolationColorSpace.h
+                              (blob 8e7c00bcd188d15d194e0aadccac62d69ce4cf22)
+    LibGfx/CompositingAndBlendingOperator.h
+                              (blob 667b2d085e067461f05eeba51fb34402ff7dd4f5)
+    LibGfx/ColorFilterType.h  (blob ae5e2914ee637f077422439276c8c64dc7304077)
+    LibGfx/ExportFormat.h     (blob 6a8c6a3e337b47b26ba981a5606003e56c72ebe3)
+    LibGfx/CMakeLists.txt     (blob 9fabe52c24928ea2ba4fd90b40e49e5faac63a66)
+
+`LibIPC/Forward.h` is declarations only (Encoder/Decoder/Message
+forward declarations and the encode/decode templates) — no LibIPC
+implementation; that is Dot's #216. `LibGfx/CMakeLists.txt` is
+vendored for provenance: it shows the `compile_ipc(Point/Rect/
+Size.ipc …)` generation and the LibIPC/HarfBuzz/`libgfx_rust`
+link surface this slice does not provide.
+
+`RasterizerData.cpp` is linked into `akhello` — the first LibGfx
+translation unit in the guest. `akhello` asserts, in the aarch64
+smoke: Color value/channels, named colours, from_rgba/from_bgra,
+blend (including transparent short-circuits), interpolate,
+mixed_with (premultiplied differing-alpha path), with_alpha
+(unpremultiplied and premultiplied), lightened, and
+distance_squared_to; AffineTransform and FloatMatrix4x4 identity;
+FloatVector3; FourCC round-trip/ordering; the small enum headers;
+and RasterizerData ensure-into-slot (made once, same object),
+destroy through the real TU's
+`ladybird_gfx_rasterizer_data_destroy`, and
+`RasterizerDataSlot<T>` via `AK::call_once` with destruction at
+scope exit (derived-destructor counts asserted). No Bitmap,
+Font, image decoding or rendering runs — see GAPS.md (#233).

@@ -93,7 +93,14 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/MutexPOSIX.cpp upstream/AK/ConditionVariablePOSIX.cpp
     upstream/LibThreading/Thread.cpp upstream/LibThreading/ThreadPOSIX.cpp
     upstream/LibCore/Platform/ThreadQoS.cpp
-    libthreading_shim/libthreading_shim.cpp)
+    libthreading_shim/libthreading_shim.cpp
+    # LibGfx groundwork (#233): first LibGfx TU in the guest.
+    # RasterizerData.cpp is byte-identical at the pin; its closure
+    # is AK Atomic/Once/NonnullOwnPtr/kmalloc (vendored). Color.h
+    # is header-only here: Color.cpp needs LibIPC Encoder/Decoder
+    # (Dot #216), and Point/Rect/Size need generated IPC codecs
+    # (compile_ipc in upstream/LibGfx/CMakeLists.txt) — GAPS.md.
+    upstream/LibGfx/RasterizerData.cpp)
 include(GenerateExportHeader)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
