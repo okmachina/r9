@@ -856,3 +856,28 @@ Still open, deliberately not shimmed:
 - LibHTTP `Header`/`HeaderList` (#250) can now use
   `isomorphic_encode`, but still need their LibIPC Encoder/Decoder
   closure; not vendored here.
+
+### Rust geometry prerequisites for actual display-list replay (#240)
+
+The pinned `libgfx_rust` native lane now exposes the upstream numeric
+geometry, color, corner-radii, affine/4x4 matrix/SIMD and paint enum
+modules in addition to PNG encoding. The checked scratch overlay removes
+only the legacy wire imports and `Encode, Decode` derive entries in four
+math type modules; numeric bodies and all layout/allocator derives are
+unchanged. It neither builds `libipc_rust`/`libcore_rust` nor supplies
+fake wire types or transport. The matrix/columns and SIMD files are
+verified byte-identical against the archive. The actual `zerocopy` derive
+is locked to 0.8.66 (upstream 0.8 semver range), with the existing genuine
+LibAllocator crate. Native std smoke asserts geometry/clipping, rounded
+corners, affine and general matrix inverses, blend behavior and enums.
+
+Not a display-list tape/validator, Skia raster or compositor port; these
+are internal numeric prerequisites and have no visual output of their
+own. Path geometry, font/resource types, upstream display-list tape and
+replay, the JetStream 9P private context contract (#245), and real page
+rendering remain open. The existing real guest PNG fixtures still run.
+The actual upstream trigonometry fallback exposed a missing `ladybird_math_sincos`
+symbol in the pure Rust guest. Route native AK's Rust facade directly to
+the existing r9-libc pinned libm provider (#237); the mixed C ABI already uses
+the same implementation. No duplicate symbol or host math fallback. Non-r9
+upstream C math bindings are unchanged.

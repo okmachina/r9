@@ -53,7 +53,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -235,16 +235,54 @@ pub fn abort_on_panic<F: FnOnce() -> R, R>(f: F) -> R { f() }
 #[cfg(not(all(target_os = "r9", panic = "abort")))]
 #[allow(dead_code)]
 pub fn abort_on_panic''')
-# Real LibGfx crate, limited to the unchanged PNG module while HarfBuzz,
-# LibCore/LibIPC and the compositor are not ported. Keep its crate name,
-# original PNG dependency and genuine cbindgen configuration. Only the
-# platform-independent PNG module is exposed; no fabricated font endpoints.
+# AK's Rust math facade normally calls C++ MathFunctions. On r9 the
+# exact same pinned native libm provider as the C ABI (#237) is already
+# public in r9-libc. Route the pure Rust lane directly to it, rather than
+# duplicate C ABI exports or link a second startup/heap.
+math = ak / 'src/math.rs'
+text = math.read_text()
+start = text.index('// SAFETY: These are pure functions defined by AK/MathFunctions.cpp.')
+end = text.index('// SAFETY: These write the sine and cosine', start)
+block = text[start:end]
+import re
+names = re.findall(r'    safe fn ladybird_math_(\w+)\(', block)
+assert len(names) == 40 and len(set(names)) == 40
+aliases = '#[cfg(target_os = "r9")]\nuse r9_native::{\n' + ''.join(
+    f'    {name} as ladybird_math_{name},\n' for name in names) + '};\n\n'
+replace(math, block, aliases + '#[cfg(not(target_os = "r9"))]\n' + block)
+replace(math, '// SAFETY: These write the sine and cosine through the two pointers, and have no other effects.',
+        '#[cfg(not(target_os = "r9"))]\n// SAFETY: These write the sine and cosine through the two pointers, and have no other effects.')
+for ty, native_name in [('f32', 'sincosf'), ('f64', 'sincos')]:
+    old = f'''fn sincos(x: {ty}) -> ({ty}, {ty}) {{
+                let (mut sin_value, mut cos_value) = (0.0, 0.0);
+                // SAFETY: Both pointers are to locals that outlive the call.
+                unsafe {{ ladybird_math_{native_name}(x, &raw mut sin_value, &raw mut cos_value) }};
+                (sin_value, cos_value)
+            }}'''
+    new = f'''fn sincos(x: {ty}) -> ({ty}, {ty}) {{
+                #[cfg(target_os = "r9")]
+                {{ r9_native::{native_name}(x) }}
+                #[cfg(not(target_os = "r9"))]
+                {{
+                    let (mut sin_value, mut cos_value) = (0.0, 0.0);
+                    // SAFETY: Both pointers are to locals that outlive the call.
+                    unsafe {{ ladybird_math_{native_name}(x, &raw mut sin_value, &raw mut cos_value) }};
+                    (sin_value, cos_value)
+                }}
+            }}'''
+    replace(math, old, new)
+# Real LibGfx native math and PNG closure. Keep upstream numeric bodies,
+# actual zerocopy/allocator derives and cbindgen config. The scratch overlay
+# omits only legacy IPC wire derives for the in-process math types; no
+# transport crate, fabricated codecs, font endpoints or IPC implementation.
 gfx = source / "Libraries/LibGfx/Rust"
 original_manifest = (gfx / "Cargo.toml").read_text()
 assert 'name = "libgfx_rust"' in original_manifest and 'png = "0.18"' in original_manifest
 (gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[dependencies]
 ak = { path = "../../../AK/Rust" }
+liballocator = { path = "../../LibAllocator" }
 png = "0.18"
+zerocopy = { version = "0.8", features = ["derive"] }
 [build-dependencies]
 ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }
 [lints]
@@ -253,7 +291,18 @@ workspace = true
 original_lib = (gfx / "src/lib.rs").read_text()
 assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
-    '#![cfg_attr(target_os = "r9", feature(restricted_std))]\npub mod png_encoder;\n')
+    '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
+    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums', 'png_encoder', 'trigonometry'))
+    + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
+    + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
+# Keep layout and algorithm source intact. Only remove imports and the exact
+# number of derive entries that require the upstream non-9P wire crate.
+for name, count in [('geometry', 6), ('color', 1), ('corner_radii', 2), ('paint_enums', 6)]:
+    path = gfx / 'src' / f'{name}.rs'
+    replace(path, 'use libipc_rust::wire::{Decode, Encode};\n', '')
+    text = path.read_text()
+    assert text.count(', Encode, Decode') == count, name
+    path.write_text(text.replace(', Encode, Decode', ''))
 original_build = (gfx / "build.rs").read_text()
 assert original_build.count('ladybird_build_support::generate_crate_ffi_header("RustFFI.h");') == 1
 (gfx / "build.rs").write_text(original_build.split("use std::env;")[0] +
