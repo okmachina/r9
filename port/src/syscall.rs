@@ -612,8 +612,11 @@ fn syspread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// offset advances by the bytes requested before the write, and a short write
 /// or a device error rewinds it, as Plan 9's write does.  A pipe write goes
 /// in units up to MAXATOMIC, one device write each, so a write up to
-/// MAXATOMIC is atomic, as Plan 9's qwrite is; other devices keep the
-/// 256-byte chunk, so the console lock is never held over user memory.
+/// MAXATOMIC is atomic, as Plan 9's qwrite is; a file with a write unit
+/// (a udp data file) takes the whole guest write in one device call, up to
+/// its bound, and a longer write is refused rather than split across
+/// datagrams; other devices keep the 256-byte chunk, so the console lock
+/// is never held over user memory.
 fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, buf, len) = (args[0], args[1] as usize, args[2] as usize);
     validate_user_range::<A>(buf, len, Access::Read);
@@ -622,21 +625,43 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         return Err(EISDIR.into());
     }
     let (off, maintain) = offset(&c, args[3])?;
+    // An indivisible write longer than the file's unit is refused
+    // whole, before the offset advances or any of it is sent.
+    let write_unit = c.dev().write_unit(&c);
+    if write_unit.is_some_and(|max| len > max) {
+        return Err(ETOOBIG.into());
+    }
+    // A pipe unit can be 64 KiB, too big for the stack, so it's allocated;
+    // the console's 256-byte chunk stays on the stack.  An indivisible
+    // write is allocated too, and goes in one device call.  The heap
+    // buffer is reserved before the offset advances, so an ENOVMEM
+    // failure leaves the channel exactly as it was.
+    let pipe = c.dev().dc() == '|';
+    let heap_unit = pipe || write_unit.is_some();
+    let unit = if write_unit.is_some() {
+        len.max(1)
+    } else if pipe {
+        MAXATOMIC
+    } else {
+        CHUNK
+    };
+    let mut heap = Vec::new();
+    if heap_unit {
+        heap.try_reserve_exact(unit.min(len)).map_err(|_| ENOVMEM)?;
+    }
     if maintain {
         c.set_offset(off + len as u64);
     }
-    // A pipe unit can be 64 KiB, too big for the stack, so it's allocated;
-    // the console's 256-byte chunk stays on the stack.
-    let pipe = c.dev().dc() == '|';
-    let unit = if pipe { MAXATOMIC } else { CHUNK };
     let mut total = 0;
     let mut err = None;
-    let mut heap = Vec::new();
     let mut stack = [0u8; CHUNK];
     for pos in (0..len).step_by(unit) {
         let n = unit.min(len - pos);
-        let chunk: &mut [u8] = if pipe {
-            heap.try_reserve_exact(n).map_err(|_| ENOVMEM)?;
+        if heap_unit && heap.try_reserve_exact(n).is_err() {
+            err = Some(ENOVMEM);
+            break;
+        }
+        let chunk: &mut [u8] = if heap_unit {
             heap.resize(n, 0);
             &mut heap
         } else {
