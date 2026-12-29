@@ -14,16 +14,28 @@ follow-up stages, and the script's categoriser is fixture-tested in
 CI. Coordination: Dot/@codex #210 (LibGC region) and #216 (LibIPC
 wire) are dependencies recorded below, not duplicated here.
 
-Restack update (2026-12-29, onto main `54667b409b84f77e2820e43c639b0449b2ef6022`): since this audit
+Restack update (2026-12-29, onto main `9e94aedb2032ef6406d8622a21a39aa5a0e54329`): since this audit
 was written, #211 landed the pinned LibGC cell/pointer header
 closure (pre-region) and #222 landed the recorded
 GenerateExportHeader step for `LibWeb/Export.h` with the first
 real LibWeb TU (`DOM/MutationType.cpp`) linked into akhello and
 proved in the aarch64 guest, and Dot's #219 landed (#227): the
 pinned `libweb_html_tokenizer` runs natively in the guest with
-standalone names. The audit/probe below are unchanged
-as the record at the pin; where they say no LibWeb TU compiles or
-`LibWeb/Export.h` is ungenerated, #222 supersedes that one point.
+standalone names. Since then #217 landed the pinned LibThreading
+closure (no thread has started on r9; `pthread_create` fails
+closed ENOSYS), Dot's #229 landed the actual native LibWeb CSS
+syntax lexer over the Infra-only WebCommon feature boundary
+(lexer only — no CSS parser embedding, CSSOM, style computation,
+layout or rendering), #230 landed the generated
+`LibWebCommon/Export.h` plus the first LibWebCommon TU
+(`CSS/PreferredColorScheme.cpp`) in the guest (still no CSSOM or
+media-query evaluation), and Dot's #232 landed the actual
+generated LibGC `RustFFI.h` with sparse-pool/card-table FFI calls
+from the native C++ guest (HeapRegion/BlockAllocator publication,
+Member barrier and collection remain #210). The audit/probe below
+are unchanged as the record at the pin; where they say no LibWeb
+TU compiles, `LibWeb/Export.h` is ungenerated, or no CSS runs,
+#222/#229 supersede those points only to the extent above.
 
 ## 1. The headline: LibWeb at this pin is mostly Rust, like LibJS
 

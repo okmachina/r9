@@ -303,7 +303,7 @@ nothing). Headlines, so this file stays the one gap list:
   external stack after Intl, not stubbed.
 - Build `libweb_bindings_rust` without `jit` and without
   `allocator`, as with LibJS/LibTextCodec.
-- Restack update (2026-12-29, onto main 54667b409b84f77e2820e43c639b0449b2ef6022): #211 landed the
+- Restack update (2026-12-29, onto main 9e94aedb2032ef6406d8622a21a39aa5a0e54329): #211 landed the
   pinned LibGC cell/pointer header closure (pre-region, no
   collector) and #222 landed the recorded GenerateExportHeader
   step for `LibWeb/Export.h` plus the first real LibWeb TU
@@ -312,9 +312,20 @@ nothing). Headlines, so this file stays the one gap list:
   for LibWeb, and the probe's raw-tree failure is historical
   for that TU. Dot's #219 also landed (#227): the pinned
   `libweb_html_tokenizer` now runs natively in the guest
-  (standalone names; see its GAPS section below). Everything
-  else above stands: no DOM/CSS/tree-building runs, generated
-  FFI/CSS/IDL surface still ungenerated.
+  (standalone names; see its GAPS section below). Since then
+  #217 landed the pinned LibThreading closure (no thread has
+  started; `pthread_create` ENOSYS), Dot's #229 landed the
+  actual native LibWeb CSS syntax lexer over Infra-only
+  WebCommon (lexer only — no CSS parser embedding, CSSOM, style
+  computation, layout or rendering), #230 landed generated
+  `LibWebCommon/Export.h` + `CSS/PreferredColorScheme.cpp` in
+  the guest (no CSSOM/media-query evaluation), and Dot's #232
+  landed the actual generated LibGC `RustFFI.h` sparse-pool/
+  card-table FFI (HeapRegion publication, Member barrier and
+  collection remain #210); see their GAPS sections below.
+  Everything else above stands: no DOM/tree-building runs, and
+  the production CSS/IDL/IPC generated surface remains
+  ungenerated.
 
 ## LibWeb generated headers + first TU; css_syntax blocked (#222)
 
