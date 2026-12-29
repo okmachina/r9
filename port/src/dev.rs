@@ -518,18 +518,20 @@ fn walk_in(
         return c.dev().walk(c, &[elem]);
     }
     let mut err = None;
-    let mut skipped_mount = false;
     for mount in &mounts {
         let to = &mount.target;
         // An ONONBLOCK walk never crosses into a mounted tree:
         // the crossing walk is an RPC a dishonest or busy
         // server can rendezvous, whatever directory metadata
-        // it claimed. Kernel bindings in the union are still
-        // tried; if the element is only in the mount, the
-        // refusal below is ENOTSUP, not a false ENOENT.
+        // it claimed. It stops at the first such binding, in
+        // union order: an earlier kernel binding that has the
+        // element has already succeeded above, and trying a
+        // later kernel binding past a shadowing mount would
+        // change namespace precedence — an ONONBLOCK|OTRUNC
+        // open could truncate the hidden underlying file
+        // instead of refusing the unresolved earlier binding.
         if nonblock && to.dev().dc() == 'M' {
-            skipped_mount = true;
-            continue;
+            return Err(ENOTSUP);
         }
         match to.dev().walk(to, &[elem]) {
             Ok(next) => {
@@ -544,9 +546,6 @@ fn walk_in(
                 }
             }
         }
-    }
-    if skipped_mount {
-        return Err(ENOTSUP);
     }
     Err(err.expect("a mount point has a binding"))
 }
@@ -772,6 +771,52 @@ mod tests {
                 .err()
                 .expect("create to fail");
         assert_eq!(text(&create_err), "'/dev/r9-nonblock' not supported", "create refused");
+    }
+
+    #[test]
+    fn nonblocking_union_order() {
+        use crate::chan::Qid;
+        use crate::devroot::{BootFile, init as root_init};
+        use sys::{MAFTER, MBEFORE, OTRUNC};
+        static FILES: &[BootFile] = &[BootFile { name: "echo", data: b"echo's image" }];
+        root_init(&FILES);
+        // A mounted tree (a bare 'M' channel: any walk into it
+        // would be an RPC) bound before /bin shadows echo.
+        // ONONBLOCK must refuse at that binding, in union
+        // order, not skip past it and truncate the hidden
+        // underlying file.
+        let pgrp = Pgrp::new();
+        let from = open_name("/bin", OREAD, &pgrp, &root()).expect("/bin");
+        let mounted = Chan::new(&crate::devmnt::MNT, Qid { path: 0, kind: QTDIR });
+        pgrp.bind(&from, mounted, MBEFORE, None).expect("bind mount before /bin");
+        let err = open_name("/bin/echo", OREAD | ONONBLOCK, &pgrp, &root())
+            .err()
+            .expect("shadowed nonblock open to fail");
+        assert_eq!(text(&err), "'/bin/echo' not supported", "MBEFORE mount refuses");
+        let err = open_name("/bin/echo", OWRITE | OTRUNC | ONONBLOCK, &pgrp, &root())
+            .err()
+            .expect("shadowed truncating open to fail");
+        assert_eq!(text(&err), "'/bin/echo' not supported", "MBEFORE trunc refuses");
+        // The hidden sentinel is unmutated: a plain # name,
+        // which never crosses the mount, still reads it whole.
+        let c = open("#//boot/echo", OREAD).expect("echo directly");
+        let mut buf = [0u8; 32];
+        let n = c.dev().read(&c, &mut buf, 0).expect("read echo");
+        assert_eq!(&buf[..n as usize], b"echo's image", "hidden file unmutated");
+        // Bound after /bin instead, the earlier kernel binding
+        // has echo and ONONBLOCK succeeds there; a name only
+        // the mount could have refuses ENOTSUP, not ENOENT.
+        let pgrp = Pgrp::new();
+        let from = open_name("/bin", OREAD, &pgrp, &root()).expect("/bin");
+        let mounted = Chan::new(&crate::devmnt::MNT, Qid { path: 0, kind: QTDIR });
+        pgrp.bind(&from, mounted, MAFTER, None).expect("bind mount after /bin");
+        let c = open_name("/bin/echo", OREAD | ONONBLOCK, &pgrp, &root())
+            .expect("earlier kernel binding");
+        assert_eq!(c.dev().dc(), '/', "echo from the kernel binding");
+        let err = open_name("/bin/nope", OREAD | ONONBLOCK, &pgrp, &root())
+            .err()
+            .expect("mount-only name to fail");
+        assert_eq!(text(&err), "'/bin/nope' not supported", "MAFTER mount-only refuses");
     }
 
     #[test]

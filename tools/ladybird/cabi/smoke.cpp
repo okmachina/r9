@@ -305,6 +305,27 @@ void fd_flags_test() {
     errno = 0;
     check(open(path, O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR,
           "directory open of file refused");
+    // Destructive O_PATH combinations and O_CREAT|O_DIRECTORY
+    // refuse before touching anything: the existing sentinel
+    // survives, and a missing name stays missing.
+    errno = 0;
+    check(open(path, O_WRONLY | O_TRUNC | O_DIRECTORY | O_PATH) == -1 && errno == EISDIR,
+          "path directory truncating open refused");
+    errno = 0;
+    check(open(path, O_RDONLY | O_CREAT | O_DIRECTORY, 0600) == -1 && errno == EINVAL,
+          "create directory open refused");
+    const char missing_dir[] = "/env/r9-cabi-fd-missing-dir";
+    remove(missing_dir);
+    errno = 0;
+    check(open(missing_dir, O_RDONLY | O_CREAT | O_DIRECTORY, 0600) == -1 && errno == EINVAL,
+          "create missing directory refused");
+    errno = 0;
+    check(open(missing_dir, O_RDONLY) == -1 && errno == ENOENT,
+          "create directory refusal created nothing");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives path/create refusals");
     // r9_secure_random(NULL, 0) is a no-op, not UB.
     check(r9_secure_random(nullptr, 0) == 0, "secure random null zero");
     errno = 0;
@@ -325,6 +346,25 @@ void fd_flags_test() {
         check(lseek(stream_fd, 0, SEEK_SET) == 0 && write(stream_fd, "S", 1) == 1,
               "stdio reuse write at offset");
         check(fclose(stream) == 0, "stdio reuse second fclose");
+        // F_SETFL append governs fwrite, not only write():
+        // seek to the start, set append through fcntl, and a
+        // fwrite lands at the end.
+        stream = fopen(path, "r+");
+        check(stream != nullptr && fseek(stream, 0, SEEK_SET) == 0, "stdio append fopen");
+        check(fcntl(fileno(stream), F_SETFL, O_APPEND) == 0, "stdio append setfl");
+        check(fwrite("Z", 1, 1, stream) == 1, "stdio append fwrite");
+        check(fcntl(fileno(stream), F_SETFL, 0) == 0, "stdio append clear");
+        check(fclose(stream) == 0, "stdio append fclose");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 10 &&
+                  memcmp(bytes, "Sentinel!Z", 10) == 0 && close(fd) == 0,
+              "stdio fwrite appended under F_SETFL");
+        // Restore the nine-byte sentinel for the tests below
+        // (devenv refuses ftruncate, so recreate it).
+        check(remove(path) == 0, "stdio append remove");
+        fd = open(path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "Sentinel!", 9) == 9 && close(fd) == 0,
+              "stdio append restore");
         fd = open(path, O_RDONLY);
         check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
                   memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,

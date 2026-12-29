@@ -93,13 +93,30 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
         2 => ORDWR,
         _ => return Err(EINVAL),
     };
-    if flags & O_DIRECTORY != 0 && flags & O_PATH == 0 && access != OREAD {
+    if flags & O_DIRECTORY != 0 && access != OREAD {
         // A directory cannot be opened for writing (POSIX
         // EISDIR). Refusing in the plan, before any open, is
         // what makes O_DIRECTORY|O_TRUNC safe: the truncating
         // open never reaches a regular file it would then
         // reject as ENOTDIR with its contents already gone.
+        // O_PATH does not exempt it: forwarding OTRUNC with a
+        // path-only open would truncate before rejecting.
         return Err(EISDIR);
+    }
+    if flags & O_PATH != 0
+        && flags & (O_CREAT | O_TRUNC | O_APPEND) != 0
+    {
+        // A path-only descriptor creates, truncates and
+        // appends nothing; combinations asking it to are
+        // refused before touching anything rather than
+        // forwarded to a device open that might.
+        return Err(EINVAL);
+    }
+    if flags & O_CREAT != 0 && flags & O_DIRECTORY != 0 {
+        // Creating a directory is mkdir's job; O_CREAT here
+        // would create a regular file and then reject it as
+        // ENOTDIR, leaving it behind. Refuse before touch.
+        return Err(EINVAL);
     }
     let mut plan9_mode = access;
     if flags & O_TRUNC != 0 {
@@ -263,17 +280,7 @@ mod native {
     static mut APPEND_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
     static mut PATH_ONLY_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
     static mut NONBLOCK_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
-    // Proven nonblocking-capable: set when the kernel accepted
-    // ONONBLOCK for the open, or a listing lookup showed a
-    // seekable-tree device letter. This is what lets F_SETFL
-    // O_NONBLOCK succeed when the table is full and no listing
-    // can be opened; it is validated against the descriptor's
-    // access mode and qid before use, so a reused number whose
-    // tracking was not cleared cannot borrow it silently.
-    static mut NONBLOCK_OK_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
     static mut ACCESS_FDS: [i8; FD_TABLE] = [-1; FD_TABLE];
-    static mut QID_FDS: [u64; FD_TABLE] = [0; FD_TABLE];
-    static mut QID_KNOWN_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
     // Open-description groups: dup aliases share one group, and
     // F_SETFL updates every fd in it, so mutable status flags
     // cannot diverge between aliases of one description.
@@ -327,16 +334,15 @@ mod native {
     /// and by stdio fclose, so a reused descriptor number never
     /// inherits append/path/nonblock state from its previous
     /// file. A descriptor closed behind cabi's back (a direct
-    /// native close) can still leave stale state; the F_SETFL
-    /// validation against access and qid is the guard there.
+    /// native close) can still leave stale status flags; the
+    /// O_NONBLOCK capability proof never rests on them — it
+    /// is read fresh from the kernel's #d metadata.
     pub fn forget_fd(fd: c_int) {
         // SAFETY: single-threaded ABI.
         unsafe {
             set_fd_flag(&raw mut APPEND_FDS, fd, false);
             set_fd_flag(&raw mut PATH_ONLY_FDS, fd, false);
             set_fd_flag(&raw mut NONBLOCK_FDS, fd, false);
-            set_fd_flag(&raw mut NONBLOCK_OK_FDS, fd, false);
-            set_fd_flag(&raw mut QID_KNOWN_FDS, fd, false);
             set_access(fd, -1);
             set_group(fd, 0);
         }
@@ -355,7 +361,21 @@ mod native {
             set_group(fd, NEXT_GROUP);
             NEXT_GROUP = NEXT_GROUP.wrapping_add(1).max(1);
         }
-        cache_fd_identity(fd);
+    }
+
+    /// The tracked O_APPEND state of `fd`, if cabi tracks it:
+    /// stdio writes consult this, so an F_SETFL on
+    /// fileno(stream) changes subsequent fwrite behaviour
+    /// instead of the stream's stale open-time mode deciding.
+    pub fn append_flag(fd: c_int) -> Option<bool> {
+        // SAFETY: single-threaded ABI.
+        unsafe {
+            if access_of(fd) < 0 {
+                None
+            } else {
+                Some(fd_flag(&raw mut APPEND_FDS, fd))
+            }
+        }
     }
 
     fn track_open(fd: c_int, plan: &super::OpenPlan) -> Result<c_int, c_int> {
@@ -369,15 +389,10 @@ mod native {
             set_fd_flag(&raw mut APPEND_FDS, fd, plan.append);
             set_fd_flag(&raw mut PATH_ONLY_FDS, fd, plan.path_only);
             set_fd_flag(&raw mut NONBLOCK_FDS, fd, plan.nonblocking);
-            // The kernel accepted ONONBLOCK, so this channel is
-            // proven nonblocking-capable even if no listing can
-            // be opened now (the open took the final slot).
-            set_fd_flag(&raw mut NONBLOCK_OK_FDS, fd, plan.nonblocking);
             set_access(fd, plan.access as i8);
             set_group(fd, NEXT_GROUP);
             NEXT_GROUP = NEXT_GROUP.wrapping_add(1).max(1);
         }
-        cache_fd_identity(fd);
         Ok(fd)
     }
 
@@ -492,50 +507,14 @@ mod native {
         fd_listing_info(&listing[..done], fd)
     }
 
-    /// Cache what can be proven about `fd` while a spare
-    /// descriptor exists: its qid (from fstat, which needs no
-    /// spare) and whether its device letter is a seekable
-    /// tree. Later, with the table full, F_SETFL O_NONBLOCK
-    /// can rely on this instead of opening a listing.
-    fn cache_fd_identity(fd: c_int) {
-        if !in_table(fd) {
-            return;
-        }
-        // A failed probe (a console has no stat) must not
-        // clobber the errno of the successful open around it.
-        let saved_errno = crate::native::errno_value();
-        if let Some(fields) = fd_fields(fd) {
-            // SAFETY: single-threaded ABI.
-            unsafe {
-                let table: *mut [u64; FD_TABLE] = &raw mut QID_FDS;
-                if let Ok(i) = usize::try_from(fd)
-                    && let Some(slot) = (*table).get_mut(i)
-                {
-                    *slot = fields.qid_path;
-                }
-                set_fd_flag(&raw mut QID_KNOWN_FDS, fd, true);
-            }
-        }
-        if let Some(info) = kernel_fd_info(fd) {
-            // SAFETY: single-threaded ABI.
-            unsafe {
-                if access_of(fd) < 0 {
-                    set_access(fd, info.access as i8);
-                }
-                if nonblocking_supported(info.dev) {
-                    set_fd_flag(&raw mut NONBLOCK_OK_FDS, fd, true);
-                }
-            }
-        }
-        set_errno(saved_errno);
-    }
-
-    /// The access mode of the open descriptor `fd`, proven by
-    /// statting #d/<fd>: that allocates no descriptor, so it
-    /// works with a full table, and a closed low descriptor
-    /// cannot be confused with the lookup's own. None if `fd`
-    /// is not open.
-    fn dup_access(fd: c_int) -> Option<i32> {
+    /// The access mode and kernel device letter of the open
+    /// descriptor `fd`, proven by statting #d/<fd>: that
+    /// allocates no descriptor, so it works with a full
+    /// table, a closed low descriptor cannot be confused
+    /// with the lookup's own, and the letter is the channel's
+    /// own (a mounted file is 'M'), never a server's claim
+    /// and never a cached stat. None if `fd` is not open.
+    fn dup_info(fd: c_int) -> Option<(i32, u16)> {
         if fd < 0 {
             return None;
         }
@@ -569,7 +548,7 @@ mod native {
             return None;
         }
         let fields = libc::stat_fields(&record[..n as usize])?;
-        access_from_dup_mode(fields.mode)
+        Some((access_from_dup_mode(fields.mode)?, fields.dev))
     }
 
     /// "#p/<pid>/fd" as a C string in `buf`, without alloc.
@@ -659,21 +638,23 @@ mod native {
         // part honestly.
         let mut fd = libc::open(path, plan.plan9_mode);
         if fd < 0 && plan.nonblocking {
-            // The kernel's ONONBLOCK refusal (or any other open
-            // failure) must not fall through to a stat probe or
-            // a create: statting a mounted path is itself an
-            // RPC that can rendezvous, and creating is the side
-            // effect the refusal exists to prevent. A missing
-            // file in a seekable tree still creates below,
-            // because that open fails ENOENT, not ENOSYS.
+            // A nonblocking open stays kernel-proven end to
+            // end: no ordinary stat probe, which is itself an
+            // RPC that can rendezvous if the namespace changed
+            // under it. Only a kernel-proven ENOENT — the name
+            // missing in a seekable tree, since a mounted
+            // binding in the way refuses ENOSYS in union order
+            // — may fall through to create, and the create
+            // carries ONONBLOCK, so the kernel re-proves the
+            // parent tree before creating anything.
             let mut error = [0; libc::ERRMAX];
             libc::rerrstr(&mut error);
             let n = error.iter().position(|&b| b == 0).unwrap_or(error.len());
-            if errno_from_errstr(&error[..n]) == ENOSYS {
-                return fail(ENOSYS, -1);
+            let errno = errno_from_errstr(&error[..n]);
+            if errno != super::ENOENT || !plan.create_if_missing {
+                return fail(errno, -1);
             }
-        }
-        if fd < 0 && plan.create_if_missing {
+        } else if fd < 0 && plan.create_if_missing {
             let mut probe = Stat { st_mode: 0, st_size: 0, st_atime: 0, st_mtime: 0, st_ino: 0 };
             if stat_record(path, &mut probe) == 0 {
                 // Exists but open failed (permission): report that,
@@ -683,6 +664,8 @@ mod native {
             if crate::native::errno_value() != super::ENOENT {
                 return -1;
             }
+        }
+        if fd < 0 && plan.create_if_missing {
             // SAFETY: O_CREAT caller passes the mode (contract).
             let mode: c_uint = unsafe { args.next_arg() };
             // create_mode keeps OCEXEC: masking to the access
@@ -792,28 +775,12 @@ mod native {
             let append = fd_flag(&raw mut APPEND_FDS, from);
             let path_only = fd_flag(&raw mut PATH_ONLY_FDS, from);
             let nonblocking = fd_flag(&raw mut NONBLOCK_FDS, from);
-            let nonblock_ok = fd_flag(&raw mut NONBLOCK_OK_FDS, from);
             let access = access_of(from);
             let group = group_of(from);
-            let qid_known = fd_flag(&raw mut QID_KNOWN_FDS, from);
-            let qid_table: *const [u64; FD_TABLE] = &raw const QID_FDS;
-            let qid = usize::try_from(from)
-                .ok()
-                .and_then(|i| (*qid_table).get(i))
-                .copied()
-                .unwrap_or(0);
             forget_fd(to);
             set_fd_flag(&raw mut APPEND_FDS, to, append);
             set_fd_flag(&raw mut PATH_ONLY_FDS, to, path_only);
             set_fd_flag(&raw mut NONBLOCK_FDS, to, nonblocking);
-            set_fd_flag(&raw mut NONBLOCK_OK_FDS, to, nonblock_ok);
-            set_fd_flag(&raw mut QID_KNOWN_FDS, to, qid_known);
-            let qid_table: *mut [u64; FD_TABLE] = &raw mut QID_FDS;
-            if let Ok(i) = usize::try_from(to)
-                && let Some(slot) = (*qid_table).get_mut(i)
-            {
-                *slot = qid;
-            }
             set_access(to, access);
             set_group(to, group);
         }
@@ -961,54 +928,22 @@ mod native {
         if libc::secure_random(slice) { 0 } else { fail(ENOSYS, -1) }
     }
 
-    /// Whether setting O_NONBLOCK on `fd` is proven safe: a
-    /// fresh kernel listing showing a seekable-tree letter, or
-    /// the cached proof from open/lookup time validated
-    /// against the descriptor's current access mode and qid
-    /// (the full-table case, where no listing can be opened).
-    /// A mounted or blocking device, and an unprovable
-    /// descriptor, both refuse — ENOSYS, never a guess.
-    fn nonblock_proven(fd: c_int, access: i32) -> bool {
-        if let Some(info) = kernel_fd_info(fd) {
-            if nonblocking_supported(info.dev) {
-                // SAFETY: single-threaded ABI.
-                unsafe {
-                    set_fd_flag(&raw mut NONBLOCK_OK_FDS, fd, true);
-                    set_access(fd, info.access as i8);
-                }
-                cache_fd_identity(fd);
-                return true;
-            }
-            return false;
-        }
-        // SAFETY: single-threaded ABI.
-        unsafe {
-            if !fd_flag(&raw mut NONBLOCK_OK_FDS, fd) || access_of(fd) != access as i8 {
-                return false;
-            }
-            if fd_flag(&raw mut QID_KNOWN_FDS, fd) {
-                let table: *const [u64; FD_TABLE] = &raw const QID_FDS;
-                let cached = usize::try_from(fd)
-                    .ok()
-                    .and_then(|i| (*table).get(i))
-                    .copied()
-                    .unwrap_or(0);
-                match fd_fields(fd) {
-                    Some(fields) => fields.qid_path == cached,
-                    None => false,
-                }
-            } else {
-                true
-            }
-        }
+    /// Whether setting O_NONBLOCK on `fd` is proven safe, by
+    /// the kernel device letter in its #d metadata, read
+    /// fresh at the call: no cached userspace proof, no
+    /// ordinary fstat a remote server can answer for, and no
+    /// spare descriptor needed. A mounted or blocking device
+    /// refuses — ENOSYS, never a guess.
+    fn nonblock_proven(fd: c_int) -> bool {
+        dup_info(fd).is_some_and(|(_, dev)| nonblocking_supported(dev))
     }
 
     /// fcntl subset: F_GETFL reports the access mode plus the
     /// tracked O_APPEND/O_NONBLOCK/O_PATH flags; F_SETFL sets
     /// or clears append/nonblock on every alias of the open
     /// description (setting O_NONBLOCK only where the kernel
-    /// device letter, or its validated cache, proves I/O
-    /// cannot block, else ENOSYS; a descriptor beyond the
+    /// device letter in #d metadata proves I/O cannot block,
+    /// else ENOSYS; a descriptor beyond the
     /// tracking table refuses ENOSYS rather than report a
     /// success it cannot record). F_GETFD/F_SETFD are ENOSYS:
     /// OCEXEC is chosen at open/create and the kernel offers
@@ -1026,7 +961,7 @@ mod native {
         const F_SETFD: c_int = 2;
         const F_GETFL: c_int = 3;
         const F_SETFL: c_int = 4;
-        let Some(access) = dup_access(fd) else {
+        let Some((access, _dev)) = dup_info(fd) else {
             return fail(EBADF, -1);
         };
         match command {
@@ -1054,7 +989,7 @@ mod native {
                     return fail(ENOSYS, -1);
                 }
                 let nonblocking = flags & super::O_NONBLOCK != 0;
-                if nonblocking && !nonblock_proven(fd, access) {
+                if nonblocking && !nonblock_proven(fd) {
                     return fail(ENOSYS, -1);
                 }
                 // SAFETY: single-threaded ABI. Update every alias
@@ -1086,7 +1021,7 @@ mod native {
     }
 }
 #[cfg(target_os = "none")]
-pub(super) use native::{forget_fd, track_stdio_fd};
+pub(super) use native::{append_flag, forget_fd, track_stdio_fd};
 
 #[cfg(test)]
 mod tests {
@@ -1124,6 +1059,15 @@ mod tests {
         assert_eq!(plan_open(O_DIRECTORY | 2), Err(EISDIR));
         assert!(plan_open(O_DIRECTORY | O_PATH | O_CLOEXEC).unwrap().want_directory);
         assert!(plan_open(O_DIRECTORY).unwrap().want_directory);
+        // O_PATH does not exempt the writing-directory guard,
+        // and destructive O_PATH combinations and
+        // O_CREAT|O_DIRECTORY refuse before any touch.
+        assert_eq!(plan_open(O_PATH | O_DIRECTORY | O_TRUNC | 1), Err(EISDIR));
+        assert_eq!(plan_open(O_PATH | O_TRUNC | 1), Err(22));
+        assert_eq!(plan_open(O_PATH | O_CREAT), Err(22));
+        assert_eq!(plan_open(O_PATH | O_APPEND | 1), Err(22));
+        assert_eq!(plan_open(O_CREAT | O_DIRECTORY), Err(22));
+        assert_eq!(plan_open(O_CREAT | O_DIRECTORY | 2), Err(EISDIR));
     }
 
     #[test]

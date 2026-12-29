@@ -316,9 +316,17 @@ mod native {
             s.fail(EBADF);
             return 0;
         }
+        // Append state is the fd surface's tracked state when
+        // it has one, so F_SETFL on fileno(stream) governs
+        // fwrite too; the stream's open-time mode is only the
+        // fallback for an untracked descriptor.
+        #[cfg(target_os = "none")]
+        let append = crate::fd::append_flag(s.fd).unwrap_or(s.mode.append);
+        #[cfg(not(target_os = "none"))]
+        let append = s.mode.append;
         let mut done = 0;
         while done < total {
-            if s.mode.append && seek_end(s.fd, 0) < 0 {
+            if append && seek_end(s.fd, 0) < 0 {
                 s.fail(EIO);
                 break;
             }
