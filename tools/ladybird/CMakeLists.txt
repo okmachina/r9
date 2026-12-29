@@ -43,7 +43,18 @@ target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 # no Backtrace library found, into the build tree — never hand-edited.
 configure_file(upstream/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
 configure_file(upstream/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
+# Generated LibWeb export header (#222): upstream ladybird_generate_export_header
+# (Meta/CMake/targets.cmake at the pin) runs CMake GenerateExportHeader with
+# EXPORT_MACRO_NAME WEB_API plus -fvisibility=hidden. Same recorded step here,
+# into generated/LibWeb/Export.h — never hand-written. Other Export.h/RustFFI.h
+# families remain ungenerated (upstream/GAPS.md).
+# Pinned upstream LibGC cell/pointer header closure (#209):
+# upstream/LibGC/*.h byte-identical to the pin, plus libgc_shim/
+# (labelled, not upstream): LibGC/Export.h for CMake's
+# generate_export_header output and the pre-region registration
+# state. No Heap/BlockAllocator/libgc_rust yet — upstream/GAPS.md.
 add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
+    libgc_shim/libgc_shim.cpp
     upstream/AK/Error.cpp upstream/AK/kmalloc.cpp
     upstream/AK/String.cpp upstream/AK/StringBase.cpp
     upstream/AK/StringBuilder.cpp upstream/AK/ByteString.cpp
@@ -56,17 +67,29 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
     upstream/simdutf/simdutf.cpp)
+include(GenerateExportHeader)
+# First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
+# OBJECT library (GenerateExportHeader requires a library target, as upstream
+# LibWeb is one); only the three mutation-type fly strings, no DOM runs.
+add_library(libweb_mutation_type OBJECT upstream/LibWeb/DOM/MutationType.cpp)
+generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
+    EXPORT_FILE_NAME generated/LibWeb/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/libgc_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
     -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    # LibGC/Cell.h (#209) uses offsetof on the non-standard-layout
+    # Cell for its embedder offsets; upstream silences the same
+    # warning in Cell.cpp. Vendored files stay byte-identical.
+    -Wno-invalid-offsetof
+    -fvisibility=hidden
     -ffunction-sections -fdata-sections -femulated-tls)
 # simdutf (#170): pinned 9.5.0 amalgamation, matching upstream
 # vcpkg.json; no threads on r9 yet, scalar/NEON runtime dispatch is
@@ -78,4 +101,13 @@ set_source_files_properties(upstream/simdutf/simdutf.cpp PROPERTIES
     COMPILE_OPTIONS "-w;-DSIMDUTF_NO_THREADS=1;-DSIMDUTF_NO_PORTABILITY_WARNING=1")
 target_compile_definitions(akhello PRIVATE SIMDUTF_NO_THREADS=1)
 target_link_options(akhello PRIVATE -Wl,--gc-sections)
-target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})
+target_include_directories(libweb_mutation_type PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
+target_compile_options(libweb_mutation_type PRIVATE -nostdinc -nostdinc++
+    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
+    -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    -fvisibility=hidden -ffunction-sections -fdata-sections -femulated-tls)
+target_link_libraries(akhello PRIVATE libweb_mutation_type ${R9_CABI_ARCHIVE})

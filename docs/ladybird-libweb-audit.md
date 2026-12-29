@@ -14,6 +14,17 @@ follow-up stages, and the script's categoriser is fixture-tested in
 CI. Coordination: Dot/@codex #210 (LibGC region) and #216 (LibIPC
 wire) are dependencies recorded below, not duplicated here.
 
+Restack update (2026-12-29, onto main `54667b409b84f77e2820e43c639b0449b2ef6022`): since this audit
+was written, #211 landed the pinned LibGC cell/pointer header
+closure (pre-region) and #222 landed the recorded
+GenerateExportHeader step for `LibWeb/Export.h` with the first
+real LibWeb TU (`DOM/MutationType.cpp`) linked into akhello and
+proved in the aarch64 guest, and Dot's #219 landed (#227): the
+pinned `libweb_html_tokenizer` runs natively in the guest with
+standalone names. The audit/probe below are unchanged
+as the record at the pin; where they say no LibWeb TU compiles or
+`LibWeb/Export.h` is ungenerated, #222 supersedes that one point.
+
 ## 1. The headline: LibWeb at this pin is mostly Rust, like LibJS
 
 Same surprise as the LibJS audit (#197), one layer up. DOM, HTML
