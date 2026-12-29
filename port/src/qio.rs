@@ -344,6 +344,7 @@ pub fn qread(q: &Queue, buf: &mut [u8]) -> Result<usize, Error> {
     // Take care of any leftover partial block.
     let node = LockNode::new();
     let mut guard = q.state.ilock(&node);
+    let put_back = !leftover.is_empty() && guard.state & QMSG == 0;
     if !leftover.is_empty() {
         if guard.state & QMSG != 0 {
             drop(leftover);
@@ -355,6 +356,9 @@ pub fn qread(q: &Queue, buf: &mut [u8]) -> Result<usize, Error> {
     }
     qwakeup_iunlock(q, guard);
     q.rlock.qunlock();
+    if put_back {
+        crate::readiness::notify();
+    }
     Ok(n)
 }
 
@@ -432,6 +436,7 @@ pub fn qbwrite(q: &Queue, b: Block) -> Result<usize, Error> {
     };
     guard.blocks.push_back(b);
     drop(guard);
+    crate::readiness::notify();
     // Wake anyone consuming at the other end.
     if dowakeup {
         q.rr.wakeup();
@@ -505,6 +510,7 @@ pub fn qiwrite(q: &Queue, data: &[u8]) -> usize {
         };
         guard.blocks.push_back(b);
         drop(guard);
+        crate::readiness::notify();
         if dowakeup {
             q.rr.wakeup();
         }
@@ -543,6 +549,7 @@ pub fn qproduce(q: &Queue, data: &[u8]) -> isize {
     }
     guard.blocks.push_back(b);
     drop(guard);
+    crate::readiness::notify();
     if dowakeup {
         q.rr.wakeup();
     }
@@ -618,6 +625,7 @@ pub fn qpass(q: &Queue, b: Block) -> isize {
     };
     guard.blocks.push_back(b);
     drop(guard);
+    crate::readiness::notify();
     if dowakeup {
         q.rr.wakeup();
     }
@@ -650,6 +658,7 @@ pub fn qpassnolim(q: &Queue, b: Block) -> isize {
     };
     guard.blocks.push_back(b);
     drop(guard);
+    crate::readiness::notify();
     if dowakeup {
         q.rr.wakeup();
     }
@@ -764,6 +773,7 @@ pub fn qclose(q: &Queue) {
     guard.noblock = false;
     drop(guard);
     drop(blocks);
+    crate::readiness::notify();
     q.rr.wakeup();
     q.wr.wakeup();
 }
@@ -778,6 +788,7 @@ pub fn qhangup(q: &Queue, msg: Option<&'static str>) {
     guard.state |= QCLOSED;
     guard.err = msg.unwrap_or(EHUNGUP);
     drop(guard);
+    crate::readiness::notify();
     q.rr.wakeup();
     q.wr.wakeup();
 }
@@ -818,6 +829,15 @@ pub fn qwindow(q: &Queue) -> usize {
 pub fn qcanread(q: &Queue) -> bool {
     let node = LockNode::new();
     !q.state.ilock(&node).blocks.is_empty()
+}
+
+/// Unlike qcanread, this includes EOF/error, and ignores empty blocks
+/// that a coalescing read would discard before sleeping.
+pub(crate) fn read_ready(q: &Queue) -> bool {
+    let node = LockNode::new();
+    let s = q.state.ilock(&node);
+    s.state & QCLOSED != 0
+        || if s.state & QCOALESCE != 0 { s.dlen != 0 } else { !s.blocks.is_empty() }
 }
 
 /// Change a queue's limit, as Plan 9's qsetlimit. Note it writes the
@@ -867,6 +887,31 @@ mod tests {
         let mut b = allocb(data.len());
         b.write(data);
         b
+    }
+
+    #[test]
+    fn readiness_is_nonconsuming_and_includes_hangup() {
+        let q = qopen(1024, 0);
+        assert!(!read_ready(&q));
+        assert_eq!(qwrite(&q, b"abc").unwrap(), 3);
+        assert!(read_ready(&q));
+        assert!(read_ready(&q));
+        assert_eq!(qlen(&q), 3);
+        let mut buf = [0; 3];
+        assert_eq!(qread(&q, &mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"abc");
+        assert!(!read_ready(&q));
+        qhangup(&q, Some("test error"));
+        assert!(read_ready(&q));
+        assert!(qread(&q, &mut buf).is_err());
+        assert!(read_ready(&q));
+        qreopen(&q);
+        assert!(!read_ready(&q));
+        let q = qopen(1024, QCOALESCE);
+        assert_eq!(qwrite(&q, b"").unwrap(), 0);
+        assert!(!read_ready(&q));
+        qclose(&q);
+        assert!(read_ready(&q));
     }
 
     #[test]

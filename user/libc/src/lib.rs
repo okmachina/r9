@@ -37,6 +37,6 @@ pub use runtime::{
     RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, chdir, close, create, dup, errstr,
     exec, exits, fork, fprint, fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount,
     open, pipe, pread, pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk, seek,
-    serve, sleep, stat, unmount, wait, werrstr, write, wstat,
+    serve, sleep, stat, unmount, wait, waitread, werrstr, write, wstat,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

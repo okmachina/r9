@@ -13,7 +13,7 @@ use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT, MOUNT, OPEN,
-    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, WSTAT,
+    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, WAITREAD, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -295,6 +295,15 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
 /// data and data1.  Return 0, or -1.
 pub fn pipe(fds: &mut [i32; 2]) -> i32 {
     syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
+}
+
+/// Wait for read readiness, without consuming data. The mask uses one
+/// bit per fd; include a cancellation pipe for immediate cancellation.
+/// Zero timeout takes a snapshot; -1 waits indefinitely. Returns the
+/// ready mask, zero on timeout, or -1 on error. Currently pipe data
+/// files only; unsupported devices return an error.
+pub fn waitread(mask: u64, timeout_ms: i64) -> i64 {
+    syscall(WAITREAD, mask, timeout_ms as u64, 0, 0, 0, 0) as i64
 }
 
 /// Serve the file tree the directory on `rootfd` names on the
