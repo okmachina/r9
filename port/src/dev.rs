@@ -12,6 +12,20 @@ use crate::pgrp::{Pgrp, same_dir};
 use crate::{devcons, devdup, devenv, devip, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
+/// A nonconsuming read-ready snapshot. A native polled NIC also
+/// needs periodic medium progress while an otherwise idle wait sleeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadReady {
+    pub ready: bool,
+    pub polled: bool,
+}
+
+impl ReadReady {
+    pub const fn notification(ready: bool) -> Self {
+        Self { ready, polled: false }
+    }
+}
+
 /// A device's operations for the files it holds, as Plan 9's Device, with
 /// the nine this kernel needs; Plan 9's other eight have no caller until the
 /// plan reaches them.  The read and write slices are kernel-resident: the
@@ -46,7 +60,7 @@ pub trait Dev: Sync {
 
     /// Nonconsuming read readiness (data, EOF or read error). Devices must
     /// opt in and publish changes; generic files/9P have no such contract.
-    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<bool> {
+    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<ReadReady> {
         let _ = c;
         Err(ENOTSUP)
     }

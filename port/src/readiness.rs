@@ -1,7 +1,8 @@
 //! r9 read-readiness subscriptions. This is new device integration, not
 //! a port of a Plan 9 syscall. A waiter owns its own Rendez; mutations
-//! publish a change before waking all registered waiters. No read or
-//! repeated timer polling is performed by the wait.
+//! publish a change before waking all registered waiters. Local files
+//! do not poll or read; the current external NIC is explicitly polled
+//! by WAITREAD elsewhere, only to advance its native packet input.
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 

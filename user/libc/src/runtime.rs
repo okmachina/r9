@@ -300,8 +300,9 @@ pub fn pipe(fds: &mut [i32; 2]) -> i32 {
 /// Wait for read readiness, without consuming data. The mask uses one
 /// bit per fd; include a cancellation pipe for immediate cancellation.
 /// Zero timeout takes a snapshot; -1 waits indefinitely. Returns the
-/// ready mask, zero on timeout, or -1 on error. Currently pipe data
-/// files only; unsupported devices return an error.
+/// ready mask, zero on timeout, or -1 on error. Pipe data and native
+/// /net TCP/UDP data and TCP listen files support readiness;
+/// unsupported devices return an error.
 pub fn waitread(mask: u64, timeout_ms: i64) -> i64 {
     syscall(WAITREAD, mask, timeout_ms as u64, 0, 0, 0, 0) as i64
 }

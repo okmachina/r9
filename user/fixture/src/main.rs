@@ -23,8 +23,8 @@ use core::net::IpAddr;
 use fixture::{dns_answer, http_response, reply, tattach, tclunk, topen, tread, twalk, twrite};
 use libc::net::{announce_tcp, announce_udp, dial_tcp, dial_udp};
 use libc::{
-    ERRMAX, Errstr, ORDWR, OREAD, OWRITE, close, exits, fprint, open, pread, pwrite, read,
-    rerrstr, write,
+    ERRMAX, Errstr, ORDWR, OREAD, OWRITE, close, exits, fork, fprint, open, pipe, pread, pwrite,
+    read, rerrstr, sleep, wait, waitread, write,
 };
 
 fn fatal(message: &str) -> ! {
@@ -235,15 +235,58 @@ fn fid_access() -> ! {
 fn external_udp() -> ! {
     let mut conn =
         dial_udp(IpAddr::from([10, 0, 2, 2]), 15353).unwrap_or_else(|_| fatal("external udp dial"));
+    let data_mask = 1u64 << conn.data_fd();
+    // No request has been sent, so the external socket cannot have a
+    // reply. Include a local cancel pipe while the real NIC is polled:
+    // the child writes only after the parent is waiting.
+    let mut cancel = [-1; 2];
+    if pipe(&mut cancel) != 0 {
+        fatal("external udp cancel pipe");
+    }
+    let [cancel_read, cancel_write] = cancel;
+    let child = fork();
+    if child < 0 {
+        fatal("external udp cancel fork");
+    }
+    if child == 0 {
+        if close(cancel_read) != 0 || sleep(40) != 0 || write(cancel_write, b"x") != 1 {
+            exits("external udp child cancel");
+        }
+        exits("");
+    }
+    let cancel_mask = 1u64 << cancel_read;
     let mut buf = [0u8; 16];
+    if close(cancel_write) != 0
+        || waitread(data_mask | cancel_mask, -1) != cancel_mask as i64
+        || waitread(data_mask | cancel_mask, 0) != cancel_mask as i64
+        || read(cancel_read, &mut buf) != 1
+        || buf[0] != b'x'
+        || wait().is_none_or(|w| !w.msg().is_empty())
+        || close(cancel_read) != 0
+        || waitread(data_mask, 0) != 0
+    {
+        fatal("external udp cancellation readiness");
+    }
     for seq in 0..10u8 {
         conn.send(&[b'n', b'9', seq]).unwrap_or_else(|_| fatal("external udp send"));
+        // The host deliberately delays the first reply beyond this
+        // short deadline. The next wait must pump the native NIC until
+        // arrival; a prequeued-packet-only test cannot satisfy this.
+        if seq == 0 && waitread(data_mask, 20) != 0 {
+            fatal("external udp before delayed reply");
+        }
+        if waitread(data_mask, 2000) != data_mask as i64
+            || waitread(data_mask, 0) != data_mask as i64
+        {
+            fatal("external udp nonconsuming readiness");
+        }
         let n = conn.recv(&mut buf).unwrap_or_else(|_| fatal("external udp receive"));
         if buf[..n] != [b'o', b'k', seq] {
             fatal("external udp unexpected reply");
         }
     }
     drop(conn);
+    fprint(1, format_args!("native /net/udp readiness delayed: ok\n"));
     fprint(1, format_args!("native /net/udp peer smoke: ok\n"));
     exits("");
 }
@@ -252,6 +295,22 @@ fn external_udp() -> ! {
 /// transformed response until the peer's FIN, and close both native fds.
 fn external_tcp() -> ! {
     let mut conn = dial_tcp("10.0.2.2", 18080).unwrap_or_else(|_| fatal("external tcp dial"));
+    let data_mask = 1u64 << conn.data_fd();
+    // The host sends a delayed greeting before receiving application
+    // writes, so a TCP ACK/data packet processed by write() cannot
+    // accidentally prequeue the data that this wait is meant to prove.
+    if waitread(data_mask, 20) != 0
+        || waitread(data_mask, 2000) != data_mask as i64
+        || waitread(data_mask, 0) != data_mask as i64
+    {
+        fatal("external tcp delayed greeting readiness");
+    }
+    let mut greeting = [0; 1];
+    if conn.read(&mut greeting).unwrap_or_else(|_| fatal("external tcp greeting")) != 1
+        || greeting != *b"!"
+    {
+        fatal("external tcp invalid greeting");
+    }
     let mut payload = [0; 1600];
     for (i, byte) in payload.iter_mut().enumerate() {
         *byte = (i % 251) as u8;
@@ -267,6 +326,11 @@ fn external_tcp() -> ! {
     let mut buf = [0; 257];
     let mut received = 0;
     loop {
+        if waitread(data_mask, 2000) != data_mask as i64
+            || waitread(data_mask, 0) != data_mask as i64
+        {
+            fatal("external tcp nonconsuming readiness");
+        }
         let n = conn.read(&mut buf).unwrap_or_else(|_| fatal("external tcp recv"));
         if n == 0 {
             break;
@@ -285,6 +349,7 @@ fn external_tcp() -> ! {
         fatal("external tcp incomplete reply");
     }
     drop(conn);
+    fprint(1, format_args!("native /net/tcp readiness delayed: ok\n"));
     fprint(1, format_args!("native /net/tcp peer smoke: ok\n"));
     exits("");
 }
@@ -338,18 +403,52 @@ fn net_regression() -> ! {
     for (i, byte) in payload.iter_mut().enumerate() {
         *byte = (i % 251) as u8;
     }
-    client.send(&payload).unwrap_or_else(|_| fatal("net regression udp send 600"));
+    let server_mask = 1u64 << server.data_fd();
+    let client_mask = 1u64 << client.data_fd();
+    if waitread(server_mask | client_mask, 0) != 0 {
+        fatal("net readiness udp empty");
+    }
+    let child = fork();
+    if child < 0 {
+        fatal("net readiness udp fork");
+    }
+    if child == 0 {
+        if sleep(40) != 0 || client.send(&payload).is_err() {
+            exits("net readiness delayed udp send");
+        }
+        // Keep the writer alive until the receiver explicitly observes
+        // the datagram. Process teardown cannot masquerade as a wake.
+        let mut ack = [0; 3];
+        if client.recv(&mut ack) != Ok(3) || ack != *b"ack" {
+            exits("net readiness udp acknowledgment");
+        }
+        exits("");
+    }
+    // Loopback has no polled medium. Only state publication can wake
+    // this indefinite wait, not a periodic readiness timer.
+    if waitread(server_mask | client_mask, -1) != server_mask as i64
+        || waitread(server_mask, 0) != server_mask as i64
+    {
+        fatal("net readiness udp wake");
+    }
     let mut buf = [0u8; 1024];
     let (n, ip, port) =
         server.recv_from(&mut buf).unwrap_or_else(|_| fatal("net regression udp recv"));
-    if n != payload.len() || buf[..n] != payload {
+    if n != payload.len() || buf[..n] != payload || waitread(server_mask, 0) != 0 {
         fatal("net regression udp datagram split or truncated");
+    }
+    server.send_to(ip, port, b"ack").unwrap_or_else(|_| fatal("net readiness udp ack"));
+    if wait().is_none_or(|w| !w.msg().is_empty()) {
+        fatal("net readiness udp child");
     }
     let mut reply = [0u8; 700];
     for (i, byte) in reply.iter_mut().enumerate() {
         *byte = ((i * 7) % 251) as u8;
     }
     server.send_to(ip, port, &reply).unwrap_or_else(|_| fatal("net regression udp reply 700"));
+    if waitread(server_mask | client_mask, 0) != client_mask as i64 {
+        fatal("net readiness udp reply");
+    }
     let n = client.recv(&mut buf).unwrap_or_else(|_| fatal("net regression udp client recv"));
     if n != reply.len() || buf[..n] != reply {
         fatal("net regression udp headers reply split or truncated");
@@ -443,9 +542,21 @@ fn net_regression() -> ! {
     if listen < 0 {
         fatal("net regression tcp listen open");
     }
+    let listen_mask = 1u64 << listen;
+    if waitread(listen_mask, 0) != 0 {
+        fatal("net readiness listener empty");
+    }
     let mut conn =
         dial_tcp("127.0.0.2", 41102).unwrap_or_else(|_| fatal("net regression tcp dial alias"));
+    if waitread(listen_mask, 0) != listen_mask as i64
+        || waitread(listen_mask, 0) != listen_mask as i64
+    {
+        fatal("net readiness pending accept");
+    }
     let n = pread(listen, &mut id_buf, 0);
+    if waitread(listen_mask, 0) != 0 {
+        fatal("net readiness listener after accept");
+    }
     if n <= 0 {
         fatal("net regression tcp accept");
     }
@@ -463,7 +574,15 @@ fn net_regression() -> ! {
     if accepted_ctl < 0 || accepted < 0 {
         fatal("net regression tcp accepted open");
     }
+    let accepted_mask = 1u64 << accepted;
+    let client_mask = 1u64 << conn.data_fd();
+    if waitread(accepted_mask | client_mask, 0) != 0 {
+        fatal("net readiness tcp empty");
+    }
     conn.write(b"ping").unwrap_or_else(|_| fatal("net regression tcp write"));
+    if waitread(accepted_mask, 0) != accepted_mask as i64 {
+        fatal("net readiness tcp stream");
+    }
     let n = pread(accepted, &mut buf, -1);
     if n != 4 || &buf[..4] != b"ping" {
         fatal("net regression tcp server read");
@@ -476,11 +595,14 @@ fn net_regression() -> ! {
     if pwrite(accepted_ctl, b"hangup", 0) != 6 {
         fatal("net regression tcp hangup");
     }
+    if waitread(client_mask, 0) != client_mask as i64 {
+        fatal("net readiness tcp queued before reset");
+    }
     let n = conn.read(&mut buf).unwrap_or_else(|_| fatal("net regression tcp drain"));
     if n != 7 || &buf[..7] != b"partial" {
         fatal("net regression tcp partial read");
     }
-    if conn.read(&mut buf).is_ok() {
+    if waitread(client_mask, 0) != client_mask as i64 || conn.read(&mut buf).is_ok() {
         fatal("net regression tcp reset read as EOF");
     }
     drop(conn);
@@ -491,6 +613,9 @@ fn net_regression() -> ! {
     if pwrite(ctl, b"hangup", 0) != 6 {
         fatal("net regression listener hangup");
     }
+    if waitread(listen_mask, 0) != listen_mask as i64 {
+        fatal("net readiness listener hangup");
+    }
     close(listen);
     close(ctl);
     if dial_tcp("127.0.0.2", 41102).is_ok() {
@@ -499,6 +624,7 @@ fn net_regression() -> ! {
     let listener = announce_tcp(IpAddr::from([127, 0, 0, 2]), 41102)
         .unwrap_or_else(|_| fatal("net regression re-announce after hangup"));
     drop(listener);
+    fprint(1, format_args!("native /net readiness: ok\n"));
     fprint(1, format_args!("native /net regression: ok\n"));
     exits("");
 }

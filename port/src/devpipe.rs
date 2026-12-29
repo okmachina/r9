@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
-use crate::dev::{Dev, perm_ok};
+use crate::dev::{Dev, ReadReady, perm_ok};
 use crate::error::{EBADSHARP, EMOUNT, ENONEXIST, ENOTDIR, ENOTSUP, EPERM, Error};
 use crate::mcslock::{Lock, LockNode};
 use crate::qio;
@@ -190,11 +190,11 @@ impl Dev for PipeDev {
         }
     }
 
-    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<bool> {
+    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<ReadReady> {
         let pipe = self.pipe(pipe_id_of(c.qid().path)).ok_or(ENONEXIST)?;
         match file_of(c.qid().path) {
-            QDATA0 => Ok(qio::read_ready(&pipe.q[0])),
-            QDATA1 => Ok(qio::read_ready(&pipe.q[1])),
+            QDATA0 => Ok(ReadReady::notification(qio::read_ready(&pipe.q[0]))),
+            QDATA1 => Ok(ReadReady::notification(qio::read_ready(&pipe.q[1]))),
             _ => Err(ENOTSUP),
         }
     }
