@@ -818,6 +818,65 @@ extern "C" void main(int, char const* const*)
         expect(Color(100, 150, 250, 200).lightened() == Color(120, 180, 255, 200),
             "LibGfx Color lightened wrong");
 
+        // Runtime-fed arithmetic (Dot review): the cases above are
+        // mostly constants, which the compiler could in principle
+        // fold. Feed blend/interpolate/mixed_with/with_alpha/
+        // lightened channels, alphas, weights and amount through
+        // volatile storage so the header arithmetic itself must run
+        // in the guest; expected values are the exact results of
+        // the upstream formulas for these inputs. This still only
+        // proves the builtin-lowered ops those formulas use (rint
+        // via round_to in interpolate/mixed_with); no
+        // ladybird_math_* transcendental is claimed.
+        {
+            volatile u8 blend_dst[] = { 10, 20, 30, 200 };
+            volatile u8 blend_src[] = { 200, 100, 50, 100 };
+            // General blend path (neither alpha 0 nor 255):
+            // d = 255*(200+100) - 200*100 = 56500, a = d/255 = 221.
+            expect(Color(blend_dst[0], blend_dst[1], blend_dst[2], blend_dst[3])
+                    .blend(Color(blend_src[0], blend_src[1], blend_src[2], blend_src[3]))
+                    == Color(95, 56, 39, 221),
+                "LibGfx Color runtime blend wrong");
+
+            volatile u8 interp_from[] = { 10, 20, 30, 40 };
+            volatile u8 interp_to[] = { 200, 210, 220, 230 };
+            volatile float interp_weight = 0.25f;
+            expect(Color(interp_from[0], interp_from[1], interp_from[2], interp_from[3])
+                    .interpolate(
+                        Color(interp_to[0], interp_to[1], interp_to[2], interp_to[3]),
+                        interp_weight)
+                    == Color(58, 68, 78, 88),
+                "LibGfx Color runtime interpolate wrong");
+
+            volatile u8 mixed_from[] = { 200, 0, 0, 200 };
+            volatile u8 mixed_to[] = { 0, 0, 200, 100 };
+            volatile float mixed_weight = 0.5f;
+            // Differing alphas: premultiplied path, mixed alpha 150.
+            expect(Color(mixed_from[0], mixed_from[1], mixed_from[2], mixed_from[3])
+                    .mixed_with(
+                        Color(mixed_to[0], mixed_to[1], mixed_to[2], mixed_to[3]),
+                        mixed_weight)
+                    == Color(133, 0, 67, 150),
+                "LibGfx Color runtime mixed_with wrong");
+
+            volatile u8 alpha_color[] = { 102, 51, 204 };
+            volatile u8 runtime_alpha = 100;
+            Color runtime_color { alpha_color[0], alpha_color[1], alpha_color[2] };
+            expect(runtime_color.with_alpha(runtime_alpha)
+                    == Color(102, 51, 204, 100),
+                "LibGfx Color runtime with_alpha unpremultiplied wrong");
+            expect(runtime_color.with_alpha(runtime_alpha, Gfx::AlphaType::Premultiplied)
+                    == Color(40, 20, 80, 100),
+                "LibGfx Color runtime with_alpha premultiplied wrong");
+
+            volatile u8 light_color[] = { 100, 180, 40, 77 };
+            volatile float lighten_amount = 1.5f;
+            expect(Color(light_color[0], light_color[1], light_color[2], light_color[3])
+                    .lightened(lighten_amount)
+                    == Color(150, 255, 60, 77),
+                "LibGfx Color runtime lightened wrong");
+        }
+
         expect(Color(0, 0, 0).distance_squared_to(Color(0, 0, 0)) == 0.0f
                 && Color(0, 0, 0).distance_squared_to(Color(255, 255, 255)) == 1.0f,
             "LibGfx Color distance_squared_to wrong");
