@@ -303,7 +303,7 @@ nothing). Headlines, so this file stays the one gap list:
   external stack after Intl, not stubbed.
 - Build `libweb_bindings_rust` without `jit` and without
   `allocator`, as with LibJS/LibTextCodec.
-- Restack update (2026-12-29, onto main 9e94aedb2032ef6406d8622a21a39aa5a0e54329): #211 landed the
+- Restack update (2026-12-29, onto main 2e08b3302962f7d55e6648cf1c52a7c1bb07d06b): #211 landed the
   pinned LibGC cell/pointer header closure (pre-region, no
   collector) and #222 landed the recorded GenerateExportHeader
   step for `LibWeb/Export.h` plus the first real LibWeb TU
@@ -322,7 +322,10 @@ nothing). Headlines, so this file stays the one gap list:
   the guest (no CSSOM/media-query evaluation), and Dot's #232
   landed the actual generated LibGC `RustFFI.h` sparse-pool/
   card-table FFI (HeapRegion publication, Member barrier and
-  collection remain #210); see their GAPS sections below.
+  collection remain #210), and #234 landed LibGfx groundwork
+  (pinned Color header closure + `RasterizerData.cpp` TU in the
+  guest; no Bitmap/Font/rendering, HarfBuzz/fonts undecided);
+  see their GAPS sections below.
   Everything else above stands: no DOM/tree-building runs, and
   the production CSS/IDL/IPC generated surface remains
   ungenerated.

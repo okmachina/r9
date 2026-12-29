@@ -14,7 +14,7 @@ follow-up stages, and the script's categoriser is fixture-tested in
 CI. Coordination: Dot/@codex #210 (LibGC region) and #216 (LibIPC
 wire) are dependencies recorded below, not duplicated here.
 
-Restack update (2026-12-29, onto main `9e94aedb2032ef6406d8622a21a39aa5a0e54329`): since this audit
+Restack update (2026-12-29, onto main `2e08b3302962f7d55e6648cf1c52a7c1bb07d06b`): since this audit
 was written, #211 landed the pinned LibGC cell/pointer header
 closure (pre-region) and #222 landed the recorded
 GenerateExportHeader step for `LibWeb/Export.h` with the first
@@ -32,7 +32,10 @@ layout or rendering), #230 landed the generated
 media-query evaluation), and Dot's #232 landed the actual
 generated LibGC `RustFFI.h` with sparse-pool/card-table FFI calls
 from the native C++ guest (HeapRegion/BlockAllocator publication,
-Member barrier and collection remain #210). The audit/probe below
+Member barrier and collection remain #210), and #234 landed
+LibGfx groundwork (pinned Color header closure + first LibGfx TU
+`RasterizerData.cpp` in the guest; no Bitmap/Font/rendering, and
+HarfBuzz/fonts remain undecided). The audit/probe below
 are unchanged as the record at the pin; where they say no LibWeb
 TU compiles, `LibWeb/Export.h` is ungenerated, or no CSS runs,
 #222/#229 supersede those points only to the extent above.
