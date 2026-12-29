@@ -1672,6 +1672,13 @@ impl SmokeStep {
             Some("actual LibGC Rust region guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibCompress Rust: Brotli, zlib, deflate and gzip streaming, bounded output, independent fixtures and malformed input ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibCompress Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1808,6 +1815,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibGC Rust region guest smoke: ok (aligned reservation, guards, block pool, card table)"
+                    );
+                    println!(
+                        "actual LibCompress Rust guest smoke: ok (four streaming formats, bounded output, malformed inputs)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {

@@ -260,3 +260,22 @@ table model admits 128 TiB user VA, but its native userspace VM syscall
 execution is not demonstrated by this test; RISC-V has no userspace VM
 implementation in the checked boot path. #210 remains open for the
 actual C++ publication/barrier closure.
+
+## Actual LibCompress Rust (#213)
+
+The guest links the pinned original `Libraries/LibCompress/Rust` crate
+and real Brotli 9.1.3 and flate2 1.1.11 with zlib-rs 0.6.8. The lock uses
+the upstream checksums; unused miniz/crc optional dependencies are not
+selected. The only source overlay opts LibCompress into restricted std;
+the compiler wrapper scopes the same opt-in to the exact pinned
+compression dependencies requiring std on r9. No codecs are replaced.
+
+For each of Brotli, zlib, raw deflate and gzip the guest decodes
+independent wire fixtures (system libbrotlienc and Python zlib/gzip),
+using three-byte input pieces and seven-byte bounded output. It streams
+compression with original Compressor, decodes back, verifies trailing
+unconsumed bytes, and rejects invalid framing/reserved deflate block or
+Brotli's unsupported large-window extension. Truncated input must not
+report end-of-stream. Both native lanes require the actual marker before
+stdak exit. This is the original Rust codec closure, not the C++ wrapper,
+LibWeb content decoding or an integrated JavaScript runtime.
