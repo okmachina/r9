@@ -816,3 +816,12 @@ Open, deliberately not shimmed:
 - `HttpRequest`, Cookie, Proxy, Authentication, HSTS, cache and
   TLS/OpenSSL (#186/#198) remain unvendored/unlinked; the guest is
   asserted free of EVP/OpenSSL/SQLite symbols.
+
+The next #240 slice connects the actual C++ `PNGWriter` over the already
+ported Bitmap to the upstream PNG-only `libgfx_rust` module using a real
+cbindgen-generated header. The color metadata header and export generation
+are present; its IPC codec TU is not linked. Both native guest lanes test
+pixel readback/metadata through the real C++ writer, including native
+close success, invalid descriptor and native reuse. It does not port
+full LibGfx Rust (fonts, paths, other codecs), shared memory, drawing or
+Skia. No inter-process data is transferred by this fixture.

@@ -563,6 +563,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libgfx_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_build_support",
+ "png",
+]
+
+[[package]]
 name = "libhttp_rust"
 version = "0.1.0"
 dependencies = [
@@ -858,6 +867,7 @@ dependencies = [
  "icu_provider",
  "libcompress_rust",
  "libgc_rust",
+ "libgfx_rust",
  "libhttp_rust",
  "libjs_abi",
  "libjs_parser",
@@ -875,8 +885,10 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "libgc_rust",
+ "libgfx_rust",
  "libhttp_rust",
  "libtextcodec_rust",
+ "png",
  "r9-cabi",
  "r9-libc",
 ]

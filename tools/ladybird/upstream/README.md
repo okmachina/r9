@@ -465,3 +465,22 @@ LibIPC Encoder/Decoder and the LibTextCodec C++ closure — #250),
 client fetch: LibHTTP at this pin has no client (that is
 LibRequests over sockets/TLS upstream); r9 transport over Plan 9
 `/net` files is #251. No TLS (real OpenSSL, #186/#198). See GAPS.md.
+
+## LibGfx actual PNGWriter C++ boundary (#240)
+
+Verbatim inputs from Ladybird `0c23a87c218d70221dbcd3380a990470c8609e74`:
+
+    LibGfx/ImageFormats/PNGWriter.cpp                    (blob 3afec7e03f5f32e2fc24427e780c058dfd374911)
+    LibGfx/ImageFormats/PNGWriter.h                      (blob 1576f57d3d9ccdc74ec2d31c8f2f71b432a0b944)
+    LibMediaCodecs/Color/CodingIndependentCodePoints.cpp (blob 7caff5db1424cb8b7dbc55b4d441639091eb6942; provenance only)
+    LibMediaCodecs/Color/CodingIndependentCodePoints.h   (blob 9fd175c615167f17c81c28903412506504b6675c)
+
+The build verifies all four files against the verified archive. It
+runs CMake GenerateExportHeader for the MediaCodecs export declaration
+as in upstream; the color metadata IPC TU is not linked. The mixed
+native std fixture uses the genuine generated `LibGfx/RustFFI.h` from
+the PNG-only upstream crate overlay; original cbindgen config and PNG
+encoder are unmodified, checked against the pinned archive. The
+existing Bitmap, geometry, AnonymousBuffer declarations/destructor and
+AK closure are used without altering the pinned implementation.
+No shared bitmap, no transport and no Skia compositor yet.

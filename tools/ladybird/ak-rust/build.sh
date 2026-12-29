@@ -31,6 +31,8 @@ cd "$source"
 # upstream encoder from the verified archive, never a local facsimile.
 tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/src/png_encoder.rs" | \
     cmp - Libraries/LibGfx/Rust/src/png_encoder.rs
+tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/cbindgen.toml" | \
+    cmp - Libraries/LibGfx/Rust/cbindgen.toml
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.
 # Nightly 1.101 contains newer mappings that violate upstream's generator
 # assumptions. Use the exact original host toolchain here.
@@ -111,7 +113,7 @@ for name, symbols in {
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p libcompress_rust -p libweb_html_tokenizer -p libweb_css_syntax -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p libgfx_rust -p libcompress_rust -p libweb_html_tokenizer -p libweb_css_syntax -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
@@ -142,22 +144,20 @@ mv "$cache/stdak.tmp" "$cache/stdak"
     --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
     --message-format=json-render-diagnostics > "$cache/textcodec-build.json"
 # Retrieve the headers from this exact mixed Cargo build, namespace the
-# GC and LibHTTP headers as upstream CMake does. No checked-in or
-# hand-written declarations: LibHTTP/RustFFI.h is the genuine cbindgen
-# output for the libhttp_rust provider (#204) that the vendored
-# LibHTTP C++ core TUs link against in the stdhttp guest (#193).
+# GC, LibHTTP and PNG-only LibGfx headers as upstream CMake does.
+# Generate from the exact mixed archive; do not hand-write FFI.
 header_dir="$cache/mixed-generated"
 python3 - "$cache/textcodec-build.json" "$header_dir" <<'PYTHON'
 import json, shutil, sys
 from pathlib import Path
-items = {"libtextcodec_rust": [], "libgc_rust": [], "libhttp_rust": []}
+items = {"libtextcodec_rust": [], "libgc_rust": [], "libhttp_rust": [], "libgfx_rust": []}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
     if entry.get("reason") == "build-script-executed":
         for name in items:
             if name in entry.get("package_id", ""):
                 items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
-for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h", "libhttp_rust": "LibHTTP/RustFFI.h"}.items():
+for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h", "libhttp_rust": "LibHTTP/RustFFI.h", "libgfx_rust": "LibGfx/RustFFI.h"}.items():
     headers = items[name]
     assert len(headers) == 1 and headers[0].is_file(), (name, headers)
     dest = Path(sys.argv[2]) / relative
@@ -165,10 +165,12 @@ for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/Ru
     shutil.copyfile(headers[0], dest)
     assert dest.read_bytes() == headers[0].read_bytes()
     assert "cbindgen:0.29.2" in dest.read_text().replace(" ", ""), name
+    if name == "libgfx_rust":
+        assert "PNGEncodeOptions" in dest.read_text() and "png_rust_encode" in dest.read_text()
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p libhttp_rust -p r9_ak_textcodec \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p libhttp_rust -p libgfx_rust -p r9_ak_textcodec \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cxx=
@@ -199,3 +201,8 @@ mv "$cache/stdcodec.tmp" "$cache/stdcodec"
 # (genuine libhttp_rust included) without guessing the Cargo target dir.
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_ak_textcodec.a" "$cache/libr9_ak_textcodec.a.tmp"
 mv "$cache/libr9_ak_textcodec.a.tmp" "$cache/libr9_ak_textcodec.a"
+
+python3 "$here/build-gfx.py" --mixed-archive "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_ak_textcodec.a" \
+    --mixed-generated "$header_dir" --source "$source" \
+    --cxx-cache "$root/target/cxxhello/CMakeCache.txt" --ak-headers "$root/target/cxxhello/generated" \
+    --output "$cache/stdgfx"

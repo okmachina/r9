@@ -449,3 +449,37 @@ requires its exact line before `stdhttp: exited` in std-smoke.
 Header/HeaderList closure (#250, blocked on LibTextCodec C++) and
 client fetch over Plan 9 `/net` files (#251) are separate slices;
 no transport, TLS, cookies or cache are claimed here.
+
+## Actual C++ Bitmap PNGWriter with generated LibGfx Rust FFI (#240)
+
+The isolated native overlay now selects the original `libgfx_rust`
+crate's PNG-only module closure. Its `png_encoder.rs` and `cbindgen.toml`
+are compared byte-for-byte with the checksum-verified pinned archive;
+only the scratch manifest/crate root and build script selection are
+restricted to PNG, skipping the unported font service and IPC features.
+The original `generate_crate_ffi_header` call produces `LibGfx/RustFFI.h`
+from the exact mixed Cargo build. Both the standalone Rust probe and
+single mixed archive use the same upstream encoder module.
+
+`build-gfx.py` builds the byte-identical upstream C++ PNGWriter and
+existing Bitmap implementation into `stdgfx`, using the real cbindgen
+header, generated MediaCodecs export header, and the original color
+metadata header. The fixture creates two padded local Bitmaps, one RGBA
+and one premultiplied BGRA, exercises both PNG compression options, and
+uses a separate native Rust decode path to assert all output pixels and
+metadata. It also verifies real close success, EBADF and lowest-free
+native descriptor reuse across the Rust/C boundary. The mixed target reuses the close adapter already landed in #252; the
+separate tracked mixed FD lifecycle gap is #254. No shareable Bitmap or
+IPC transport is added.
+Both native std lanes require the actual C++ marker before `stdgfx` exits.
+
+This proves frame serialization from an upstream Bitmap, not web page
+layout, Skia rasterization, or the compositor service. The real frame
+resource/9P interface remains the #245 design and implementation work.
+
+Under the screenshot rule, the verified guest PNGWriter emits its actual
+PNG bytes via a bounded diagnostic serial record. `xtask` accepts only
+unique named records before the fixture exits and writes the returned
+bytes unchanged to `target/r9-screenshots/<arch>-<seeded|unseeded>`;
+CI uploads the artifacts. These are the native 2x2 Bitmap sample images,
+not screenshots of a rendered web page. No host-side drawing is used.

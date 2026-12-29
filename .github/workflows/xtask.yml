@@ -187,3 +187,9 @@ jobs:
         run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --verbose
       - name: Native secure entropy guest smoke
         run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --entropy-smoke --verbose
+      - name: Upload native guest PNG screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: r9-std-aarch64-guest-png-screenshots
+          path: target/r9-screenshots/aarch64-*/*.png
+          if-no-files-found: error

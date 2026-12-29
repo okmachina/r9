@@ -1,5 +1,5 @@
-use crate::png_encoder::{PNGEncodeOptions, png_rust_encode};
 use core::ffi::c_void;
+use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
 use std::io::Cursor;
 
 unsafe extern "C" fn append(context: *mut c_void, bytes: *const u8, len: usize) -> bool {
