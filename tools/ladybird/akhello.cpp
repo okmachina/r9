@@ -467,12 +467,18 @@ extern "C" void main(int, char const* const*)
                 deadline.tv_nsec -= 1000000000L;
                 ++deadline.tv_sec;
             }
-            auto raw_before = AK::MonotonicTime::now();
             errno = EAGAIN;
             expect(pthread_cond_timedwait(&monotonic_cond, &raw_mutex, &deadline) == ETIMEDOUT,
                 "monotonic cond timedwait did not time out");
             expect(errno == EAGAIN, "monotonic cond timedwait clobbered caller errno");
-            expect(AK::MonotonicTime::now() - raw_before >= AK::Duration::from_milliseconds(20),
+            // Compare the post-wait clock against the exact absolute
+            // deadline (Dot/Codex #217): an elapsed check from a
+            // sample taken after the deadline was derived could
+            // fail a correct timedwait that returns at its deadline.
+            struct timespec after {};
+            expect(clock_gettime(CLOCK_MONOTONIC, &after) == 0, "monotonic clock re-read failed");
+            expect(after.tv_sec > deadline.tv_sec
+                    || (after.tv_sec == deadline.tv_sec && after.tv_nsec >= deadline.tv_nsec),
                 "monotonic cond timedwait returned before its deadline");
             expect(pthread_mutex_trylock(&raw_mutex) == EBUSY,
                 "monotonic cond timedwait lost the mutex");
