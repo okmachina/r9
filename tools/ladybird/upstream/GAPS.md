@@ -807,7 +807,8 @@ Open, deliberately not shimmed:
 - `Header.cpp`/`HeaderList.cpp`/`RustInterop.h`: HeaderList calls
   Header.cpp helpers; Header.cpp includes LibIPC Encoder/Decoder
   and LibTextCodec C++ Decoder/Encoder (`isomorphic_encode`). The
-  LibTextCodec C++ wrapper closure is not on main — #250.
+  LibTextCodec C++ wrapper closure landed with #176 (see below);
+  Header/HeaderList remain #250.
 - Client fetch over Plan 9 `/net` files (#251), carrying Dot's #196
   review requirements (KeepEmpty TE/DNS labels, strict chunk/trailer
   and aggregate limits, incremental decoding, 4MiB EOF probe,
@@ -825,3 +826,33 @@ pixel readback/metadata through the real C++ writer, including native
 close success, invalid descriptor and native reuse. It does not port
 full LibGfx Rust (fonts, paths, other codecs), shared memory, drawing or
 Skia. No inter-process data is transferred by this fixture.
+
+## LibTextCodec C++ wrappers linked (#176)
+
+The C++-wrapper remainder of #176 is closed: pinned upstream
+`LibTextCodec/{Forward,Decoder,Encoder}` (byte-identical, blob
+hashes in README.md) plus `CMakeLists.txt` for provenance are
+vendored, `LibTextCodec/Export.h` is produced by the recorded
+CMake GenerateExportHeader step (`TEXTCODEC_API`, upstream
+`EXPLICIT_SYMBOL_EXPORT`) into the build tree, and
+`Decoder.cpp`/`Encoder.cpp` link in the new `stdtextcodec`
+aarch64 guest against the genuine `libtextcodec_rust` (#194)
+through the real cbindgen `RustFFI.h` from that exact Cargo
+build. Guest proof covers labels, UTF-8 multibyte/invalid/fatal,
+Shift_JIS both directions with unmappable reporting, BOM
+sniffing, output-encoding rules, error propagation, and
+isomorphic encode/decode identity incl. >= 0x80, asserted exactly
+in xtask std-smoke. No handwritten codec shim (#177 stays parked
+and unused); each `textcodec_rust_*` symbol is required defined
+exactly once by the build.
+
+Still open, deliberately not shimmed:
+- The wrappers run only in the aarch64 mixed native-std guest,
+  not in akhello (no Rust std / `RustFFI.h` in that lane) and not
+  on x86-64/riscv64.
+- `libtextcodec_rust` is built without upstream's `allocator`
+  feature (#194 boundary); shared AK/Rust string ABI and panic
+  bridge integration remain outstanding.
+- LibHTTP `Header`/`HeaderList` (#250) can now use
+  `isomorphic_encode`, but still need their LibIPC Encoder/Decoder
+  closure; not vendored here.

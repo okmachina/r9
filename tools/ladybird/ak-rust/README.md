@@ -446,9 +446,27 @@ SQLite symbols. The guest asserts token/quoted-string/method/status/
 structured-fields behaviour including malformed input, and xtask
 requires its exact line before `stdhttp: exited` in std-smoke.
 
-Header/HeaderList closure (#250, blocked on LibTextCodec C++) and
-client fetch over Plan 9 `/net` files (#251) are separate slices;
-no transport, TLS, cookies or cache are claimed here.
+Header/HeaderList closure (#250; LibTextCodec C++ landed with #176
+below) and client fetch over Plan 9 `/net` files (#251) are
+separate slices; no transport, TLS, cookies or cache are claimed
+here.
+
+## Actual pinned LibTextCodec C++ wrappers over libtextcodec_rust (#176)
+
+`build-textcodec.py` compiles the vendored byte-identical upstream
+`LibTextCodec/{Decoder,Encoder}.cpp` TUs (plus the AK closure) and
+links them against the same mixed native archive into the
+`stdtextcodec` guest, through the genuine cbindgen `RustFFI.h`
+extracted from that exact build and the CMake-generated
+`LibTextCodec/Export.h` (`TEXTCODEC_API`). The build asserts each
+`textcodec_rust_*` provider symbol defined exactly once and the
+genuine `TextCodec::` wrapper symbols present. The guest asserts
+labels, UTF-8 multibyte/invalid/fatal decode, Shift_JIS
+encode/decode with unmappable reporting, BOM sniffing,
+output-encoding rules, error propagation, and isomorphic
+encode/decode identity incl. >= 0x80; xtask requires its exact
+line before `stdtextcodec: exited` in std-smoke. No handwritten
+codec shim is used.
 
 ## Actual C++ Bitmap PNGWriter with generated LibGfx Rust FFI (#240)
 

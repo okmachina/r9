@@ -76,8 +76,9 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     # Plan 9 fd surface. Its headers are the labelled POSIX-shaped
     # declarations LibCore/System.h includes; LibCore/Export.h there
     # stands in for CMake's generate_export_header (static target).
-    # (LibTextCodec is NOT here: its handwritten shim #177 is parked;
-    # main carries Dot's native LibTextCodec Rust FFI, #194.)
+    # (LibTextCodec C++ wrappers are NOT in akhello: they need the
+    # genuine cbindgen RustFFI.h from the mixed native-std build;
+    # they link in the stdtextcodec guest, #176.)
     upstream/AK/Stream.cpp
     upstream/AK/CircularBuffer.cpp
     upstream/LibCore/File.cpp
@@ -195,6 +196,24 @@ add_library(libwebcommon_preferred_color_scheme OBJECT
 generate_export_header(libwebcommon_preferred_color_scheme
     EXPORT_MACRO_NAME WEBCOMMON_API
     EXPORT_FILE_NAME generated/LibWebCommon/Export.h)
+# LibTextCodec C++ wrappers (#176): upstream
+# ladybird_lib(LibTextCodec textcodec EXPLICIT_SYMBOL_EXPORT) runs
+# ladybird_generate_export_header, i.e. GenerateExportHeader with
+# EXPORT_MACRO_NAME TEXTCODEC_API. Same recorded step here, into
+# generated/LibTextCodec/Export.h — never hand-written. The OBJECT
+# target is EXCLUDE_FROM_ALL and never built in this lane: upstream
+# Decoder.cpp/Encoder.cpp include <RustFFI.h>, the genuine cbindgen
+# header from the mixed native-std Cargo build (#194), which does
+# not exist yet when akhello is configured. The TUs themselves are
+# compiled and linked in the stdtextcodec guest by
+# ak-rust/build-textcodec.py against that archive; this target
+# exists only so GenerateExportHeader has a library target, as
+# upstream LibTextCodec is one.
+add_library(libtextcodec_wrappers OBJECT EXCLUDE_FROM_ALL
+    upstream/LibTextCodec/Decoder.cpp upstream/LibTextCodec/Encoder.cpp)
+generate_export_header(libtextcodec_wrappers
+    EXPORT_MACRO_NAME TEXTCODEC_API
+    EXPORT_FILE_NAME generated/LibTextCodec/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
