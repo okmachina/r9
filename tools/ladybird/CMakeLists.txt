@@ -74,6 +74,18 @@ include(GenerateExportHeader)
 add_library(libweb_mutation_type OBJECT upstream/LibWeb/DOM/MutationType.cpp)
 generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
     EXPORT_FILE_NAME generated/LibWeb/Export.h)
+# First LibWebCommon TU (#228): byte-identical vendored
+# CSS/PreferredColorScheme.cpp as an OBJECT library; upstream
+# ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT) runs
+# ladybird_generate_export_header, i.e. GenerateExportHeader with
+# EXPORT_MACRO_NAME WEBCOMMON_API. Same recorded step here, into
+# generated/LibWebCommon/Export.h â never hand-written. Only the
+# preferred-color-scheme name mapping; no CSSOM/preference plumbing.
+add_library(libwebcommon_preferred_color_scheme OBJECT
+    upstream/LibWebCommon/CSS/PreferredColorScheme.cpp)
+generate_export_header(libwebcommon_preferred_color_scheme
+    EXPORT_MACRO_NAME WEBCOMMON_API
+    EXPORT_FILE_NAME generated/LibWebCommon/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
@@ -110,4 +122,15 @@ target_compile_options(libweb_mutation_type PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
     -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
     -fvisibility=hidden -ffunction-sections -fdata-sections -femulated-tls)
-target_link_libraries(akhello PRIVATE libweb_mutation_type ${R9_CABI_ARCHIVE})
+target_include_directories(libwebcommon_preferred_color_scheme PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
+target_compile_options(libwebcommon_preferred_color_scheme PRIVATE -nostdinc -nostdinc++
+    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
+    -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    -fvisibility=hidden -ffunction-sections -fdata-sections -femulated-tls)
+target_link_libraries(akhello PRIVATE libweb_mutation_type
+    libwebcommon_preferred_color_scheme ${R9_CABI_ARCHIVE})
+

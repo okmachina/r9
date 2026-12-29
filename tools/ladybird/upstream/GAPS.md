@@ -310,3 +310,36 @@ The original LibAllocator collections-only System allocator backend
 uses the native shared heap without enabling a second native allocator.
 This validates tokenization, attributes, incremental entity expansion
 and malformed reference recovery, not DOM/tree-building or rendering.
+
+## LibWebCommon generated header + first TU (#228)
+
+- `LibWebCommon/Export.h` is generated in the akhello build tree
+  by CMake's `GenerateExportHeader` with
+  `EXPORT_MACRO_NAME WEBCOMMON_API`, mirroring upstream
+  `ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)`
+  -> `ladybird_generate_export_header`
+  (`Meta/CMake/targets.cmake` at the pin), including
+  `-fvisibility=hidden`. Build product only, never checked in.
+  Together with `LibWeb/Export.h` (#222) that is two of the
+  per-library export headers; every other library's remains
+  ungenerated.
+- `LibWebCommon/CSS/PreferredColorScheme.{h,cpp}` are vendored
+  byte-identical at the pin (BSD-2-Clause, provenance in
+  README.md) and run in the aarch64 akhello guest: light/dark
+  parsing (ASCII case-insensitive), unknown/empty -> Auto, and
+  the fly-string names round-trip. That is the first real
+  LibWebCommon TU in the guest â and only that. There is no
+  LibWebCommon library target, no CSSOM, no media-query
+  evaluation and no user-preference source behind it; the
+  `prefers-color-scheme` value a page would see does not exist.
+- Still ungenerated/blocked, unchanged by this slice: the
+  cbindgen `*RustFFI.h` headers (incl. `LibWebCommon/RustFFI.h`
+  for `libwebcommon_rust`, itself blocked on
+  `libipc_rust`/`libc` per #222/#225), CSS generator output
+  (PropertyID/Keyword/PseudoElement tables â LibWebCommon's own
+  CMakeLists generates `CSS/PropertyList.{h,cpp}` and
+  `CSS/PseudoElement.h` from LibWeb JSON), the IPC codec headers
+  (`compile_ipc`, Dot's #216 territory), HTML entity/known-name
+  tables (Dot's #219), and the IDL bindings. None may be
+  hand-faked; each needs its recorded host generation step
+  before the TU that includes it can vendor.
