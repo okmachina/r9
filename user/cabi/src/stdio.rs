@@ -67,28 +67,60 @@ pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
     }
 }
 
-/// Native create may replace/truncate an existing file on some
-/// mounted trees, so only a kernel-proven "not found" from the
-/// failed open itself can authorize the create fallback — not
-/// a permission or I/O error, and not an ordinary stat probe:
-/// after an append open the kernel refused (a mounted tree it
-/// would not cross into for OAPPEND), a stat would re-enter
-/// that very server and can rendezvous indefinitely, undoing
-/// the refusal. The open's own error already distinguishes
-/// ENOENT (missing in a kernel tree, where create carries the
-/// same flags and the kernel re-proves the parent) from
-/// ENOSYS (append unsupported here), exactly as the POSIX fd
-/// surface's append open decides (fd.rs). Each attempt yields
-/// its fd and, on failure, the errno its error string maps to,
-/// so fopen reports the real refusal instead of EIO.
+/// What an ordinary stat probe positively establishes about
+/// a path. A failed or inaccessible stat is Unknown, never
+/// absence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PathState {
+    Present,
+    Missing,
+    Unknown,
+}
+
+/// Native create may replace/truncate an existing file on
+/// some mounted trees, so a failed open alone never
+/// authorizes the create fallback; what proves absence
+/// depends on the mode:
+///
+/// - Append (a/a+): the kernel refuses OAPPEND before
+///   crossing into a mounted tree, so a failed append open's
+///   own ENOENT is kernel-proven absence in a kernel tree
+///   (create carries OAPPEND and the kernel re-proves the
+///   parent), and ENOSYS is the unsupported-append refusal.
+///   The decision rests on that original error only — the
+///   stat probe is never consulted, because after a refusal
+///   a stat would re-enter the very mounted server the
+///   kernel would not cross into and can rendezvous
+///   indefinitely, undoing the refusal. This is exactly how
+///   the POSIX fd surface's append open decides (fd.rs).
+/// - Ordinary creating modes (w/w+): the open can reach a
+///   9P server, whose ENOENT-like Rerror is not
+///   kernel-proven absence, so the error string cannot
+///   authorize create. Only the stat probe's positive
+///   Missing can; Present and Unknown never create. An
+///   ordinary open already crosses into that tree, so the
+///   probe re-enters nothing the open did not.
+///
+/// Each attempt yields its fd and, on failure, the errno its
+/// error string maps to, so fopen reports the real refusal
+/// instead of EIO.
 fn open_or_create(
     mode: Mode,
     open: impl FnOnce() -> (i32, i32),
+    probe: impl FnOnce() -> PathState,
     create: impl FnOnce() -> (i32, i32),
 ) -> (i32, i32) {
     const ENOENT: i32 = 2;
     let (fd, errno) = open();
-    if fd < 0 && (mode.truncate || mode.append) && errno == ENOENT { create() } else { (fd, errno) }
+    if fd >= 0 {
+        (fd, errno)
+    } else if mode.append {
+        if errno == ENOENT { create() } else { (fd, errno) }
+    } else if mode.truncate && probe() == PathState::Missing {
+        create()
+    } else {
+        (fd, errno)
+    }
 }
 
 fn missing_error(error: &[u8]) -> bool {
@@ -97,14 +129,6 @@ fn missing_error(error: &[u8]) -> bool {
         || error
             .strip_suffix(b" file does not exist")
             .is_some_and(|name| name.starts_with(b"'") && name.ends_with(b"'"))
-}
-
-#[cfg(any(target_os = "none", target_os = "r9"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PathState {
-    Present,
-    Missing,
-    Unknown,
 }
 
 #[cfg(any(target_os = "none", target_os = "r9"))]
@@ -122,7 +146,7 @@ pub(super) fn path_state(path: &core::ffi::CStr) -> PathState {
 
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
-    use super::{Mode, errno_from_errstr, open_or_create};
+    use super::{Mode, errno_from_errstr, open_or_create, path_state};
     use crate::native::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_void};
     use core::ptr;
@@ -245,16 +269,20 @@ mod native {
         // processes, and refuses the open where it cannot
         // (a mounted or boot tree) before anything is
         // created or truncated. The create fallback carries
-        // it too, and only the failed open's own ENOENT — a
-        // proven-missing name — reaches it: no stat probe
-        // re-enters a mounted server the kernel just refused
-        // to cross into, and an unsupported-append refusal
-        // surfaces as ENOSYS (see open_or_create).
+        // it too. What reaches the fallback differs by mode
+        // (see open_or_create): append rests on the failed
+        // open's own ENOENT alone, so no stat probe re-enters
+        // a mounted server the kernel just refused to cross
+        // into and an unsupported-append refusal surfaces as
+        // ENOSYS; ordinary w/w+ rests on the probe's positive
+        // Missing, because its open can reach a 9P server
+        // whose ENOENT-like error proves no absence.
         let append = if mode.append { libc::OAPPEND } else { 0 };
         let flags = access | append | if mode.truncate { libc::OTRUNC } else { 0 };
         open_or_create(
             mode,
             || attempt(libc::open(path, flags)),
+            || path_state(path),
             || attempt(libc::create(path, access | append, 0o666)),
         )
     }
@@ -605,7 +633,7 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, errno_from_errstr, missing_error, open_or_create};
+    use super::{Mode, PathState, errno_from_errstr, missing_error, open_or_create};
     use std::cell::Cell;
 
     #[test]
@@ -646,49 +674,125 @@ mod tests {
     }
     #[test]
     fn failed_open_does_not_create_over_an_existing_or_unknown_file() {
-        // The decision rests on the failed open's own errno
-        // alone — there is no stat probe to consult (the
-        // closures here are the whole interface). Only a
-        // proven-missing name (ENOENT) in a creating mode
-        // reaches create; an unsupported-append refusal
-        // (ENOSYS, a mounted/boot tree) and every other
-        // failure surface with their errno intact and create
-        // nothing.
+        // What proves absence differs by mode. Append rests
+        // on the failed open's own errno alone and never
+        // consults the stat probe — not even for the ENOSYS
+        // refusal, where a stat would re-enter the mounted
+        // server the kernel refused to cross into. Ordinary
+        // w/w+ can reach a 9P server whose ENOENT-like error
+        // proves no absence, so only the probe's positive
+        // Missing authorizes create there.
         const ENOENT: i32 = 2;
+        const EIO: i32 = 5;
         const EACCES: i32 = 13;
         const ENOSYS: i32 = 38;
+        let probed = Cell::new(0usize);
         let created = Cell::new(false);
+        let probe = |state: PathState| {
+            let probed = &probed;
+            move || {
+                probed.set(probed.get() + 1);
+                state
+            }
+        };
         let create = || {
             created.set(true);
             (5, 0)
         };
-        for spelling in [b"a".as_slice(), b"a+", b"w", b"w+"] {
+
+        // Append: ENOENT creates, every other refusal
+        // surfaces with its errno intact, and the probe is
+        // not called in any of these cases.
+        for spelling in [b"a".as_slice(), b"a+"] {
             let mode = Mode::parse(spelling).unwrap();
-            for errno in [ENOSYS, EACCES] {
-                assert_eq!(open_or_create(mode, || (-1, errno), create), (-1, errno));
+            for errno in [ENOSYS, EACCES, EIO] {
+                assert_eq!(
+                    open_or_create(mode, || (-1, errno), probe(PathState::Missing), create),
+                    (-1, errno)
+                );
                 assert!(!created.get(), "{spelling:?} errno {errno} created");
+                assert_eq!(probed.get(), 0, "{spelling:?} errno {errno} probed");
             }
-        }
-        for spelling in [b"a".as_slice(), b"a+", b"w", b"w+"] {
-            let mode = Mode::parse(spelling).unwrap();
-            assert_eq!(open_or_create(mode, || (-1, ENOENT), create), (5, 0));
-            assert!(created.get());
+            assert_eq!(
+                open_or_create(mode, || (-1, ENOENT), probe(PathState::Present), create),
+                (5, 0)
+            );
+            assert!(created.get(), "{spelling:?} ENOENT did not create");
+            assert_eq!(probed.get(), 0, "{spelling:?} ENOENT probed");
             created.set(false);
         }
-        // A read mode never creates, even for a missing name,
-        // and a successful open is the answer as it stands.
+
+        // Ordinary w/w+: a failed open — ENOENT-like or any
+        // other error — with a present or unknown probe
+        // never creates and keeps its original errno; only
+        // a positive Missing probe reaches create, whatever
+        // errno the (possibly 9P) open error mapped to.
+        for spelling in [b"w".as_slice(), b"w+"] {
+            let mode = Mode::parse(spelling).unwrap();
+            for errno in [ENOENT, EACCES, EIO] {
+                for state in [PathState::Present, PathState::Unknown] {
+                    assert_eq!(
+                        open_or_create(mode, || (-1, errno), probe(state), create),
+                        (-1, errno)
+                    );
+                    assert!(!created.get(), "{spelling:?} errno {errno} {state:?} created");
+                }
+            }
+            for errno in [ENOENT, EIO] {
+                assert_eq!(
+                    open_or_create(mode, || (-1, errno), probe(PathState::Missing), create),
+                    (5, 0)
+                );
+                assert!(created.get(), "{spelling:?} errno {errno} Missing did not create");
+                created.set(false);
+            }
+        }
+
+        // A read mode never creates or probes, even for a
+        // missing name, and a successful open is the answer
+        // as it stands, unprobed.
+        let probed_before = probed.get();
         assert_eq!(
-            open_or_create(Mode::parse(b"r").unwrap(), || (-1, ENOENT), || panic!("create")),
+            open_or_create(
+                Mode::parse(b"r").unwrap(),
+                || (-1, ENOENT),
+                probe(PathState::Missing),
+                || panic!("create")
+            ),
             (-1, ENOENT)
         );
+        for spelling in [b"w".as_slice(), b"a"] {
+            assert_eq!(
+                open_or_create(
+                    Mode::parse(spelling).unwrap(),
+                    || (8, 0),
+                    probe(PathState::Missing),
+                    || panic!("create")
+                ),
+                (8, 0)
+            );
+        }
+        assert_eq!(probed.get(), probed_before, "read/success probed");
+
+        // A create that itself fails reports its own errno,
+        // on both the append and ordinary routes.
         assert_eq!(
-            open_or_create(Mode::parse(b"w").unwrap(), || (8, 0), || panic!("create")),
-            (8, 0)
-        );
-        // A create that itself fails reports its own errno.
-        assert_eq!(
-            open_or_create(Mode::parse(b"a").unwrap(), || (-1, ENOENT), || (-1, ENOSYS)),
+            open_or_create(
+                Mode::parse(b"a").unwrap(),
+                || (-1, ENOENT),
+                probe(PathState::Missing),
+                || (-1, ENOSYS)
+            ),
             (-1, ENOSYS)
+        );
+        assert_eq!(
+            open_or_create(
+                Mode::parse(b"w").unwrap(),
+                || (-1, ENOENT),
+                probe(PathState::Missing),
+                || (-1, EACCES)
+            ),
+            (-1, EACCES)
         );
     }
 

@@ -53,12 +53,17 @@ allocation or duplicate descriptor table. Only the usual
 r/w/a, optional b and optional + mode spellings are supported; exclusive
 open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
 fails, output fflush is a no-op, and fclose always releases its slot.
-After failed open, create fallback is permitted only when the failed
-open itself reports the name missing (ENOENT), never on a permission,
-I/O or unsupported-append (ENOSYS) refusal or for an existing file; this
-prevents an append/update from truncating a pre-existing file, and no
-stat probe re-enters a mounted tree the kernel refused to cross into
-for OAPPEND. The fallback is not atomic against a concurrent creator.
+After failed open, what permits the create fallback depends on the
+mode, because native create may replace an existing file on some
+mounted trees. Append (a/a+) rests on the failed open's own error
+alone: the kernel refuses OAPPEND before crossing into a mounted
+tree, so its ENOENT is kernel-proven absence and its ENOSYS is the
+unsupported-append refusal, and no stat probe re-enters a mounted
+tree the kernel refused to cross into. Ordinary w/w+ opens can reach
+a 9P server, whose ENOENT-like error is not kernel-proven absence,
+so there only a stat probe's positive "missing" permits create; a
+present or unknown probe never creates over an existing file. The
+fallback is not atomic against a concurrent creator.
 fopen reports the refusal it met (ENOSYS, ENOENT, EACCES, ...), not a
 blanket EIO. C thread/TLS, signal-handler
 reentrancy remain follow-ups. See [native environment and exit](user-env-exit.md)
