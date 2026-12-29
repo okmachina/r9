@@ -26,6 +26,16 @@ const MAX_REPLY: usize = 8192;
 const MAX_FIDS: usize = 64;
 const DNS_MAX: usize = 512;
 
+/// Optional numeric resolver port, defaulting to the standard DNS port.
+/// Explicitly reject zero, signs, whitespace and overflow.
+pub fn upstream_port(port: Option<&str>) -> Result<u16, &'static str> {
+    let Some(port) = port else { return Ok(53) };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("bad resolver port");
+    }
+    port.parse::<u16>().ok().filter(|p| *p != 0).ok_or("bad resolver port")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     pub upstream: Ipv4Addr,
@@ -495,6 +505,16 @@ impl<E: Exchange> Server<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_port_default_and_validation() {
+        assert_eq!(upstream_port(None), Ok(53));
+        assert_eq!(upstream_port(Some("15354")), Ok(15354));
+        assert_eq!(upstream_port(Some("65535")), Ok(65535));
+        for invalid in ["", "0", "65536", "+53", "-1", "53 ", "abc"] {
+            assert_eq!(upstream_port(Some(invalid)), Err("bad resolver port"));
+        }
+    }
 
     fn query(name: &str, id: u16) -> Vec<u8> {
         let mut bytes = [0; DNS_MAX];
