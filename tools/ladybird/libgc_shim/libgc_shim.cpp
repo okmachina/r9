@@ -22,9 +22,12 @@
 //     FFI::rust_gc_card_table() (HeapBlock.cpp), a table of
 //     HEAP_REGION_SIZE >> CARD_SHIFT bytes owned by libgc_rust.
 //     A smaller fake table would let Member's write barrier
-//     write out of bounds, so instead the barrier fails closed
-//     (null dereference) if anything assigns through a Member
-//     before the real region/card table exist (#210).
+//     write out of bounds, so there is no table at all:
+//     Member assignment (the write barrier) is unsupported
+//     and must never be called before the real region/card
+//     table exist (#210). Calling it is undefined behaviour,
+//     not a guaranteed trap — gc_card_table + offset could
+//     write anywhere — so nothing may rely on it failing.
 //
 // Consequence, stated plainly: compressed pointers are 32-bit
 // offsets into a 32 GiB region that does not exist yet, and r9
@@ -34,6 +37,11 @@
 // Ptr/Ref/Cell surface and upstream encoding arithmetic at a
 // synthetic in-region offset, never dereferenced. That is not
 // a heap region, not allocation and not collection.
+//
+// This shim is isolated to the akhello guest fixture: it is
+// linked into no production binary and no collector, and
+// nothing outside that fixture may link it until #210
+// supplies the real region and card table.
 //
 // gc_cell_identity_hash is the one CAPI symbol the vendored
 // headers reference inline (GC::identity_hash slow path, only

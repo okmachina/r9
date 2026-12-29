@@ -382,7 +382,9 @@ extern "C" void main(int, char const* const*)
     // offsets into the 32 GiB region, r9 guest stack addresses
     // are outside any such region (first CI run proved the
     // truncation), and Member assignment is the write barrier
-    // into the null card table. Both wait for Dot's #210. What
+    // into the null card table: unsupported, never called
+    // here, and undefined behaviour until the real table
+    // exists. Both wait for Dot's #210. What
     // runs here is the real Ptr/Ref/Cell surface plus upstream
     // encoding arithmetic at a synthetic in-region offset
     // (above the low guard), never dereferenced.

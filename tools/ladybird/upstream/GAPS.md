@@ -208,8 +208,13 @@ upstream pointer arithmetic in the aarch64 guest. What does
   registered copies, and `libgc_rust` commits chunks and owns
   the card table (`HEAP_REGION_SIZE >> CARD_SHIFT` bytes). r9
   has none of that: base is 0, `gc_card_table` is null, and
-  Member **assignment** (the write barrier) fails closed on the
-  null table. A Member round-trip over a real object is also
+  Member **assignment** (the write barrier) is unsupported and
+  must never be called: dereferencing the null table (or
+  `gc_card_table + offset`) is undefined behaviour, not a
+  guaranteed trap, until the actual card table exists. The
+  shim supplying this pre-region state is isolated to the
+  akhello guest fixture, with no production collector
+  linkage. A Member round-trip over a real object is also
   invalid pre-region: compressed pointers are 32-bit region
   offsets and r9 guest stack addresses lie outside any 32 GiB
   region, so the round-trip truncates (this slice's first CI

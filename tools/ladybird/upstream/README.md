@@ -133,7 +133,11 @@ empty for a static LibGC, mirroring `libcore_shim/` in #191) and
 `libgc_shim.cpp` (the pre-region state upstream itself defines
 in `BlockAllocator.cpp`: `js_heap_region_base = 0`,
 `HeapRegionBaseCopyRegistration` list, single-threaded;
-`gc_card_table` null so the Member write barrier fails closed;
+`gc_card_table` null, so Member assignment (the write barrier)
+is unsupported and must never be called — it is undefined
+behaviour until the actual card table exists (#210), not a
+guaranteed trap; the shim is isolated to the akhello guest
+fixture with no production collector linkage;
 `gc_cell_identity_hash` aborts, reachable only for a moved cell
 and no collector exists). `akhello` guest proof covers a derived
 `GC::Cell` through upstream `Ptr`/`Ref`/null `Member` and
