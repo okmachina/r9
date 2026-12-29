@@ -694,7 +694,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 72] = [
+const SHELL_INPUT: [&[u8]; 88] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -787,6 +787,31 @@ const SHELL_INPUT: [&[u8]; 72] = [
     b"echo 'about:tabs Open tabs' > /proc/bookmarks\r",
     b"cat /proc/bookmarks\r",
     b"echo 'example.test session=abc' > /proc/cookies\r",
+    b"cat /proc/cookies\r",
+    // The #130 guest regressions, still on the mounted tab and
+    // the loopback fixture: a Set-Cookie stored in the jar and
+    // read back from cookies, the stored cookie sent on the next
+    // navigation and echoed by the fixture, a chunked body
+    // decoded, a redirect followed to its landing page with the
+    // hop's cookie stored and sent, a redirect whose Location
+    // authority ends at the query, and fid access refused both
+    // through the mount and as raw Tread/Twrite frames on
+    // mismatched fids, after which the jar is read back whole.
+    b"echo http://fixture.r9.test/set-cookie > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/cookies\r",
+    b"echo http://fixture.r9.test/echo-cookie > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"echo http://fixture.r9.test/chunked > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/title\r",
+    b"echo http://fixture.r9.test/redirect > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/url\r",
+    b"echo http://fixture.r9.test/redirect-query > /proc/tabs/1/url\r",
+    b"cat /proc/tabs/1/body\r",
+    b"cat /proc/tabs/1/url\r",
+    b"fixture fid-access\r",
     b"cat /proc/cookies\r",
     b"unmount /proc\r",
     // The C++23 runtime subset (#125): global ctor, vector heap,
@@ -972,14 +997,16 @@ const ENV_OUTPUT: [&str; 25] = [
 /// What the shell's session prints after `ps`: /net's listing and
 /// the loopback interface, the fixture and DNS servers starting
 /// silently, ladybird's tab round trip including the fixture
-/// fetch through /net/dns and /net/tcp, then exportfs serving /bin
+/// fetch through /net/dns and /net/tcp and the cookie, chunked,
+/// redirect and fid-access regressions on the same mount, then
+/// exportfs serving /bin
 /// on #s/boot in the background, a second's sleep, the mount of the
 /// served tree over /bin, the listing through the mount, in the
 /// boot order, chmod through the mount refused by the boot tree,
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 74] = [
+const SERVE_OUTPUT: [&str; 113] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1025,6 +1052,45 @@ const SERVE_OUTPUT: [&str; 74] = [
     "% echo 'example.test session=abc' > /proc/cookies",
     "% cat /proc/cookies",
     "example.test session=abc",
+    "% echo http://fixture.r9.test/set-cookie > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "cookie set",
+    "Stored from Set-Cookie.",
+    "% cat /proc/cookies",
+    "example.test session=abc",
+    "fixture.r9.test session=guest42",
+    "% echo http://fixture.r9.test/echo-cookie > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "cookie echo",
+    "Cookie: session=guest42",
+    "% echo http://fixture.r9.test/chunked > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "chunked body",
+    "Decoded from chunks.",
+    "% cat /proc/tabs/1/title",
+    "Chunked",
+    "% echo http://fixture.r9.test/redirect > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "redirect landed",
+    "Cookie: session=guest42; hop=landed",
+    "% cat /proc/tabs/1/url",
+    "http://fixture.r9.test/landed",
+    "% echo http://fixture.r9.test/redirect-query > /proc/tabs/1/url",
+    "% cat /proc/tabs/1/body",
+    "r9 fixture",
+    "Fetched through /net.",
+    "% cat /proc/tabs/1/url",
+    "http://fixture.r9.test?from=redirect",
+    "% fixture fid-access",
+    "mounted OWRITE read: inappropriate use of fd",
+    "mounted OREAD write: inappropriate use of fd",
+    "9P Tread on OWRITE fid: fid not readable",
+    "9P Twrite on OREAD fid: fid not writable",
+    "fid access smoke: ok",
+    "% cat /proc/cookies",
+    "example.test session=abc",
+    "fixture.r9.test session=guest42",
+    "fixture.r9.test hop=landed",
     "% unmount /proc",
     "% cxxhello",
     "hello from C++23 on r9: vector+string_view+ctor ok",
