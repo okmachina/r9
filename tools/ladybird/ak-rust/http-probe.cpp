@@ -185,7 +185,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
     // Header::isomorphic_encode through pinned LibTextCodec C++ (#257):
     // bytes/code points >= 0x80 map to themselves, never UTF-8 expanded.
     {
-        auto header = HTTP::Header::isomorphic_encode("X-Test"sv, "caf\xe9"sv);
+        auto header = HTTP::Header::isomorphic_encode("X-Test"sv, "caf\xc3\xa9"sv);
         expect(header.name == "X-Test"sv && header.value == "caf\xe9"sv, "isomorphic_encode bytes identity");
         auto utf16 = HTTP::Header::isomorphic_encode("X-Test"sv, u"caf\u00e9"sv);
         expect(utf16.value == "caf\xe9"sv, "isomorphic_encode utf16 identity");
