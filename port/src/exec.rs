@@ -58,6 +58,7 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let phdrs: &[[u8; elf::PHDR_SIZE]] = phdr_bytes.as_chunks().0;
     let elf = elf::parse_phdrs(header, phdrs, length).map_err(|_| EBADEXEC)?;
     layout::<A>(&elf)?;
+    tls_stack::<A>(elf.tls())?;
     let Some(args) = copy_argv::<A>(argv) else {
         drop((phdr_bytes, name));
         bad_address::<A>()
@@ -193,12 +194,18 @@ fn exec_from<A: ProcArch>(
     argv: &[&[u8]],
 ) -> crate::Result<UserRegs> {
     args_size::<A>(argv)?;
+    let tls = tls_stack::<A>(elf.tls())?;
     let (pc, mut segments) = load_from::<A>(elf, read_at)?;
     map_zeroed::<A>(stack::<A>()).map_err(|err| match err {
         PutError::AlreadyMapped => EBADEXEC,
         PutError::NoMemory => ENOVMEM,
     })?;
-    let regs = push_args::<A>(pc, A::USTKTOP, argv)?;
+    // The argument stack grows down from below TLS, so neither pushing
+    // arguments nor ordinary stack growth can overwrite the TLS template.
+    if let Some(tls) = tls {
+        copy_tls::<A>(tls, read_at)?;
+    }
+    let regs = push_args::<A>(pc, tls.map_or(A::USTKTOP, |tls| tls.tp), argv)?;
     segments.push(UserSegment { range: stack::<A>(), perm: Perm::Data });
     set_segments::<A>(segments);
     set_text::<A>(name);
@@ -210,7 +217,52 @@ fn exec_from<A: ProcArch>(
     unsafe {
         (*up).info.set_args(argv.iter().map(|a| a.to_vec()).collect());
     }
+    // Last step of successful exec, also for kernel-launched executables.
+    // An image without static TLS must not inherit the old thread pointer.
+    A::user_tp_write(tls.map_or(0, |tls| tls.tp as u64));
     Ok(regs)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlsStack {
+    tp: usize,
+    data: usize,
+    template: elf::Tls,
+}
+
+/// AArch64 ELF Variant I: TP points to a 16-byte TCB, then alignment
+/// padding, then the TLS image. See Arm SYSVABI64 TLS addressing and
+/// lld's AArch64 getTlsTpOffset (preserve p_vaddr's alignment residue).
+/// Reserve at most one quarter of the mapped stack above the initial SP;
+/// another quarter can be arguments, leaving at least half for stack use.
+/// There is no separate allocator or dynamic TLS area in this first slice.
+fn tls_stack<A: MMU>(template: Option<elf::Tls>) -> crate::Result<Option<TlsStack>> {
+    let Some(template) = template else { return Ok(None) };
+    let align = template.align.max(16);
+    let delta = 16 + (template.vaddr.wrapping_sub(16) & (template.align - 1));
+    let size = delta.checked_add(template.memsz).ok_or(EBADEXEC)?;
+    let tp = A::USTKTOP.checked_sub(size).ok_or(EBADEXEC)? & !(align - 1);
+    if A::USTKTOP - tp > A::USTKSIZE / 4 {
+        return Err(EBADEXEC);
+    }
+    Ok(Some(TlsStack { tp, data: tp + delta, template }))
+}
+
+/// The stack is freshly zeroed, including the TCB, padding and .tbss.
+/// Copy only file bytes, without allocating an unbounded kernel buffer.
+fn copy_tls<A: ProcArch>(
+    tls: TlsStack,
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let mut buf = [0u8; 512];
+    let mut done = 0;
+    while done < tls.template.filesz {
+        let n = buf.len().min(tls.template.filesz - done);
+        read_at(tls.template.offset + done, &mut buf[..n])?;
+        copy_to_user::<A>(tls.data + done, &buf[..n]);
+        done += n;
+    }
+    Ok(())
 }
 
 /// Set the current process's text to the last element of `name`, as Plan
@@ -403,6 +455,53 @@ mod tests {
 
     fn layout_of(image: &[u8]) -> crate::Result<VirtRange> {
         layout::<Fake>(&elf::parse(image).expect("didn't parse"))
+    }
+
+    #[test]
+    fn tls_stack_variant_i_layout_is_bounded_and_preserves_residue() {
+        assert_eq!(tls_stack::<Fake>(None), Ok(None));
+        let template = elf::Tls { vaddr: 0x10170, offset: 0x170, filesz: 8, memsz: 20, align: 128 };
+        let tls = tls_stack::<Fake>(Some(template)).unwrap().unwrap();
+        assert_eq!(tls.tp % 128, 0);
+        assert_eq!(tls.data - tls.tp, 112);
+        assert_eq!(tls.data % 128, 0x70);
+        assert!(tls.data + template.memsz <= USTKTOP);
+        let limit = <Fake as MMU>::USTKSIZE / 4;
+        assert!(USTKTOP - tls.tp <= limit);
+        let tls =
+            tls_stack::<Fake>(Some(elf::Tls { vaddr: 0, align: 1, ..template })).unwrap().unwrap();
+        assert_eq!(tls.data - tls.tp, 16);
+        assert_eq!(tls.tp % 16, 0);
+        for bad in [
+            elf::Tls { memsz: limit, ..template },
+            elf::Tls { memsz: usize::MAX, ..template },
+            elf::Tls { align: 1 << 30, ..template },
+        ] {
+            assert_eq!(tls_stack::<Fake>(Some(bad)), Err(EBADEXEC));
+        }
+    }
+
+    #[test]
+    fn static_tls_copies_only_template_file_bytes() {
+        let mut mem = user_mem();
+        let tp = mem.0.as_mut_ptr().addr();
+        let data = tp + 128;
+        let tls = TlsStack {
+            tp,
+            data,
+            template: elf::Tls { vaddr: 0, offset: 500, filesz: 700, memsz: 1000, align: 128 },
+        };
+        let mut calls = Vec::new();
+        copy_tls::<Fake>(tls, &mut |off, buf| {
+            calls.push((off, buf.len()));
+            buf.fill(0x42);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(500, 512), (1012, 188)]);
+        assert!(mem.0[..128].iter().all(|&x| x == 0));
+        assert!(mem.0[128..828].iter().all(|&x| x == 0x42));
+        assert!(mem.0[828..1128].iter().all(|&x| x == 0));
     }
 
     #[test]

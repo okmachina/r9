@@ -28,3 +28,26 @@ unsafe extern "C" fn r9_heap_test_rust_free(data: *mut c_void, size: usize) {
     // C ABI layout from the shared user allocator.
     unsafe { dealloc(data.cast::<u8>(), layout) };
 }
+
+// Exercise the actual native process ABI without exporting an incomplete
+// POSIX fork/exec/wait interface from the production C library.
+#[unsafe(no_mangle)]
+extern "C" fn r9_tls_test_fork() -> i32 {
+    libc::fork()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_tls_test_wait(pid: i32) -> bool {
+    libc::wait().is_some_and(|w| w.pid == pid && w.msg().is_empty())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_tls_test_exec(valid: bool) -> i32 {
+    let name = if valid { c"/bin/cabismoke" } else { c"/bin/tls-no-such-program" };
+    libc::exec(name, &[c"cabismoke", c"tls-reset"])
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_tls_test_exit() -> ! {
+    libc::exits("")
+}

@@ -19,6 +19,7 @@ const ET_EXEC: u16 = 2;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -66,6 +67,8 @@ pub enum ElfError {
     Overflow,
     /// A segment is writable and executable, or isn't readable.
     BadFlags,
+    /// More than one PT_TLS header or invalid TLS alignment.
+    BadTls,
     /// Segments aren't in ascending order, or two share a page.
     Unordered,
     /// The entry point isn't in a text segment.
@@ -94,6 +97,18 @@ pub struct Elf<'a> {
     phdrs: &'a [[u8; PHDR_SIZE]],
     file_len: usize,
     entry: usize,
+    tls: Option<Tls>,
+}
+
+/// A single static ELF TLS template. The address is used for its alignment
+/// residue, not as the runtime TLS block address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tls {
+    pub vaddr: usize,
+    pub offset: usize,
+    pub filesz: usize,
+    pub memsz: usize,
+    pub align: usize,
 }
 
 /// A loadable segment: `memsz` bytes at `vaddr`, the first `filesz` of
@@ -110,6 +125,11 @@ pub struct Segment {
 impl Elf<'_> {
     pub fn entry(&self) -> usize {
         self.entry
+    }
+
+    /// The executable's nonempty static TLS template, if it has one.
+    pub fn tls(&self) -> Option<Tls> {
+        self.tls.filter(|tls| tls.memsz != 0)
     }
 
     /// The loadable segments, in ascending order, no two sharing a page.
@@ -195,7 +215,14 @@ pub fn parse_phdrs<'a>(
     }
     let mut prev_end = 0;
     let mut entry_in_text = false;
+    let mut tls = None;
     for ph in phdrs {
+        if u32_at(ph, 0) == PT_TLS {
+            if tls.is_some() {
+                return Err(ElfError::BadTls);
+            }
+            tls = Some(tls_template(file_len, ph)?);
+        }
         let Some(seg) = segment(file_len, ph)? else {
             continue;
         };
@@ -211,7 +238,30 @@ pub fn parse_phdrs<'a>(
     if !entry_in_text {
         return Err(ElfError::EntryNotInText);
     }
-    Ok(Elf { phdrs, file_len, entry: header.entry })
+    Ok(Elf { phdrs, file_len, entry: header.entry, tls })
+}
+
+/// PT_TLS is a template, not a loadable segment. Validate its complete file
+/// extent, memory extent and ELF alignment before the loader commits exec.
+fn tls_template(file_len: usize, ph: &[u8; PHDR_SIZE]) -> Result<Tls, ElfError> {
+    let offset = u64_at(ph, 8) as usize;
+    let vaddr = u64_at(ph, 16) as usize;
+    let filesz = u64_at(ph, 32) as usize;
+    let memsz = u64_at(ph, 40) as usize;
+    let align = (u64_at(ph, 48) as usize).max(1);
+    if filesz > memsz {
+        return Err(ElfError::FileszOverMemsz);
+    }
+    if offset.checked_add(filesz).is_none_or(|end| end > file_len) {
+        return Err(ElfError::SegmentOutOfRange);
+    }
+    if vaddr.checked_add(memsz).is_none() {
+        return Err(ElfError::Overflow);
+    }
+    if !align.is_power_of_two() || (vaddr ^ offset) & (align - 1) != 0 {
+        return Err(ElfError::BadTls);
+    }
+    Ok(Tls { vaddr, offset, filesz, memsz, align })
 }
 
 /// The segment that program header `ph` describes, or None if it isn't a
@@ -293,6 +343,56 @@ mod tests {
 
     fn err(image: &[u8]) -> ElfError {
         parse(image).err().expect("parsed")
+    }
+
+    fn tls_phdr() -> [u8; PHDR_SIZE] {
+        let mut ph = [0; PHDR_SIZE];
+        ph[..4].copy_from_slice(&PT_TLS.to_le_bytes());
+        for (off, val) in [(8, 0x170u64), (16, 0x10170), (32, 8), (40, 20), (48, 128)] {
+            ph[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        ph
+    }
+
+    #[test]
+    fn static_tls_template_validates_file_extent_and_alignment() {
+        let ph = tls_phdr();
+        assert_eq!(
+            tls_template(0x178, &ph),
+            Ok(Tls { vaddr: 0x10170, offset: 0x170, filesz: 8, memsz: 20, align: 128 })
+        );
+        assert_eq!(tls_template(0x177, &ph), Err(ElfError::SegmentOutOfRange));
+        for (off, value, want) in [
+            (8, u64::MAX, ElfError::SegmentOutOfRange),
+            (16, u64::MAX, ElfError::Overflow),
+            (32, 21, ElfError::FileszOverMemsz),
+            (48, 3, ElfError::BadTls),
+            (16, 0x10171, ElfError::BadTls),
+        ] {
+            let mut malformed = ph;
+            malformed[off..off + 8].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(tls_template(0x178, &malformed), Err(want));
+        }
+    }
+
+    #[test]
+    fn static_tls_header_is_not_a_load_segment_and_duplicates_rejected() {
+        let mut hdr = header(ELFTEST).unwrap();
+        let mut phdrs = ELFTEST[hdr.phoff..hdr.phoff + hdr.phnum * PHDR_SIZE]
+            .as_chunks::<PHDR_SIZE>()
+            .0
+            .to_vec();
+        let count = parse(ELFTEST).unwrap().segments().count();
+        assert!(parse(ELFTEST).unwrap().tls().is_none());
+        phdrs.retain(|ph| u32_at(ph, 0) != PT_TLS);
+        phdrs.push(tls_phdr());
+        hdr.phnum = phdrs.len();
+        let elf = parse_phdrs(hdr, &phdrs, ELFTEST.len()).unwrap();
+        assert_eq!(elf.segments().count(), count);
+        assert_eq!(elf.tls().unwrap().memsz, 20);
+        phdrs.push(tls_phdr());
+        hdr.phnum += 1;
+        assert_eq!(parse_phdrs(hdr, &phdrs, ELFTEST.len()).err(), Some(ElfError::BadTls));
     }
 
     #[test]

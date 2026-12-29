@@ -65,7 +65,7 @@ Remaining gaps from actual upstream source: `AK/Format.cpp` needs broader
 stdio, formatting and platform process-name access; `AK/Time.h` and
 `AK/Time.cpp` need `sys/time.h`, clocks/timezone conversion; LibCore
 files, event loops and platform functions need native file/resource
-APIs, env, threads/TLS and time. #137 now exposes C allocation from
+APIs, env, shared-memory threads and time. #137 now exposes C allocation from
 the same reclaiming native Rust heap (see [user heap](../../../docs/user-heap.md)).
 The fixture-only `guest-test` feature links a Rust allocation/deallocation
 probe to the C/C++ caller, verifying cross-language reuse. Normal archive
@@ -77,6 +77,15 @@ around `main`, and operator new/delete forward to this archive's
 malloc family on the shared heap — no second startup or C++ heap.
 The native exit registry is shared with the C++ runtime; actual compiler
 constructors/destructors and C callbacks are checked together.
-Exceptions, TLS, POSIX sockets, general libc++, full Lagom,
+Static AArch64 ELF TLS now supports a single initial/local-exec template,
+initialized before C++ constructors, inherited through private fork and reset
+by exec (including `.tbss` and alignment). The smoke proves these with actual
+compiler-generated TLS accesses. This initial ABI reserves up to a quarter
+of the existing 64 KiB user stack above its initial argument stack; larger
+or excessively aligned templates fail before exec replaces the old image.
+The x86-64 probe remains non-TLS; no general cross-architecture TLS ABI is
+claimed. Dynamic TLS, shared-memory threads,
+thread-safe C++ statics and thread-local destructors remain unsupported.
+Exceptions, POSIX sockets, general libc++, full Lagom,
 LibWeb and rendering are not claimed by this slice. Networking remains
 native `/net` and mounted DNS.

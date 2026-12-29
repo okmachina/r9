@@ -12,6 +12,10 @@
 
 extern "C" void* r9_heap_test_rust_alloc(size_t);
 extern "C" void r9_heap_test_rust_free(void*, size_t);
+extern "C" int r9_tls_test_fork();
+extern "C" bool r9_tls_test_wait(int);
+extern "C" int r9_tls_test_exec(bool);
+extern "C" [[noreturn]] void r9_tls_test_exit();
 
 namespace {
 [[noreturn]] void fail(const char* detail) {
@@ -217,6 +221,40 @@ void env_test() {
     check(puts("cabi: native environment ok") >= 0, "environment smoke marker");
 }
 
+// Force real loads/stores, including an over-aligned .tbss object.
+thread_local volatile unsigned tls_data = 0x12345678;
+alignas(128) thread_local volatile unsigned tls_zero;
+__thread volatile unsigned tls_second_data = 0x87654321;
+
+void check_tls_initial() {
+    check(tls_data == 0x12345678 && tls_zero == 0 && tls_second_data == 0x87654321,
+          "static TLS template or zero fill");
+    check(reinterpret_cast<__UINTPTR_TYPE__>(&tls_zero) % 128 == 0, "static TLS alignment");
+}
+
+void tls_test() {
+    check_tls_initial();
+    tls_data = 31;
+    tls_zero = 41;
+    tls_second_data = 51;
+    check(r9_tls_test_exec(false) == -1 && tls_data == 31 && tls_zero == 41 && tls_second_data == 51,
+          "failed exec preserves static TLS");
+    int pid = r9_tls_test_fork();
+    check(pid >= 0, "TLS fork");
+    if (pid == 0) {
+        check(tls_data == 31 && tls_zero == 41 && tls_second_data == 51, "fork TLS inheritance");
+        tls_data = 61;
+        tls_zero = 71;
+        tls_second_data = 81;
+        check(tls_data == 61 && tls_zero == 71 && tls_second_data == 81, "child TLS writes");
+        r9_tls_test_exec(true);
+        fail("TLS child exec returned");
+    }
+    check(r9_tls_test_wait(pid), "TLS child did not complete exec");
+    check(tls_data == 31 && tls_zero == 41 && tls_second_data == 51, "fork private TLS");
+    check(puts("cabi: static TLS fork and exec ok") >= 0, "static TLS marker");
+}
+
 int order[8] = {};
 int order_n = 0;
 int dso_a, dso_b;
@@ -227,7 +265,7 @@ bool manual_callbacks_done = false;
 // C++ ABI. exit(), not just the returning-main fini hook, must invoke
 // the compiler-registered destructor after the later C callbacks.
 struct ExitGlobal {
-    ExitGlobal() { compiler_ctor_ran = true; }
+    ExitGlobal() { check_tls_initial(); compiler_ctor_ran = true; }
     ~ExitGlobal() {
         check(compiler_ctor_ran && manual_callbacks_done && order_n == 4,
               "explicit exit did not compose with compiler destructor");
@@ -274,6 +312,12 @@ bool not_before(timespec a, timespec b) {
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
     check(compiler_ctor_ran && !manual_callbacks_done, "production C++ constructor");
+    if (argc == 2 && strcmp(argv[1], "tls-reset") == 0) {
+        check_tls_initial();
+        check(puts("cabi: static TLS exec reset ok") >= 0, "TLS reset marker");
+        r9_tls_test_exit();
+    }
+    tls_test();
     heap_test();
     file_stdio_test();
     env_test();
