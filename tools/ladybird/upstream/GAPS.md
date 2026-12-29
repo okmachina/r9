@@ -344,8 +344,9 @@ and malformed reference recovery, not DOM/tree-building or rendering.
   ungenerated: #227 already generated them for the native Rust
   HTML tokenizer; what remains pending is their production C++
   embedding, not the generation itself. Likewise Dot's #229
-  proves the real CSS lexer through Infra-only WebCommon; that
-  does not make the CSS generator output above (or CSSOM) done.
+  (merged) proves the real CSS lexer through Infra-only
+  WebCommon; that does not make the CSS generator output above
+  (or CSSOM) done.
   None of the still-blocked items may be hand-faked; each needs
   its recorded host generation step before the TU that includes
   it can vendor.
