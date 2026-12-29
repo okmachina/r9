@@ -1,0 +1,32 @@
+// Freestanding C++ subset for r9 (#170): minimal tuple for vendored
+// simdutf span overloads. Hand-written, not libc++.
+#pragma once
+#include <cstddef>
+#include <utility>
+namespace std {
+template <typename... Ts> struct tuple;
+template <> struct tuple<> {
+    constexpr tuple() = default;
+};
+template <typename T, typename... Rest> struct tuple<T, Rest...> {
+    T first;
+    tuple<Rest...> rest;
+    constexpr tuple() : first(), rest() {}
+    constexpr tuple(T const& t, Rest const&... r) : first(t), rest(r...) {}
+};
+template <size_t I, typename... Ts> struct tuple_element;
+template <typename T, typename... Rest> struct tuple_element<0, T, Rest...> { using type = T; };
+template <size_t I, typename T, typename... Rest>
+struct tuple_element<I, T, Rest...> : tuple_element<I - 1, Rest...> {};
+template <size_t I, typename... Ts>
+constexpr typename tuple_element<I, Ts...>::type& get(tuple<Ts...>& t) {
+    if constexpr (I == 0) return t.first;
+    else return get<I - 1>(t.rest);
+}
+template <size_t I, typename... Ts>
+constexpr typename tuple_element<I, Ts...>::type const& get(tuple<Ts...> const& t) {
+    if constexpr (I == 0) return t.first;
+    else return get<I - 1>(t.rest);
+}
+template <typename... Ts> constexpr tuple<Ts...> make_tuple(Ts... ts) { return tuple<Ts...>(ts...); }
+} // namespace std

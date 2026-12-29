@@ -1,0 +1,9 @@
+// Freestanding C++ subset for r9 (#170): C header in std::, hand-written wrapper, not libc++.
+#pragma once
+#include <stdio.h>
+namespace std {
+using ::FILE; using ::fopen; using ::fclose; using ::fread; using ::fwrite;
+using ::fputs; using ::fputc; using ::fgetc; using ::getchar; using ::feof;
+using ::fseek; using ::ftell; using ::rewind; using ::remove; using ::puts;
+using ::putchar; using ::ferror; using ::clearerr; using ::fileno; using ::fflush;
+} // namespace std

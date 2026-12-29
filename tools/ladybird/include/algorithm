@@ -41,4 +41,20 @@ template <typename It> constexpr void sort(It first, It last) {
         *j = move(v);
     }
 }
+template <typename In, typename Size, typename Out> constexpr Out copy_n(In first, Size count, Out result) {
+    for (Size i = 0; i < count; ++i) *result++ = *first++;
+    return result;
+}
+template <typename In, typename Out> constexpr Out copy_backward(In first, In last, Out result) {
+    while (last != first) *--result = *--last;
+    return result;
+}
+template <typename In, typename Out> constexpr Out move(In first, In last, Out result) {
+    for (; first != last; ++first) *result++ = std::move(*first);
+    return result;
+}
+template <typename Fwd, typename Size, typename T> constexpr Fwd fill_n(Fwd first, Size count, T const& value) {
+    for (Size i = 0; i < count; ++i) *first++ = value;
+    return first;
+}
 } // namespace std

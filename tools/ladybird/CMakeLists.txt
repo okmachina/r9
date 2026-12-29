@@ -33,17 +33,49 @@ target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 # Real upstream Ladybird AK (#166): the pinned, unmodified subset in
 # upstream/ (BSD-2-Clause; provenance in upstream/README.md, gaps in
 # upstream/GAPS.md) plus ak_shim.cpp, the hand-written r9 hook
-# surface. -Wno-user-defined-literals: upstream AK/StringView.h
+# surface. -Wno-user-defined-literals -Wno-unknown-warning-option: upstream AK/StringView.h
 # defines operator""sv, a reserved suffix upstream accepts; the
 # vendored files stay byte-identical to the pinned commit, so the
 # warning is silenced here instead of editing upstream.
-add_executable(akhello akhello.cpp ak_shim.cpp cxx_runtime.cpp
-    upstream/AK/Error.cpp upstream/AK/kmalloc.cpp)
+# Generated AK headers (#170): upstream AK/CMakeLists.txt runs
+# configure_file(Debug.h.in Debug.h @ONLY) and likewise Backtrace.h.
+# Same recorded generation step here, all *_DEBUG flags unset (0) and
+# no Backtrace library found, into the build tree — never hand-edited.
+configure_file(upstream/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
+configure_file(upstream/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
+add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
+    upstream/AK/Error.cpp upstream/AK/kmalloc.cpp
+    upstream/AK/String.cpp upstream/AK/StringBase.cpp
+    upstream/AK/StringBuilder.cpp upstream/AK/ByteString.cpp
+    upstream/AK/ByteStringImpl.cpp upstream/AK/StringView.cpp
+    upstream/AK/StringUtils.cpp upstream/AK/Utf8View.cpp
+    upstream/AK/Utf16String.cpp upstream/AK/Utf16StringData.cpp
+    upstream/AK/Utf16View.cpp upstream/AK/Utf16StringBuilder.cpp
+    upstream/AK/Utf16FlyString.cpp
+    upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
+    upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
+    upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
+    upstream/simdutf/simdutf.cpp)
 target_include_directories(akhello PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
-    -Wall -Wextra -Werror -Wno-user-defined-literals)
+    -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    -ffunction-sections -fdata-sections -femulated-tls)
+# simdutf (#170): pinned 9.5.0 amalgamation, matching upstream
+# vcpkg.json; no threads on r9 yet, scalar/NEON runtime dispatch is
+# simdutf's own. Warnings in vendored code are not ours to fix by
+# editing it, so they are silenced for that TU only.
+set_source_files_properties(upstream/zmij/zmij.cc PROPERTIES
+    COMPILE_OPTIONS "-w")
+set_source_files_properties(upstream/simdutf/simdutf.cpp PROPERTIES
+    COMPILE_OPTIONS "-w;-DSIMDUTF_NO_THREADS=1;-DSIMDUTF_NO_PORTABILITY_WARNING=1")
+target_compile_definitions(akhello PRIVATE SIMDUTF_NO_THREADS=1)
+target_link_options(akhello PRIVATE -Wl,--gc-sections)
 target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})

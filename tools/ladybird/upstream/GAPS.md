@@ -119,3 +119,25 @@ Header-only use works further than linking does. These upstream
 2. `AK::Format` closure (needs 1 + zmij/fast_float decisions).
 3. LibURL against AK::String (epic #88 order of attack), then
    LibCore event loop over `/net`.
+
+## Update (#170): String closure closed
+
+Generated `AK/Debug.h`/`AK/Backtrace.h`, the AK::String closure,
+AK::Format and StringConversions now build and run in the aarch64
+guest (see README.md in this directory). simdutf decision: vendored
+pinned 9.5.0 amalgamation, `SIMDUTF_NO_THREADS`. Remaining honest
+gaps from this layer:
+
+- Static fly strings: `g_utf16_static_string_data` is an empty
+  table; upstream's generator
+  (`Meta/Generators/generate_utf16_static_strings.py`) has not run,
+  so `_static_utf16_fly_string` literals must not be used yet.
+- Fly-string interning is a single-threaded r9 table, not
+  upstream's Rust table; same semantics, no thread safety.
+- `thread_local` is emulated TLS (`-femulated-tls` +
+  `__emutls_get_address`), single-threaded; real PT_TLS/TPIDR is
+  Dot's #156.
+- No timezone database: `localtime_r` is UTC, `tzname` is "UTC".
+- printf subset has no float conversions (AK::Format/zmij is the
+  float path); `pthread_getname_np` returns ENOSYS.
+- Next layer unchanged: LibURL against AK::String, then LibCore.

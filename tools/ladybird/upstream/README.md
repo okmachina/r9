@@ -69,3 +69,46 @@ the C ABI headers/archive. None of that is upstream code.
 
 See `GAPS.md` in this directory: the exact, categorized list from
 actual build attempts against this pin.
+
+## AK::String closure (#170)
+
+102 files under `AK/` now, still byte-identical to the pinned
+commit (verified by `cmp` against the pin): the String closure —
+`String`, `StringBase`, `StringBuilder`, `ByteString`,
+`ByteStringImpl`, `StringView`, `StringUtils`, `Utf8View`,
+`Utf16String`, `Utf16StringData`, `Utf16View`, `Utf16StringBuilder`,
+`Utf16FlyString`, plus `Format`, `LexicalPath`, `ThreadID`, `Time`
+and `StringConversions` translation units and their header closure.
+
+Generated headers: `AK/Debug.h.in` and `AK/Backtrace.h.in` are
+vendored byte-identical; `tools/ladybird/CMakeLists.txt` runs the
+same `configure_file(... @ONLY)` step upstream's `AK/CMakeLists.txt`
+does, all `*_DEBUG` flags unset and no Backtrace library found,
+into the build tree. Generated files are never hand-edited.
+
+Third-party dependencies, pinned to upstream's `vcpkg.json`
+versions, byte-identical to their releases:
+
+- `simdutf/` 9.5.0 amalgamation (Apache-2.0/MIT, licence in the
+  files), built `SIMDUTF_NO_THREADS` — r9 has no user threads yet.
+  Decision: vendor the real library rather than shim its API;
+  AK's UTF-8/16 validation and conversion is then upstream's own
+  code path, NEON dispatch included.
+- `zmij/` v1.2 (`zmij.h`, `zmij-to-chars.h`, `zmij.cc`, LICENSE) —
+  AK::Format float formatting.
+- `fast_float/` 8.3.3 headers + licences — StringConversions
+  float parsing.
+
+r9-side surface added for this closure, all hand-written and
+labelled: fly-string interning table (`ak_fly_shim.cpp`, upstream
+does this in Rust; empty static-string table until the generator
+runs), printf subset, `gmtime_r`/`localtime_r` (UTC only, no
+timezone database), `getpid` via `/proc/self/status`, `write`,
+`gettimeofday`, ASCII ctype, pthread single-thread surface
+(`pthread_getname_np` returns ENOSYS, which AK::Format handles),
+emulated TLS for `thread_local` until real TLS (Dot #156), and the
+freestanding C++ headers `<concepts>`, `<limits>`, `<bit>`,
+`<charconv>`, `<tuple>`, `<version>`, `<system_error>` plus C/C++
+wrapper headers. `akhello` guest proof now covers AK::String,
+StringBuilder, Utf8View and AK::Format (`String::formatted` with
+zmij float output), asserted in aarch64 smoke.
