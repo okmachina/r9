@@ -916,3 +916,45 @@ r9's guarded 64 KiB user stack; unvalidated recursive bounds inspection
 is not permitted. See the native probe README. Actual native filter
 painting, frame resource storage, path/font shaping, full display-list
 validation/replay, Skia raster and 9P compositor integration remain open.
+
+## LibWebCommon PixelUnits + SystemColor (#266)
+
+Vendored and (SystemColor) linked as described in `README.md`
+here. Honest limits, nothing stubbed silently:
+
+- **PixelUnits is header-only in akhello.** `CSSPixels`/
+  `DevicePixels`/`CSSPixelFraction` and the CSSPixel/DevicePixel
+  Point/Rect/Size aliases are upstream header arithmetic over
+  vendored LibGfx geometry, asserted in the guest. But
+  `PixelUnits.cpp` — the `CSSPixelPoint` IPC encode/decode
+  specializations — is vendored byte-identical and **not
+  linked**: it includes `<LibIPC/Encoder.h>`/`<LibIPC/Decoder.h>`,
+  whose closure (LibURL, LibIPC Attachment/File/Message, …)
+  exists only in the stdipc lane (#216/#235), not akhello. Those
+  two specializations are declared, not linkable, in this lane.
+- **Generated codecs are declarations only here.**
+  `PixelUnitsCodecs.h` is produced by the pinned compile_ipc
+  generator from vendored `PixelUnits.ipc` (DevicePixelPoint/
+  Size/Rect, `--library LibWebCommon
+  --export-macro=WEBCOMMON_API`); the generated implementation
+  TU is not linked in akhello, for the same LibIPC reason.
+  Exercising it over the real wire belongs with the stdipc
+  fixture pattern (#235), assigned as a follow-up. Per #242,
+  r9 IPC is 9P file resources in private namespaces; these
+  upstream codecs are compatibility payload only, never a
+  parallel transport, and no descriptor numbers cross processes.
+- **SystemColor has no preference source.** `canvas`/
+  `canvas_text`/`inactive_highlight`/
+  `transform_selection_background_color` run as the real TU over
+  vendored Color + PreferredColorScheme, but nothing supplies a
+  scheme: no CSSOM, media-query evaluation, user-preference or
+  platform theme plumbing exists, so no page ever sees these
+  colours yet.
+- **No layout/painting/rendering.** No box tree, style
+  computation, display list, rasterizer or framebuffer output
+  is produced by this slice; screenshot evidence is not
+  applicable (no user-visible change). Next honest steps remain
+  Dot's #240/#245/#265 graphics/compositor work and the
+  LibWeb CSS/IDL generated surface; PixelUnits/SystemColor are
+  prerequisites those layers compile against, not a rendering
+  claim.
