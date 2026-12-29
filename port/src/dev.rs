@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{self, Chan, OCEXEC, OEXEC, ORCLOSE, OREAD, QTDIR};
+use crate::chan::{self, Chan, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
@@ -149,6 +149,20 @@ pub(crate) fn root() -> Arc<Chan> {
     devroot::ROOT.attach("").expect("devroot attach")
 }
 
+/// Whether a channel on device `dc` can honour ONONBLOCK: only
+/// the kernel's own seekable regular trees — the boot tree '/'
+/// and the environment 'e' — whose reads and writes never
+/// block. Every other device may block (console, pipe, proc,
+/// net, dup) or is a mounted tree 'M' whose server cannot
+/// prove readiness whatever its stat record claims, so an
+/// ONONBLOCK open or create there is refused before the device
+/// is opened, created in or truncated, and a walk that would
+/// cross into a mounted tree is refused before the crossing
+/// RPC: the guarantee is the kernel's, not a stat record's.
+fn nonblocking_dc(dc: char) -> bool {
+    matches!(dc, '/' | 'e')
+}
+
 /// The device, attach spec and path a # name names, from what follows its
 /// #, as the # branch of Plan 9's namec: a device's letter, then the spec,
 /// up to the next /, then the path from the device's root after it.  An
@@ -264,12 +278,21 @@ fn open_name_cross(
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
+    let nonblock = omode & ONONBLOCK != 0;
     let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
-    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross)?;
+    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross, nonblock)?;
     // The final channel, as Plan 9's namec domounts it for Aopen:
-    // opening a mount point opens what is mounted on it.
+    // opening a mount point opens what is mounted on it. An
+    // ONONBLOCK open refuses a mounted target here, before the
+    // device open that could rendezvous or truncate.
     if cross && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        if nonblock && mount.target.dev().dc() == 'M' {
+            return Err(nameerror(name, name.len(), ENOTSUP));
+        }
         c = mount.target;
+    }
+    if nonblock && !nonblocking_dc(c.dev().dc()) {
+        return Err(nameerror(name, name.len(), ENOTSUP));
     }
     let whole = if walked == 0 { 0 } else { name.len() };
     if mustbedir && c.qid().kind != QTDIR {
@@ -279,7 +302,8 @@ fn open_name_cross(
         return Err(nameerror(name, whole, EEXECDIR));
     }
     let dev = c.dev();
-    let c = dev.open(&c, omode & !OCEXEC).map_err(|err| nameerror(name, whole, err))?;
+    let c =
+        dev.open(&c, omode & !(OCEXEC | ONONBLOCK)).map_err(|err| nameerror(name, whole, err))?;
     if omode & OCEXEC != 0 {
         c.set_cexec();
     }
@@ -306,10 +330,17 @@ fn walk_elems(
     walked: usize,
     pgrp: &Pgrp,
     cross: bool,
+    nonblock: bool,
 ) -> Result<(Arc<Chan>, usize), Error> {
     let mut crossed: Vec<(Arc<Chan>, Arc<Chan>)> = Vec::new();
     let mut walked = walked;
     for elem in elems {
+        // An ONONBLOCK walk starting inside a mounted tree (a
+        // relative name from a mounted dot) refuses before any
+        // RPC to its server.
+        if nonblock && c.dev().dc() == 'M' {
+            return Err(nameerror(name, end(name, elem), ENOTSUP));
+        }
         if c.qid().kind != QTDIR {
             return Err(nameerror(name, walked, ENOTDIR));
         }
@@ -329,7 +360,7 @@ fn walk_elems(
             c = c.dev().walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
             continue;
         }
-        c = walk_in(&c, elem, pgrp, cross, &mut crossed)
+        c = walk_in(&c, elem, pgrp, cross, nonblock, &mut crossed)
             .map_err(|err| nameerror(name, walked, err))?;
     }
     Ok((c, walked))
@@ -353,7 +384,7 @@ pub(crate) fn walk_name(
         return Err(EEMPTYNAME.into());
     }
     let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
-    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, true)?;
+    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, true, false)?;
     if domount && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
         c = mount.target;
     }
@@ -389,15 +420,26 @@ pub(crate) fn create_name(
     if last == ".." {
         return Err(EBADARG.into());
     }
-    let (mut c, _) = walk_elems(name, c, &elems[..elems.len() - 1], walked, pgrp, true)?;
+    let nonblock = mode & ONONBLOCK != 0;
+    let (mut c, _) = walk_elems(name, c, &elems[..elems.len() - 1], walked, pgrp, true, nonblock)?;
     if let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
+        if nonblock && mount.target.dev().dc() == 'M' {
+            return Err(nameerror(name, name.len(), ENOTSUP));
+        }
         c = mount.target;
+    }
+    // An ONONBLOCK create refuses a parent tree that may block
+    // before creating anything in it.
+    if nonblock && !nonblocking_dc(c.dev().dc()) {
+        return Err(nameerror(name, name.len(), ENOTSUP));
     }
     if mustbedir && perm & DMDIR == 0 {
         return Err(nameerror(name, name.len(), ENOTDIR));
     }
     let dev = c.dev();
-    let c = dev.create(&c, last, mode, perm).map_err(|err| nameerror(name, name.len(), err))?;
+    let c = dev
+        .create(&c, last, mode & !ONONBLOCK, perm)
+        .map_err(|err| nameerror(name, name.len(), err))?;
     if mode & OCEXEC != 0 {
         c.set_cexec();
     }
@@ -465,6 +507,7 @@ fn walk_in(
     elem: &str,
     pgrp: &Pgrp,
     cross: bool,
+    nonblock: bool,
     crossed: &mut Vec<(Arc<Chan>, Arc<Chan>)>,
 ) -> crate::Result<Arc<Chan>> {
     if !cross {
@@ -475,8 +518,19 @@ fn walk_in(
         return c.dev().walk(c, &[elem]);
     }
     let mut err = None;
+    let mut skipped_mount = false;
     for mount in &mounts {
         let to = &mount.target;
+        // An ONONBLOCK walk never crosses into a mounted tree:
+        // the crossing walk is an RPC a dishonest or busy
+        // server can rendezvous, whatever directory metadata
+        // it claimed. Kernel bindings in the union are still
+        // tried; if the element is only in the mount, the
+        // refusal below is ENOTSUP, not a false ENOENT.
+        if nonblock && to.dev().dc() == 'M' {
+            skipped_mount = true;
+            continue;
+        }
         match to.dev().walk(to, &[elem]) {
             Ok(next) => {
                 if !same_dir(c, to) {
@@ -490,6 +544,9 @@ fn walk_in(
                 }
             }
         }
+    }
+    if skipped_mount {
+        return Err(ENOTSUP);
     }
     Err(err.expect("a mount point has a binding"))
 }
@@ -684,10 +741,37 @@ mod tests {
         // An empty name, after the mode, as sysopen's openmode comes
         // before namec's first check.
         assert_eq!(err("", OREAD), "empty file name", "an empty name");
-        assert_eq!(err("", OWRITE | 0x100), "bad arg in system call", "the mode first");
+        assert_eq!(err("", OWRITE | 0x200), "bad arg in system call", "the mode first");
 
         // A mode openmode can't reduce, before the name is resolved.
-        assert_eq!(err("#c/cons", OWRITE | 0x100), "bad arg in system call", "above OEXEC");
+        assert_eq!(err("#c/cons", OWRITE | 0x200), "bad arg in system call", "above OEXEC");
+    }
+
+    #[test]
+    fn nonblocking_opens() {
+        // ONONBLOCK is honoured only on the kernel's seekable
+        // regular trees, and refused before the device open
+        // everywhere else: the console may block, and a mounted
+        // tree's server cannot prove readiness.
+        assert_eq!(open("/", OREAD | ONONBLOCK).expect("/").dev().dc(), '/');
+        assert_eq!(open("/env", OREAD | ONONBLOCK).expect("/env").dev().dc(), 'e');
+        assert_eq!(
+            err("#c/cons", OREAD | ONONBLOCK),
+            "'#c/cons' not supported",
+            "console ONONBLOCK refused"
+        );
+        assert_eq!(
+            err("/dev/cons", OREAD | ONONBLOCK),
+            "'/dev/cons' not supported",
+            "cons through /dev refused"
+        );
+        // A create in a tree that may block refuses before
+        // creating anything there.
+        let create_err =
+            create_name("/dev/r9-nonblock", OWRITE | ONONBLOCK, 0o666, &Pgrp::new(), &root())
+                .err()
+                .expect("create to fail");
+        assert_eq!(text(&create_err), "'/dev/r9-nonblock' not supported", "create refused");
     }
 
     #[test]

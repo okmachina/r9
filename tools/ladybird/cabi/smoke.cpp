@@ -21,6 +21,7 @@ extern "C" int r9_fd_test_fork();
 extern "C" bool r9_fd_test_wait(int);
 extern "C" int r9_fd_test_exec_cloexec(int, int);
 extern "C" [[noreturn]] void r9_fd_test_exit();
+extern "C" int r9_secure_random(void*, size_t);
 
 namespace {
 [[noreturn]] void fail(const char* detail) {
@@ -267,6 +268,101 @@ void fd_flags_test() {
               memcmp(bytes, "sentinel!", 9) == 0,
           "append alias appended");
     check(close(alias) == 0 && close(fd) == 0, "append alias close");
+    // A closed low descriptor is EBADF to fcntl immediately:
+    // the lookup must not mistake its own descriptor, reusing
+    // the freed number, for the closed one. And dup2 to
+    // itself succeeds on the console (which has no stat) and
+    // refuses a closed descriptor.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "closed-fd setup");
+    errno = 0;
+    check(fcntl(fd, F_GETFL) == -1 && errno == EBADF, "fcntl closed low fd");
+    errno = 0;
+    check(dup2(fd, fd) == -1 && errno == EBADF, "dup2 closed to itself");
+    fd = open("/dev/cons", O_RDONLY);
+    check(fd >= 3 && dup2(fd, fd) == fd, "dup2 console to itself");
+    check((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY, "getfl console access");
+    check(close(fd) == 0, "console self-dup close");
+    // F_GETFL reports the access mode, not only status flags.
+    fd = open(path, O_RDWR);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR, "getfl rdwr access");
+    check(close(fd) == 0, "getfl rdwr close");
+    fd = open(path, O_WRONLY);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY, "getfl wronly access");
+    check(close(fd) == 0, "getfl wronly close");
+    // O_DIRECTORY|O_TRUNC on a regular file refuses before
+    // truncating it; O_DIRECTORY on a directory succeeds, and
+    // on a regular file is ENOTDIR.
+    errno = 0;
+    check(open(path, O_WRONLY | O_TRUNC | O_DIRECTORY) == -1 && errno == EISDIR,
+          "directory truncating open refused");
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+              memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
+          "sentinel survives directory refusal");
+    fd = open("/env", O_RDONLY | O_DIRECTORY);
+    check(fd >= 3 && close(fd) == 0, "directory open");
+    errno = 0;
+    check(open(path, O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR,
+          "directory open of file refused");
+    // r9_secure_random(NULL, 0) is a no-op, not UB.
+    check(r9_secure_random(nullptr, 0) == 0, "secure random null zero");
+    errno = 0;
+    check(r9_secure_random(nullptr, 1) == -1 && errno == EINVAL,
+          "secure random null nonzero");
+    // Stdio descriptor reuse: O_APPEND set through
+    // fcntl(fileno(stream)) dies with fclose, so the next
+    // fopen reusing the number writes at its offset.
+    {
+        FILE* stream = fopen(path, "r+");
+        check(stream != nullptr, "stdio reuse fopen");
+        int stream_fd = fileno(stream);
+        check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio reuse set append");
+        check(fclose(stream) == 0, "stdio reuse fclose");
+        stream = fopen(path, "r+");
+        check(stream != nullptr && fileno(stream) == stream_fd, "stdio reuse same fd");
+        check((fcntl(stream_fd, F_GETFL) & O_APPEND) == 0, "stdio reuse append forgotten");
+        check(lseek(stream_fd, 0, SEEK_SET) == 0 && write(stream_fd, "S", 1) == 1,
+              "stdio reuse write at offset");
+        check(fclose(stream) == 0, "stdio reuse second fclose");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+                  memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,
+              "stdio reuse overwrote, not appended");
+    }
+    // Full descriptor table: fcntl still answers for a valid
+    // descriptor (no spare descriptor needed), F_SETFL
+    // append and proven-nonblock both work, and an
+    // O_NONBLOCK open taking the final slot succeeds.
+    {
+        int fillers[32];
+        int filled = 0;
+        for (;;) {
+            int filler = open(path, O_RDONLY);
+            if (filler < 0)
+                break;
+            check(filled < 32, "filler table bound");
+            fillers[filled++] = filler;
+        }
+        check(filled > 0, "filled descriptor table");
+        int valid = fillers[0];
+        check((fcntl(valid, F_GETFL) & O_ACCMODE) == O_RDONLY, "getfl full table");
+        check(fcntl(valid, F_SETFL, O_APPEND) == 0, "setfl append full table");
+        check((fcntl(valid, F_GETFL) & O_APPEND) != 0, "getfl append full table");
+        check(fcntl(valid, F_SETFL, O_NONBLOCK) == 0, "setfl nonblock full table");
+        check((fcntl(valid, F_GETFL) & O_NONBLOCK) != 0, "getfl nonblock full table");
+        check(fcntl(valid, F_SETFL, 0) == 0, "setfl clear full table");
+        // Free one slot; the nonblocking open takes it, as
+        // the final descriptor, and still succeeds.
+        check(close(fillers[--filled]) == 0, "free final slot");
+        fd = open(path, O_RDONLY | O_NONBLOCK);
+        check(fd >= 3, "nonblock open final slot");
+        check((fcntl(fd, F_GETFL) & (O_ACCMODE | O_NONBLOCK)) == O_NONBLOCK,
+              "getfl nonblock final slot");
+        check(close(fd) == 0, "nonblock final slot close");
+        while (filled > 0)
+            check(close(fillers[--filled]) == 0, "filler close");
+    }
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
     // OCEXEC), opens the sentinel without it as a control, and
@@ -422,8 +518,26 @@ extern "C" void main(int argc, const char* const* argv) {
         errno = 0;
         check(open("/bin/echo", O_RDONLY | O_NONBLOCK) == -1 && errno == ENOSYS,
               "nonblock mounted file accepted on server metadata");
+        // The truncating combination refuses before touching
+        // the mounted file, and a nonblocking create in the
+        // mounted tree refuses before creating anything: the
+        // kernel will not cross into the mount for ONONBLOCK,
+        // whatever regular-file metadata the server claims.
+        errno = 0;
+        check(open("/bin/echo", O_WRONLY | O_TRUNC | O_NONBLOCK) == -1 && errno == ENOSYS,
+              "nonblock truncating mounted open accepted");
+        errno = 0;
+        check(open("/bin/r9-nonblock-created", O_RDWR | O_CREAT | O_NONBLOCK, 0600) == -1 &&
+                  errno == ENOSYS,
+              "nonblock create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-nonblock-created", O_RDONLY) == -1 && errno == ENOENT,
+              "nonblock refusal created a file");
         int fd = open("/bin/echo", O_RDONLY);
-        check(fd >= 3 && close(fd) == 0, "mounted file plain open");
+        char magic[4] = {};
+        check(fd >= 3 && read(fd, magic, sizeof magic) == 4 &&
+                  magic[0] == 0x7f && magic[1] == 'E' && close(fd) == 0,
+              "mounted file intact after refusals");
         check(puts("cabi: nonblock mount refused ok") >= 0, "nonblock mount marker");
         _Exit(0);
     }

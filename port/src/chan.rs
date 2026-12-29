@@ -19,7 +19,7 @@ use crate::mcslock::{Lock, LockNode};
 /// programs need is all that's needed.
 pub const NOPEN: usize = 16;
 
-pub use sys::{OCEXEC, OEXEC, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+pub use sys::{OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The kinds of file a qid may name, as the type bits of Plan 9's lib.h.
 pub const QTDIR: u8 = 0x80;
@@ -330,7 +330,7 @@ impl Fds {
 /// the flags, refuse anything that isn't an access, and fold OEXEC into
 /// OREAD.
 pub(crate) fn openmode(o: u32) -> crate::Result<u32> {
-    let o = o & !(OTRUNC | OCEXEC | ORCLOSE);
+    let o = o & !(OTRUNC | OCEXEC | ORCLOSE | ONONBLOCK);
     if o > OEXEC {
         return Err(EBADARG);
     }
@@ -425,6 +425,7 @@ mod tests {
         assert_eq!(openmode(ORDWR), Ok(ORDWR));
         assert_eq!(openmode(OEXEC), Ok(OREAD), "OEXEC folds to OREAD");
         assert_eq!(openmode(OWRITE | OTRUNC | OCEXEC | ORCLOSE), Ok(OWRITE), "the flags strip");
+        assert_eq!(openmode(OREAD | ONONBLOCK), Ok(OREAD), "ONONBLOCK strips");
         assert_eq!(openmode(4), Err(EBADARG));
         assert_eq!(openmode(u32::MAX), Err(EBADARG), "above OEXEC");
     }

@@ -202,9 +202,27 @@ mod native {
             set_errno(EIO);
             return ptr::null_mut();
         }
+        // The descriptor joins the POSIX fd surface's tracking
+        // lifecycle (none target): F_SETFL on fileno(stream)
+        // is recorded, and fclose forgets it, so flags set on
+        // this stream cannot leak into a later file that
+        // reuses the descriptor number. Any tracking a
+        // previous owner of the number left is replaced whole.
+        #[cfg(target_os = "none")]
+        crate::fd::track_stdio_fd(
+            fd,
+            match (mode.read, mode.write) {
+                (true, true) => 2,
+                (false, true) => 1,
+                _ => 0,
+            },
+            mode.append,
+        );
         // Append-only starts at EOF; append-update starts at the beginning
         // for reading. All subsequent writes always seek to live EOF.
         if mode.append && !mode.read && seek_end(fd, 0) < 0 {
+            #[cfg(target_os = "none")]
+            crate::fd::forget_fd(fd);
             libc::close(fd);
             set_errno(EIO);
             return ptr::null_mut();
@@ -221,6 +239,13 @@ mod native {
         // Unbuffered: no pending bytes to flush. Regardless of close
         // outcome the caller's FILE lifetime is over.
         *s = Stream::CLOSED;
+        // Forget tracked fd flags before the number can be
+        // reused: an O_APPEND set through fcntl(fileno(stream))
+        // must not make the next file on this descriptor
+        // append. Closing the native descriptor directly,
+        // without this, was the leak.
+        #[cfg(target_os = "none")]
+        crate::fd::forget_fd(fd);
         if libc::close(fd) < 0 {
             set_errno(EIO);
             EOF

@@ -224,14 +224,18 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   create_temporary) is ENOSYS — Plan 9 create truncates an
   existing writable file and r9 has no atomic create-exclusive
   primitive yet, so no stat-then-create substitute is offered.
-  O_NONBLOCK is honoured only on the kernel's own seekable
-  regular trees (boot tree, /env), whose I/O never blocks, which
-  is what upstream `File::open_regular_file_or_directory` needs;
-  acceptance rests on the opened channel's kernel device letter
-  (`#p/<pid>/fd`), never a stat record's type field, which a 9P
-  server supplies and can claim as '/' or a directory for a
-  rendezvous file — mounted trees are therefore ENOSYS, as are
-  devices whose I/O may block, at open and at fcntl F_SETFL, and
+  O_NONBLOCK becomes the kernel's ONONBLOCK, honoured only on
+  the kernel's own seekable regular trees (boot tree, /env),
+  whose I/O never blocks, which is what upstream
+  `File::open_regular_file_or_directory` needs. Name resolution
+  refuses it before any device open, create or truncation and
+  before crossing into a mounted tree, because a 9P server
+  supplies the stat record and can claim '/' or a directory
+  for a rendezvous file: no stat-then-open in user space can
+  prove the ordering. Mounted trees are therefore ENOSYS, as
+  are devices whose I/O may block, at open and at fcntl
+  F_SETFL (where the opened channel's kernel device letter,
+  or its validated cache, is the proof), and
   `set_blocking(false)` is ENOSYS. Plain O_CREAT's create
   fallback is non-atomic against a concurrent creator (a file
   created and written in the window would be truncated by
