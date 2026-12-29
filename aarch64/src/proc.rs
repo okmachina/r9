@@ -78,7 +78,12 @@ impl MMU for Aarch64 {
         match mapped {
             Ok(_) => Ok(()),
             Err(PageTableError::AlreadyMapped) => Err(PutError::AlreadyMapped),
-            Err(PageTableError::AllocationFailed(_)) => Err(PutError::NoMemory),
+            Err(PageTableError::AllocationFailed(_)) => {
+                // A failed intermediate-table allocation may leave a partial
+                // empty path. Reclaim it before reporting the failed mapping.
+                assert!(vm::unmap_user_page(va).is_none());
+                Err(PutError::NoMemory)
+            }
             Err(err) => panic!("MMU::put: couldn't map {va:#x}: {err:?}"),
         }
     }

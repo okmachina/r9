@@ -34,6 +34,11 @@ pub const PWRITE: u64 = 51;
 pub const SERVE: u64 = 52;
 /// Wait for read-ready file descriptors (r9 extension, not Plan 9 ABI).
 pub const WAITREAD: u64 = 53;
+/// Private page-aligned virtual memory operations (r9 extension).
+pub const VMRESERVE: u64 = 54;
+pub const VMCOMMIT: u64 = 55;
+pub const VMDECOMMIT: u64 = 56;
+pub const VMRELEASE: u64 = 57;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

@@ -157,6 +157,7 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     unsafe {
         let old = core::mem::replace(&mut (*up).pmmu, pmmu);
         (*up).segments.clear();
+        (*up).vm_regions.clear();
         (*up).bss = None;
         (*up).info.set_segments(Vec::new());
         (*up).info.set_bss(None);

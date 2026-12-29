@@ -306,6 +306,15 @@ impl ProcInfo {
         *self.segments.ilock(&node) = segments;
     }
 
+    /// Forget every committed run in a released private VM reservation.
+    /// Release never needs to allocate metadata to reclaim memory.
+    pub(crate) fn remove_vm_segments(&self, range: VirtRange) {
+        let node = LockNode::new();
+        self.segments
+            .ilock(&node)
+            .retain(|s| !(range.start <= s.range.start && s.range.end <= range.end));
+    }
+
     /// Its bss, as the process last mirrored it.
     pub(crate) fn bss(&self) -> Option<VirtRange> {
         let node = LockNode::new();

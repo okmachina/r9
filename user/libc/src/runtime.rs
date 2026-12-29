@@ -13,7 +13,8 @@ use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT, MOUNT, OPEN,
-    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, WAITREAD, WSTAT,
+    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT,
+    VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -424,6 +425,34 @@ impl fmt::Display for Errstr {
 /// Return 0, or -1 if it couldn't be moved.
 pub fn brk_(addr: usize) -> isize {
     syscall(BRK_, addr as u64, 0, 0, 0, 0, 0) as isize
+}
+
+/// Reserve `len` page-aligned bytes of private address space without
+/// allocating data pages. Returns its address, or -1 on failure.
+pub fn vmreserve(len: usize) -> isize {
+    syscall(VMRESERVE, len as u64, 0, 0, 0, 0, 0) as isize
+}
+
+/// Commit a page-aligned uncommitted range within a reservation, zeroed.
+/// Returns 0, or -1 without changes on failure.
+pub fn vmcommit(base: usize, len: usize) -> i32 {
+    syscall(VMCOMMIT, base as u64, len as u64, 0, 0, 0, 0) as i32
+}
+
+/// Decommit a page-aligned range, keeping its address reserved. Do not use
+/// references to those pages after this succeeds.
+/// # Safety
+/// No live Rust references may refer into the range.
+pub unsafe fn vmdecommit(base: usize, len: usize) -> i32 {
+    syscall(VMDECOMMIT, base as u64, len as u64, 0, 0, 0, 0) as i32
+}
+
+/// Release an entire reservation and every committed page. The caller must
+/// ensure there are no live references into the range.
+/// # Safety
+/// No live Rust references may refer into the range.
+pub unsafe fn vmrelease(base: usize, len: usize) -> i32 {
+    syscall(VMRELEASE, base as u64, len as u64, 0, 0, 0, 0) as i32
 }
 
 unsafe extern "C" {
