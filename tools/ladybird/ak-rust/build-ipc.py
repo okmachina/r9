@@ -3,6 +3,7 @@
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 import argparse
+import filecmp
 import json
 import shutil
 import subprocess
@@ -93,8 +94,26 @@ for include in [
 ]:
     flags.extend(["-I" + str(include)])
 
+# The ordinary CMake build ran the pinned compile_ipc Python generator
+# with its original inputs. Verify those vendored sources against the
+# checksum-verified archive, then compile its genuine generated TUs.
+for relative in [
+    "Meta/Generators/generate_ipc_definitions.py",
+    "Meta/Utils/lexer.py", "Meta/Utils/utils.py",
+    "Libraries/LibGfx/Color.cpp",
+    "Libraries/LibGfx/Point.ipc", "Libraries/LibGfx/Rect.ipc",
+    "Libraries/LibGfx/Size.ipc",
+]:
+    vendored = here / "upstream" / relative.removeprefix("Libraries/")
+    assert filecmp.cmp(vendored, source / relative, shallow=False), relative
+geometry_codecs = [
+    require_file(ak_headers / f"LibGfx/{name}Codecs.cpp", "tools/ladybird/build-hello.sh")
+    for name in ("Point", "Rect", "Size")
+]
+
 sources = [
     here / "ak-rust/ipc-probe.cpp", out / "MessageWire.cpp",
+    here / "upstream/LibGfx/Color.cpp", *geometry_codecs,
     source / "Libraries/LibIPC/Encoder.cpp", source / "Libraries/LibIPC/Decoder.cpp",
     source / "Libraries/LibIPC/Attachment.cpp", source / "AK/MemoryStream.cpp",
     source / "AK/Stream.cpp", here / "libcore_shim/libcore_shim.cpp",
@@ -127,7 +146,10 @@ assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
 symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
 for symbol in ("IPC::Encoder::encode_size(", "IPC::Decoder::decode_size(",
                "IPC::MessageBuffer::append_data(", "IPC::MessageHeader::read(",
-               "Core::System::close("):
+               "Core::System::close(", "Gfx::Color::from_string(",
+               "Gfx::Color::relative_luminance(", "IPC::encode<Gfx::Color>",
+               "IPC::decode<Gfx::Point<int>", "IPC::decode<Gfx::Size<int>",
+               "IPC::decode<Gfx::Rect<int>"):
     assert symbol in symbols, f"genuine wire symbol missing: {symbol}"
 # This data-wire fixture must not accidentally pull in a Connection,
 # platform transport or Rust URL parser replacement.

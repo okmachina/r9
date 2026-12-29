@@ -102,10 +102,9 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/LibGfx/RasterizerData.cpp
     # LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
     # LibCore/AnonymousBuffer, byte-identical at the pin.
-    # Point/Rect/Size headers include generated *Codecs.h
-    # (compile_ipc); libgfx_shim/ carries labelled absence headers
-    # declaring no encode/decode until Dot's LibIPC #216/#235 lands
-    # the real generated codecs — no wire format is faked here.
+    # Point/Rect/Size use genuine generated codec declarations
+    # below; codec implementations and Color.cpp link in stdipc,
+    # not this ordinary akhello target.
     # ShareableBitmap.cpp is not vendored (LibIPC Encoder/Decoder/
     # File), so Bitmap::to_shareable_bitmap is not linkable, and
     # anon_create/mmap are ENOSYS shims, so create_shareable fails
@@ -116,6 +115,34 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/LibGfx/Size.cpp
     upstream/LibCore/AnonymousBuffer.cpp)
 include(GenerateExportHeader)
+# Geometry's original compile_ipc inputs and Python generator are
+# pinned verbatim (#235). Use the same library/export arguments as
+# Meta/CMake/code_generators.cmake; generate into the build tree.
+# The ordinary guest consumes the real declarations, while stdipc
+# links the generated compatibility codec TUs over the real wire.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+# Upstream ladybird_lib(LibGfx gfx) has no EXPLICIT_SYMBOL_EXPORT,
+# so compile_ipc receives an empty LADYBIRD_EXPORT_MACRO at this pin.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibGfx)
+set(R9_IPC_GENERATOR ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_ipc_definitions.py)
+set(R9_IPC_OUTPUTS)
+foreach(type Point Rect Size)
+    set(spec ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibGfx/${type}.ipc)
+    set(header ${CMAKE_BINARY_DIR}/generated/LibGfx/${type}Codecs.h)
+    set(implementation ${CMAKE_BINARY_DIR}/generated/LibGfx/${type}Codecs.cpp)
+    add_custom_command(OUTPUT ${header} ${implementation}
+        COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+            ${Python3_EXECUTABLE} ${R9_IPC_GENERATOR}
+            --input ${spec} --output ${header} --implementation ${implementation}
+            --header-name ${type}Codecs.h --library LibGfx --export-macro=
+        DEPENDS ${spec} ${R9_IPC_GENERATOR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+        VERBATIM)
+    list(APPEND R9_IPC_OUTPUTS ${header} ${implementation})
+endforeach()
+add_custom_target(libgfx_codecs DEPENDS ${R9_IPC_OUTPUTS})
+add_dependencies(akhello libgfx_codecs)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
@@ -137,7 +164,6 @@ generate_export_header(libwebcommon_preferred_color_scheme
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
-    ${CMAKE_CURRENT_SOURCE_DIR}/libgfx_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/libthreading_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf

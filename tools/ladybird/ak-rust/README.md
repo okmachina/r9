@@ -387,3 +387,22 @@ using upstream's bounded decoder. The buffer has no attachments.
 Both native std lanes require the actual data-wire marker before
 the guest exits. This is a memory-wire proof, not a transport, live
 Connection, attachment transfer, or integrated browser.
+
+
+## Actual LibGfx Color and generated geometry codecs (#235)
+
+The CMake stage runs the pinned upstream compile_ipc Python generator
+and its original Point/Rect/Size IPC files into the generated build
+directory. The IPC fixture checks all seven vendored source/input
+files against the checksum-verified archive. It compiles actual Color.cpp
+and the generated codec implementations with the existing upstream
+Encoder/Decoder. Native std smoke asserts CSS hex/named parsing,
+serialization/formatter, luminance and contrast, all six int/float
+Point/Rect/Size codecs plus Color, independently expected little-endian
+payload bytes, and truncated input rejection. Both seeded and unseeded
+guest lanes require the new marker before stdipc exits.
+
+This is useful compatibility wire coverage, not a new IPC transport.
+AGENTS.md requires native JetStream-backed 9P resource files and private
+namespaces for actual inter-service communication. No shared bitmap,
+Painter, rendering, or actual browser claim.
