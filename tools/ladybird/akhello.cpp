@@ -19,6 +19,18 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+// LibThreading closure (#214): upstream Thread/ThreadPOSIX and AK
+// Mutex/ConditionVariable/Queue over the single-thread pthread
+// shim. No thread is started — try_start must fail closed ENOSYS
+// until kernel threads land (#143); asserted below so that cannot
+// change silently.
+#include <AK/ConditionVariable.h>
+#include <AK/Mutex.h>
+#include <AK/MutexProtected.h>
+#include <AK/Queue.h>
+#include <AK/Time.h>
+#include <LibThreading/Thread.h>
+#include <LibThreading/ThreadPool.h>
 
 #include <compare>
 #include <errno.h>
@@ -328,6 +340,92 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    {
+        // LibThreading (#214): upstream AK::Mutex (errorcheck) —
+        // lock/try_lock/unlock through upstream MutexPOSIX.cpp.
+        AK::Mutex mutex;
+        expect(mutex.try_lock(), "Mutex try_lock on free mutex failed");
+        expect(!mutex.try_lock(), "Mutex try_lock on held errorcheck mutex succeeded");
+        mutex.unlock();
+        {
+            AK::MutexLocker locker(mutex);
+            expect(!mutex.try_lock(), "Mutex try_lock under MutexLocker succeeded");
+        }
+        expect(mutex.try_lock(), "Mutex not released by MutexLocker");
+        mutex.unlock();
+
+        // RecursiveMutex: nested lock/try_lock, released only at 0.
+        AK::RecursiveMutex recursive;
+        recursive.lock();
+        recursive.lock();
+        expect(recursive.try_lock(), "RecursiveMutex nested try_lock failed");
+        recursive.unlock();
+        recursive.unlock();
+        recursive.unlock();
+        expect(recursive.try_lock(), "RecursiveMutex not free after balanced unlocks");
+        recursive.unlock();
+
+        // MutexProtected + Queue: the ThreadPool work-queue shape,
+        // single-threaded.
+        AK::MutexProtected<AK::Queue<int>> work;
+        work.with_locked([](AK::Queue<int>& queue) {
+            queue.enqueue(11);
+            queue.enqueue(22);
+            queue.enqueue(33);
+        });
+        int total = 0;
+        work.with_locked([&](AK::Queue<int>& queue) {
+            expect(queue.size() == 3, "Queue size wrong");
+            while (!queue.is_empty())
+                total += queue.dequeue();
+        });
+        expect(total == 66, "Queue dequeue order/total wrong");
+
+        // ConditionVariable: signal/broadcast with no waiters are
+        // no-ops; wait_for honours its deadline and times out
+        // (nobody can signal single-threaded), mutex reacquired.
+        AK::Mutex cond_mutex;
+        AK::ConditionVariable condition(cond_mutex);
+        condition.signal();
+        condition.broadcast();
+        cond_mutex.lock();
+        auto before = AK::MonotonicTime::now();
+        bool signalled = condition.wait_for(AK::Duration::from_milliseconds(20));
+        auto elapsed = AK::MonotonicTime::now() - before;
+        expect(!signalled, "ConditionVariable wait_for claimed a signal");
+        expect(elapsed >= AK::Duration::from_milliseconds(20),
+            "ConditionVariable wait_for returned before its deadline");
+        expect(!cond_mutex.try_lock(), "ConditionVariable wait_for lost the mutex");
+        cond_mutex.unlock();
+
+        // Threading::Thread: construct/name/state/formatter are
+        // upstream; try_start runs upstream ThreadPOSIX.cpp, whose
+        // pthread_create fails closed ENOSYS, so the thread stays
+        // Startable and the action never runs. No thread started.
+        bool action_ran = false;
+        auto thread = Threading::Thread::construct("akhello-probe"sv,
+            [&action_ran]() -> intptr_t {
+                action_ran = true;
+                return 7;
+            });
+        expect(thread->thread_name() == "akhello-probe", "Thread name wrong");
+        expect(thread->state() == Threading::ThreadState::Startable, "Thread not Startable");
+        expect(!thread->is_started() && !thread->needs_to_be_joined()
+                && !thread->has_exited(),
+            "Thread state predicates wrong before start");
+        expect(!thread->tid().is_valid(), "unstarted Thread has a tid");
+        auto formatted = AK::String::formatted("{} {}", *thread, thread->state());
+        expect(!formatted.is_error(), "Thread formatter errored");
+        thread->set_stack_size(8 * 1024 * 1024);
+        auto started = thread->try_start();
+        expect(started.is_error() && started.error().code() == ENOSYS,
+            "Thread try_start did not fail closed ENOSYS");
+        expect(thread->state() == Threading::ThreadState::Startable,
+            "Thread not back to Startable after failed try_start");
+        expect(!action_ran, "Thread action ran without a thread");
+    }
+    print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, Thread try_start ENOSYS (no thread started)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

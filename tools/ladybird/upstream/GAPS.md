@@ -191,3 +191,39 @@ nothing). Headlines, so this file stays the one gap list:
 - C++ LibUnicode links ICU (`i18n/uc/data`) and `LibJSHeaders`
   drags it into every JS process: Intl is the largest external
   dependency in the graph and is undecided, not stubbed.
+
+## LibThreading at the pin (#214)
+
+Vendored and linked as described in `README.md` here. Honest
+limits, nothing stubbed silently:
+
+- **No thread has ever started on r9.** `pthread_create` fails
+  closed ENOSYS until kernel threads/TLS (Dot #143/#156);
+  upstream `Thread::try_start()` therefore returns `Error(ENOSYS)`
+  and the thread stays Startable. `Thread::start()` (`MUST`) would
+  abort. The akhello proof asserts exactly this, so real thread
+  creation cannot arrive unnoticed.
+- `ThreadPool.cpp` is vendored byte-identical but not linked: its
+  ctor `MUST`s `start()` on 4 workers (and needs
+  `ak_release_idle_thread_memory`/`ak_kmalloc_collect`). Linking
+  it waits on #143; `ladybird_thread_pool_submit` does not exist
+  in the guest yet.
+- Single-thread pthread semantics only: mutex/cond behaviour is
+  real POSIX for one thread, but there is no contention, no
+  waiter queue, and no priority inheritance. `pthread_cond_wait`
+  (no deadline) is a certain deadlock single-threaded and fails
+  closed (message + abort) rather than hanging.
+  `pthread_cond_timedwait` honours its deadline by polling
+  `clock_gettime` — the C ABI has no sleep/yield primitive yet —
+  and always returns ETIMEDOUT, the only possible outcome with
+  no signaller.
+- QoS: `core_set_current_thread_qos` returns ENOSYS (no QoS
+  classes on r9); upstream `ThreadPOSIX.cpp` ignores that result.
+  Thread naming (`pthread_setname_np`/`getname_np`) is ENOSYS.
+- LibCore here is two headers + ThreadQoS only: `EventReceiver`
+  is header-only (its `.cpp`, EventLoop and timers are #191/#184),
+  and `LibCore/Export.h` is the labelled generated-header shim
+  (deduplicate with #191's `libcore_shim/` copy when it lands).
+- Next honest step is Dot's #143 (shared-memory procs, TPIDR_EL0,
+  rendezvous/futex); after it, `pthread_create` becomes real,
+  ThreadPool links, and this section shrinks.
