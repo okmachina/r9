@@ -128,3 +128,9 @@ standalone Rust crate now has explicit native VM-region and monotonic
 clock adapters. This is not the C++/Rust string FFI, full Unicode case
 compatibility or LibTextCodec closure. The separate guest probe is
 the only consumer until the remaining interfaces are integrated.
+
+The native mixed `stdcodec` guest now exercises the actual pinned
+LibTextCodec Rust FFI and encoding_rs 0.8.44 through the original
+cbindgen header. It is separate from `akhello`; integration of
+the C++ wrappers, shared string ABI/allocator, panic bridge and
+deletion of the parked TextCodec shim are still outstanding.

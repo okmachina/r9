@@ -51,3 +51,29 @@ uses a mock host-side VM or clock.
   probe as proof of those capabilities. #178 remains open until actual
   upstream AK/FFI plus LibTextCodec and its encoding_rs dependency
   share the native runtime and guest tests.
+
+## Actual LibTextCodec Rust FFI
+
+The next executable, `stdcodec`, compiles the real pinned
+`libtextcodec_rust` and `encoding_rs` 0.8.44 in the **same** Rust
+archive as r9-cabi and its native std runtime. The optional Ladybird
+global allocator feature remains off, so C++ and Rust have exactly
+the shared native heap rather than separate arenas. The upstream
+build script generates `RustFFI.h` using pinned cbindgen; the C++
+fixture includes the header selected from the actual Cargo build
+message. Readelf requires singleton startup, allocation and FFI
+entry points in the linked ET_EXEC.
+
+On the native panic=abort target the upstream `abort_on_panic`
+wrapper calls the closure directly: a panic already terminates
+through native Rust std, and cannot unwind to C++. This stand-alone
+fixture does not initialize Ladybird's C++ panic/demangler hooks;
+those will need actual platform support when linking the browser.
+
+The guest asserts Shift_JIS label normalization, UTF-8/UTF-16 output,
+fatal incomplete sequence, whole upstream encoder multi-callback
+output (8192 bytes), unmappable-character callback, and upstream
+streaming decoder split sequence/final fatal error/reuse. This is
+the actual Rust FFI boundary, not another implementation of codecs.
+The C++ LibTextCodec wrappers and AK string ownership/FFI still
+must be integrated when Muse's #175 lands and #177 shim is deleted.

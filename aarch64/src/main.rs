@@ -440,7 +440,8 @@ fn run_user() -> bool {
         && run_std_random()
         && run_program("stdmixed", stdmixed_start)
         && run_mixed_failure()
-        && run_program("stdak", stdak_start);
+        && run_program("stdak", stdak_start)
+        && run_program("stdcodec", stdcodec_start);
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -577,4 +578,11 @@ static STDAK: &[u8] = include_bytes!(env!("R9_AK_PROBE"));
 #[cfg(feature = "std-smoke")]
 fn stdak_start() {
     exec(STDAK, &[b"stdak"]);
+}
+
+#[cfg(feature = "std-smoke")]
+static STDCODEC: &[u8] = include_bytes!(env!("R9_TEXTCODEC_PROBE"));
+#[cfg(feature = "std-smoke")]
+fn stdcodec_start() {
+    exec(STDCODEC, &[b"stdcodec"]);
 }
