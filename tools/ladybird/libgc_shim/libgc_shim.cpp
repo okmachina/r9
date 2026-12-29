@@ -24,14 +24,16 @@
 //     A smaller fake table would let Member's write barrier
 //     write out of bounds, so instead the barrier fails closed
 //     (null dereference) if anything assigns through a Member
-//     before the real region/card table exist (#210). Member
-//     construction, which upstream does not barrier, works.
+//     before the real region/card table exist (#210).
 //
-// Consequence, stated plainly: with base 0, upstream
-// compress()/decompress() and NanBoxedValue encode/extract are
-// exact arithmetic for r9's low user addresses (< 32 GiB,
-// 8-aligned), which is what akhello proves. That is not a heap
-// region, not allocation and not collection.
+// Consequence, stated plainly: compressed pointers are 32-bit
+// offsets into a 32 GiB region that does not exist yet, and r9
+// guest stack addresses are outside any such region, so a
+// Member round-trip over a real object truncates (proved by
+// this slice's first CI run). akhello therefore proves the
+// Ptr/Ref/Cell surface and upstream encoding arithmetic at a
+// synthetic in-region offset, never dereferenced. That is not
+// a heap region, not allocation and not collection.
 //
 // gc_cell_identity_hash is the one CAPI symbol the vendored
 // headers reference inline (GC::identity_hash slow path, only

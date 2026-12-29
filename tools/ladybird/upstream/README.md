@@ -136,8 +136,9 @@ in `BlockAllocator.cpp`: `js_heap_region_base = 0`,
 `gc_card_table` null so the Member write barrier fails closed;
 `gc_cell_identity_hash` aborts, reachable only for a moved cell
 and no collector exists). `akhello` guest proof covers a derived
-`GC::Cell` through upstream `Ptr`/`Ref`/`Member`,
-compress/decompress, `identity_hash` and `NanBoxedValue` cell
-tagging, asserted in aarch64 smoke with the pre-region state
-(base 0, null card table) asserted explicitly. No heap region,
+`GC::Cell` through upstream `Ptr`/`Ref`/null `Member` and
+compressed-pointer/`NanBoxedValue` encoding arithmetic at a
+synthetic in-region offset (a real Member round-trip truncates
+pre-region; see GAPS.md), asserted in aarch64 smoke with the
+pre-region state (base 0, null card table) asserted explicitly. No heap region,
 allocation or collection yet — see `GAPS.md`.

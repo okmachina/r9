@@ -209,9 +209,12 @@ upstream pointer arithmetic in the aarch64 guest. What does
   the card table (`HEAP_REGION_SIZE >> CARD_SHIFT` bytes). r9
   has none of that: base is 0, `gc_card_table` is null, and
   Member **assignment** (the write barrier) fails closed on the
-  null table — only Member construction is usable. With base 0,
-  compress/decompress and NanBoxedValue encode/extract are exact
-  only because r9 user addresses are low (< 32 GiB, 8-aligned);
+  null table. A Member round-trip over a real object is also
+  invalid pre-region: compressed pointers are 32-bit region
+  offsets and r9 guest stack addresses lie outside any 32 GiB
+  region, so the round-trip truncates (this slice's first CI
+  run failed exactly there); akhello proves encoding arithmetic
+  only at a synthetic in-region offset, never dereferenced, and
   a stack probe cell is not a heap cell. Region reservation over
   the native VM reserve (#181/#182), publish-base and a real
   card table are Dot's #210.
