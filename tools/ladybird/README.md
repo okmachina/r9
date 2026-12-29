@@ -96,6 +96,12 @@ unmerged #139), and they are exercised in `cxxhello` in the aarch64 guest smoke 
 - `<ak/RefPtr.h>`: intrusive `AK::RefCounted<T>`, `AK::RefPtr<T>`,
   `AK::NonnullRefPtr<T>`, `adopt_ref`, `make_ref_counted`,
   fallible `try_make_ref_counted` returning `ErrorOr<...>`.
+  Assignment is aliasing-safe when the source wrapper lives inside
+  the sole-owned current pointee (`p = p->child`,
+  `p = std::move(p->child)`, and the `NonnullRefPtr` equivalents),
+  and converting constructors are derived-to-base only, requiring
+  a virtual destructor on the base so deletion through the base
+  destroys the derived object.
 
 Honest limits of the probe: it is a compile-shape scaffold and
 gap-finder, not AK. No `FlyString`/`StringBuilder`/`Utf16String`,

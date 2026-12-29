@@ -10,9 +10,25 @@
 #include <ak/Error.h>
 #include <cstddef>
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace AK {
+
+namespace detail {
+// Converting constructors are derived->base only: U* must convert
+// implicitly to T* (no Base->Derived downcast, no private or
+// ambiguous base), and deleting a U through a T* must be safe, so
+// a proper base conversion requires a virtual destructor on T.
+// Same-type conversion needs neither. Compiler trait intrinsics
+// are used because the std subset has no <type_traits>
+// is_convertible yet; clang (guest) and gcc (host checks) both
+// provide __is_convertible and __has_virtual_destructor.
+template <typename U, typename T>
+inline constexpr bool ref_ptr_convertible_v =
+    __is_convertible(U*, T*) &&
+    (std::is_same_v<U, T> || __has_virtual_destructor(T));
+} // namespace detail
 
 // Intrusive refcount base. A freshly constructed object has a
 // refcount of 1, owned by whoever adopts it (adopt_ref /
@@ -51,29 +67,37 @@ class RefPtr {
     RefPtr(T* ptr) noexcept : ptr_(ptr) { ref_if_present(); }
     RefPtr(const RefPtr& other) noexcept : ptr_(other.ptr_) { ref_if_present(); }
     RefPtr(RefPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
-    template <typename U>
-    RefPtr(const RefPtr<U>& other) noexcept : ptr_(static_cast<T*>(other.ptr())) {
+    template <typename U,
+              typename = std::enable_if_t<detail::ref_ptr_convertible_v<U, T>>>
+    RefPtr(const RefPtr<U>& other) noexcept : ptr_(other.ptr()) { ref_if_present(); }
+    template <typename U,
+              typename = std::enable_if_t<detail::ref_ptr_convertible_v<U, T>>>
+    RefPtr(const NonnullRefPtr<U>& other) noexcept : ptr_(other.ptr()) {
         ref_if_present();
     }
-    template <typename U>
-    RefPtr(const NonnullRefPtr<U>& other) noexcept : ptr_(static_cast<T*>(other.ptr())) {
-        ref_if_present();
-    }
+    // Assignment is aliasing-safe when the source wrapper lives
+    // inside the sole-owned current pointee (`p = p->child`,
+    // `p = std::move(p->child)`): releasing the old pointee
+    // destroys that wrapper, so snapshot (and ref / steal) the
+    // incoming pointer and switch ptr_ before releasing the old
+    // one. Nothing reads `other` after the release.
     RefPtr& operator=(const RefPtr& other) noexcept {
         if (this != &other) {
-            // Ref the new pointer before unreffing the old: they
-            // may be the same object through different RefPtrs.
-            if (other.ptr_) other.ptr_->ref();
-            unref_if_present();
-            ptr_ = other.ptr_;
+            T* new_ptr = other.ptr_;
+            if (new_ptr) new_ptr->ref();
+            T* old_ptr = ptr_;
+            ptr_ = new_ptr;
+            if (old_ptr && old_ptr->unref()) delete old_ptr;
         }
         return *this;
     }
     RefPtr& operator=(RefPtr&& other) noexcept {
         if (this != &other) {
-            unref_if_present();
-            ptr_ = other.ptr_;
-            other.ptr_ = nullptr;
+            T* new_ptr = other.ptr_;
+            other.ptr_ = nullptr; // steal before any destruction
+            T* old_ptr = ptr_;
+            ptr_ = new_ptr;
+            if (old_ptr && old_ptr->unref()) delete old_ptr;
         }
         return *this;
     }
@@ -89,8 +113,11 @@ class RefPtr {
     T* operator->() const noexcept { return ptr_; }
     T& operator*() const noexcept { return *ptr_; }
     void clear() noexcept {
-        unref_if_present();
+        // Switch before releasing: the pointee's destructor may
+        // observe this wrapper, and must see it already null.
+        T* old_ptr = ptr_;
         ptr_ = nullptr;
+        if (old_ptr && old_ptr->unref()) delete old_ptr;
     }
     // Hand the held reference to a NonnullRefPtr without changing
     // the count. Traps on null: that is a caller bug, and there
@@ -125,16 +152,22 @@ class NonnullRefPtr {
     explicit NonnullRefPtr(T& object) noexcept : ptr_(&object) { ptr_->ref(); }
     NonnullRefPtr(const NonnullRefPtr& other) noexcept : ptr_(other.ptr_) { ptr_->ref(); }
     NonnullRefPtr(NonnullRefPtr&& other) noexcept : ptr_(other.ptr_) { ptr_->ref(); }
-    template <typename U>
-    NonnullRefPtr(const NonnullRefPtr<U>& other) noexcept
-        : ptr_(static_cast<T*>(other.ptr())) {
+    template <typename U,
+              typename = std::enable_if_t<detail::ref_ptr_convertible_v<U, T>>>
+    NonnullRefPtr(const NonnullRefPtr<U>& other) noexcept : ptr_(other.ptr()) {
         ptr_->ref();
     }
+    // Aliasing-safe like RefPtr assignment: the source may be a
+    // member of the sole-owned current pointee, which releasing
+    // the old pointer destroys. Snapshot and ref the incoming
+    // pointer and switch ptr_ before releasing the old one.
     NonnullRefPtr& operator=(const NonnullRefPtr& other) noexcept {
         if (this != &other) {
-            other.ptr_->ref();
-            if (ptr_->unref()) delete ptr_;
-            ptr_ = other.ptr_;
+            T* new_ptr = other.ptr_;
+            new_ptr->ref();
+            T* old_ptr = ptr_;
+            ptr_ = new_ptr;
+            if (old_ptr->unref()) delete old_ptr;
         }
         return *this;
     }

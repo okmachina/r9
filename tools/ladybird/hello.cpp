@@ -286,6 +286,39 @@ int AkNode::alive = 0;
 struct AkLeaf : AkNode {
     explicit AkLeaf(int v) : AkNode(v) {}
 };
+// PR #157 review: nested child assignment. The child wrapper lives
+// inside the sole-owned parent, so assigning it to the parent's
+// own RefPtr destroys the source wrapper during the assignment.
+struct AkTree : AK::RefCounted<AkTree> {
+    int value;
+    static int alive;
+    static int destroyed;
+    AK::RefPtr<AkTree> child;
+    AK::NonnullRefPtr<AkTree>* nn_child = nullptr;
+    explicit AkTree(int v) : value(v) { ++alive; }
+    virtual ~AkTree() {
+        --alive;
+        ++destroyed;
+        delete nn_child;
+    }
+};
+int AkTree::alive = 0;
+int AkTree::destroyed = 0;
+// Converting constructors are derived->base only, and a proper
+// base conversion requires a virtual destructor on the base so
+// deletion through the base destroys the derived object.
+struct AkPlain : AK::RefCounted<AkPlain> { ~AkPlain() = default; };
+struct AkPlainLeaf : AkPlain {};
+template <typename From, typename To>
+inline constexpr bool ak_constructible_v = requires(From from) { To(from); };
+static_assert(ak_constructible_v<AK::RefPtr<AkLeaf>, AK::RefPtr<AkNode>>);
+static_assert(ak_constructible_v<AK::NonnullRefPtr<AkLeaf>, AK::NonnullRefPtr<AkNode>>);
+static_assert(ak_constructible_v<AK::NonnullRefPtr<AkLeaf>, AK::RefPtr<AkNode>>);
+static_assert(!ak_constructible_v<AK::RefPtr<AkNode>, AK::RefPtr<AkLeaf>>);
+static_assert(!ak_constructible_v<AK::NonnullRefPtr<AkNode>, AK::NonnullRefPtr<AkLeaf>>);
+static_assert(!ak_constructible_v<AK::NonnullRefPtr<AkNode>, AK::RefPtr<AkLeaf>>);
+static_assert(!ak_constructible_v<AK::RefPtr<AkPlainLeaf>, AK::RefPtr<AkPlain>>);
+static_assert(!ak_constructible_v<AK::NonnullRefPtr<AkPlainLeaf>, AK::NonnullRefPtr<AkPlain>>);
 
 // ErrorOr + AK_TRY composition: propagate the from_utf8 error, or
 // build the greeting. Empty name is this function's own Error.
@@ -1234,6 +1267,72 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             if (!released.is_null() || back->value != 7) fail("ak: release_nonnull wrong");
         }
         if (AkNode::alive != 0) fail("ak: RefPtr destruction leaked");
+
+        // PR #157 review regressions: assigning a child stored
+        // inside the sole-owned current pointee. Releasing the
+        // parent destroys the source wrapper, so assignment must
+        // snapshot/ref (or steal) before releasing it. Each case
+        // checks the parent was destroyed exactly once, the child
+        // survived with a single reference, and nothing leaked.
+        if (AkTree::alive != 0) fail("ak: AkTree alive baseline wrong");
+        {
+            int destroyed_before = AkTree::destroyed;
+            AK::RefPtr<AkTree> p = AK::make_ref_counted<AkTree>(1);
+            p->child = AK::make_ref_counted<AkTree>(2);
+            p = p->child; // copy from inside sole-owned pointee
+            if (p->value != 2 || p->ref_count() != 1 || AkTree::alive != 1 ||
+                AkTree::destroyed != destroyed_before + 1)
+                fail("ak: RefPtr copy assign from own child wrong");
+        }
+        {
+            int destroyed_before = AkTree::destroyed;
+            AK::RefPtr<AkTree> p = AK::make_ref_counted<AkTree>(3);
+            p->child = AK::make_ref_counted<AkTree>(4);
+            p = std::move(p->child); // move from inside pointee
+            if (p->value != 4 || p->ref_count() != 1 || AkTree::alive != 1 ||
+                AkTree::destroyed != destroyed_before + 1)
+                fail("ak: RefPtr move assign from own child wrong");
+        }
+        {
+            int destroyed_before = AkTree::destroyed;
+            AK::NonnullRefPtr<AkTree> q = AK::make_ref_counted<AkTree>(5);
+            q->nn_child = new AK::NonnullRefPtr<AkTree>(AK::make_ref_counted<AkTree>(6));
+            q = *q->nn_child;
+            if (q->value != 6 || q->ref_count() != 1 || AkTree::alive != 1 ||
+                AkTree::destroyed != destroyed_before + 1)
+                fail("ak: NonnullRefPtr copy assign from own child wrong");
+        }
+        {
+            int destroyed_before = AkTree::destroyed;
+            AK::NonnullRefPtr<AkTree> q = AK::make_ref_counted<AkTree>(7);
+            q->nn_child = new AK::NonnullRefPtr<AkTree>(AK::make_ref_counted<AkTree>(8));
+            q = std::move(*q->nn_child); // Nonnull move is copy
+            if (q->value != 8 || q->ref_count() != 1 || AkTree::alive != 1 ||
+                AkTree::destroyed != destroyed_before + 1)
+                fail("ak: NonnullRefPtr move assign from own child wrong");
+        }
+        {
+            // Grandchild: releasing the parent cascades through
+            // the middle node before the assignment completes.
+            int destroyed_before = AkTree::destroyed;
+            AK::RefPtr<AkTree> p = AK::make_ref_counted<AkTree>(9);
+            p->child = AK::make_ref_counted<AkTree>(10);
+            p->child->child = AK::make_ref_counted<AkTree>(11);
+            p = p->child->child;
+            if (p->value != 11 || p->ref_count() != 1 || AkTree::alive != 1 ||
+                AkTree::destroyed != destroyed_before + 2)
+                fail("ak: RefPtr copy assign from grandchild wrong");
+        }
+        {
+            AK::RefPtr<AkTree> p = AK::make_ref_counted<AkTree>(12);
+            AK::RefPtr<AkTree>& self = p; // via alias: -Wself-assign
+            p = self;            // self copy-assign preserves
+            p = std::move(self); // self move-assign preserves
+            if (p.is_null() || p->value != 12 || p->ref_count() != 1 ||
+                AkTree::alive != 1)
+                fail("ak: RefPtr self-assign wrong");
+        }
+        if (AkTree::alive != 0) fail("ak: AkTree destruction leaked");
         if (!write_all("cxxhello: ak probe ok (String+Vector+ErrorOr+RefPtr)\n"))
             fail("ak: marker write failed");
     }

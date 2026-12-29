@@ -8,6 +8,7 @@
 // tools/ladybird/README.md for the honest limits.
 #pragma once
 #include <cstddef>
+#include <new> // placement new in ErrorOr storage below
 #include <utility>
 
 namespace AK {
