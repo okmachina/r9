@@ -374,6 +374,46 @@ uses the native shared heap without enabling a second native allocator.
 This validates tokenization, attributes, incremental entity expansion
 and malformed reference recovery, not DOM/tree-building or rendering.
 
+## LibWebCommon generated header + first TU (#228)
+
+- `LibWebCommon/Export.h` is generated in the akhello build tree
+  by CMake's `GenerateExportHeader` with
+  `EXPORT_MACRO_NAME WEBCOMMON_API`, mirroring upstream
+  `ladybird_lib(LibWebCommon webcommon EXPLICIT_SYMBOL_EXPORT)`
+  -> `ladybird_generate_export_header`
+  (`Meta/CMake/targets.cmake` at the pin), including
+  `-fvisibility=hidden`. Build product only, never checked in.
+  Together with `LibWeb/Export.h` (#222) that is two of the
+  per-library export headers; every other library's remains
+  ungenerated.
+- `LibWebCommon/CSS/PreferredColorScheme.{h,cpp}` are vendored
+  byte-identical at the pin (BSD-2-Clause, provenance in
+  README.md) and run in the aarch64 akhello guest: light/dark
+  parsing (ASCII case-insensitive), unknown/empty -> Auto, and
+  the fly-string names round-trip. That is the first real
+  LibWebCommon TU in the guest â and only that. There is no
+  LibWebCommon library target, no CSSOM, no media-query
+  evaluation and no user-preference source behind it; the
+  `prefers-color-scheme` value a page would see does not exist.
+- Still ungenerated/blocked, unchanged by this slice: the
+  cbindgen `*RustFFI.h` headers (incl. `LibWebCommon/RustFFI.h`
+  for `libwebcommon_rust`, itself blocked on
+  `libipc_rust`/`libc` per #222/#225), CSS generator output
+  (PropertyID/Keyword/PseudoElement tables â LibWebCommon's own
+  CMakeLists generates `CSS/PropertyList.{h,cpp}` and
+  `CSS/PseudoElement.h` from LibWeb JSON), the IPC codec headers
+  (`compile_ipc`, Dot's #216 territory), and the IDL bindings.
+  HTML entity/known-name tables are no longer in that list as
+  ungenerated: #227 already generated them for the native Rust
+  HTML tokenizer; what remains pending is their production C++
+  embedding, not the generation itself. Likewise Dot's #229
+  (merged) proves the real CSS lexer through Infra-only
+  WebCommon; that does not make the CSS generator output above
+  (or CSSOM) done.
+  None of the still-blocked items may be hand-faked; each needs
+  its recorded host generation step before the TU that includes
+  it can vendor.
+
 ## LibThreading at the pin (#214)
 
 Vendored and linked as described in `README.md` here. Honest
@@ -426,3 +466,17 @@ module graph; the probe excludes that graph, its C++ FFI generation,
 and CSS standalone fly-string test helpers. Actual build metadata
 asserts that LibIPC and LibCore are not compiled. No CSS parser
 embedding, style computation, layout or rendering is claimed.
+
+## LibGC generated RustFFI header (#231)
+
+The existing pinned native std mixed TextCodec build already generates
+a real cbindgen header; LibURL, LibHTTP and LibUnicode are also checked
+from their actual build scripts. The mixed native archive now adds the
+real LibGC Rust crate. Its upstream cbindgen.toml and build.rs from the
+checksum-verified source pin generate LibGC/RustFFI.h with locked
+cbindgen 0.29.2. The C++ guest uses that header (not hand-written ABI
+declarations), compares descriptor layout to the linked Rust type, and
+calls the actual sparse pool and card-table FFI. This leaves actual
+HeapRegion/BlockAllocator publication, registered base copies, Member
+barrier and collection to #210. The production WebCommon/RustFFI,
+CSS/IDL/IPC generators and DOM embedding remain separate.

@@ -813,8 +813,10 @@ name = "r9_ak_textcodec"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "libgc_rust",
  "libtextcodec_rust",
  "r9-cabi",
+ "r9-libc",
 ]
 
 [[package]]

@@ -170,6 +170,31 @@ GAPS.md (#222) for why `libweb_css_syntax` is blocked on
 `libwebcommon_rust` → `libipc_rust`/`libc` and what remains
 ungenerated.
 
+## First LibWebCommon TU + generated Export.h (#228)
+
+Two more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`), BSD-2-Clause with their upstream copyright headers
+intact:
+
+    LibWebCommon/CSS/PreferredColorScheme.cpp
+    LibWebCommon/CSS/PreferredColorScheme.h
+
+These are upstream
+`Libraries/LibWebCommon/CSS/PreferredColorScheme.{cpp,h}` â the
+smallest LibWebCommon translation unit whose closure is already
+native (AK `Utf16View`/`Utf16FlyString` only). It includes
+`<LibWebCommon/Export.h>`, which does not exist in the upstream
+tree: upstream `ladybird_lib(LibWebCommon webcommon
+EXPLICIT_SYMBOL_EXPORT)` generates it via
+`ladybird_generate_export_header` (CMake `GenerateExportHeader`,
+`EXPORT_MACRO_NAME WEBCOMMON_API`). The akhello build now runs
+that same recorded generation step into the build tree; the
+generated header is never checked in or hand-edited. `akhello`
+asserts the light/dark/auto name mapping (ASCII
+case-insensitive, unknown/empty -> Auto) and fly-string
+round-trip in the aarch64 guest smoke. No CSSOM or preference
+plumbing runs â see GAPS.md (#228).
+
 ## LibThreading closure (#214)
 
 Byte-identical at the same pin (verified by `cmp` against

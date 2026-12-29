@@ -32,6 +32,7 @@
 #include <LibThreading/Thread.h>
 #include <LibThreading/ThreadPool.h>
 #include <LibWeb/DOM/MutationType.h>
+#include <LibWebCommon/CSS/PreferredColorScheme.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -488,6 +489,51 @@ extern "C" void main(int, char const* const*)
     }
     print_line("akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)");
 
+    // First LibWebCommon TU (#228): vendored upstream
+    // CSS/PreferredColorScheme.cpp, compiled against the generated
+    // LibWebCommon/Export.h (CMake GenerateExportHeader with
+    // WEBCOMMON_API, as upstream). Upstream recognises only
+    // light/dark (ASCII case-insensitive); everything else,
+    // including "auto" itself and the empty string, maps to Auto.
+    // This is not CSSOM: no stylesheet, media query or user
+    // preference plumbing runs.
+    {
+        using Web::CSS::PreferredColorScheme;
+        expect(Web::CSS::preferred_color_scheme_from_string(u"light"sv)
+                == PreferredColorScheme::Light,
+            "PreferredColorScheme light wrong");
+        expect(Web::CSS::preferred_color_scheme_from_string(u"DARK"sv)
+                == PreferredColorScheme::Dark,
+            "PreferredColorScheme DARK not case-insensitive");
+        expect(Web::CSS::preferred_color_scheme_from_string(u"auto"sv)
+                == PreferredColorScheme::Auto,
+            "PreferredColorScheme auto wrong");
+        expect(Web::CSS::preferred_color_scheme_from_string(u"sepia"sv)
+                == PreferredColorScheme::Auto,
+            "PreferredColorScheme unknown not Auto");
+        expect(Web::CSS::preferred_color_scheme_from_string(u""sv)
+                == PreferredColorScheme::Auto,
+            "PreferredColorScheme empty not Auto");
+        expect(Web::CSS::preferred_color_scheme_to_utf16_fly_string(
+                   PreferredColorScheme::Light)
+                == "light"sv,
+            "PreferredColorScheme to-string light wrong");
+        expect(Web::CSS::preferred_color_scheme_to_utf16_fly_string(
+                   PreferredColorScheme::Dark)
+                == "dark"sv,
+            "PreferredColorScheme to-string dark wrong");
+        expect(Web::CSS::preferred_color_scheme_to_utf16_fly_string(
+                   PreferredColorScheme::Auto)
+                == "auto"sv,
+            "PreferredColorScheme to-string auto wrong");
+        expect(Web::CSS::preferred_color_scheme_from_string(
+                   Web::CSS::preferred_color_scheme_to_utf16_fly_string(
+                       PreferredColorScheme::Dark)
+                       .view())
+                == PreferredColorScheme::Dark,
+            "PreferredColorScheme round-trip wrong");
+    }
+    print_line("akhello: LibWebCommon PreferredColorScheme ok (generated Export.h, no CSSOM)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —

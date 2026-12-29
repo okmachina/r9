@@ -332,3 +332,27 @@ the actual WebCommon Infra helper. This is CSS lexical tokenization,
 not production fly-string interning, complete CSS parser/component tree,
 computed styles, layout or rendering. Both native std smoke lanes
 require the marker.
+
+## Actual generated LibGC FFI in the mixed guest (#231)
+
+The upstream LibGC Rust crate's original `build.rs` consumes its
+byte-identical `cbindgen.toml` from the checksum-verified Ladybird pin.
+The locked host cbindgen 0.29.2 generates `RustFFI.h` in Cargo's
+OUT_DIR, just as for LibTextCodec. The build discovers that header from
+the exact mixed native Cargo build, stages the unchanged bytes under
+`LibGC/RustFFI.h`, and checks the generator version. No generated header
+is checked in or manually recreated.
+
+The existing mixed `stdcodec` guest adds the actual LibGC Rust crate
+to its single native std/C ABI static archive, without a second allocator.
+Its C++ fixture uses GC::FFI declarations to check descriptor size,
+alignment and field offsets against the actual Rust type, initialize
+the real sparse pool, allocate two blocks and observe distinct committed
+block bytes and card bytes. The fixture-only Rust bridge reserves native
+VM space; the actual GC APIs are upstream. Both native std smoke lanes
+require the C++ marker before program exit, and the linker symbol gate
+requires the real pool and metadata functions.
+
+This prepares the actual C++ BlockAllocator/HeapRegion publication and
+Member barrier work (#210); it is not that publication, a full allocator
+of C++ cells, collector, or threading.
