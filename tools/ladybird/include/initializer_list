@@ -1,0 +1,30 @@
+// Freestanding C++ subset for r9 (Ladybird, #166).
+// Hand-written for r9, not libc++: std::initializer_list in the
+// compiler-recognised layout (backing array pointer + size); the
+// compiler constructs it from braced-init-lists.
+#pragma once
+#include <cstddef>
+namespace std {
+template <typename T> class initializer_list {
+public:
+    using value_type = T;
+    using reference = const T&;
+    using const_reference = const T&;
+    using size_type = size_t;
+    using iterator = const T*;
+    using const_iterator = const T*;
+    constexpr initializer_list() noexcept : begin_(nullptr), size_(0) {}
+    constexpr size_type size() const noexcept { return size_; }
+    constexpr const_iterator begin() const noexcept { return begin_; }
+    constexpr const_iterator end() const noexcept { return begin_ + size_; }
+private:
+    constexpr initializer_list(const_iterator begin, size_type size) noexcept
+        : begin_(begin), size_(size) {}
+    const_iterator begin_;
+    size_type size_;
+};
+template <typename T>
+constexpr const T* begin(initializer_list<T> list) noexcept { return list.begin(); }
+template <typename T>
+constexpr const T* end(initializer_list<T> list) noexcept { return list.end(); }
+} // namespace std

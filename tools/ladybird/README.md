@@ -1,4 +1,4 @@
-# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #131, #138, #146)
+# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #131, #138, #146, #166)
 
 C++23 on r9 aarch64, growing toward real Ladybird:
 
@@ -128,6 +128,19 @@ destructors; `exit`/`_Exit` composition is #140, and calling them
 bypasses destructors). The audit of everything between this and Lagom is
 `docs/ladybird-prerequisites.md`; vendoring real libc++/libc++abi
 against this runtime surface is the next phase-2 step.
+
+## Real upstream AK (#166)
+
+`upstream/` vendors a pinned, unmodified subset of real Ladybird AK
+(BSD-2-Clause; commit, file list and licence in
+`upstream/README.md`). `akhello.cpp` runs upstream `AK::Vector`,
+`AK::ErrorOr`/`TRY`, `AK::Optional`, `AK::StringView`, `AK::Checked`
+and `AK::Variant` in the aarch64 guest smoke as `/bin/akhello`,
+allocating through upstream `AK/kmalloc.cpp` onto the shared heap.
+The hand-written r9 hook surface is `ak_shim.cpp`; `<compare>`,
+`<initializer_list>`, `<iterator>` and `std::construct_at`/
+`destroy_at` joined the freestanding subset for this. Exact
+remaining blockers are categorized in `upstream/GAPS.md`.
 
 ## Gap list toward real AK/Lagom (#131)
 
