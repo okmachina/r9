@@ -119,3 +119,12 @@ Header-only use works further than linking does. These upstream
 2. `AK::Format` closure (needs 1 + zmij/fast_float decisions).
 3. LibURL against AK::String (epic #88 order of attack), then
    LibCore event loop over `/net`.
+
+## Native upstream AK/Rust substrate (part of #178)
+
+See `../ak-rust/README.md` for the restricted native standard-library
+probe, checksum-pinned source and actual generated tables. The
+standalone Rust crate now has explicit native VM-region and monotonic
+clock adapters. This is not the C++/Rust string FFI, full Unicode case
+compatibility or LibTextCodec closure. The separate guest probe is
+the only consumer until the remaining interfaces are integrated.

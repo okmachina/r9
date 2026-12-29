@@ -383,6 +383,7 @@ impl BuildStep {
         if self.std_smoke {
             let probe = build_std_probe(false, self.verbose)?;
             cmd.env("R9_MIXED_PROBE", probe.with_file_name("stdmixed"));
+            cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -1604,6 +1605,13 @@ impl SmokeStep {
                 || lines.iter().filter(|l| l.as_str() == "mixedstd: dtor").count() != 2)
         {
             Some("native mixed Rust/C++ std guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual AK Rust: native zone decommit/recommit, zeroed memory, secondary stack, Unicode decode, monotonic clock ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual AK/Rust native guest smoke did not complete".to_string())
         } else if !before("cabi: static TLS exec reset ok", "cabi: static TLS fork and exec ok")
             || !before("cabi: static TLS fork and exec ok", "cabi: shared Rust/C/C++ heap ok")
         {
@@ -1674,6 +1682,9 @@ impl SmokeStep {
                     );
                     println!(
                         "native mixed Rust/C++ std guest smoke: ok (constructors, argv, shared heap, destructors, status)"
+                    );
+                    println!(
+                        "actual AK/Rust native guest smoke: ok (zone, secondary stack, Unicode decode, monotonic clock)"
                     );
                 }
                 println!(
@@ -2005,6 +2016,7 @@ impl ClippyStep {
         if self.std_smoke {
             let probe = build_std_probe(true, self.verbose)?;
             cmd.env("R9_MIXED_PROBE", probe.with_file_name("stdmixed"));
+            cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }

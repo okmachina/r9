@@ -88,3 +88,5 @@ for symbol in _start main strlen malloc free r9_std_allocate; do
     awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdmixed.symbols"
 done
 mv "$cache/stdmixed.tmp" "$cache/stdmixed"
+
+sh "$root/tools/ladybird/ak-rust/build.sh" "${1:-}"

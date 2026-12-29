@@ -439,7 +439,8 @@ fn run_user() -> bool {
         && run_program("stdprobe", stdprobe_start)
         && run_std_random()
         && run_program("stdmixed", stdmixed_start)
-        && run_mixed_failure();
+        && run_mixed_failure()
+        && run_program("stdak", stdak_start);
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -568,4 +569,12 @@ fn run_mixed_failure() -> bool {
     }
     println!("stdmixed-failure: rejected");
     true
+}
+
+#[cfg(feature = "std-smoke")]
+static STDAK: &[u8] = include_bytes!(env!("R9_AK_PROBE"));
+
+#[cfg(feature = "std-smoke")]
+fn stdak_start() {
+    exec(STDAK, &[b"stdak"]);
 }
