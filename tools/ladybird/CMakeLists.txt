@@ -23,9 +23,17 @@ endif()
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
     OUTPUT_VARIABLE R9_CLANG_RESOURCE OUTPUT_STRIP_TRAILING_WHITESPACE)
 add_executable(hello hello.cpp cxx_runtime.cpp)
-target_include_directories(hello PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
-target_compile_options(hello PRIVATE -nostdinc -nostdinc++
-    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti -Wall -Wextra -Werror)
-target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
+# The LibCore-shaped event loop guest proof (#151): deferred calls,
+# timers and fd watchers over helper procs; xtask embeds it as
+# /bin/cxxloop beside cxxhello.
+add_executable(eventloop event_loop_probe.cpp event_loop.cpp cxx_runtime.cpp)
+foreach(target hello eventloop)
+    target_include_directories(${target} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
+    target_compile_options(${target} PRIVATE -nostdinc -nostdinc++
+        -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
+        -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE ${R9_CABI_ARCHIVE})
+endforeach()

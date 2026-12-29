@@ -42,6 +42,7 @@ script and lld, never the host's libc or C++ runtime.
 | `math.h` | `sqrt`, `modf` over existing Rust math, including signed zero/infinity/NaN adaptation; compiler classification macros. Not a libm. No errno/fenv math signaling. |
 | `time.h` | `clock_gettime(CLOCK_MONOTONIC)` reads one native clock snapshot and computes normalized seconds/nanoseconds from count/frequency, not adjustable wall-time fields. `CLOCK_REALTIME` explicitly returns ENOSYS until UTC is trustworthy; unknown IDs EINVAL. |
 | `unistd.h`, `sys/types.h` | `sysconf(_SC_PAGESIZE)` is r9's 4096-byte user ELF page size; all other selectors fail EINVAL. `ssize_t` only. |
+| `../r9_sys.h` (#151) | Native Plan 9 fd surface for the LibCore event loop: `r9_pipe` (bidirectional ends), blocking `r9_read`/`r9_write`/`r9_close`, `r9_fork` = rfork(RFPROC\|RFFDG\|RFREND\|RFNOWAIT), `r9_sleep`. No poll/alarm/rendezvous exists in the kernel to expose (#152). |
 
 The C headers use C signatures (no C++ standard-library overload layer).
 File streams support r/w/a, optional b and +, with live-end append and

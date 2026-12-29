@@ -694,7 +694,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 88] = [
+const SHELL_INPUT: [&[u8]; 89] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -816,8 +816,11 @@ const SHELL_INPUT: [&[u8]; 88] = [
     b"unmount /proc\r",
     // The C++23 runtime subset (#125, #146): global ctor allocating on
     // the shared heap, C/C++ cross-reuse, vector, string_view; exact
-    // output asserted in SERVE_OUTPUT.
+    // output asserted in SERVE_OUTPUT. Then the LibCore-shaped event
+    // loop (#151): deferred calls, timers and an fd watcher over
+    // helper procs, exact markers asserted the same way.
     b"cxxhello\r",
+    b"cxxloop\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
@@ -900,7 +903,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 58] = [
+const BIND_OUTPUT: [&str; 59] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -923,6 +926,7 @@ const BIND_OUTPUT: [&str; 58] = [
     "cat",
     "chmod",
     "cxxhello",
+    "cxxloop",
     "echo",
     "exportfs",
     "factor",
@@ -1008,7 +1012,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 118] = [
+const SERVE_OUTPUT: [&str; 124] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1101,6 +1105,11 @@ const SERVE_OUTPUT: [&str; 118] = [
     "hello from C++23 on r9: vector+string+optional+ctor+rtti ok",
     "cxxhello: atexit destructors ok",
     "cxxhello: shared C/C++ atexit order ok",
+    "% cxxloop",
+    "cxxloop: deferred+timer order ok",
+    "cxxloop: repeating timer ok",
+    "cxxloop: fd watcher ok",
+    "cxxloop: event loop ok",
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
@@ -1110,6 +1119,7 @@ const SERVE_OUTPUT: [&str; 118] = [
     "cat",
     "chmod",
     "cxxhello",
+    "cxxloop",
     "echo",
     "exportfs",
     "factor",
@@ -2140,10 +2150,11 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     }
     let dir = workspace().join("target").join(target).join(profile.dir());
     if arch == Arch::Aarch64 {
-        // The C++23 hello (#125, #146): clang + CMake against the same
-        // native archive as cabismoke (one startup, one shared heap),
-        // copied beside the Rust user programs so the kernel embeds it
-        // as /bin/cxxhello.
+        // The C++23 hello (#125, #146) and event-loop proof (#151):
+        // clang + CMake against the same native archive as cabismoke
+        // (one startup, one shared heap), copied beside the Rust user
+        // programs so the kernel embeds them as /bin/cxxhello and
+        // /bin/cxxloop.
         let out = workspace().join("target").join("cxxhello");
         let mut cmd = Command::new("sh");
         cmd.arg(workspace().join("tools/ladybird/build-hello.sh"))
@@ -2157,6 +2168,8 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
         }
         std::fs::copy(out.join("hello"), dir.join("cxxhello"))
             .map_err(|e| format!("copy cxxhello: {e}"))?;
+        std::fs::copy(out.join("eventloop"), dir.join("cxxloop"))
+            .map_err(|e| format!("copy cxxloop: {e}"))?;
         let mut cxx = Command::new("sh");
         cxx.arg(workspace().join("tools/ladybird/cabi/build-smoke.sh"))
             .arg(dir.join("libr9_cabi.a"))

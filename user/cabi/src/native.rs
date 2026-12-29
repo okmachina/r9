@@ -283,3 +283,108 @@ unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
     unsafe { out.write(Timespec { tv_sec: sec, tv_nsec: nsec }) };
     0
 }
+
+// --- Native Plan 9 fd surface for the LibCore event loop (#151) --------
+// Deliberately r9_-named, not POSIX: pipe ends are bidirectional Plan 9
+// ends, fork is rfork, and there is no poll/alarm/rendezvous to expose
+// (the kernel has none; readiness is Dot/@codex's #152). The event loop
+// in tools/ladybird/event_loop.cpp is the consumer; errors are coarse
+// (EIO, or EBADF/EINVAL for arguments this layer can check itself).
+
+/// Make a pipe, as Plan 9's pipe: two bidirectional ends in `fds`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_pipe(fds: *mut c_int) -> c_int {
+    if fds.is_null() {
+        set_errno(EINVAL);
+        return -1;
+    }
+    let mut pair = [0_i32; 2];
+    if libc::pipe(&mut pair) < 0 {
+        set_errno(EIO);
+        return -1;
+    }
+    // SAFETY: caller supplies room for two ints.
+    unsafe {
+        fds.write(pair[0]);
+        fds.add(1).write(pair[1]);
+    }
+    0
+}
+
+/// Read up to `len` bytes from `fd` at its current offset, blocking as
+/// Plan 9's read does. Return the count, 0 at end of file, or -1.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_read(fd: c_int, buf: *mut c_void, len: usize) -> c_long {
+    if fd < 0 {
+        set_errno(EBADF);
+        return -1;
+    }
+    if buf.is_null() && len > 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller supplies `len` writable bytes; pread_raw forms no
+    // Rust reference to the possibly uninitialized C storage.
+    let n = unsafe { libc::pread_raw(fd, buf.cast::<u8>(), len, -1) };
+    if n < 0 {
+        set_errno(EIO);
+    }
+    n as c_long
+}
+
+/// Write `len` bytes to `fd` at its current offset, blocking as Plan
+/// 9's write does. Return the count written, or -1.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_write(fd: c_int, buf: *const c_void, len: usize) -> c_long {
+    if fd < 0 {
+        set_errno(EBADF);
+        return -1;
+    }
+    if buf.is_null() && len > 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // SAFETY: caller supplies `len` readable bytes; pwrite_raw forms no
+    // Rust reference to C object storage that may hold padding.
+    let n = unsafe { libc::pwrite_raw(fd, buf.cast::<u8>(), len, -1) };
+    if n < 0 {
+        set_errno(EIO);
+    }
+    n as c_long
+}
+
+/// Close `fd`, as Plan 9's close. Return 0, or -1.
+#[unsafe(no_mangle)]
+extern "C" fn r9_close(fd: c_int) -> c_int {
+    if fd < 0 {
+        set_errno(EBADF);
+        return -1;
+    }
+    if libc::close(fd) < 0 {
+        set_errno(EIO);
+        return -1;
+    }
+    0
+}
+
+/// Fork a helper process: rfork(RFPROC|RFFDG|RFREND|RFNOWAIT), Plan
+/// 9's fork plus RFNOWAIT so event-loop helpers are reaped by the
+/// kernel and the parent never waits for them. Return the child's pid
+/// in the parent, 0 in the child, or -1. The child shares no memory
+/// with the parent (no RFMEM; there are no threads yet, #143) and must
+/// leave via _Exit, never return into C++ destructors.
+#[unsafe(no_mangle)]
+extern "C" fn r9_fork() -> c_int {
+    let pid = libc::rfork(libc::RFPROC | libc::RFFDG | libc::RFREND | libc::RFNOWAIT);
+    if pid < 0 {
+        set_errno(EIO);
+    }
+    pid
+}
+
+/// Sleep at least `ms` milliseconds, as Plan 9's sleep: zero or
+/// negative yields. Return 0.
+#[unsafe(no_mangle)]
+extern "C" fn r9_sleep(ms: c_long) -> c_long {
+    libc::sleep(ms) as c_long
+}

@@ -129,6 +129,33 @@ bypasses destructors). The audit of everything between this and Lagom is
 `docs/ladybird-prerequisites.md`; vendoring real libc++/libc++abi
 against this runtime surface is the next phase-2 step.
 
+## LibCore-shaped event loop (#151)
+
+`event_loop.h/.cpp` is the first LibCore groundwork: `r9::EventLoop`
+with deferred calls (`post`, snapshot semantics per iteration),
+one-shot/repeating/cancellable timers on the monotonic clock fired
+in deadline order, and fd watchers — proven in the guest as
+`/bin/cxxloop` (`event_loop_probe.cpp`, exact markers in the xtask
+transcript). r9 has no poll/alarm/user rendezvous, so it waits the
+Plan 9 way: helper processes. A helper proc per watched fd
+blocking-reads it and frames chunks to the loop's wake pipe; a
+short-lived timer proc sleeps to the nearest deadline and wakes the
+loop (generation-tagged, stale wakes ignored). The fd primitives it
+needs are the native `r9_pipe`/`r9_read`/`r9_write`/`r9_close`/
+`r9_fork`/`r9_sleep` surface (`r9_sys.h`, implemented in `user/cabi`
+over r9-libc; `r9_fork` is rfork with RFNOWAIT, so helpers need no
+reaping) — native names, not POSIX impersonation.
+
+Limits: watchers deliver **data**, not readiness (the helper consumes
+and forwards ≤256-byte chunks, backpressured by the wake pipe) — true
+LibCore Notifier semantics need a kernel readiness primitive (#152,
+Dot/@codex), after which the helpers go away and this API stays.
+`unwatch_fd` stops delivery but cannot interrupt a helper blocked on
+an fd that never EOFs. One fork per watcher and per timer (re)arm;
+single-threaded, `post()` is same-process only, callbacks are
+function pointer + context (no `<functional>` on main yet), no
+note/signal integration. `exec()` also returns when no timers,
+watchers or deferred calls remain.
 ## Gap list toward real AK/Lagom (#131)
 
 Vendoring upstream Ladybird AK or real libc++/libc++abi was assessed

@@ -350,6 +350,10 @@ static CHMOD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/chmod"));
 /// freestanding runtime subset proof (#125).
 static CXXHELLO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cxxhello"));
 
+/// cxxloop, built by xtask with clang (tools/ladybird): the
+/// LibCore-shaped event loop proof (#151).
+static CXXLOOP: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cxxloop"));
+
 /// exportfs, built by xtask (user/exportfs).
 static EXPORTFS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exportfs"));
 
@@ -363,6 +367,7 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "cat", data: CAT },
     BootFile { name: "chmod", data: CHMOD },
     BootFile { name: "cxxhello", data: CXXHELLO },
+    BootFile { name: "cxxloop", data: CXXLOOP },
     BootFile { name: "echo", data: ECHO },
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
