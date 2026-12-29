@@ -864,8 +864,17 @@ extern "C" void main(int, char const* const*)
             CSSPixels::nearest_value_for(1.5));
         expect(!formatted.is_error() && formatted.value() == "1.50"sv,
             "CSSPixels AK::Format wrong");
+        // Traits hashes the fixed-point raw value: CSSPixels(3) is
+        // raw 192 (3 << 6), so it must hash/equate exactly like
+        // from_raw(192) and like Traits<int> on 192, not like 3.
         expect(AK::Traits<CSSPixels>::hash(CSSPixels(3))
-                == AK::Traits<CSSPixels>::hash(CSSPixels(3)),
+                == AK::Traits<int>::hash(192)
+                && AK::Traits<CSSPixels>::hash(CSSPixels::from_raw(192))
+                == AK::Traits<int>::hash(192)
+                && AK::Traits<CSSPixels>::equals(CSSPixels(3),
+                    CSSPixels::from_raw(192))
+                && !AK::Traits<CSSPixels>::equals(CSSPixels(3),
+                    CSSPixels(4)),
             "CSSPixels Traits hash wrong");
 
         using Web::CSS::PreferredColorScheme;
