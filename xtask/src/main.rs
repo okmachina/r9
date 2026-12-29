@@ -724,7 +724,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 89] = [
+const SHELL_INPUT: [&[u8]; 90] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -849,6 +849,7 @@ const SHELL_INPUT: [&[u8]; 89] = [
     // the shared heap, C/C++ cross-reuse, vector, string_view; exact
     // output asserted in SERVE_OUTPUT.
     b"cxxhello\r",
+    b"akhello\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
     b"mount '#s/boot' /bin\r",
@@ -931,7 +932,7 @@ const SHELL_OUTPUT: [&str; 22] = [
 /// process filesystem's listing follows it, checked by
 /// `proc_output_ok`, not here, as the pids change, and then the kernel's
 /// report of the shell's exit after its last prompt.
-const BIND_OUTPUT: [&str; 58] = [
+const BIND_OUTPUT: [&str; 59] = [
     "% cat /bin/time",
     "cat: can't open /bin/time: '/bin/time' file does not exist",
     "% echo bind ok",
@@ -949,6 +950,7 @@ const BIND_OUTPUT: [&str; 58] = [
     "rm: '/bin/echo' not supported",
     "% cd /bin",
     "% ls .",
+    "akhello",
     "bind",
     "cabismoke",
     "cat",
@@ -1039,7 +1041,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 120] = [
+const SERVE_OUTPUT: [&str; 131] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1134,10 +1136,21 @@ const SERVE_OUTPUT: [&str; 120] = [
     "hello from C++23 on r9: vector+string+optional+ctor+rtti ok",
     "cxxhello: atexit destructors ok",
     "cxxhello: shared C/C++ atexit order ok",
+    "% akhello",
+    "akhello: AK::Vector heap growth + ErrorOr/TRY ok",
+    "akhello: AK::Error errno ok",
+    "akhello: AK::Optional ok",
+    "akhello: AK::StringView ok",
+    "akhello: AK::Checked ok",
+    "akhello: AK::Variant ok",
+    "akhello: AK::Vector inline capacity ok",
+    "akhello: posix_memalign + partial_ordering regressions ok",
+    "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant ok",
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
     "% ls /bin",
+    "akhello",
     "bind",
     "cabismoke",
     "cat",
@@ -2244,6 +2257,10 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
         }
         std::fs::copy(out.join("hello"), dir.join("cxxhello"))
             .map_err(|e| format!("copy cxxhello: {e}"))?;
+        // akhello (#166): real pinned upstream Ladybird AK subset,
+        // built by the same CMake project, embedded as /bin/akhello.
+        std::fs::copy(out.join("akhello"), dir.join("akhello"))
+            .map_err(|e| format!("copy akhello: {e}"))?;
         let mut cxx = Command::new("sh");
         cxx.arg(workspace().join("tools/ladybird/cabi/build-smoke.sh"))
             .arg(dir.join("libr9_cabi.a"))

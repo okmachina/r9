@@ -29,3 +29,21 @@ target_include_directories(hello PRIVATE
 target_compile_options(hello PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti -Wall -Wextra -Werror)
 target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
+
+# Real upstream Ladybird AK (#166): the pinned, unmodified subset in
+# upstream/ (BSD-2-Clause; provenance in upstream/README.md, gaps in
+# upstream/GAPS.md) plus ak_shim.cpp, the hand-written r9 hook
+# surface. -Wno-user-defined-literals: upstream AK/StringView.h
+# defines operator""sv, a reserved suffix upstream accepts; the
+# vendored files stay byte-identical to the pinned commit, so the
+# warning is silenced here instead of editing upstream.
+add_executable(akhello akhello.cpp ak_shim.cpp cxx_runtime.cpp
+    upstream/AK/Error.cpp upstream/AK/kmalloc.cpp)
+target_include_directories(akhello PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
+target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
+    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
+    -Wall -Wextra -Werror -Wno-user-defined-literals)
+target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})

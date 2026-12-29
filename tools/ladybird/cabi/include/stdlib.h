@@ -12,6 +12,9 @@ void* malloc(size_t);
 void* calloc(size_t, size_t);
 void* realloc(void*, size_t);
 void* aligned_alloc(size_t, size_t);
+/* POSIX (#166, for upstream AK kmalloc): implemented in
+ * tools/ladybird/ak_shim.cpp over aligned_alloc, not in the archive. */
+int posix_memalign(void**, size_t, size_t);
 void free(void*);
 __attribute__((noreturn)) void abort(void);
 char* getenv(const char*);

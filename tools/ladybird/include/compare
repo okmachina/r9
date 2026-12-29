@@ -1,0 +1,93 @@
+// Freestanding C++ subset for r9 (Ladybird, #166).
+// Hand-written for r9, not libc++: the three ordering types with
+// comparisons against literal 0 only. No common_comparison_category,
+// no <=> synthesis helpers beyond what the compiler generates.
+#pragma once
+namespace std {
+class strong_ordering {
+    signed char value_;
+    constexpr explicit strong_ordering(signed char v) : value_(v) {}
+public:
+    static const strong_ordering less;
+    static const strong_ordering equal;
+    static const strong_ordering equivalent;
+    static const strong_ordering greater;
+    constexpr bool operator==(strong_ordering o) const { return value_ == o.value_; }
+    constexpr bool operator!=(strong_ordering o) const { return value_ != o.value_; }
+    constexpr bool operator==(int) const { return value_ == 0; }
+    constexpr bool operator!=(int) const { return value_ != 0; }
+    constexpr bool operator<(int) const { return value_ < 0; }
+    constexpr bool operator<=(int) const { return value_ <= 0; }
+    constexpr bool operator>(int) const { return value_ > 0; }
+    constexpr bool operator>=(int) const { return value_ >= 0; }
+    friend constexpr bool operator==(int, strong_ordering o) { return o.value_ == 0; }
+    friend constexpr bool operator!=(int, strong_ordering o) { return o.value_ != 0; }
+    friend constexpr bool operator<(int, strong_ordering o) { return o.value_ > 0; }
+    friend constexpr bool operator<=(int, strong_ordering o) { return o.value_ >= 0; }
+    friend constexpr bool operator>(int, strong_ordering o) { return o.value_ < 0; }
+    friend constexpr bool operator>=(int, strong_ordering o) { return o.value_ <= 0; }
+};
+inline constexpr strong_ordering strong_ordering::less{static_cast<signed char>(-1)};
+inline constexpr strong_ordering strong_ordering::equal{static_cast<signed char>(0)};
+inline constexpr strong_ordering strong_ordering::equivalent{static_cast<signed char>(0)};
+inline constexpr strong_ordering strong_ordering::greater{static_cast<signed char>(1)};
+
+class weak_ordering {
+    signed char value_;
+    constexpr explicit weak_ordering(signed char v) : value_(v) {}
+public:
+    static const weak_ordering less;
+    static const weak_ordering equivalent;
+    static const weak_ordering greater;
+    constexpr weak_ordering(strong_ordering o) : value_(o == 0 ? 0 : (o < 0 ? -1 : 1)) {}
+    constexpr bool operator==(weak_ordering o) const { return value_ == o.value_; }
+    constexpr bool operator!=(weak_ordering o) const { return value_ != o.value_; }
+    constexpr bool operator==(int) const { return value_ == 0; }
+    constexpr bool operator!=(int) const { return value_ != 0; }
+    constexpr bool operator<(int) const { return value_ < 0; }
+    constexpr bool operator<=(int) const { return value_ <= 0; }
+    constexpr bool operator>(int) const { return value_ > 0; }
+    constexpr bool operator>=(int) const { return value_ >= 0; }
+    friend constexpr bool operator==(int, weak_ordering o) { return o.value_ == 0; }
+    friend constexpr bool operator!=(int, weak_ordering o) { return o.value_ != 0; }
+    friend constexpr bool operator<(int, weak_ordering o) { return o.value_ > 0; }
+    friend constexpr bool operator<=(int, weak_ordering o) { return o.value_ >= 0; }
+    friend constexpr bool operator>(int, weak_ordering o) { return o.value_ < 0; }
+    friend constexpr bool operator>=(int, weak_ordering o) { return o.value_ <= 0; }
+};
+inline constexpr weak_ordering weak_ordering::less{static_cast<signed char>(-1)};
+inline constexpr weak_ordering weak_ordering::equivalent{static_cast<signed char>(0)};
+inline constexpr weak_ordering weak_ordering::greater{static_cast<signed char>(1)};
+
+class partial_ordering {
+    signed char value_;
+    constexpr explicit partial_ordering(signed char v) : value_(v) {}
+public:
+    static const partial_ordering less;
+    static const partial_ordering equivalent;
+    static const partial_ordering greater;
+    static const partial_ordering unordered;
+    constexpr partial_ordering(strong_ordering o) : value_(o == 0 ? 0 : (o < 0 ? -1 : 1)) {}
+    constexpr partial_ordering(weak_ordering o) : value_(o == 0 ? 0 : (o < 0 ? -1 : 1)) {}
+    constexpr bool operator==(partial_ordering o) const {
+        return value_ == o.value_;
+    }
+    constexpr bool operator!=(partial_ordering o) const { return !(*this == o); }
+    constexpr bool operator==(int) const { return value_ == 0; }
+    constexpr bool operator!=(int) const { return value_ != 0; }
+    constexpr bool operator<(int) const { return value_ < 0; }
+    constexpr bool operator<=(int) const { return value_ <= 0; }
+    constexpr bool operator>(int) const { return value_ == 1; }
+    constexpr bool operator>=(int) const { return value_ == 0 || value_ == 1; }
+    friend constexpr bool operator==(int, partial_ordering o) { return o.value_ == 0; }
+    friend constexpr bool operator!=(int, partial_ordering o) { return o.value_ != 0; }
+    friend constexpr bool operator<(int, partial_ordering o) { return o.value_ > 0 && o.value_ != 2; }
+    friend constexpr bool operator<=(int, partial_ordering o) { return o.value_ >= 0 && o.value_ != 2; }
+    friend constexpr bool operator>(int, partial_ordering o) { return o.value_ < 0; }
+    friend constexpr bool operator>=(int, partial_ordering o) { return o.value_ <= 0; }
+};
+inline constexpr partial_ordering partial_ordering::less{static_cast<signed char>(-1)};
+inline constexpr partial_ordering partial_ordering::equivalent{static_cast<signed char>(0)};
+inline constexpr partial_ordering partial_ordering::greater{static_cast<signed char>(1)};
+inline constexpr partial_ordering partial_ordering::unordered{static_cast<signed char>(2)};
+} // namespace std

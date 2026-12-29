@@ -350,6 +350,10 @@ static CHMOD: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/chmod"));
 /// freestanding runtime subset proof (#125).
 static CXXHELLO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/cxxhello"));
 
+/// akhello, built by xtask with clang (tools/ladybird): real
+/// upstream Ladybird AK subset proof (#166).
+static AKHELLO: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/akhello"));
+
 /// exportfs, built by xtask (user/exportfs).
 static EXPORTFS: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/exportfs"));
 
@@ -358,6 +362,7 @@ static SH: &[u8] = include_bytes!(concat!(env!("R9_USER_BIN"), "/sh"));
 
 /// The programs in #/boot, and so in /bin.
 static BOOT: &[BootFile] = &[
+    BootFile { name: "akhello", data: AKHELLO },
     BootFile { name: "bind", data: BIND },
     BootFile { name: "cabismoke", data: CABISMOKE },
     BootFile { name: "cat", data: CAT },

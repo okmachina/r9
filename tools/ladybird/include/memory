@@ -3,8 +3,16 @@
 // lists works. No exceptions, no RTTI, no threads.
 #pragma once
 #include <cstddef>
+#include <new>
 #include <utility>
 namespace std {
+// construct_at/destroy_at (#166, needed by upstream AK): placement
+// construction/destruction only; no allocator-aware forms.
+template <typename T, typename... Args>
+constexpr T* construct_at(T* p, Args&&... args) {
+    return ::new (static_cast<void*>(p)) T(forward<Args>(args)...);
+}
+template <typename T> constexpr void destroy_at(T* p) { p->~T(); }
 template <typename T> struct default_delete {
     constexpr default_delete() noexcept = default;
     void operator()(T* p) const noexcept { delete p; }

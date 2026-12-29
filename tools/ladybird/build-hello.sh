@@ -31,9 +31,11 @@ cmake -S "$here" -B "$out" -G "$gen" \
     -DR9_CABI_ARCHIVE="$archive" >/dev/null
 cmake --build "$out" >/dev/null
 
-readelf -h -l "$out/hello" > "$out/hello.readelf"
-grep -q "Type:.*EXEC" "$out/hello.readelf"
-grep -q "Machine:.*AArch64" "$out/hello.readelf"
-grep -q "LOAD" "$out/hello.readelf"
-echo "hello: ET_EXEC aarch64, PT_LOAD present -> $out/hello"
-grep -E "Entry point|LOAD" "$out/hello.readelf"
+for bin in hello akhello; do
+    readelf -h -l "$out/$bin" > "$out/$bin.readelf"
+    grep -q "Type:.*EXEC" "$out/$bin.readelf"
+    grep -q "Machine:.*AArch64" "$out/$bin.readelf"
+    grep -q "LOAD" "$out/$bin.readelf"
+    echo "$bin: ET_EXEC aarch64, PT_LOAD present -> $out/$bin"
+    grep -E "Entry point|LOAD" "$out/$bin.readelf"
+done
