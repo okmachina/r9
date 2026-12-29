@@ -300,9 +300,10 @@ Exact gaps, categorized:
   (#75/#183) and `AK/Rust`, like LibTextCodec's crate (#176).
 - **Random:** `OpenSSLRandom.cpp` (the OpenSSL provider seed
   source over `AK::fill_with_random`) is not vendored; there
-  is no provider/RAND surface and no secure random device yet
-  (#174). `AK::fill_with_random` remains the
-  non-cryptographic libcore_shim version (#179).
+  is no provider/RAND surface. `AK::fill_with_random` itself
+  now reads the native secure random device #c/random
+  (#174/#201, #191), which is what a real OpenSSL port would
+  seed from.
 - **EVP semantics not modelled** (experiment only):
   providers, property queries, ENGINEs, `OSSL_PARAM`s,
   fetched-algorithm caching/refcounting beyond malloc/free,
