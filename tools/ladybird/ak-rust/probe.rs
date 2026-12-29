@@ -6,6 +6,12 @@ use ak::{
 };
 use r9_native as _;
 
+#[path = "compress-probe.rs"]
+mod compress_probe;
+#[path = "html-probe.rs"]
+mod html_probe;
+#[path = "gc-probe.rs"]
+mod gc_probe;
 #[path = "getrandom-r9.rs"]
 mod getrandom_backend;
 #[path = "parser-probe.rs"]
@@ -149,6 +155,9 @@ fn main() {
     );
     libjs_abi_probe();
     libjs_parser_probe();
+    gc_probe::gc_region_probe();
+    compress_probe::compress_fixture();
+    html_probe::html_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no

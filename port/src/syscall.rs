@@ -10,11 +10,12 @@ use core::time::Duration;
 use crate::chan::{Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode};
 use crate::dat::{Access, ProcArch};
 use crate::dev::{
-    Dev, create_name, open_name, open_name_nomount, remove_name, walk_name, wstat_chan, wstat_name,
+    Dev, append_dc, create_name, open_name, open_name_nomount, remove_name, walk_name, wstat_chan,
+    wstat_name,
 };
 use crate::devpipe;
 use crate::error::{
-    EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOATTACH, ENOTDIR, ENOVMEM, ETOOBIG,
+    EBADARG, EBADFD, EISDIR, ENAMETOOLONG, ENEGOFF, ENOATTACH, ENOTDIR, ENOTSUP, ENOVMEM, ETOOBIG,
     ETOOSMALL, Error,
 };
 use crate::exec;
@@ -31,9 +32,9 @@ use crate::uaccess::{
 use crate::vmregion;
 
 use sys::{
-    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT,
-    MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
-    VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
+    FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT,
+    SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -72,6 +73,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         RFORK => sysrfork::<A>(&args),
         PIPE => syspipe::<A>(&args),
         WAITREAD => syswaitread::<A>(&args),
+        FDCTL => sysfdctl::<A>(&args),
         VMRESERVE => vmregion::reserve::<A>(args[0] as usize).map_err(Error::from),
         VMCOMMIT => vmregion::commit::<A>(args[0] as usize, args[1] as usize).map_err(Error::from),
         VMDECOMMIT => {
@@ -628,7 +630,13 @@ fn syspread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// (a udp data file) takes the whole guest write in one device call, up to
 /// its bound, and a longer write is refused rather than split across
 /// datagrams; other devices keep the 256-byte chunk, so the console lock
-/// is never held over user memory.
+/// is never held over user memory. On an OAPPEND channel the offset is
+/// ignored, explicit or not, and the device selects the file's live end
+/// under its lock in the same operation as the write: an environment
+/// write goes in one device call however long it is, so the whole guest
+/// write is the atomic unit, and the device leaves the channel's offset
+/// at the new end. Console and pipe appends keep their chunking, their
+/// writes already ignoring the offset.
 fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, buf, len) = (args[0], args[1] as usize, args[2] as usize);
     validate_user_range::<A>(buf, len, Access::Read);
@@ -636,7 +644,8 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     if c.qid().kind == QTDIR {
         return Err(EISDIR.into());
     }
-    let (off, maintain) = offset(&c, args[3])?;
+    let append = c.append();
+    let (off, maintain) = if append { (0, false) } else { offset(&c, args[3])? };
     // An indivisible write longer than the file's unit is refused
     // whole, before the offset advances or any of it is sent.
     let write_unit = c.dev().write_unit(&c);
@@ -649,8 +658,12 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     // buffer is reserved before the offset advances, so an ENOVMEM
     // failure leaves the channel exactly as it was.
     let pipe = c.dev().dc() == '|';
-    let heap_unit = pipe || write_unit.is_some();
-    let unit = if write_unit.is_some() {
+    // An environment append is one device call, as above; the
+    // heap buffer is reserved before anything is written, so
+    // an ENOVMEM failure appends nothing.
+    let append_unit = append && c.dev().dc() == 'e';
+    let heap_unit = pipe || write_unit.is_some() || append_unit;
+    let unit = if write_unit.is_some() || append_unit {
         len.max(1)
     } else if pipe {
         MAXATOMIC
@@ -708,6 +721,14 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         }
     } else if let Some(e) = err {
         return Err(e.into());
+    } else if append && c.dev().dc() != 'e' {
+        // A console or pipe append: the device ignored the
+        // offset, so advance it by what was written, as a
+        // maintained write does. An environment append's
+        // offset is already the new end, set by the device
+        // under its lock; overwriting it here with a stale
+        // sum would lose exactly what atomicity bought.
+        c.set_offset(c.offset().wrapping_add(total as u64));
     }
     Ok(total as u64)
 }
@@ -735,6 +756,30 @@ fn sysseek<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let r = base.checked_add(off as i64).filter(|r| *r >= 0).ok_or(ENEGOFF)? as u64;
     c.set_offset(r);
     Ok(r)
+}
+
+/// fdctl(fd, cmd, arg): set or clear a flag on the descriptor's
+/// channel (r9 extension). The one command is FDCTL_APPEND, arg
+/// 1 to set OAPPEND and 0 to clear it, as fcntl F_SETFL toggles
+/// O_APPEND on a POSIX descriptor: the flag is the channel's, so
+/// every descriptor naming it — dup aliases, a forked child's
+/// copy — sees the change, and no spare descriptor is needed to
+/// make it. Setting append on a device that cannot append
+/// atomically is Enotsup, as an OAPPEND open there is, and
+/// touches nothing; clearing it always succeeds. A bad
+/// descriptor is Ebadfd, an unknown command or argument
+/// Ebadarg.
+fn sysfdctl<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let (fd, cmd, arg) = (args[0], args[1], args[2]);
+    if cmd != FDCTL_APPEND || arg > 1 {
+        return Err(EBADARG.into());
+    }
+    let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
+    if arg == 1 && !append_dc(c.dev().dc()) {
+        return Err(ENOTSUP.into());
+    }
+    c.set_append(arg == 1);
+    Ok(0)
 }
 
 /// The status for exits(ptr): empty for a null pointer, otherwise the string

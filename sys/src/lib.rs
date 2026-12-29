@@ -39,6 +39,17 @@ pub const VMRESERVE: u64 = 54;
 pub const VMCOMMIT: u64 = 55;
 pub const VMDECOMMIT: u64 = 56;
 pub const VMRELEASE: u64 = 57;
+/// Set or clear a channel flag on a descriptor (r9 extension, not
+/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND on
+/// the descriptor's channel, as fcntl F_SETFL does for a POSIX
+/// descriptor. It exists because the flag lives on the channel,
+/// shared by every descriptor naming it, and toggling it must
+/// not need a spare descriptor to open a ctl file with.
+pub const FDCTL: u64 = 58;
+/// The fdctl command that sets (arg 1) or clears (arg 0) the
+/// channel's OAPPEND flag. Setting it on a device that cannot
+/// append atomically is refused, as an OAPPEND open there is.
+pub const FDCTL_APPEND: u64 = 1;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;
@@ -60,6 +71,25 @@ pub const ORCLOSE: u32 = 64;
 /// devices that may block have no nonblocking mode yet. Refusing
 /// is the honest answer; pretending would hang the caller.
 pub const ONONBLOCK: u32 = 256;
+/// Append mode (r9 extension; Plan 9 has no O_APPEND, and its
+/// DMAPPEND is a property of a file, not of an open): every
+/// write on the channel lands at the file's live end, with the
+/// end selected and the bytes written as one operation under
+/// the device's lock, so two processes appending to one file
+/// cannot overwrite each other however they interleave. The
+/// write's offset is ignored, as Linux ignores pwrite's offset
+/// on an O_APPEND descriptor; reads and seeks still use the
+/// channel's offset. r9 honours it only where that atomicity
+/// is the device's to give — the environment tree, whose
+/// writes hold the group lock, and the console and pipe,
+/// whose writes ignore the offset already — and refuses it,
+/// before any device open, create or truncation and before
+/// crossing into a mounted tree, everywhere else: a mounted
+/// tree's server cannot be made to select-and-write atomically
+/// by a stat record or an offset convention, and pretending
+/// with a user-space seek to the end first is the race this
+/// flag exists to remove. Refusing is the honest answer.
+pub const OAPPEND: u32 = 512;
 
 /// The rfork flags, as Plan 9's libc.h.
 pub const RFNAMEG: u32 = 1 << 0;

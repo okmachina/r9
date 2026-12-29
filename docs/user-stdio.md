@@ -38,16 +38,18 @@ Native `open`, `create`, `pread_raw`, `pwrite_raw`, `fstat`,
 uninitialized C output storage without forming a Rust reference.
 `stat_length` uses the existing native 9P stat parser; native SEEK_END
 currently sees the channel's open-time length, so file stdio obtains the
-live stat length and seeks absolutely. This keeps append/SEEK_END correct
-after writes without caching another file length.
+live stat length and seeks absolutely. This keeps SEEK_END correct
+after writes without caching another file length. Append is the
+kernel's OAPPEND channel flag: the device selects the live end and
+writes under its lock, atomically across processes, and refuses the
+open where it cannot (a mounted or boot tree).
 
 Differences from APE are intentional: no buffering, string streams,
 flush allocation or unrestricted variadic functions, independent EOF and
 error indicators, strict supported mode spelling, overflow-checked
 transfer lengths, and validated opaque stream pointers. Standard streams
 and 87 recyclable file slots are static and single-threaded; no
-allocation or duplicate descriptor table. Append seeks to live EOF
-before each write; it is not atomic across processes. Only the usual
+allocation or duplicate descriptor table. Only the usual
 r/w/a, optional b and optional + mode spellings are supported; exclusive
 open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
 fails, output fflush is a no-op, and fclose always releases its slot.

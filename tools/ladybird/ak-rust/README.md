@@ -220,3 +220,91 @@ regex validator is used. JS execution, bytecode compilation, runtime,
 GC, C++ parser entry points and complete Unicode/regex/Intl support
 remain separate work. CI requires the guest's actual parser marker in
 both native std-smoke lanes.
+
+## Actual LibGC Rust region and block pool (#210, partial)
+
+The pinned upstream `Libraries/LibGC/Rust` crate builds using actual
+LibAllocator and the pinned Crossbeam dependencies. The scratch overlay
+adds the r9 OS backend, uses allocator-api2's existing no_std alloc
+feature, and opts only those three Crossbeam crates into restricted std
+on the native target. This opt-in is not evidence of working worker
+threads. The pinned nightly's atomic method rename is mechanical.
+
+The Rust guest reserves 64 GiB of sparse native address space, aligns a
+32 GiB region inside it, and passes that region to upstream
+`rust_gc_heap_region_init`. Native VM release currently permits only a
+whole reservation, so the unused alignment padding stays reserved and
+unmapped (as upstream does on Windows). The upstream 4 GiB low and 2 MiB
+high guards stay uncommitted and the guest checks real child protection
+faults at both boundaries. This does not allocate 64 GiB of RAM.
+
+The original LibGC descriptor-table constructor reserves the real 64 MiB
+card-table address space and corresponding sparse descriptor/external
+byte tables. The r9 backend rounds metadata commits to 4 KiB and tracks
+committed intervals so overlapping requests commit only holes without
+zeroing the live neighbors. Heap chunks use native commit. The upstream
+block pool hands out 129 actual 16 KiB blocks across two 2 MiB chunks;
+the fixture checks block addresses, initial zeroes, direct writes to
+their corresponding actual card bytes, preservation of earlier cards,
+and the upstream committed frontier. The full region lives until process
+teardown. The ELF must contain the genuine upstream region, descriptor,
+card and block-allocation entry points, not replacements.
+
+This is the native Rust block pool and real sparse metadata proof,
+**not** the C++ HeapRegion/BlockAllocator publication, registered base
+copies, Member barrier, collection, concurrent marking or background
+decommit worker. Those need their real C++ and native threading
+dependencies before integration; no fake base, card table or worker
+is installed. The aarch64 guest executes this proof. The x86-64 page
+table model admits 128 TiB user VA, but its native userspace VM syscall
+execution is not demonstrated by this test; RISC-V has no userspace VM
+implementation in the checked boot path. #210 remains open for the
+actual C++ publication/barrier closure.
+
+## Actual LibCompress Rust (#213)
+
+The guest links the pinned original `Libraries/LibCompress/Rust` crate
+and real Brotli 9.1.3 and flate2 1.1.11 with zlib-rs 0.6.8. The lock uses
+the upstream checksums; unused miniz/crc optional dependencies are not
+selected. The only source overlay opts LibCompress into restricted std;
+the compiler wrapper scopes the same opt-in to the exact pinned
+compression dependencies requiring std on r9. No codecs are replaced.
+
+For each of Brotli, zlib, raw deflate and gzip the guest decodes
+independent wire fixtures (system libbrotlienc and Python zlib/gzip),
+using three-byte input pieces and seven-byte bounded output. It streams
+compression with original Compressor, decodes back, verifies trailing
+unconsumed bytes, and rejects invalid framing/reserved deflate block or
+Brotli's unsupported large-window extension. Truncated input must not
+report end-of-stream. Both native lanes require the actual marker before
+stdak exit. This is the original Rust codec closure, not the C++ wrapper,
+LibWeb content decoding or an integrated JavaScript runtime.
+
+## Actual LibWeb HTML tokenizer (#219)
+
+The native std guest builds the pinned upstream
+`Libraries/LibWeb/HTML/Parser/Rust` crate and runs its tokenizer state
+machine, including the original host `build.rs` generation of the
+named-character-reference DAFSA and known names from pinned sources.
+The probe consumes UTF-16 in two chunks with a split named entity, a
+two-codepoint named entity and supplementary numeric character, checks
+the actual known tag ID, tag names, attributes and duplicate-attribute
+recovery, exact text/end/EOF tokens and invalid numeric reference
+replacement.
+
+The checked scratch overlay selects upstream's standalone (normally
+unit-test-only) name representation through the explicitly named
+`r9-standalone-names` feature, not global `cfg(test)`. No tokenizer state-machine algorithm is replaced; the overlay only
+nests equivalent match patterns and simplifies one reference iteration
+for the newer Clippy. The C++ fly-string identity/ABI path
+requires generated static fly strings and real C++ AK integration;
+the fragment FFI module is excluded rather than returning test-only
+IDs as actual C++ identities. This does **not** prove DOM/tree
+construction, C++ embedding or the production name representation.
+
+LibAllocator's upstream collections-only mode has neither native-heap
+nor ffi enabled and uses its existing `std::alloc::System` backend
+over r9's native shared allocator; no second heap is installed. The
+existing allocator-api2 alloc-only dependency overlay is retained.
+Both native std-smoke lanes require the exact tokenizer marker before
+guest exit.

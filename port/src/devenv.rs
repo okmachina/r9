@@ -330,18 +330,31 @@ impl Dev for EnvDev {
     /// Etoobig past Maxenvsize, Enonexist for a variable
     /// removed since it was opened, and the value grown to
     /// the write's end, zero-filled past its old end where
-    /// Plan 9's smalloc left it uninitialised.
+    /// Plan 9's smalloc left it uninitialised. On an OAPPEND
+    /// channel the offset is ignored and the value's live
+    /// length is the offset, selected under the group lock
+    /// in the same operation as the write: two processes
+    /// appending to one variable each land whole, in some
+    /// order, and neither overwrites the other — the
+    /// atomicity a user-space seek to the end first cannot
+    /// give, since both seekers can read the same length
+    /// before either writes. The channel's offset is left
+    /// at the new end, where the write left it.
     fn write(&self, c: &Arc<Chan>, buf: &[u8], offset: u64) -> crate::Result<u64> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if offset > MAXENVSIZE || buf.len() as u64 > MAXENVSIZE - offset {
+        if !c.append() && (offset > MAXENVSIZE || buf.len() as u64 > MAXENVSIZE - offset) {
             return Err(ETOOBIG);
         }
         let eg = envgrp(c).ok_or(ENONEXIST)?;
         let node = LockNode::new();
         let mut state = eg.state.lock(&node);
         let e = state.ent.iter_mut().find(|e| e.path == c.qid().path).ok_or(ENONEXIST)?;
+        let offset = if c.append() { e.value.len() as u64 } else { offset };
+        if buf.len() as u64 > MAXENVSIZE - offset.min(MAXENVSIZE) {
+            return Err(ETOOBIG);
+        }
         let end = offset as usize + buf.len();
         if end > e.value.len() {
             e.value.resize(end, 0);
@@ -349,6 +362,9 @@ impl Dev for EnvDev {
         e.value[offset as usize..end].copy_from_slice(buf);
         e.vers += 1;
         state.vers += 1;
+        if c.append() {
+            c.set_offset(end as u64);
+        }
         Ok(buf.len() as u64)
     }
 

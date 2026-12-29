@@ -1048,7 +1048,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 142] = [
+const SERVE_OUTPUT: [&str; 144] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1161,6 +1161,8 @@ const SERVE_OUTPUT: [&str; 142] = [
     "akhello: LibCore File append/buffered ok",
     "akhello: LibCore MustBeNew + truncate honestly unsupported ok",
     "akhello: LibCore open_regular_file_or_directory ok",
+    "akhello: LibGC Cell/Ptr/Member/NanBoxedValue ok (pre-region, no heap/collector yet)",
+    "akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",
@@ -1688,6 +1690,27 @@ impl SmokeStep {
             Some("actual LibJS parser guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGC Rust: aligned 32 GiB sparse region, protected guards, block pool and real card table ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibGC Rust region guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual LibCompress Rust: Brotli, zlib, deflate and gzip streaming, bounded output, independent fixtures and malformed input ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibCompress Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual LibWeb HTML tokenizer: tags, attributes, incremental entities, malformed-reference recovery ok (standalone names)",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibWeb HTML tokenizer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1828,6 +1851,15 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibJS parser guest smoke: ok (Unicode identifiers, AST, diagnostics; no JS execution)"
+                    );
+                    println!(
+                        "actual LibGC Rust region guest smoke: ok (aligned reservation, guards, block pool, card table)"
+                    );
+                    println!(
+                        "actual LibCompress Rust guest smoke: ok (four streaming formats, bounded output, malformed inputs)"
+                    );
+                    println!(
+                        "actual LibWeb HTML tokenizer guest smoke: ok (standalone names, no DOM)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {

@@ -175,12 +175,20 @@ mod native {
             (false, true) => libc::OWRITE,
             _ => libc::OREAD,
         };
-        let flags = access | if mode.truncate { libc::OTRUNC } else { 0 };
+        // Append is the kernel's OAPPEND channel flag, not a
+        // seek before each write: the device selects the live
+        // end and writes under its lock, atomically across
+        // processes, and refuses the open where it cannot
+        // (a mounted or boot tree) before anything is
+        // created or truncated. The create fallback carries
+        // it too, and only a proven-missing name reaches it.
+        let append = if mode.append { libc::OAPPEND } else { 0 };
+        let flags = access | append | if mode.truncate { libc::OTRUNC } else { 0 };
         open_or_create(
             mode,
             || libc::open(path, flags),
             || path_state(path) == PathState::Missing,
-            || libc::create(path, access, 0o666),
+            || libc::create(path, access | append, 0o666),
         )
     }
 
@@ -238,16 +246,16 @@ mod native {
                 (false, true) => 1,
                 _ => 0,
             },
-            mode.append,
         );
-        // Append-only starts at EOF; append-update starts at the beginning
-        // for reading. All subsequent writes always seek to live EOF.
-        if mode.append && !mode.read && seek_end(fd, 0) < 0 {
-            #[cfg(target_os = "none")]
-            crate::fd::forget_fd(fd);
-            libc::close(fd);
-            set_errno(EIO);
-            return ptr::null_mut();
+        // Append-only starts at EOF where the file has one to
+        // seek to, so ftell reports it; append-update starts
+        // at the beginning for reading. The seek is only the
+        // initial position: writes append in the kernel
+        // wherever the position stands, and a stream with no
+        // seekable end (the console, a pipe) simply keeps
+        // the offset the open left.
+        if mode.append && !mode.read {
+            let _ = seek_end(fd, 0);
         }
         // SAFETY: vacant known slot, no reentrancy.
         unsafe { slot.write(Stream { fd, mode, failed: false, eof: false }) };
@@ -262,10 +270,12 @@ mod native {
         // outcome the caller's FILE lifetime is over.
         *s = Stream::CLOSED;
         // Forget tracked fd flags before the number can be
-        // reused: an O_APPEND set through fcntl(fileno(stream))
-        // must not make the next file on this descriptor
-        // append. Closing the native descriptor directly,
-        // without this, was the leak.
+        // reused: a nonblock flag set through
+        // fcntl(fileno(stream)) must not leak into the next
+        // file on this descriptor. (Append is the kernel
+        // channel's flag and dies with the close.) Closing
+        // the native descriptor directly, without this, was
+        // the leak.
         #[cfg(target_os = "none")]
         crate::fd::forget_fd(fd);
         if libc::close(fd) < 0 {
@@ -342,33 +352,21 @@ mod native {
             s.fail(EBADF);
             return 0;
         }
-        // Before the append state is even consulted: a
-        // path-only descriptor must not be seeked to EOF,
-        // let alone written, however append was set on it.
+        // A path-only descriptor must not be written,
+        // however append was set on it.
         if path_only(s) {
             s.fail(EBADF);
             return 0;
         }
-        // Append state is the fd surface's tracked state when
-        // it has one, so F_SETFL on fileno(stream) governs
-        // fwrite too; the stream's open-time mode is only the
-        // fallback for an untracked descriptor.
-        #[cfg(target_os = "none")]
-        let append = crate::fd::append_flag(s.fd).unwrap_or(s.mode.append);
-        #[cfg(not(target_os = "none"))]
-        let append = s.mode.append;
-        // Append on a nonseekable descriptor (console, pipe)
-        // needs no EOF seek; seeking would fail the write.
-        #[cfg(target_os = "none")]
-        let append_seek = append && crate::fd::append_needs_seek(s.fd);
-        #[cfg(not(target_os = "none"))]
-        let append_seek = append;
+        // No append seek: an append stream's descriptor
+        // carries the kernel's OAPPEND flag from fopen, and
+        // F_SETFL on fileno(stream) toggles that same flag,
+        // so fwrite appends atomically in the kernel or
+        // writes at the position, exactly as the descriptor
+        // currently stands. Seeking to the end first would
+        // be the cross-process race OAPPEND removes.
         let mut done = 0;
         while done < total {
-            if append_seek && seek_end(s.fd, 0) < 0 {
-                s.fail(EIO);
-                break;
-            }
             // SAFETY: C promises total readable bytes of object
             // representation; padding need not be initialized.
             let n =

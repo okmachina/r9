@@ -93,8 +93,10 @@ fn stat_root() -> Stat {
 /// carries 01000 when the channel is close-on-exec, so the
 /// same stat answers F_GETFD honestly and lets a POSIX dup
 /// refuse a source whose duplicate would wrongly inherit
-/// close-on-exec through the shared channel.  The ctl and
-/// the root keep 'd', as dupgen gives them.
+/// close-on-exec through the shared channel, and 02000 when
+/// the channel appends, so F_GETFL reports the kernel's
+/// OAPPEND state rather than a user-space mirror of it.
+/// The ctl and the root keep 'd', as dupgen gives them.
 fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
     let (dc, mode) = fds.with(|table| {
         let chan = table.get(fd)?.as_ref()?;
@@ -106,7 +108,8 @@ fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
             (
                 chan.dev().dc(),
                 [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3]
-                    | if chan.cexec() { 0o1000 } else { 0 },
+                    | if chan.cexec() { 0o1000 } else { 0 }
+                    | if chan.append() { 0o2000 } else { 0 },
             )
         })
     })?;

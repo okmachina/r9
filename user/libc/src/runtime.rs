@@ -12,14 +12,16 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
-    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT, MOUNT, OPEN,
-    PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT,
-    VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND, FSTAT,
+    FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
+    VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
 
-pub use sys::{DMDIR, ERRMAX, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+pub use sys::{
+    DMDIR, ERRMAX, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
+};
 pub use sys::{MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL};
 pub use sys::{
     RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOTEG, RFNOWAIT, RFPROC,
@@ -312,6 +314,16 @@ pub fn pipe(fds: &mut [i32; 2]) -> i32 {
 /// unsupported devices return an error.
 pub fn waitread(mask: u64, timeout_ms: i64) -> i64 {
     syscall(WAITREAD, mask, timeout_ms as u64, 0, 0, 0, 0) as i64
+}
+
+/// Set or clear OAPPEND on `fd`'s channel, as fcntl F_SETFL
+/// toggles O_APPEND: the flag is the channel's, shared by
+/// every descriptor naming it. Setting it on a device that
+/// cannot append atomically (a mounted tree, the boot tree,
+/// proc, net) fails with -1 and touches nothing; clearing it
+/// always succeeds. Return 0, or -1.
+pub fn fdctl_append(fd: i32, append: bool) -> i32 {
+    syscall(FDCTL, fd as u64, FDCTL_APPEND, u64::from(append), 0, 0, 0) as i32
 }
 
 /// Serve the file tree the directory on `rootfd` names on the

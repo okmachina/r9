@@ -142,15 +142,15 @@ void file_stdio_test() {
           "read boot file before refused append");
     // The root device intentionally permits opening boot files for
     // write but refuses the actual write (and never truncates them).
-    // Directories instead refuse the update open itself.
+    // Directories instead refuse the update open itself. Append is
+    // refused at the open: the boot tree cannot append atomically,
+    // so fopen "a+" fails honestly rather than seek-and-write.
     check(fopen("/bin", "a+") == nullptr && fopen("/bin", "w+") == nullptr,
           "refuse update open on existing boot directory");
-    const char* update_modes[] = {"a+", "w+"};
-    for (const char* mode : update_modes) {
-        ro = fopen(readonly_path, mode);
-        check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
-              "refuse write on existing boot file");
-    }
+    check(fopen(readonly_path, "a+") == nullptr, "refuse append open on boot file");
+    ro = fopen(readonly_path, "w+");
+    check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
+          "refuse write on existing boot file");
     ro = fopen(readonly_path, "r");
     check(ro && fread(after, 1, sizeof after, ro) == sizeof after &&
           memcmp(before, after, sizeof before) == 0 && fclose(ro) == 0,
@@ -485,8 +485,8 @@ void fd_flags_test() {
     // A path-only descriptor dup2'd under a live FILE is
     // not open for I/O, whatever the stream's open-time
     // mode says: fread/fwrite/fseek/ftell and lseek all
-    // refuse EBADF before any native transfer (including
-    // an append seek), the destination bytes and the file
+    // refuse EBADF before any native transfer, the
+    // destination bytes and the file
     // are untouched, and restoring the saved descriptor
     // makes the stream usable again. The sentinel here
     // is the nine-byte "Sentinel!" restored above.
@@ -541,7 +541,7 @@ void fd_flags_test() {
         check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only write dup2");
         check(close(path_fd) == 0, "stdio path-only write close source");
         // Append set on the path-only descriptor must not
-        // get as far as its EOF seek either.
+        // make the write land either.
         check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio path-only write set append");
         errno = 0;
         check(fwrite("X", 1, 1, stream) == 0 && ferror(stream) && errno == EBADF,
@@ -623,6 +623,104 @@ void fd_flags_test() {
                   memcmp(pipe_bytes, "pipe-append", 11) == 0,
               "append pipe read back");
         check(close(pipe_read) == 0 && close(pipe_write) == 0, "append pipe close");
+    }
+    // Append where it cannot be atomic refuses before
+    // touching anything: the boot tree at open (even with
+    // O_CREAT over the existing file, and O_TRUNC), at
+    // create of a missing name, and at F_SETFL. The boot
+    // file's bytes survive every refusal.
+    errno = 0;
+    check(open("/bin/echo", O_WRONLY | O_APPEND | O_TRUNC) == -1 && errno == ENOSYS,
+          "append truncating boot open refused");
+    errno = 0;
+    check(open("/bin/echo", O_WRONLY | O_CREAT | O_APPEND, 0600) == -1 && errno == ENOSYS,
+          "append create over boot file refused");
+    errno = 0;
+    check(open("/bin/r9-append-created", O_WRONLY | O_CREAT | O_APPEND, 0600) == -1 &&
+              errno == ENOSYS,
+          "append create in boot tree refused");
+    errno = 0;
+    check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+          "append refusal created nothing");
+    fd = open("/bin/echo", O_RDWR);
+    check(fd >= 3, "boot fd for append setfl");
+    errno = 0;
+    check(fcntl(fd, F_SETFL, O_APPEND) == -1 && errno == ENOSYS,
+          "append setfl boot refused");
+    check((fcntl(fd, F_GETFL) & O_APPEND) == 0, "append setfl refusal left flag clear");
+    check(close(fd) == 0, "boot append fd close");
+    // Concurrent appenders across processes: parent and
+    // child each open the same /env file independently with
+    // O_APPEND (fork shares the environment group, so it is
+    // one file to both) and write fifty 16-byte records
+    // each without synchronising. Kernel OAPPEND selects
+    // the live end and writes under the device lock, so
+    // every record lands whole exactly once; the old
+    // user-space seek-to-end-then-write could select the
+    // same end in both processes and lose records while
+    // both writes reported success.
+    {
+        const char race_path[] = "/env/r9-cabi-append-race";
+        remove(race_path);
+        fd = open(race_path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "base\n", 5) == 5 && close(fd) == 0,
+              "append race base write");
+        int parent_fd = open(race_path, O_WRONLY | O_APPEND);
+        check(parent_fd >= 3 && (fcntl(parent_fd, F_GETFL) & O_APPEND) != 0,
+              "append race parent open");
+        auto write_records = [](int out, char who) {
+            for (int i = 0; i < 50; ++i) {
+                char record[16];
+                memset(record, who, sizeof record);
+                record[1] = static_cast<char>('0' + i / 10);
+                record[2] = static_cast<char>('0' + i % 10);
+                record[15] = '\n';
+                check(write(out, record, sizeof record) == 16, "append race record write");
+            }
+        };
+        int race_pid = r9_fd_test_fork();
+        check(race_pid >= 0, "append race fork");
+        if (race_pid == 0) {
+            int child_fd = open(race_path, O_WRONLY | O_APPEND);
+            check(child_fd >= 3, "append race child open");
+            write_records(child_fd, 'c');
+            check(close(child_fd) == 0, "append race child close");
+            r9_fd_test_exit();
+        }
+        write_records(parent_fd, 'p');
+        check(close(parent_fd) == 0, "append race parent close");
+        check(r9_fd_test_wait(race_pid), "append race child did not complete");
+        fd = open(race_path, O_RDONLY);
+        static char whole[2048];
+        int total = 0;
+        for (;;) {
+            int n = read(fd, whole + total, sizeof whole - total);
+            check(n >= 0, "append race read back");
+            if (n == 0)
+                break;
+            total += n;
+        }
+        check(close(fd) == 0, "append race read close");
+        check(total == 5 + 100 * 16 && memcmp(whole, "base\n", 5) == 0,
+              "append race total length");
+        bool seen_child[50] = {};
+        bool seen_parent[50] = {};
+        for (int at = 5; at + 16 <= total; at += 16) {
+            char who = whole[at];
+            check((who == 'c' || who == 'p') && whole[at + 15] == '\n',
+                  "append race record shape");
+            int index = (whole[at + 1] - '0') * 10 + (whole[at + 2] - '0');
+            check(index >= 0 && index < 50, "append race record index");
+            for (int i = 3; i < 15; ++i)
+                check(whole[at + i] == who, "append race record torn");
+            bool* seen = who == 'c' ? seen_child : seen_parent;
+            check(!seen[index], "append race record duplicated");
+            seen[index] = true;
+        }
+        for (int i = 0; i < 50; ++i)
+            check(seen_child[i] && seen_parent[i], "append race record lost");
+        check(remove(race_path) == 0, "append race cleanup");
+        check(puts("cabi: append atomic across processes ok") >= 0, "append race marker");
     }
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
@@ -808,9 +906,29 @@ extern "C" void main(int argc, const char* const* argv) {
         errno = 0;
         check(open("/bin/r9-nonblock-created", O_RDONLY) == -1 && errno == ENOENT,
               "nonblock refusal created a file");
+        // Append refuses the same way: a mounted tree's
+        // server cannot select-and-write atomically, so
+        // O_APPEND (truncating or creating) and F_SETFL
+        // append on a mounted descriptor are ENOSYS before
+        // anything is touched, whatever metadata is claimed.
+        errno = 0;
+        check(open("/bin/echo", O_WRONLY | O_TRUNC | O_APPEND) == -1 && errno == ENOSYS,
+              "append truncating mounted open accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDWR | O_CREAT | O_APPEND, 0600) == -1 &&
+                  errno == ENOSYS,
+              "append create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+              "append refusal created a file");
         int fd = open("/bin/echo", O_RDONLY);
+        check(fd >= 3, "mounted fd for append setfl");
+        errno = 0;
+        check(fcntl(fd, F_SETFL, O_APPEND) == -1 && errno == ENOSYS,
+              "append setfl mounted accepted");
+        check((fcntl(fd, F_GETFL) & O_APPEND) == 0, "append setfl refusal left flag clear");
         char magic[4] = {};
-        check(fd >= 3 && read(fd, magic, sizeof magic) == 4 &&
+        check(read(fd, magic, sizeof magic) == 4 &&
                   magic[0] == 0x7f && magic[1] == 'E' && close(fd) == 0,
               "mounted file intact after refusals");
         check(puts("cabi: nonblock mount refused ok") >= 0, "nonblock mount marker");

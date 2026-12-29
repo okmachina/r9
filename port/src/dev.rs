@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{self, Chan, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, OREAD, QTDIR};
+use crate::chan::{self, Chan, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, OREAD, QTDIR};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
@@ -163,6 +163,28 @@ fn nonblocking_dc(dc: char) -> bool {
     matches!(dc, '/' | 'e')
 }
 
+/// Whether a channel on device `dc` can honour OAPPEND: only
+/// where selecting the file's live end and writing there is
+/// one atomic operation — the environment tree 'e', whose
+/// write holds the group lock across both, and the console
+/// 'c' and pipe '|', whose writes ignore the offset already,
+/// so appending is what they do. Every other device either
+/// writes at the offset it is given (proc, srv, dup, net, the
+/// read-only boot tree) or is a mounted tree 'M', whose server
+/// cannot be made to select-and-write atomically: 9P has no
+/// append request, and a user-space seek to the end followed
+/// by a write at that offset is exactly the cross-process
+/// race OAPPEND exists to remove — two appenders can both
+/// select the same end and one overwrites the other while
+/// both report success. So an OAPPEND open or create there
+/// is refused before the device is opened, created in or
+/// truncated, and a walk that would cross into a mounted
+/// tree is refused before the crossing RPC, as ONONBLOCK's
+/// is: the guarantee is the kernel's, not a stat record's.
+pub(crate) fn append_dc(dc: char) -> bool {
+    matches!(dc, 'e' | 'c' | '|')
+}
+
 /// The device, attach spec and path a # name names, from what follows its
 /// #, as the # branch of Plan 9's namec: a device's letter, then the spec,
 /// up to the next /, then the path from the device's root after it.  An
@@ -279,19 +301,25 @@ fn open_name_cross(
         return Err(EEMPTYNAME.into());
     }
     let nonblock = omode & ONONBLOCK != 0;
+    let append = omode & OAPPEND != 0;
     let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
-    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross, nonblock)?;
+    // Neither guarantee can be proved across a mount, so the
+    // walk refuses the crossing itself, before its RPC.
+    let (mut c, walked) = walk_elems(name, c, &elems, walked, pgrp, cross, nonblock || append)?;
     // The final channel, as Plan 9's namec domounts it for Aopen:
     // opening a mount point opens what is mounted on it. An
-    // ONONBLOCK open refuses a mounted target here, before the
-    // device open that could rendezvous or truncate.
+    // ONONBLOCK or OAPPEND open refuses a mounted target here,
+    // before the device open that could rendezvous or truncate.
     if cross && let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
-        if nonblock && mount.target.dev().dc() == 'M' {
+        if (nonblock || append) && mount.target.dev().dc() == 'M' {
             return Err(nameerror(name, name.len(), ENOTSUP));
         }
         c = mount.target;
     }
     if nonblock && !nonblocking_dc(c.dev().dc()) {
+        return Err(nameerror(name, name.len(), ENOTSUP));
+    }
+    if append && !append_dc(c.dev().dc()) {
         return Err(nameerror(name, name.len(), ENOTSUP));
     }
     let whole = if walked == 0 { 0 } else { name.len() };
@@ -302,13 +330,17 @@ fn open_name_cross(
         return Err(nameerror(name, whole, EEXECDIR));
     }
     let dev = c.dev();
-    let c =
-        dev.open(&c, omode & !(OCEXEC | ONONBLOCK)).map_err(|err| nameerror(name, whole, err))?;
+    let c = dev
+        .open(&c, omode & !(OCEXEC | ONONBLOCK | OAPPEND))
+        .map_err(|err| nameerror(name, whole, err))?;
     if omode & OCEXEC != 0 {
         c.set_cexec();
     }
     if omode & ORCLOSE != 0 {
         c.set_rclose();
+    }
+    if append {
+        c.set_append(true);
     }
     Ok(c)
 }
@@ -330,15 +362,16 @@ fn walk_elems(
     walked: usize,
     pgrp: &Pgrp,
     cross: bool,
-    nonblock: bool,
+    no_mount: bool,
 ) -> Result<(Arc<Chan>, usize), Error> {
     let mut crossed: Vec<(Arc<Chan>, Arc<Chan>)> = Vec::new();
     let mut walked = walked;
     for elem in elems {
-        // An ONONBLOCK walk starting inside a mounted tree (a
-        // relative name from a mounted dot) refuses before any
-        // RPC to its server.
-        if nonblock && c.dev().dc() == 'M' {
+        // A walk that must not cross into a mounted tree
+        // (ONONBLOCK or OAPPEND) starting inside one — a
+        // relative name from a mounted dot — refuses before
+        // any RPC to its server.
+        if no_mount && c.dev().dc() == 'M' {
             return Err(nameerror(name, end(name, elem), ENOTSUP));
         }
         if c.qid().kind != QTDIR {
@@ -360,7 +393,7 @@ fn walk_elems(
             c = c.dev().walk(&c, &[elem]).map_err(|err| nameerror(name, walked, err))?;
             continue;
         }
-        c = walk_in(&c, elem, pgrp, cross, nonblock, &mut crossed)
+        c = walk_in(&c, elem, pgrp, cross, no_mount, &mut crossed)
             .map_err(|err| nameerror(name, walked, err))?;
     }
     Ok((c, walked))
@@ -421,16 +454,24 @@ pub(crate) fn create_name(
         return Err(EBADARG.into());
     }
     let nonblock = mode & ONONBLOCK != 0;
-    let (mut c, _) = walk_elems(name, c, &elems[..elems.len() - 1], walked, pgrp, true, nonblock)?;
+    let append = mode & OAPPEND != 0;
+    let (mut c, _) =
+        walk_elems(name, c, &elems[..elems.len() - 1], walked, pgrp, true, nonblock || append)?;
     if let Some(mount) = pgrp.mounts_at(&c).into_iter().next() {
-        if nonblock && mount.target.dev().dc() == 'M' {
+        if (nonblock || append) && mount.target.dev().dc() == 'M' {
             return Err(nameerror(name, name.len(), ENOTSUP));
         }
         c = mount.target;
     }
     // An ONONBLOCK create refuses a parent tree that may block
-    // before creating anything in it.
+    // before creating anything in it, and an OAPPEND create a
+    // parent tree whose writes cannot append atomically —
+    // of the append trees only the environment creates files,
+    // so its parent must be #e itself.
     if nonblock && !nonblocking_dc(c.dev().dc()) {
+        return Err(nameerror(name, name.len(), ENOTSUP));
+    }
+    if append && c.dev().dc() != 'e' {
         return Err(nameerror(name, name.len(), ENOTSUP));
     }
     if mustbedir && perm & DMDIR == 0 {
@@ -438,13 +479,16 @@ pub(crate) fn create_name(
     }
     let dev = c.dev();
     let c = dev
-        .create(&c, last, mode & !ONONBLOCK, perm)
+        .create(&c, last, mode & !(ONONBLOCK | OAPPEND), perm)
         .map_err(|err| nameerror(name, name.len(), err))?;
     if mode & OCEXEC != 0 {
         c.set_cexec();
     }
     if mode & ORCLOSE != 0 {
         c.set_rclose();
+    }
+    if append {
+        c.set_append(true);
     }
     Ok(c)
 }
@@ -507,7 +551,7 @@ fn walk_in(
     elem: &str,
     pgrp: &Pgrp,
     cross: bool,
-    nonblock: bool,
+    no_mount: bool,
     crossed: &mut Vec<(Arc<Chan>, Arc<Chan>)>,
 ) -> crate::Result<Arc<Chan>> {
     if !cross {
@@ -520,17 +564,19 @@ fn walk_in(
     let mut err = None;
     for mount in &mounts {
         let to = &mount.target;
-        // An ONONBLOCK walk never crosses into a mounted tree:
-        // the crossing walk is an RPC a dishonest or busy
-        // server can rendezvous, whatever directory metadata
-        // it claimed. It stops at the first such binding, in
-        // union order: an earlier kernel binding that has the
+        // A no-mount walk (ONONBLOCK or OAPPEND) never crosses
+        // into a mounted tree: the crossing walk is an RPC a
+        // dishonest or busy server can rendezvous, whatever
+        // directory metadata it claimed, and neither readiness
+        // nor atomic append can be proved of what is behind
+        // it. It stops at the first such binding, in union
+        // order: an earlier kernel binding that has the
         // element has already succeeded above, and trying a
         // later kernel binding past a shadowing mount would
-        // change namespace precedence — an ONONBLOCK|OTRUNC
-        // open could truncate the hidden underlying file
-        // instead of refusing the unresolved earlier binding.
-        if nonblock && to.dev().dc() == 'M' {
+        // change namespace precedence — a truncating open
+        // could truncate the hidden underlying file instead of
+        // refusing the unresolved earlier binding.
+        if no_mount && to.dev().dc() == 'M' {
             return Err(ENOTSUP);
         }
         match to.dev().walk(to, &[elem]) {
@@ -740,10 +786,10 @@ mod tests {
         // An empty name, after the mode, as sysopen's openmode comes
         // before namec's first check.
         assert_eq!(err("", OREAD), "empty file name", "an empty name");
-        assert_eq!(err("", OWRITE | 0x200), "bad arg in system call", "the mode first");
+        assert_eq!(err("", OWRITE | 0x400), "bad arg in system call", "the mode first");
 
         // A mode openmode can't reduce, before the name is resolved.
-        assert_eq!(err("#c/cons", OWRITE | 0x200), "bad arg in system call", "above OEXEC");
+        assert_eq!(err("#c/cons", OWRITE | 0x400), "bad arg in system call", "above OEXEC");
     }
 
     #[test]
@@ -771,6 +817,51 @@ mod tests {
                 .err()
                 .expect("create to fail");
         assert_eq!(text(&create_err), "'/dev/r9-nonblock' not supported", "create refused");
+    }
+
+    #[test]
+    fn append_opens() {
+        // OAPPEND is honoured only where selecting the live
+        // end and writing there is one atomic operation: the
+        // environment tree, and the offset-ignoring console
+        // and pipe. The boot tree writes at the offset given
+        // (and refuses the write), so it refuses the open
+        // before anything is truncated or created.
+        let c = open("#c/cons", OWRITE | OAPPEND).expect("cons append");
+        assert!(c.append(), "OAPPEND recorded on the channel");
+        assert!(!open("#c/cons", OWRITE).expect("cons").append(), "no OAPPEND");
+        assert_eq!(err("/", OREAD | OAPPEND), "'/' not supported", "boot tree append refused");
+        // A create outside #e refuses before creating
+        // anything there.
+        let create_err =
+            create_name("/dev/r9-append", OWRITE | OAPPEND, 0o666, &Pgrp::new(), &root())
+                .err()
+                .expect("create to fail");
+        assert_eq!(text(&create_err), "'/dev/r9-append' not supported", "create refused");
+        assert_eq!(
+            err("/dev/r9-append", OREAD),
+            "'/dev/r9-append' file does not exist",
+            "append refusal created nothing"
+        );
+        // Two append channels on one environment variable,
+        // each writing at a stale offset of 0: the second
+        // write lands after the first, not over it, because
+        // devenv selects the end under the group lock. This
+        // is the cross-process race a user-space seek to the
+        // end cannot close.
+        let name = "#ec/r9-append-opens-test";
+        let _ = remove_name(name, &Pgrp::new(), &root());
+        let first = create_name(name, ORDWR | OAPPEND, 0o666, &Pgrp::new(), &root())
+            .expect("create append");
+        assert!(first.append(), "create records OAPPEND");
+        assert_eq!(first.dev().write(&first, b"abc", 0).expect("first write"), 3);
+        let second = open(name, ORDWR | OAPPEND).expect("second append open");
+        assert_eq!(second.dev().write(&second, b"de", 0).expect("second write"), 2);
+        let mut buf = [0u8; 16];
+        let n = first.dev().read(&first, &mut buf, 0).expect("read back");
+        assert_eq!(&buf[..n as usize], b"abcde", "both appends survive whole");
+        assert_eq!(second.offset(), 5, "append leaves the offset at the new end");
+        remove_name(name, &Pgrp::new(), &root()).expect("cleanup");
     }
 
     #[test]
