@@ -606,25 +606,14 @@ CSS/IDL/IPC generators and DOM embedding remain separate.
 Vendored and linked as described in `README.md` here. Honest
 limits, nothing stubbed silently:
 
-- **No `LibGfx/Color.cpp`.** It includes `<LibIPC/Encoder.h>` /
-  `<LibIPC/Decoder.h>` (Dot's #216), so everything `Color.h`
-  declares out-of-line is declared, not linkable: `to_string`,
-  `to_utf16_string_without_alpha`, `serialize_a_srgb_value`,
-  `to_byte_string`, `from_string`, `from_named_css_color_string`,
-  `suggested_foreground_color`, `relative_luminance`,
-  `contrast_ratio`, the `AK::Formatter<Gfx::Color>` and the IPC
-  `encode`/`decode` specializations. Only the header-inline value
-  arithmetic runs. `LibIPC/Forward.h` here is declarations only;
-  no Encoder/Decoder/Message exists on r9 yet.
-- **No Point/Rect/Size.** `LibGfx/{Point,Rect,Size}.h`
-  unconditionally include generated `LibGfx/{Point,Rect,Size}
-  Codecs.h` (`compile_ipc` in upstream `LibGfx/CMakeLists.txt`,
-  vendored for provenance). That generation is IPC-codec
-  territory (#216); no codec header was hand-faked, so geometry
-  types — and everything including them (CornerRadii, PathData,
-  Palette, ColorSpace, …) — wait for it.
-- **No Bitmap/Font/ImageFormats/HarfBuzz/`libgfx_rust`, no
-  rendering.** Upstream LibGfx links LibCore/LibCrypto/
+- **Color and geometry:** #233 initially proved only header-inline
+  Color arithmetic and RasterizerData. #239 brought in Bitmap and
+  Point/Rect/Size arithmetic; #235 now builds actual Color.cpp and
+  genuine generated geometry codec implementations in the native
+  stdipc fixture. Ordinary akhello uses the generated declarations
+  without linking the codec implementations (see #235 below).
+- **At #233 no Bitmap/Font/ImageFormats/HarfBuzz/`libgfx_rust`, no
+  rendering.** Bitmap later landed (#239); rendering remains absent. Upstream LibGfx links LibCore/LibCrypto/
   LibFileSystem/LibTextCodec/LibIPC/LibUnicode, JPEG, HarfBuzz
   and the Rust crate (see the vendored CMakeLists.txt); none of
   that is provided. `RasterizerData` is the one TU whose closure
@@ -637,10 +626,10 @@ limits, nothing stubbed silently:
 - `AK/Once.h` is single-threaded in effect: `call_once` runs
   over AK::Mutex and the single-thread pthread shim (#214);
   there is no contention to arbitrate until threads land (#143).
-- Next honest steps, in order: Dot's #216 LibIPC wire groundwork
-  unblocks `Color.cpp` and the `compile_ipc` Point/Rect/Size
-  codecs; then geometry TUs, then Bitmap/Font against HarfBuzz
-  and `libgfx_rust` decisions.
+- Further work follows the #235 real Color/geometry wire fixture,
+  #240 Painter, then Font against HarfBuzz and `libgfx_rust`
+  decisions. Geometry and Color compatibility codecs do not imply
+  a transport or an actual rendering stack.
 ## ladybird_math transcendentals / libm surface (#236)
 
 The `ladybird_math_*` surface AK/MathFunctions.h declares at the
@@ -730,15 +719,12 @@ readiness via LibCore EventLoop (#184), and native thread support
 Vendored and linked as described in `README.md` here. Honest
 limits, nothing stubbed silently:
 
-- **No IPC codecs for Point/Rect/Size.** Their headers
-  unconditionally include generated `LibGfx/{Point,Rect,Size}
-  Codecs.h` (`compile_ipc` in upstream `LibGfx/CMakeLists.txt`).
-  `tools/ladybird/libgfx_shim/` carries labelled absence headers
-  declaring **no** `IPC::encode`/`decode` — any codec use fails to
-  compile. No wire format was hand-faked; the real generated
-  headers land with Dot's LibIPC #216 then #235, at which point
-  the shim directory is deleted. Geometry arithmetic and
-  `to_byte_string` (the vendored TUs) run in the guest meanwhile.
+- **Geometry codecs:** #239 initially carried explicit absence
+  headers. #235 removed `libgfx_shim/` and uses genuine
+  `compile_ipc` generation in the CMake build. The ordinary
+  guest compiles against these declarations; the native stdipc
+  guest links the generated codec implementations and exercises
+  int/float Point/Rect/Size compatibility payloads over memory.
 - **No shareable bitmaps.** `ShareableBitmap.cpp` is not vendored
   (it includes `<LibIPC/Encoder.h>`/`<LibIPC/Decoder.h>`/
   `<LibIPC/File.h>`), so `Bitmap::to_shareable_bitmap` and the
@@ -766,7 +752,28 @@ limits, nothing stubbed silently:
   blit; the guest proof fills via `set_pixel`/scanline and uses
   upstream `clone`/`cropped`/`diff` as the copy-shaped ops.
   Painter is Dot's #240, after LibIPC.
-- Next honest steps, in order: Dot's #216 LibIPC unblocks #235
-  (Color.cpp + real compile_ipc codecs, deleting libgfx_shim)
-  and #240 Painter over this Bitmap; anon_create/mmap over a real
-  r9 shared-memory segment unblocks shareable bitmaps.
+- Next honest steps: #240 actual Painter over this Bitmap, with
+  #235 Color/geometry available in the wire fixture. Shared
+  bitmap resources need an actual named 9P file interface (#245),
+  not a separate handle-transfer IPC mechanism.
+
+## LibGfx Color and generated geometry codecs (#235)
+
+Pinned upstream Color.cpp and the actual Python IPC generator (with
+its two verbatim helper modules and Point/Rect/Size IPC inputs)
+are vendored. The ordinary CMake build runs the same compile_ipc
+generator with the upstream LibGfx library/export arguments (empty
+export macro at this pin); no fake or handwritten codec headers remain. The separately linked native stdipc fixture uses
+the generated translation units and actual Color.cpp over the
+upstream Encoder/Decoder. It verifies the vendored inputs against
+the checksum-verified pinned archive.
+
+Both native std lanes assert the real Color parsing and CSS
+serialization/formatter, luminance/contrast, six generated int/float
+geometry codecs and Color compatibility payload, little-endian
+independent expected bytes, and malformed/truncated input rejection.
+Ordinary akhello links the geometry TUs and Bitmap, but not Color.cpp
+or codec implementations. No Color parsing or geometry codec claim
+for other architectures, no live IPC transport, shared bitmap,
+Painter, image decoding, layout, or rendering. IPC remains 9P (#242);
+these upstream codecs are only payload compatibility where needed.

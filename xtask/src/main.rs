@@ -1769,6 +1769,13 @@ impl SmokeStep {
             Some("actual LibIPC data-wire guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGfx Color and generated geometry codecs: CSS, luminance, wire and malformed input ok",
+                "stdipc: exited",
+            )
+        {
+            Some("actual LibGfx Color/geometry codec guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibCompress Rust: Brotli, zlib, deflate and gzip streaming, bounded output, independent fixtures and malformed input ok",
                 "stdak: exited",
             )
@@ -1953,6 +1960,8 @@ impl SmokeStep {
                     println!(
                         "actual LibIPC C++ data-wire guest smoke: ok (round-trip and malformed input)"
                     );
+                    println!("actual LibGfx Color and generated geometry codec guest smoke: ok");
+
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     println!("actual LibGC generated FFI guest smoke: ok");
                     if self.entropy_smoke {

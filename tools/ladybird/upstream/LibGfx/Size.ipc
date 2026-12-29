@@ -1,0 +1,15 @@
+// Copyright (c) 2026-present, the Ladybird developers.
+
+#include <LibGfx/Size.h>
+
+[ExistingCpp, Accessors]
+struct Gfx::IntSize {
+    i32 width;
+    i32 height;
+}
+
+[ExistingCpp, Accessors]
+struct Gfx::FloatSize {
+    float width;
+    float height;
+}

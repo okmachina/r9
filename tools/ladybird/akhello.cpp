@@ -44,13 +44,13 @@
 // LibGfx groundwork (#233): pinned upstream Color header closure
 // (AK/Math.h + LibIPC/Forward.h declarations only) and the first
 // LibGfx TU in the guest, RasterizerData.cpp. No Color.cpp (its
-// IPC codec/to_string surface is declared, not linkable, until
-// Dot's LibIPC #216), no Font/rendering — upstream/GAPS.md.
+// IPC codec/to_string surface is linked separately in stdipc
+// under #235), no Font/rendering — upstream/GAPS.md.
 // LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
 // LibCore/AnonymousBuffer TUs, byte-identical at the pin. IPC
-// codecs for the geometry types are absent (libgfx_shim absence
-// headers, no encode/decode declared) until #216/#235, and
-// shareable bitmaps fail closed ENOSYS (no anon_create/mmap).
+// codec declarations are generated in this build (#235); the
+// codec TUs and Color.cpp are exercised in stdipc. Shareable
+// bitmaps fail closed ENOSYS (no anon_create/mmap).
 #include <LibGfx/AffineTransform.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Rect.h>
@@ -1191,9 +1191,9 @@ extern "C" void main(int, char const* const*)
     // set_pixel/scanline writes here and the blit-shaped upstream
     // ops are clone()/cropped(); readback is get_pixel/diff.
     // Shareable bitmaps fail closed: anon_create/mmap are ENOSYS
-    // shims, no heap-faked shared memory. IPC codecs for
-    // Point/Rect/Size are absent (libgfx_shim absence headers)
-    // until Dot's LibIPC #216/#235 — upstream/GAPS.md.
+    // shims, no heap-faked shared memory. Geometry codec
+    // declarations are genuine generated headers; stdipc links
+    // their implementations (#235) — upstream/GAPS.md.
     {
         volatile int bmp_w = 4;
         volatile int bmp_h = 3;

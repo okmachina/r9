@@ -365,11 +365,10 @@ is Painter), checks `diff`, `create_with_raw_data` (RGBA order),
 size-overflow guards, and Point/Rect/Size arithmetic and
 `to_byte_string`.
 
-What is NOT upstream here, labelled: `tools/ladybird/libgfx_shim/`
-carries absence headers for the generated
-`LibGfx/{Point,Rect,Size}Codecs.h` (compile_ipc output) declaring
-no IPC encode/decode at all until Dot's LibIPC #216/#235 lands the
-real generated codecs; `ShareableBitmap.cpp` is not vendored (it
+The old #239 labelled absence headers have been removed by #235;
+the CMake build now emits real Point/Rect/Size codec declarations
+and the native stdipc fixture links the implementation.
+`ShareableBitmap.cpp` is not vendored (it
 needs LibIPC Encoder/Decoder/File), so
 `Bitmap::to_shareable_bitmap` is not linkable; and
 `Core::System::anon_create`/`mmap`/`munmap` are ENOSYS shims in
@@ -379,3 +378,38 @@ needs LibIPC Encoder/Decoder/File), so
 the channel offset, so it is not POSIX positional I/O and is not
 dressed as such), so AnonymousBuffer snapshot fails closed. See
 GAPS.md (#239).
+
+
+## LibGfx Color and generated geometry codecs (#235)
+
+Verbatim upstream sources from pin `0c23a87c218d70221dbcd3380a990470c8609e74`,
+with their original license/copyright notices:
+
+    LibGfx/Color.cpp            (blob 21c6bc65d3c88bd2884dd2c87d1dd24dc965e54b)
+    LibGfx/Point.ipc            (blob 903de78232f86dc48169af913e1eb970db3e2acc)
+    LibGfx/Rect.ipc             (blob fd68abb1f32ce5cff9077c38fdeafc214cd10dd4)
+    LibGfx/Size.ipc             (blob 95f040d97676da45fd64d5d782553c019b1e1805)
+    Meta/Generators/generate_ipc_definitions.py
+                                (blob 07c0dfc9533bd350c0aaadee9c0be49c620ac3ff)
+    Meta/Utils/lexer.py          (blob 15725458c15887c9aeeb297bbdebbe8b22a2fdfd)
+    Meta/Utils/utils.py          (blob 7ee567d3f016a95d5f447fa5dfe80d9cc808e9dc)
+
+CMake runs the real generator as upstream compile_ipc does in
+Meta/CMake/code_generators.cmake, with `--library LibGfx
+--export-macro=` and paired header/implementation outputs.
+Upstream `ladybird_lib(LibGfx gfx)` has no EXPLICIT_SYMBOL_EXPORT
+at this pin, so the export macro is intentionally empty, not
+a fabricated GFX_API. Generated files are build artifacts, not
+committed or hand-edited. All six generated files were also
+compared byte-for-byte against an independent invocation of the
+same generator from the full pinned archive.
+
+The stdipc build verifies these inputs byte-for-byte against the
+checksum-verified upstream archive and compiles the generated native
+C++ codec TUs and Color.cpp with the actual Encoder/Decoder. It
+tests CSS/name/hex, serialization/formatter and luminance/contrast,
+plus real int/float Point/Rect/Size and Color wire round-trips,
+independent known bytes and truncated decoding. Ordinary akhello
+consumes generated declarations; the codecs and Color.cpp are
+linked in stdipc only. No extra IPC transport, shared bitmap,
+Painter, rendering, or substitute upstream algorithms.
