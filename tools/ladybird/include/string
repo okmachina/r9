@@ -65,14 +65,25 @@ public:
     void push_back(char c) { append(&c, 1); }
     void pop_back() noexcept { if (size_) { --size_; ptr_[size_] = '\0'; } }
     string& append(const char* s, size_type n) {
+        if (n == 0) return *this; // no-op even when ptr_ is null
         if (n > npos - size_) abort_overflow();
-        // Aliased append (s inside our buffer): remember offset, the
-        // reserve below may move the buffer.
-        bool aliased = ptr_ && s >= ptr_ && s < ptr_ + size_;
+        // Aliased append (s inside our buffer, including pointing at
+        // the terminating NUL, and a source range that itself runs
+        // through that NUL): remember the offset, the reserve below
+        // may move (and free) the buffer.
+        bool aliased = ptr_ && s >= ptr_ && s <= ptr_ + size_;
         size_type offset = aliased ? static_cast<size_type>(s - ptr_) : 0;
         if (size_ + n > cap_) reserve(grown(size_ + n));
         const char* src = aliased ? ptr_ + offset : s;
-        for (size_type i = 0; i < n; ++i) ptr_[size_ + i] = src[i];
+        // Overlap-safe (memmove) copy: an aliased source sits at or
+        // before the destination, so copy backwards; a forward copy
+        // overwrites source bytes not yet read (e.g. appending
+        // c_str() with size()+1 would clobber the source NUL).
+        if (aliased) {
+            for (size_type i = n; i-- > 0;) ptr_[size_ + i] = src[i];
+        } else {
+            for (size_type i = 0; i < n; ++i) ptr_[size_ + i] = src[i];
+        }
         size_ += n;
         ptr_[size_] = '\0';
         return *this;
@@ -125,8 +136,15 @@ private:
         return cap;
     }
     void assign(const char* s, size_type n) {
+        // Aliased assign (s inside our buffer incl. terminator):
+        // remember the offset across reserve, then copy in the
+        // overlap-safe direction (memmove semantics).
+        bool aliased = ptr_ && s >= ptr_ && s <= ptr_ + size_;
+        size_type offset = aliased ? static_cast<size_type>(s - ptr_) : 0;
         if (n > cap_) reserve(grown(n));
-        for (size_type i = 0; i < n; ++i) ptr_[i] = s[i];
+        const char* src = aliased ? ptr_ + offset : s;
+        if (src > ptr_) { for (size_type i = 0; i < n; ++i) ptr_[i] = src[i]; }
+        else { for (size_type i = n; i-- > 0;) ptr_[i] = src[i]; }
         size_ = n;
         if (ptr_) ptr_[size_] = '\0';
     }
