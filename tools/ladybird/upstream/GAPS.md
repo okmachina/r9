@@ -631,14 +631,9 @@ limits, nothing stubbed silently:
   (AK Atomic/Once/NonnullOwnPtr/kmalloc) is already native; the
   probe data in akhello is not a font/typeface/image frame and
   no rasterizer exists to ask for it.
-- **`ladybird_math_*` transcendentals declared, not provided.**
-  `AK/MathFunctions.h` declares the LLVM-libc math surface
-  (`ladybird_math_sin`, `…_pow`, `…_sincos`, …); AK/Math.h
-  templates forwarding to them will not link. Only
-  builtin-lowered ops (fabs/rint/round/sqrt/fmod/remainder,
-  ceil/floor/trunc) are usable today, and the guest proof uses
-  only `rint` (via `round_to`). Providing the transcendentals
-  honestly (LLVM libc subset or equivalent) is its own slice.
+- **`ladybird_math_*` transcendentals**: declared here, provided
+  by #236 (next section); this LibGfx proof itself uses only
+  `rint` (via `round_to`).
 - `AK/Once.h` is single-threaded in effect: `call_once` runs
   over AK::Mutex and the single-thread pthread shim (#214);
   there is no contention to arbitrate until threads land (#143).
@@ -646,3 +641,58 @@ limits, nothing stubbed silently:
   unblocks `Color.cpp` and the `compile_ipc` Point/Rect/Size
   codecs; then geometry TUs, then Bitmap/Font against HarfBuzz
   and `libgfx_rust` decisions.
+## ladybird_math transcendentals / libm surface (#236)
+
+The `ladybird_math_*` surface AK/MathFunctions.h declares at the
+pin is now provided by the C ABI archive. The numerical provider
+is the Rust `libm` crate, pinned exactly (`=0.2.16` in
+`user/libc/Cargo.toml`, checksum in the workspace `Cargo.lock`):
+a `no_std`, MIT-licensed port of musl's libm. `user/libc/src/
+math.rs` is only thin r9-shaped wrappers over it and
+`user/cabi/src/native.rs` only forwards the C/`ladybird_math_*`
+names to those wrappers; no hand-written kernels live in r9.
+(The first cut of #236 hand-wrote ~1300 lines of numerics;
+review of PR #237 rejected that — unprovenanced, with concrete
+edge-case bugs — in favour of this pinned provider. A c2rust
+translation of Plan 9's libm is still possible future work, but
+Plan 9's libm does not provide the AK surface whole.) Surface:
+unary acos/asin/atan/cbrt/cos/cosh/exp/exp2/expm1/log/log10/
+log1p/log2/sin/sinh/tan/tanh, binary atan2/hypot/pow, and
+sincos, each in double and float (42 symbols), plus the plain
+C99 names around them in cabi `math.h` (floor/ceil/trunc/round/
+rint/fabs/fmod/remainder/fmax/fmin/fdim/copysign/nextafter/
+scalbn/ldexp/frexp/modf, exp10, asinh/acosh/atanh, sqrt).
+akhello asserts known values in the aarch64 guest, including
+sin/cos(1e300) and the PR #237 review regressions (fmod with an
+overflowing quotient, nextafterf adjacency, scalbn at the int
+exponent extremes, pow(-inf, 0.5), signed zero).
+
+Honest limits:
+
+- Accuracy is the provider's (musl-grade, typically within
+  1 ulp, not correctly rounded 0.5 ulp); LibJS Math functions
+  built on this inherit that. Host tests assert bounds against
+  std over deterministic sweeps including large arguments
+  (user/libc math tests): most functions within 2 ulp of std,
+  tan/inverse-trig/hyperbolics within 4, pow within 8,
+  fmod/remainder exact. One oracle caveat: glibc's atanh is
+  itself inaccurate near -1, so atanh is tested against the
+  ln1p identity and a known value instead.
+- Float variants are the provider's native f32 functions, not
+  double-computed-and-cast: no double rounding, and
+  nextafterf steps exactly one float ulp. The freestanding
+  `<cmath>` subset carries matching float overloads
+  (`std::nextafter(float, float)` returns float and steps one
+  float ulp, asserted in akhello with compile-time return-type
+  checks and runtime-fed values); long-double and mixed-type
+  overloads are deliberately absent.
+- Domain errors return NaN, overflow infinity, underflow zero
+  or subnormal, but errno is not set and no fenv flags exist;
+  code that checks errno after a math call (AK does not, at the
+  pin) would not see EDOM/ERANGE.
+- Absent, not stubbed: erf/erfc, tgamma/lgamma, Bessel
+  j0/j1/y0/y1, and the long-double variants (the provider has
+  erf/tgamma/lgamma/Bessel; exporting them is #238, not done
+  here). AK/Math.h (vendored by #234) templates forward to
+  this surface and are asserted in akhello
+  (AK::sin/pow/exp/sincos).
