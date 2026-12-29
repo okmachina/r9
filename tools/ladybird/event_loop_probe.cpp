@@ -264,6 +264,20 @@ void cancel_victim(void* ctx) {
     if (!c->loop->cancel_timer(c->victim_id)) fail("cxxloop: cancel victim");
 }
 
+struct HugeTimer {
+    r9::EventLoop* loop;
+    int victim_id = -1;
+    bool eof_seen = false;
+};
+void cancel_huge_on_eof(void* ctx, const char*, std::size_t, bool eof) {
+    auto* h = static_cast<HugeTimer*>(ctx);
+    if (!eof) return;
+    h->eof_seen = true;
+    if (!h->loop->cancel_timer(h->victim_id))
+        fail("cxxloop: huge timer fired or vanished before EOF");
+    h->loop->quit();
+}
+
 void phase_overflow_and_reclaim() {
     r9::EventLoop loop;
     if (!loop.valid()) fail("cxxloop: loop invalid");
@@ -274,6 +288,26 @@ void phase_overflow_and_reclaim() {
     if (loop.add_timer(__LONG_MAX__ - 1, false, noop, nullptr) >= 0)
         fail("cxxloop: near-LONG_MAX timer accepted");
     if (loop.timer_count() != 0) fail("cxxloop: refused timer recorded");
+    // A representable but huge delay (LONG_MAX/2) passes the deadline
+    // check, so exec() arms its helper for it; the helper must chunk
+    // the sleep instead of overflowing the kernel timer-add (#159).
+    // The watcher's EOF wakes exec(), which cancels the huge timer:
+    // before chunking, arming panicked the debug kernel in the helper.
+    {
+        int source[2];
+        if (r9_pipe(source) != 0) fail("cxxloop: pipe");
+        HugeTimer h{&loop};
+        if (loop.watch_fd(source[0], cancel_huge_on_eof, &h) < 0)
+            fail("cxxloop: watch for huge timer");
+        r9_close(source[1]); // watcher helper frames EOF at once
+        h.victim_id = loop.add_timer(__LONG_MAX__ / 2, false, noop, nullptr);
+        if (h.victim_id < 0) fail("cxxloop: huge timer refused");
+        if (loop.exec() != 0) fail("cxxloop: exec huge timer");
+        if (!h.eof_seen) fail("cxxloop: EOF not delivered beside huge timer");
+        if (loop.timer_count() != 0 || loop.watcher_count() != 0)
+            fail("cxxloop: huge timer/watcher not reclaimed");
+        r9_close(source[0]);
+    }
     for (int i = 0; i < 200; ++i) {
         int id = loop.add_timer(10000, false, noop, nullptr);
         if (id < 0 || !loop.cancel_timer(id)) fail("cxxloop: add/cancel cycle");

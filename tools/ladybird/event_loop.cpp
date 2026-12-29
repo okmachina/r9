@@ -26,6 +26,26 @@ constexpr std::uint32_t kFrameSentinel = 4; // busy-loop fd service bound
 constexpr std::size_t kMaxDeferredPerIteration = 64;
 constexpr std::size_t kMaxTimersPerIteration = 64;
 constexpr std::size_t kChunk = 256;
+// Longest single r9_sleep: the kernel converts ms to counter counts
+// (saturating at u64::MAX) and adds the current counter unchecked
+// (#159), so a representable-but-huge delay (LONG_MAX/2 ms) would
+// overflow that add and panic the debug kernel. One day of counts
+// overflows only at a counter frequency above ~2e14 Hz or within a
+// day of counter wrap, neither of which r9's clocks approach;
+// longer waits chunk (Codex/Dot review on #153).
+constexpr long kMaxSleepChunkMs = 24L * 60 * 60 * 1000;
+
+// Sleep at least sleep_ms, in kernel-safe chunks. r9_sleep sleeps at
+// least its argument, so subtracting whole chunks never wakes early;
+// per-chunk overshoot only delays a >1-day deadline slightly, and
+// exec() rechecks the deadline when the frame arrives.
+void sleep_chunked(long sleep_ms) {
+    while (sleep_ms > 0) {
+        long chunk = sleep_ms < kMaxSleepChunkMs ? sleep_ms : kMaxSleepChunkMs;
+        r9_sleep(chunk);
+        sleep_ms -= chunk;
+    }
+}
 
 struct FrameHeader {
     std::uint32_t kind;
@@ -105,7 +125,7 @@ void close_all_except(int keep_a, int keep_b) {
 [[noreturn]] void timer_helper(int wake_write, std::uint32_t kind, std::int32_t id,
                                long sleep_ms) {
     close_all_except(wake_write, -1);
-    if (sleep_ms > 0) r9_sleep(sleep_ms);
+    sleep_chunked(sleep_ms);
     write_frame(wake_write, kind, id, nullptr, 0);
     _Exit(0);
 }
@@ -372,7 +392,7 @@ int EventLoop::exec() {
         if (have_timer) {
             if (!arm_timer_helper(nearest)) {
                 if (have_watcher) return -1;
-                r9_sleep(nearest - now); // timers-only fallback
+                sleep_chunked(nearest - now); // timers-only fallback
                 continue;
             }
         }
