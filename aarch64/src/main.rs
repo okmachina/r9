@@ -430,7 +430,11 @@ fn run_user() -> bool {
         }
     }
     #[cfg(feature = "std-smoke")]
-    let ok = ok && run_program("stdprobe", stdprobe_start) && run_std_random();
+    let ok = ok
+        && run_program("stdprobe", stdprobe_start)
+        && run_std_random()
+        && run_program("stdmixed", stdmixed_start)
+        && run_mixed_failure();
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -530,5 +534,33 @@ fn run_std_random() -> bool {
         return false;
     }
     println!("stdprobe-random: rejected");
+    true
+}
+
+#[cfg(feature = "std-smoke")]
+static STDMIXED: &[u8] = include_bytes!(env!("R9_MIXED_PROBE"));
+
+#[cfg(feature = "std-smoke")]
+fn stdmixed_start() {
+    exec(STDMIXED, &[b"stdmixed", b"native"]);
+}
+
+#[cfg(feature = "std-smoke")]
+fn stdmixed_failure_start() {
+    exec(STDMIXED, &[b"stdmixed", b"failure"]);
+}
+
+#[cfg(feature = "std-smoke")]
+fn run_mixed_failure() -> bool {
+    let Ok(p) = port::proc::newproc::<Aarch64>(stdmixed_failure_start) else { return false };
+    let status = port::proc::run(p);
+    if status != b"std program error" {
+        println!(
+            "stdmixed-failure: unexpected exit {}",
+            alloc::string::String::from_utf8_lossy(&status)
+        );
+        return false;
+    }
+    println!("stdmixed-failure: rejected");
     true
 }

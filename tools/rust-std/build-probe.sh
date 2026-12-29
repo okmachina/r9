@@ -52,3 +52,39 @@ if [ "${1:-}" = --lint ]; then
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_std_probe" "$cache/stdprobe.tmp"
 mv "$cache/stdprobe.tmp" "$cache/stdprobe"
+
+
+# Build ONE target-native Rust static archive (std + r9-libc + C ABI),
+# then link the freestanding C++ launcher against it. No no_std archive.
+cd "$root"
+"$isolated/bin/cargo" -Zjson-target-spec -Zbuild-std=std,panic_abort \
+    -Zbuild-std-features=compiler-builtins-mem build --locked -p r9-cabi --features guest-std-probe \
+    --target "$here/aarch64-unknown-r9.json"
+if [ "${1:-}" = --lint ]; then
+    "$isolated/bin/cargo" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p r9-cabi --features guest-std-probe \
+        --target "$here/aarch64-unknown-r9.json" -- -Dwarnings
+fi
+cxx=
+for candidate in clang++-23 clang++-19 clang++-18 clang++-17 clang++; do
+    if command -v "$candidate" >/dev/null 2>&1; then cxx=$candidate; break; fi
+done
+[ -n "$cxx" ] || { echo "clang++ required for native mixed std smoke" >&2; exit 1; }
+ladybird="$root/tools/ladybird"
+"$cxx" --target=aarch64-unknown-none -ffreestanding -fno-exceptions -frtti \
+    -fno-stack-protector -std=c++23 -nostdinc -nostdinc++ \
+    -isystem "$("$cxx" -print-resource-dir)/include" \
+    -I"$ladybird/include" -I"$ladybird/cabi/include" -Wall -Wextra -Werror -O2 \
+    -nostdlib -static -fuse-ld=lld -Wl,-m,aarch64elf -Wl,-zmax-page-size=4096 \
+    -Wl,--gc-sections -Wl,-u,_start -Wl,--strip-debug -T"$root/user/lib/user.ld" \
+    "$ladybird/mixedstd.cpp" "$ladybird/cxx_runtime.cpp" \
+    "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_cabi.a" -o "$cache/stdmixed.tmp"
+readelf -h -l "$cache/stdmixed.tmp" > "$cache/stdmixed.readelf"
+grep -q "Type:.*EXEC" "$cache/stdmixed.readelf"
+grep -q "Machine:.*AArch64" "$cache/stdmixed.readelf"
+grep -q "LOAD" "$cache/stdmixed.readelf"
+readelf -sW "$cache/stdmixed.tmp" > "$cache/stdmixed.symbols"
+for symbol in _start main strlen malloc free r9_std_allocate; do
+    awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdmixed.symbols"
+done
+mv "$cache/stdmixed.tmp" "$cache/stdmixed"

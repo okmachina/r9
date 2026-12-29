@@ -48,7 +48,7 @@ fn missing_error(error: &[u8]) -> bool {
             .is_some_and(|name| name.starts_with(b"'") && name.ends_with(b"'"))
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PathState {
     Present,
@@ -56,7 +56,7 @@ pub(super) enum PathState {
     Unknown,
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 pub(super) fn path_state(path: &core::ffi::CStr) -> PathState {
     let mut stat = [0; 8192];
     if libc::stat(path, &mut stat) >= 0 {
@@ -69,7 +69,7 @@ pub(super) fn path_state(path: &core::ffi::CStr) -> PathState {
     if missing_error(&error[..n]) { PathState::Missing } else { PathState::Unknown }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
     use super::{Mode, PathState, open_or_create, path_state};
     use crate::native::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, set_errno};
