@@ -7,14 +7,14 @@ The project must be free of errors and warnings at all times, including those fr
 ## Architecture: files, 9P, and private name spaces (mandatory)
 
 r9 follows the Plan 9 architectural principles, not merely the Plan 9
-API surface. These are requirements for all new subsystems and ports:
+API surface. These are requirements for **all subsystems and ports, existing and new**:
 
 1. **Resources are files.** Name, discover, control and access resources
    as hierarchical file trees. Use ordinary file operations and explicit
    file contracts (for example, `ctl`, `data`, `event` and `status`
    where appropriate). A resource name is not a process-local pointer
    or file-descriptor number.
-2. **IPC is 9P.** All new inter-process and inter-service communication,
+2. **IPC is 9P.** All inter-process and inter-service communication,
    local or remote, MUST use 9P file-service interfaces; the entire
    9P stack MUST use JetStream (see #32). No parallel RPC bus, ad hoc
    socket protocol, POSIX socket/SCM_RIGHTS emulation, or proprietary
@@ -32,12 +32,14 @@ API surface. These are requirements for all new subsystems and ports:
    changing its callers. Enforce access and lifetime at the service
    boundary, including per-client fids, permissions, clunk and teardown.
 
-When porting software with internal IPC (including Ladybird), map its
+In existing and ported software with internal IPC (including Ladybird), map its
 service boundaries to 9P file contracts rather than reproducing the
 host platform's IPC architecture. An acme-style file service is itself
 the IPC mechanism, not a decorative file facade over a second bus.
-Do not implement a new non-9P IPC mechanism without an explicit
-architecture decision approved by the project owner.
+Do not introduce, retain or extend a non-9P IPC mechanism as an
+alternative service interface. Existing violations must be brought into
+conformance; track migration work explicitly rather than treating legacy
+code or upstream compatibility as an exemption.
 
 Define the file contract and its name-space composition before writing
 the service. Exercise actual communication between native guest
