@@ -1681,6 +1681,13 @@ impl SmokeStep {
             Some("actual LibCompress Rust guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibWeb HTML tokenizer: tags, attributes, incremental entities, malformed-reference recovery ok (standalone names)",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibWeb HTML tokenizer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1820,6 +1827,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibCompress Rust guest smoke: ok (four streaming formats, bounded output, malformed inputs)"
+                    );
+                    println!(
+                        "actual LibWeb HTML tokenizer guest smoke: ok (standalone names, no DOM)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {

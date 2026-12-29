@@ -48,12 +48,12 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -77,6 +77,7 @@ libjs_abi = {{ path = "../Libraries/LibJS/ABI" }}
 libjs_parser = {{ path = "../Libraries/LibJS/Parser/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
+libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
 getrandom = "=0.4.2"
@@ -149,6 +150,44 @@ replace(source / "Libraries/LibAllocator/Cargo.toml", 'allocator-api2 = { versio
 replace(source / "Libraries/LibAllocator/src/lib.rs", "#![no_std]", '#![no_std]\n#![cfg_attr(target_os = "r9", feature(restricted_std))]')
 replace(source / "Libraries/LibCompress/Rust/src/lib.rs", "mod compressor;",
         '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\nmod compressor;')
+# Native tokenizer algorithm proof: reuse upstream's standalone name
+# representation (not the C++ fly-string ABI) without enabling cfg(test)
+# globally. The original build.rs still generates the named references and
+# name tables. Do not expose the fragment FFI tape with test-only identities.
+html = source / "Libraries/LibWeb/HTML/Parser/Rust"
+replace(html / "Cargo.toml", '[dependencies]', '[features]\nr9-standalone-names = []\n\n[dependencies]')
+replace(html / "Cargo.toml", 'liballocator = { path = "../../../../LibAllocator" }', 'liballocator = { path = "../../../../LibAllocator" }\n\n[lints]\nworkspace = true')
+replace(html / "src/lib.rs", 'pub mod fragment;', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(not(feature = "r9-standalone-names"))]\npub mod fragment;')
+# Crate-level attribute must precede all module declarations.
+replace(html / "src/lib.rs", 'pub mod code_units;\npub mod entities;\n#![cfg_attr(target_os = "r9", feature(restricted_std))]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\npub mod code_units;\npub mod entities;')
+token = html / "src/token.rs"
+body, tests = token.read_text().split('#[cfg(test)]\nmod spare_buffer_tests')
+assert body.count('#[cfg(test)]') == 14 and body.count('#[cfg(not(test))]') == 17
+body = body.replace('#[cfg(test)]', '#[cfg(any(test, feature = "r9-standalone-names"))]').replace(
+    '#[cfg(not(test))]', '#[cfg(not(any(test, feature = "r9-standalone-names")))]')
+token.write_text(body + '#[cfg(test)]\nmod spare_buffer_tests' + tests)
+generator = html / "build.rs"
+body = generator.read_text()
+assert body.count('#[cfg(test)]') == 2 and body.count('#[cfg(not(test))]') == 4
+# These are Rust source string literals emitted by the host generator.
+body = body.replace('#[cfg(test)]', r'#[cfg(any(test, feature = \"r9-standalone-names\"))]').replace(
+    '#[cfg(not(test))]', r'#[cfg(not(any(test, feature = \"r9-standalone-names\")))]')
+generator.write_text(body)
+# These three functions are only used by the excluded fragment FFI.
+# Keep their algorithms and tests intact; limit the annotation to this feature.
+replace(generator, r'out.push_str("\npub(crate) fn known_attribute_name', r'out.push_str("\n#[cfg_attr(feature = \"r9-standalone-names\", allow(dead_code))]\npub(crate) fn known_attribute_name')
+for name in ["space_run", "quoted_attribute_value_run"]:
+    replace(html / "src/scan.rs", f"pub fn {name}<T: CodeUnit>",
+            f'#[cfg_attr(feature = "r9-standalone-names", allow(dead_code))]\npub fn {name}<T: CodeUnit>')
+# Mechanical Clippy updates for the pinned source on the newer r9 toolchain.
+replace(html / "src/preload_scanner.rs", "Some(ScriptType::ImportMap) | Some(ScriptType::SpeculationRules) | None",
+        "Some(ScriptType::ImportMap | ScriptType::SpeculationRules) | None")
+tokenizer = html / "src/tokenizer.rs"
+body = tokenizer.read_text()
+assert body.count("Some(0x2F) | Some(0x3E) | None") == 2
+tokenizer.write_text(body.replace("Some(0x2F) | Some(0x3E) | None", "Some(0x2F | 0x3E) | None"))
+replace(tokenizer, "Some(0x78) | Some(0x58)", "Some(0x78 | 0x58)")
+replace(html / "src/token_dump.rs", "for attribute in attributes.iter() {", "for attribute in attributes {")
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
 # and remain unlinked in this isolated Rust executable.

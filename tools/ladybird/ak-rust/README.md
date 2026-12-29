@@ -279,3 +279,32 @@ Brotli's unsupported large-window extension. Truncated input must not
 report end-of-stream. Both native lanes require the actual marker before
 stdak exit. This is the original Rust codec closure, not the C++ wrapper,
 LibWeb content decoding or an integrated JavaScript runtime.
+
+## Actual LibWeb HTML tokenizer (#219)
+
+The native std guest builds the pinned upstream
+`Libraries/LibWeb/HTML/Parser/Rust` crate and runs its tokenizer state
+machine, including the original host `build.rs` generation of the
+named-character-reference DAFSA and known names from pinned sources.
+The probe consumes UTF-16 in two chunks with a split named entity, a
+two-codepoint named entity and supplementary numeric character, checks
+the actual known tag ID, tag names, attributes and duplicate-attribute
+recovery, exact text/end/EOF tokens and invalid numeric reference
+replacement.
+
+The checked scratch overlay selects upstream's standalone (normally
+unit-test-only) name representation through the explicitly named
+`r9-standalone-names` feature, not global `cfg(test)`. No tokenizer state-machine algorithm is replaced; the overlay only
+nests equivalent match patterns and simplifies one reference iteration
+for the newer Clippy. The C++ fly-string identity/ABI path
+requires generated static fly strings and real C++ AK integration;
+the fragment FFI module is excluded rather than returning test-only
+IDs as actual C++ identities. This does **not** prove DOM/tree
+construction, C++ embedding or the production name representation.
+
+LibAllocator's upstream collections-only mode has neither native-heap
+nor ffi enabled and uses its existing `std::alloc::System` backend
+over r9's native shared allocator; no second heap is installed. The
+existing allocator-api2 alloc-only dependency overlay is retained.
+Both native std-smoke lanes require the exact tokenizer marker before
+guest exit.
