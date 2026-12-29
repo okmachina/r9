@@ -125,12 +125,15 @@ needs, also byte-identical: `BufferedStream.h`, `CircularBuffer.h`,
 `Stream.cpp`, `CircularBuffer.cpp`. Same BSD-2-Clause licence as above.
 
 What runs: pinned upstream `Core::File` (open/read/write/seek/
-tell/stat/truncate/append/create_temporary/read_until_eof,
-`InputBufferedFile` line reads, `open_regular_file_or_directory`)
-and `Core::ElapsedTimer`, in the `akhello` aarch64 guest proof,
-asserted in xtask. There is no `Core::IODevice` at this pin; the
-stream abstraction is `AK::Stream`/`SeekableStream`, which `File`
-implements.
+tell/stat/append/read_until_eof, `InputBufferedFile` line
+reads, `open_regular_file_or_directory`) and
+`Core::ElapsedTimer`, in the `akhello` aarch64 guest proof,
+asserted in xtask, with MustBeNew and truncate-on-#e asserted
+there as honest ENOSYS refusals that touch nothing.
+`create_temporary` does not run: it needs entropy (#174) and
+atomic create-exclusive, neither of which r9 has yet. There is
+no `Core::IODevice` at this pin; the stream abstraction is
+`AK::Stream`/`SeekableStream`, which `File` implements.
 
 The substrate is real Plan 9 fds, not a FILE* table: r9-cabi
 gained a POSIX-shaped fd surface (`user/cabi/src/fd.rs`:
@@ -144,9 +147,10 @@ Hand-written and labelled in `tools/ladybird/libcore_shim/`:
 File/Handle link against (upstream `LibCore/System.cpp` is not
 vendored: it wraps sockets/spawn/mmap/poll/signals in POSIX
 shape, and r9's are /net files, rfork/exec, waitread), `flock`
-failing ENOSYS, and a non-cryptographic `AK::fill_with_random`
+failing ENOSYS, and `AK::fill_with_random` failing closed
 (upstream `AK/Random.cpp` static_asserts on an unknown OS; no
-random device yet, #174 — temp-file names only, never secrets).
+entropy device yet, #174, so it aborts rather than supply
+predictable bytes).
 Its headers are the POSIX-shaped declarations `LibCore/System.h`
 includes (fcntl/signal/poll/netdb/spawn/termios/…), each stating
 what is and is not implemented; `LibCore/Export.h` there stands

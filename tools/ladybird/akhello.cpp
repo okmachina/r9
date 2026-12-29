@@ -334,8 +334,14 @@ extern "C" void main(int, char const* const*)
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
 
     // LibCore closure (#179): pinned upstream Core::File/Handle/
-    // ElapsedTimer over r9-cabi's Plan 9 fd surface. /bin is the
-    // guest's writable ramfs (the smoke already creates /bin/new).
+    // ElapsedTimer over r9-cabi's Plan 9 fd surface. The writable
+    // regular tree in the guest is /env (#e): /bin is the
+    // read-only boot tree, where create is refused. A fixed name
+    // is used, removed first: File::create_temporary is honestly
+    // unsupported until r9 has an entropy device (#174, its
+    // get_random aborts fail-closed) and an atomic
+    // create-exclusive primitive (MustBeNew is ENOSYS, asserted
+    // below), so no predictable name generator stands in for it.
     {
         auto timer = Core::ElapsedTimer::start_new();
         expect(timer.is_valid(), "ElapsedTimer not valid");
@@ -343,53 +349,60 @@ extern "C" void main(int, char const* const*)
         expect(timer.elapsed_milliseconds() >= 1, "ElapsedTimer did not advance");
         print_line("akhello: LibCore ElapsedTimer + sleep_ms ok");
 
-        auto temporary = Core::File::create_temporary(
-            "/bin"sv, "akhello-"sv, ".tmp"sv, Core::File::OpenMode::ReadWrite);
-        expect(!temporary.is_error(), "File::create_temporary errored");
-        auto& file = *temporary.value().file;
-        expect(file.is_open(), "temporary File not open");
-        expect(!file.write_until_depleted("ladybird on r9\nsecond line\n"sv).is_error(),
+        constexpr auto path = "/env/akhello-libcore"sv;
+        (void)remove("/env/akhello-libcore");
+        auto opened = Core::File::open(path, Core::File::OpenMode::ReadWrite);
+        expect(!opened.is_error(), "File::open create errored");
+        auto& file = *opened.value();
+        expect(file.is_open(), "created File not open");
+        constexpr auto payload = "ladybird on r9\nsecond line\n"sv;
+        expect(!file.write_until_depleted(payload).is_error(),
             "File write_until_depleted errored");
         auto tell = file.tell();
-        expect(!tell.is_error() && tell.value() == 28, "File tell after write");
+        expect(!tell.is_error() && tell.value() == payload.length(),
+            "File tell after write");
         auto stat = file.stat();
-        expect(!stat.is_error() && stat.value().st_size == 28
+        expect(!stat.is_error()
+                && stat.value().st_size == static_cast<off_t>(payload.length())
                 && S_ISREG(stat.value().st_mode),
             "File stat size/mode");
         auto seeked = file.seek(0, AK::SeekMode::SetPosition);
         expect(!seeked.is_error() && seeked.value() == 0, "File seek to start");
         u8 buffer[64] = {};
         auto read = file.read_some({ buffer, sizeof(buffer) });
-        expect(!read.is_error()
-                && AK::StringView { read.value() } == "ladybird on r9\nsecond line\n"sv,
+        expect(!read.is_error() && AK::StringView { read.value() } == payload,
             "File read_some contents");
-        expect(file.is_eof(), "File is_eof after full read");
+        // Upstream sets is_eof only on a zero-byte read: reading
+        // the last bytes does not itself report EOF.
+        expect(!file.is_eof(), "File is_eof before empty read");
+        auto eof_read = file.read_some({ buffer, sizeof(buffer) });
+        expect(!eof_read.is_error() && eof_read.value().is_empty(),
+            "File read_some at EOF not empty");
+        expect(file.is_eof(), "File is_eof after empty read");
         print_line("akhello: LibCore File write/read/seek/stat ok");
 
         // Append through a reopened File (O_APPEND tracked in
-        // r9-cabi; Plan 9 has no append mode), then truncate back
-        // through fwstat's length field, then buffered line reads.
+        // r9-cabi; Plan 9 has no append mode), then buffered line
+        // reads. Truncate goes through fwstat's length field,
+        // which #e does not implement: it must fail honestly
+        // (ENOSYS) and leave the contents alone, asserted below
+        // with the other unsupported semantics.
         file.close();
-        auto appended = Core::File::open(temporary.value().path,
+        auto appended = Core::File::open(path,
             Core::File::OpenMode::Write | Core::File::OpenMode::Append);
         expect(!appended.is_error(), "File open append errored");
         expect(!appended.value()->write_until_depleted("third\n"sv).is_error(),
             "File append write errored");
         appended.value()->close();
-        auto reopened = Core::File::open(temporary.value().path,
-            Core::File::OpenMode::ReadWrite);
+        auto reopened = Core::File::open(path, Core::File::OpenMode::ReadWrite);
         expect(!reopened.is_error(), "File reopen errored");
         auto contents = reopened.value()->read_until_eof();
         expect(!contents.is_error()
                 && AK::StringView { contents.value().bytes() }
                     == "ladybird on r9\nsecond line\nthird\n"sv,
             "File read_until_eof after append");
-        expect(!reopened.value()->truncate(15).is_error(), "File truncate errored");
-        auto truncated_stat = reopened.value()->stat();
-        expect(!truncated_stat.is_error() && truncated_stat.value().st_size == 15,
-            "File stat after truncate");
         expect(!reopened.value()->seek(0, AK::SeekMode::SetPosition).is_error(),
-            "File seek after truncate");
+            "File seek after append");
         auto buffered = Core::InputBufferedFile::create(move(reopened.value()));
         expect(!buffered.is_error(), "InputBufferedFile::create errored");
         u8 line_buffer[64] = {};
@@ -397,13 +410,55 @@ extern "C" void main(int, char const* const*)
         expect(!line.is_error() && line.value() == "ladybird on r9"sv,
             "InputBufferedFile read_line");
         buffered.value()->close();
-        expect(remove(temporary.value().path.characters()) == 0,
-            "remove temporary file");
-        print_line("akhello: LibCore File append/truncate/buffered ok");
+        print_line("akhello: LibCore File append/buffered ok");
+
+        // Unsupported semantics fail honestly and touch nothing:
+        // MustBeNew (with Truncate, the combination that used to
+        // truncate an existing file before reporting EEXIST) is
+        // ENOSYS and the sentinel contents survive; MustBeNew on
+        // a missing name creates nothing; truncate on #e is
+        // ENOSYS. No atomic create-exclusive primitive exists
+        // yet, and a stat-then-create race is not a substitute.
+        auto must_be_new = Core::File::open(path,
+            Core::File::OpenMode::Write | Core::File::OpenMode::MustBeNew
+                | Core::File::OpenMode::Truncate);
+        expect(must_be_new.is_error() && must_be_new.error().code() == ENOSYS,
+            "File MustBeNew|Truncate not ENOSYS");
+        auto sentinel = Core::File::open(path, Core::File::OpenMode::Read);
+        expect(!sentinel.is_error(), "File reopen after MustBeNew errored");
+        auto sentinel_contents = sentinel.value()->read_until_eof();
+        expect(!sentinel_contents.is_error()
+                && AK::StringView { sentinel_contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "MustBeNew refusal damaged existing file");
+        sentinel.value()->close();
+        constexpr auto missing_path = "/env/akhello-libcore-missing"sv;
+        (void)remove("/env/akhello-libcore-missing");
+        auto must_be_new_missing = Core::File::open(missing_path,
+            Core::File::OpenMode::ReadWrite | Core::File::OpenMode::MustBeNew);
+        expect(must_be_new_missing.is_error()
+                && must_be_new_missing.error().code() == ENOSYS,
+            "File MustBeNew on missing not ENOSYS");
+        auto still_missing = Core::File::open(missing_path,
+            Core::File::OpenMode::Read);
+        expect(still_missing.is_error()
+                && still_missing.error().code() == ENOENT,
+            "MustBeNew refusal created the file");
+        auto truncating = Core::File::open(path, Core::File::OpenMode::ReadWrite);
+        expect(!truncating.is_error(), "File reopen for truncate errored");
+        auto truncate_result = truncating.value()->truncate(15);
+        expect(truncate_result.is_error()
+                && truncate_result.error().code() == ENOSYS,
+            "File truncate on #e not ENOSYS");
+        truncating.value()->close();
+        expect(remove("/env/akhello-libcore") == 0, "remove LibCore file");
+        print_line("akhello: LibCore MustBeNew + truncate honestly unsupported ok");
 
         // open_regular_file_or_directory walks components through
         // System::openat/fstatat (path-joining shim; Plan 9 has no
-        // fd-relative open). /bin/akhello is this very binary.
+        // fd-relative open), and its final open carries
+        // O_NONBLOCK, honoured for the regular boot tree.
+        // /bin/akhello is this very binary.
         auto self = Core::File::open_regular_file_or_directory("/bin/akhello"sv);
         expect(!self.is_error(), "open_regular_file_or_directory errored");
         u8 magic[4] = {};

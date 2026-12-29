@@ -1,9 +1,12 @@
 /* SPDX-License-Identifier: MIT
- * r9 shim (#179): fcntl.h subset for pinned upstream LibCore.
- * O_* values are the usual Linux numbers; r9-cabi (fd.rs) translates
- * them to Plan 9 open modes. O_NONBLOCK is refused (ENOSYS) rather
- * than silently blocking; O_NOFOLLOW is a no-op (Plan 9 namespaces
- * have no symlinks to follow). See upstream/GAPS.md. */
+ * r9 shim (#179): fcntl.h subset for pinned upstream LibCore,
+ * mirroring cabi/include/fcntl.h (this copy wins on akhello's
+ * include path). O_* values are the usual Linux numbers; r9-cabi
+ * (fd.rs) translates them to Plan 9 open modes. O_CREAT|O_EXCL
+ * is ENOSYS (no atomic create-exclusive primitive yet) and
+ * O_NONBLOCK is accepted only where I/O cannot block, ENOSYS
+ * for devices; O_NOFOLLOW is a no-op (Plan 9 namespaces have no
+ * symlinks to follow). See upstream/GAPS.md. */
 #ifndef R9_LIBCORE_SHIM_FCNTL_H
 #define R9_LIBCORE_SHIM_FCNTL_H
 #include <sys/types.h>
