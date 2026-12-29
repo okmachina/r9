@@ -129,3 +129,27 @@ and enforce its own HTTP message rules. No C++ Cookie/Header/HeaderList
 or IPC wrapper closure, full parser/client integration, OpenSSL,
 disk caching, connection reuse or TLS is claimed. This is the genuine
 Rust provider for those later C++ wrappers (#193/#196).
+
+## Actual libjs_abi (LibJS ABI crate, #205)
+
+The same `stdak` guest also links the pinned upstream `libjs_abi`
+crate (`Libraries/LibJS/ABI` at the Ladybird pin above, BSD-2-Clause;
+each source file carries its SPDX header). It is the smallest LibJS
+closure from the #197 audit: `#![no_std]`, zero dependencies, pure ABI
+values/types (NaN-boxed value tags, builtin ids, abstract locations,
+helper-call / direct-getter / host-member descriptors, feedback bits)
+that bytecode, the interpreter, the runtime, the JIT and LibJS's C++
+API must agree on. `prepare.py` adds it as a scratch-workspace member
+and a probe dependency only — its sources and manifest are not
+modified, so what compiles is byte-identical to the checksum-verified
+pinned archive. No shim surface was needed: it builds against the
+native restricted Rust std as-is.
+
+The guest exercises that API at runtime (tag invariants, every
+builtin id round-tripping through `Builtin::from_u8`, `Locations` set
+algebra, `HelperCall::values_input`, direct-getter field and node
+class-id descriptors) with `black_box` inputs, and xtask asserts the
+resulting line in the aarch64 std-smoke. Honest limit: this proves
+the ABI crate compiles, links and runs on native r9 — no JavaScript
+executes, and there is no parser, runtime, GC or C++ LibJS API yet.
+Next LibJS closure is `libjs_parser` (`ak` + `libunicode_rust`, #199).

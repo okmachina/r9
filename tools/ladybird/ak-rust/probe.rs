@@ -139,6 +139,109 @@ fn main() {
     println!(
         "r9 actual AK Rust: native zone decommit/recommit, zeroed memory, secondary stack, Unicode decode, monotonic clock ok"
     );
+    libjs_abi_probe();
+}
+
+/// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
+/// dependencies), byte-identical at the Ladybird pin. This exercises the
+/// ABI values/types the interpreter, runtime, JIT and C++ API must agree
+/// on; it does not execute any JavaScript. Inputs go through `black_box`
+/// so the checks run at guest runtime, not at compile time.
+fn libjs_abi_probe() {
+    use libjs_abi::direct_getter::{ClassIdRange, DirectGetterField, FieldKind};
+    use libjs_abi::feedback::{arith_feedback, value_feedback};
+    use libjs_abi::helper_call::{HelperCall, HelperOperand, HelperResult, NO_COLLECTION};
+    use libjs_abi::host_member::NodeClassIds;
+    use libjs_abi::locations::Locations;
+    use libjs_abi::{Builtin, CompletionType, PutKind, atomics, number, register, value};
+
+    // NaN-boxed value tags: booleans differ only in the low bit, the tag
+    // is the top 16 bits, cell tags carry the is-cell pattern, and the
+    // canonical NaN really is a NaN.
+    let true_value = core::hint::black_box(value::TRUE_VALUE);
+    let false_value = core::hint::black_box(value::FALSE_VALUE);
+    assert_eq!(true_value, false_value | 1);
+    assert_eq!(true_value >> value::TAG_SHIFT, value::BOOLEAN_TAG);
+    assert_eq!(
+        core::hint::black_box(value::OBJECT_TAG) & value::IS_CELL_PATTERN,
+        value::IS_CELL_PATTERN
+    );
+    assert_ne!(value::UNDEFINED_VALUE, value::NULL_VALUE);
+    assert_ne!(value::EMPTY_VALUE, value::UNDEFINED_VALUE);
+    assert!(f64::from_bits(core::hint::black_box(value::CANON_NAN_BITS)).is_nan());
+    assert_eq!(f64::from_bits(value::POSITIVE_INFINITY_BITS), f64::INFINITY);
+    assert_eq!(core::hint::black_box(number::MAX_SAFE_INTEGER), 9_007_199_254_740_991.0);
+    // Atomics.isLockFree sizes: 4-byte is always lock-free.
+    assert_ne!(core::hint::black_box(atomics::LOCK_FREE_SIZES) & (1 << 4), 0);
+    assert_eq!(register::RESERVED_REGISTER_COUNT, register::SAVED_LEXICAL_ENVIRONMENT + 1);
+    assert_eq!(NO_COLLECTION, value::EMPTY_VALUE | 1);
+
+    // Every builtin id round-trips through from_u8; one past the end and
+    // 255 do not name a builtin.
+    let count = core::hint::black_box(Builtin::ALL.len());
+    assert!(count > 0 && count < 256);
+    for (index, builtin) in Builtin::ALL.iter().enumerate() {
+        assert_eq!(Builtin::from_u8(index as u8), Some(*builtin));
+        assert_eq!(*builtin as usize, index);
+    }
+    assert_eq!(Builtin::from_u8(count as u8), None);
+    assert_eq!(Builtin::from_u8(u8::MAX), None);
+    assert!(Builtin::ALL.contains(&Builtin::MathRandom));
+
+    // Abstract-location set algebra, as the JIT passes use it.
+    let named = core::hint::black_box(Locations::NAMED);
+    assert!(named.intersects(Locations::SHAPES));
+    assert!(named.intersects(Locations::NAMED_SLOTS));
+    assert!(!named.intersects(Locations::ELEMENTS_AND_COUNTS));
+    assert!(Locations::SYNCHRONIZED.intersects(Locations::BUFFER_BYTES));
+    assert!(Locations::SYNCHRONIZED.intersects(Locations::DATES));
+    assert!(!Locations::SYNCHRONIZED.intersects(Locations::FRAME));
+    assert!(Locations::ALL.intersects(Locations::RANDOM_GENERATOR));
+    assert!(Locations::NONE.is_empty());
+    let mut writes = Locations::FRAME;
+    writes |= Locations::ELEMENTS;
+    assert!(writes.intersects(Locations::ELEMENTS_AND_COUNTS));
+    assert!(!writes.is_empty());
+
+    // Helper-call descriptor: a trailing Values operand is fed from the
+    // input after the receiver and the fixed arguments.
+    let variadic = HelperCall {
+        receiver: HelperOperand::Value,
+        arguments: &[HelperOperand::Value, HelperOperand::Values],
+        result: HelperResult::Value,
+        reads: Locations::NAMED,
+        writes: Locations::NONE,
+        extra_arguments_are_observable: false,
+        declines_for_whole_kinds: false,
+        reads_stack_frames: false,
+    };
+    assert_eq!(core::hint::black_box(variadic).values_input(), Some(2));
+    let fixed = HelperCall { arguments: &[HelperOperand::Int32 { absent: Some(0) }], ..variadic };
+    assert_eq!(core::hint::black_box(fixed).values_input(), None);
+
+    // Direct-getter field descriptors and node class-id ranges.
+    let flag = DirectGetterField::flag(core::hint::black_box(16), 0b100);
+    assert_eq!(flag.offset, 16);
+    assert_eq!(flag.mask, 0b100);
+    assert!(!flag.kind.is_wrapper());
+    let pointer = DirectGetterField::immutable(24, FieldKind::Pointer);
+    assert!(pointer.immutable && pointer.kind.is_wrapper());
+    let ids = NodeClassIds::new(ClassIdRange { offset: 8, first: 10, last: 13 });
+    assert!(ids.contains(core::hint::black_box(10)));
+    assert!(ids.contains(13));
+    assert!(!ids.contains(9));
+    assert!(!ids.contains(14));
+
+    // Feedback bit sets and shared enum discriminants.
+    assert_eq!(arith_feedback::SAW_INT32, arith_feedback::INT32 | arith_feedback::INT32_OVERFLOW);
+    assert_eq!(arith_feedback::NON_NUMERIC & arith_feedback::INT32, 0);
+    assert_ne!(value_feedback::OBJECT & value_feedback::OTHER_MASK, value_feedback::OBJECT);
+    assert_eq!(core::hint::black_box(PutKind::Own) as u32, 4);
+    assert_eq!(core::hint::black_box(CompletionType::Throw) as u32, 5);
+
+    println!(
+        "r9 actual libjs_abi: NaN-box tags, builtin ids, locations, helper-call and direct-getter descriptors ok (no JS executed)"
+    );
 }
 
 fn http_probe() {
