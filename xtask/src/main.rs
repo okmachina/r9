@@ -1151,6 +1151,7 @@ const SERVE_OUTPUT: [&str; 134] = [
     "akhello: AK::Format ok",
     "akhello: posix_memalign + partial_ordering regressions ok",
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
+    "akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

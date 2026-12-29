@@ -43,6 +43,16 @@ target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 # no Backtrace library found, into the build tree — never hand-edited.
 configure_file(upstream/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
 configure_file(upstream/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
+# Generated LibWeb export header (#222): upstream's
+# ladybird_generate_export_header (Meta/CMake/targets.cmake at the
+# pin) runs CMake's GenerateExportHeader with EXPORT_MACRO_NAME
+# WEB_API and EXPORT_FILE_NAME Export.h in the LibWeb binary dir,
+# plus -fvisibility=hidden. Same recorded generation step here,
+# into generated/LibWeb/Export.h in the build tree so
+# <LibWeb/Export.h> resolves — never hand-written or hand-edited.
+# This unblocks the first vendored LibWeb TU below; the other
+# libraries' Export.h and the cbindgen RustFFI.h family are not
+# generated yet (upstream/GAPS.md).
 add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Error.cpp upstream/AK/kmalloc.cpp
     upstream/AK/String.cpp upstream/AK/StringBase.cpp
@@ -55,7 +65,14 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp)
+    upstream/simdutf/simdutf.cpp
+    # First real LibWeb TU (#222): byte-identical vendored
+    # Libraries/LibWeb/DOM/MutationType.cpp at the pin. It only
+    # defines the three mutation-type fly strings; no DOM runs.
+    upstream/LibWeb/DOM/MutationType.cpp)
+include(GenerateExportHeader)
+generate_export_header(akhello EXPORT_MACRO_NAME WEB_API
+    EXPORT_FILE_NAME generated/LibWeb/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
@@ -67,6 +84,7 @@ target_include_directories(akhello PRIVATE
 target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
     -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    -fvisibility=hidden
     -ffunction-sections -fdata-sections -femulated-tls)
 # simdutf (#170): pinned 9.5.0 amalgamation, matching upstream
 # vcpkg.json; no threads on r9 yet, scalar/NEON runtime dispatch is
