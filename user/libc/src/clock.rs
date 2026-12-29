@@ -21,6 +21,31 @@ pub(crate) fn monotonic_time(text: &[u8]) -> Option<(i64, i64)> {
     Some((seconds, i64::try_from(nanos).ok()?))
 }
 
+/// A failed native monotonic clock read. UTC is not provided by this device.
+#[cfg(any(target_os = "none", target_os = "r9"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClockError {
+    Io,
+    InvalidRecord,
+}
+
+/// Read one complete Plan 9 #c/time snapshot and derive boot-relative time.
+#[cfg(any(target_os = "none", target_os = "r9"))]
+pub fn monotonic_clock() -> Result<(i64, i64), ClockError> {
+    use crate::{OREAD, close, open, read};
+    let fd = open(c"#c/time", OREAD);
+    if fd < 0 {
+        return Err(ClockError::Io);
+    }
+    let mut buf = [0_u8; 128];
+    let n = read(fd, &mut buf);
+    let closed = close(fd);
+    if n != 78 || closed < 0 {
+        return Err(ClockError::Io);
+    }
+    monotonic_time(&buf[..78]).ok_or(ClockError::InvalidRecord)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

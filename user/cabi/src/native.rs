@@ -266,24 +266,16 @@ unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
         set_errno(EINVAL);
         return -1;
     }
-    let fd = libc::open(c"#c/time", libc::OREAD);
-    if fd < 0 {
-        set_errno(EIO);
-        return -1;
-    }
-    // The native file returns a fixed-width 78-byte text record.
-    // Read a complete single snapshot; a short read is an error rather
-    // than joining fields from different clock samples.
-    let mut buf = [0_u8; 128];
-    let n = libc::read(fd, &mut buf);
-    let close = libc::close(fd);
-    if n != 78 || close < 0 {
-        set_errno(EIO);
-        return -1;
-    }
-    let Some((sec, nsec)) = crate::clock::monotonic_time(&buf[..78]) else {
-        set_errno(EOVERFLOW);
-        return -1;
+    let (sec, nsec) = match libc::monotonic_clock() {
+        Ok(time) => time,
+        Err(libc::ClockError::Io) => {
+            set_errno(EIO);
+            return -1;
+        }
+        Err(libc::ClockError::InvalidRecord) => {
+            set_errno(EOVERFLOW);
+            return -1;
+        }
     };
     // SAFETY: caller supplied a writable timespec.
     unsafe { out.write(Timespec { tv_sec: sec, tv_nsec: nsec }) };

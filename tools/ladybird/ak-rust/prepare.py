@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Apply a small checked r9 overlay to a scratch copy of pinned upstream."""
+import pathlib
+import sys
+
+source = pathlib.Path(sys.argv[1])
+native = pathlib.Path(sys.argv[2]).resolve()
+here = pathlib.Path(__file__).resolve().parent
+ak = source / "AK/Rust"
+
+def replace(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise RuntimeError(f"upstream context changed in {path}: {old!r}")
+    path.write_text(text.replace(old, new))
+
+replace(ak / "Cargo.toml", '[dependencies]\nlibc = "0.2"', f'''[target.'cfg(not(target_os = "r9"))'.dependencies]
+libc = "0.2"
+[target.'cfg(target_os = "r9")'.dependencies]
+r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}''')
+replace(ak / "src/lib.rs", '//! Rust views of shared AK data structures.', '//! Rust views of shared AK data structures.\n\n#![cfg_attr(target_os = "r9", feature(restricted_std))]')
+replace(ak / "src/lib.rs", 'any(target_os = "linux", target_os = "macos"),', 'any(target_os = "linux", target_os = "macos", target_os = "r9"),')
+replace(ak / "src/region.rs", '/// What the system does for a region. Addresses and sizes are multiples of the page size.\n#[cfg(all(unix, not(miri)))]', '#[cfg(target_os = "r9")]\n#[path = "region-r9.rs"]\npub(crate) mod system;\n\n/// What the system does for a region. Addresses and sizes are multiples of the page size.\n#[cfg(all(unix, not(miri)))]')
+replace(ak / "src/region.rs", '#[cfg(not(all(target_os = "linux", not(miri))))]\n    usize::MAX', '#[cfg(target_os = "r9")]\n    { 1usize << 47 } // r9 AArch64 USTKTOP\n    #[cfg(not(any(target_os = "r9", all(target_os = "linux", not(miri)))))]\n    usize::MAX')
+replace(ak / "src/time.rs", '#[cfg(unix)]\nmod clock {', '#[cfg(target_os = "r9")]\n#[path = "clock-r9.rs"]\nmod clock;\n\n#[cfg(unix)]\nmod clock {')
+replace(ak / "src/error.rs", 'Self::from_errno(error.raw_os_error().unwrap_or(libc::EIO))', '''#[cfg(target_os = "r9")]
+        let fallback = 5; // EIO in r9 C ABI
+        #[cfg(not(target_os = "r9"))]
+        let fallback = libc::EIO;
+        Self::from_errno(error.raw_os_error().unwrap_or(fallback))''')
+replace(ak / "build.rs", '    case_tables::generate(&PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")));', """    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("r9") {
+        println!("cargo:rerun-if-env-changed=R9_AK_CASE_TABLES");
+        let path = PathBuf::from(env::var_os("R9_AK_CASE_TABLES").expect("pinned upstream case tables"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        std::fs::copy(path, PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")).join("utf16_case_tables.rs")).expect("copy upstream tables");
+    } else {
+        case_tables::generate(&PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR")));
+    }""")
+replace(ak / "build.rs", '    if env::var_os("LADYBIRD_LINKS_AK").is_some()', '    // r9 standalone Rust substrate does not link C++ AK yet.\n    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("r9") { return; }\n    if env::var_os("LADYBIRD_LINKS_AK").is_some()')
+replace(ak / "src/row_block.rs", ".fetch_update(", ".try_update(")
+for name in ["region-r9.rs", "clock-r9.rs"]:
+    (ak / "src" / name).write_bytes((here / name).read_bytes())
+# Keep upstream workspace lints and pinned Cargo.lock, not its unrelated
+# members. Cargo will retain only the dependency closure when locking.
+manifest = source / "Cargo.toml"
+original = manifest.read_text()
+lints = original[original.index("[workspace.lints.rust]"):]
+lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+probe = source / "r9-probe"
+(probe / "src").mkdir(parents=True, exist_ok=True)
+(probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
+(probe / "Cargo.toml").write_text(f'''[package]
+name = "r9_ak_probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+ak = {{ path = "../AK/Rust" }}
+r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
+[lints]
+workspace = true
+''')

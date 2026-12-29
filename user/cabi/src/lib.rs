@@ -6,8 +6,6 @@
 mod mixed;
 
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
-mod clock;
-#[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod env;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod exit;

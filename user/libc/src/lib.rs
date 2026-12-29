@@ -15,6 +15,8 @@
 
 extern crate alloc;
 
+#[cfg(any(test, target_os = "none", target_os = "r9"))]
+mod clock;
 mod dir;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod heap;
@@ -26,6 +28,8 @@ mod parse;
 mod runtime;
 mod wait;
 
+#[cfg(any(target_os = "none", target_os = "r9"))]
+pub use clock::{ClockError, monotonic_clock};
 pub use dir::{Entry, entries, nulldir, stat_length};
 pub use lines::Lines;
 pub use math::{modf, sqrt};
