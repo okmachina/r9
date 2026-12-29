@@ -631,12 +631,11 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     if write_unit.is_some_and(|max| len > max) {
         return Err(ETOOBIG.into());
     }
-    if maintain {
-        c.set_offset(off + len as u64);
-    }
     // A pipe unit can be 64 KiB, too big for the stack, so it's allocated;
     // the console's 256-byte chunk stays on the stack.  An indivisible
-    // write is allocated too, and goes in one device call.
+    // write is allocated too, and goes in one device call.  The heap
+    // buffer is reserved before the offset advances, so an ENOVMEM
+    // failure leaves the channel exactly as it was.
     let pipe = c.dev().dc() == '|';
     let heap_unit = pipe || write_unit.is_some();
     let unit = if write_unit.is_some() {
@@ -646,14 +645,23 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     } else {
         CHUNK
     };
+    let mut heap = Vec::new();
+    if heap_unit {
+        heap.try_reserve_exact(unit.min(len)).map_err(|_| ENOVMEM)?;
+    }
+    if maintain {
+        c.set_offset(off + len as u64);
+    }
     let mut total = 0;
     let mut err = None;
-    let mut heap = Vec::new();
     let mut stack = [0u8; CHUNK];
     for pos in (0..len).step_by(unit) {
         let n = unit.min(len - pos);
+        if heap_unit && heap.try_reserve_exact(n).is_err() {
+            err = Some(ENOVMEM);
+            break;
+        }
         let chunk: &mut [u8] = if heap_unit {
-            heap.try_reserve_exact(n).map_err(|_| ENOVMEM)?;
             heap.resize(n, 0);
             &mut heap
         } else {

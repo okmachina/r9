@@ -788,8 +788,13 @@ fn tcp_input(p: &Packet) {
             }
         }
     }
-    if let Some(listener) = established_listener.and_then(|id| conv_by_id(P_TCP, id)) {
-        let queued = {
+    if let Some(listener_id) = established_listener {
+        // The listener may be gone entirely, not just hung up: its
+        // final channel closing reaps it while the call completes.
+        // A missing listener queues nothing, exactly as a closed
+        // one does.
+        let listener = conv_by_id(P_TCP, listener_id);
+        let queued = listener.as_ref().is_some_and(|listener| {
             let node = LockNode::new();
             let mut inner = listener.inner.ilock(&node);
             if inner.state == State::Listen {
@@ -798,14 +803,15 @@ fn tcp_input(p: &Packet) {
             } else {
                 false
             }
-        };
+        });
         if queued {
-            listener.rendez.wakeup();
+            listener.expect("queued on a listener").rendez.wakeup();
         } else {
-            // The listener hung up while the call was completing:
-            // refuse the accepted call rather than queue it nowhere,
-            // and reap it: it was never handed out (refs == 0) and
-            // is in no pending queue, so nothing else ever would.
+            // The listener hung up or closed while the call was
+            // completing: refuse the accepted call rather than
+            // queue it nowhere, and reap it: it was never handed
+            // out (refs == 0) and is in no pending queue, so
+            // nothing else ever would.
             send_close(&conv, true);
             if conv.inner.ilock(&LockNode::new()).refs == 0 {
                 remove(&conv);
@@ -2557,56 +2563,65 @@ mod tests {
 
     #[test]
     fn late_accepted_child_reaped_after_listener_hangup() {
-        let (listen_ctl, lid) = clone("tcp");
-        write(&listen_ctl, b"announce 0.0.0.0!41019").expect("announce");
-        // A SYN spawns the accepted child in SynReceived; it is in
-        // no pending queue until the handshake ACK lands.
-        let client = Ep { ip: LOOPBACK, port: 42019 };
-        let listener = Ep { ip: LOOPBACK, port: 41019 };
-        // A client conversation that takes the SYN-ACK but never
-        // ACKs it (its snd_nxt does not match), so the child stays
-        // in SynReceived instead of the SYN-ACK drawing a RST from
-        // nowhere and closing it on the spot.
-        let client_conv = alloc_conv(P_TCP);
-        {
+        // Both ways a listener can vanish mid-handshake: hangup
+        // with its ctl still open, and its final channel closing
+        // so reap removes it entirely.  Either way the late ACK
+        // must refuse and remove the child, not orphan it.
+        for (port, close_listener) in [(41019u16, false), (41020, true)] {
+            let (listen_ctl, lid) = clone("tcp");
+            write(&listen_ctl, format!("announce 0.0.0.0!{port}").as_bytes()).expect("announce");
+            // A SYN spawns the accepted child in SynReceived; it is
+            // in no pending queue until the handshake ACK lands.
+            let client = Ep { ip: LOOPBACK, port: port + 1000 };
+            let listener = Ep { ip: LOOPBACK, port };
+            // A client conversation that takes the SYN-ACK but
+            // never ACKs it (its snd_nxt does not match), so the
+            // child stays in SynReceived instead of the SYN-ACK
+            // drawing a RST from nowhere and closing it on the spot.
+            let client_conv = alloc_conv(P_TCP);
+            {
+                let node = LockNode::new();
+                let mut inner = client_conv.inner.ilock(&node);
+                inner.state = State::SynSent;
+                inner.local = Some(client);
+                inner.remote = Some(listener);
+                inner.snd_nxt = 999;
+            }
+            ip_input(&tcp_packet(client, listener, 100, 0, SYN, &[]));
+            let child = {
+                let node = LockNode::new();
+                let stack = STACK.ilock(&node);
+                stack
+                    .convs
+                    .iter()
+                    .find(|c| {
+                        c.proto == P_TCP && c.inner.ilock(&LockNode::new()).remote == Some(client)
+                    })
+                    .cloned()
+                    .expect("accepted child")
+            };
+            let ack = child.inner.ilock(&LockNode::new()).snd_nxt;
+            assert_eq!(child.inner.ilock(&LockNode::new()).refs, 0);
+            assert_eq!(child.inner.ilock(&LockNode::new()).state, State::SynReceived);
+            if close_listener {
+                drop(listen_ctl);
+                assert!(conv_by_id(P_TCP, lid).is_none(), "listener reaped on final close");
+            } else {
+                write(&listen_ctl, b"hangup").expect("listener hangup");
+            }
+            ip_input(&tcp_packet(client, listener, 101, ack, ACK, &[]));
             let node = LockNode::new();
-            let mut inner = client_conv.inner.ilock(&node);
-            inner.state = State::SynSent;
-            inner.local = Some(client);
-            inner.remote = Some(listener);
-            inner.snd_nxt = 999;
+            let inner = child.inner.ilock(&node);
+            assert!(
+                conv_by_id(P_TCP, child.id).is_none(),
+                "orphan child removed (close_listener={close_listener}): \
+                 state {:?} refs {} listener {:?}",
+                inner.state,
+                inner.refs,
+                inner.listener
+            );
+            drop(inner);
+            remove(&client_conv);
         }
-        ip_input(&tcp_packet(client, listener, 100, 0, SYN, &[]));
-        let child = {
-            let node = LockNode::new();
-            let stack = STACK.ilock(&node);
-            stack
-                .convs
-                .iter()
-                .find(|c| {
-                    c.proto == P_TCP && c.inner.ilock(&LockNode::new()).remote == Some(client)
-                })
-                .cloned()
-                .expect("accepted child")
-        };
-        let ack = child.inner.ilock(&LockNode::new()).snd_nxt;
-        assert_eq!(child.inner.ilock(&LockNode::new()).refs, 0);
-        assert_eq!(child.inner.ilock(&LockNode::new()).state, State::SynReceived);
-        // The listener hangs up while the call is completing, then
-        // the ACK lands: the child is refused and removed, not
-        // left in STACK as a refs=0 orphan.
-        write(&listen_ctl, b"hangup").expect("listener hangup");
-        ip_input(&tcp_packet(client, listener, 101, ack, ACK, &[]));
-        let node = LockNode::new();
-        let inner = child.inner.ilock(&node);
-        assert!(
-            conv_by_id(P_TCP, child.id).is_none(),
-            "orphan child removed: state {:?} refs {} listener {:?}",
-            inner.state,
-            inner.refs,
-            inner.listener
-        );
-        remove(&client_conv);
-        let _ = lid;
     }
 }
