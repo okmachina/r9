@@ -1044,7 +1044,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 138] = [
+const SERVE_OUTPUT: [&str; 139] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1153,7 +1153,8 @@ const SERVE_OUTPUT: [&str; 138] = [
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
     "akhello: LibCore ElapsedTimer + sleep_ms ok",
     "akhello: LibCore File write/read/seek/stat ok",
-    "akhello: LibCore File append/truncate/buffered ok",
+    "akhello: LibCore File append/buffered ok",
+    "akhello: LibCore MustBeNew + truncate honestly unsupported ok",
     "akhello: LibCore open_regular_file_or_directory ok",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
@@ -1678,6 +1679,13 @@ impl SmokeStep {
             "cabi: C++ string, stdio, math and native monotonic clock ok",
         ) {
             Some("the native file stdio smoke did not complete".to_string())
+        } else if !before("cabi: create CLOEXEC closed on exec ok", "cabi: fd open flags ok")
+            || !before(
+                "cabi: fd open flags ok",
+                "cabi: C++ string, stdio, math and native monotonic clock ok",
+            )
+        {
+            Some("the native fd open-flags smoke did not complete".to_string())
         } else if !before(
             "cabi: native environment ok",
             "cabi: C++ string, stdio, math and native monotonic clock ok",

@@ -183,27 +183,38 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   resource limits, pipe2/socketpair, current_executable_path,
   hardware_concurrency, physical_memory_bytes, isatty,
   terminal_size, set_close_on_exec, is_socket.
-- POSIX fd semantics Plan 9 cannot honour, failing honestly:
-  O_NONBLOCK open and fcntl F_SETFL O_NONBLOCK are ENOSYS;
-  `set_blocking(false)` is ENOSYS; flock is ENOSYS, so
-  `File::try_lock_until_closed` errors. O_NOFOLLOW is a no-op
-  (no symlinks in a namespace; lstat is stat). O_EXCL|O_CREAT
-  (MustBeNew, create_temporary) is stat-then-create with a race:
-  Plan 9 create truncates an existing writable file, so two
-  racing creators can both succeed. O_APPEND is tracked per-fd in
-  r9-cabi (write seeks to live EOF first); `File::tell()` after an
-  append write reports File's own offset, not the append position.
-  O_PATH opens OREAD with read/write refused EBADF in cabi.
-  openat/fstatat join paths remembered by the shim (no fd-relative
-  open, nameless channels); openat on an adopted fd is ENOSYS.
-- `AK::fill_with_random` is not cryptographic (clock+pid+counter
-  xorshift in libcore_shim.cpp): upstream Random.cpp
-  static_asserts on an unknown OS and r9 has no random device
-  (#174). Only create_temporary names consume it in this slice.
-  `get_random_uniform`, UUID generation and XorShift128PlusRNG
-  are declared in Random.h but not linkable.
+- POSIX fd semantics Plan 9 cannot honour, failing honestly and
+  touching nothing first: O_EXCL|O_CREAT (MustBeNew,
+  create_temporary) is ENOSYS — Plan 9 create truncates an
+  existing writable file and r9 has no atomic create-exclusive
+  primitive yet, so no stat-then-create substitute is offered.
+  O_NONBLOCK is honoured only for directories and the seekable
+  regular trees (boot tree, /env), whose I/O never blocks, which
+  is what upstream `File::open_regular_file_or_directory` needs;
+  for devices whose I/O may block it is ENOSYS, at open and at
+  fcntl F_SETFL, and `set_blocking(false)` is ENOSYS. flock is
+  ENOSYS, so `File::try_lock_until_closed` errors. O_NOFOLLOW is
+  a no-op (no symlinks in a namespace; lstat is stat). O_APPEND
+  is tracked per-fd in r9-cabi (write seeks to live EOF first);
+  `File::tell()` after an append write reports File's own
+  offset, not the append position. O_PATH opens OREAD with
+  read/write refused EBADF in cabi. openat/fstatat join paths
+  remembered by the shim (no fd-relative open, nameless
+  channels); openat on an adopted fd is ENOSYS. Truncate is
+  fwstat's length field, so it works only on trees that
+  implement wstat length; on #e it is ENOSYS.
+- `AK::fill_with_random` fails closed: upstream Random.cpp
+  static_asserts on an unknown OS and r9 has no entropy device
+  yet (#174), so the shim aborts with the reason rather than
+  supply predictable bytes from a clock/PID-seeded generator,
+  as the restricted Rust std does (#180/#187).
+  `File::create_temporary` is therefore unsupported, as is any
+  other entropy consumer. `get_random_uniform`, UUID generation
+  and XorShift128PlusRNG are declared in Random.h but not
+  linkable.
 - errno mapping is coarse: cabi maps Plan 9 error strings to
-  ENOENT/EACCES/EEXIST/ENOTDIR/EISDIR, everything else EIO.
+  ENOENT/EACCES/EEXIST/ENOTDIR/EISDIR/ENOSYS, everything else
+  EIO.
 - struct stat is r9's own layout (mode/size/atime/mtime/ino from
   the Dir record); no uid/gid, blocks, or nanosecond times.
 - Rest of LibCore not vendored: Directory/DirIterator, Socket/

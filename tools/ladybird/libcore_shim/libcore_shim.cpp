@@ -15,9 +15,9 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unistd.h>
 
 namespace {
@@ -206,32 +206,25 @@ extern "C" int flock(int, int)
 
 namespace AK {
 
-// NOT a CSPRNG. Upstream AK/Random.cpp static_asserts on an
-// unknown OS, and r9 has no random device yet (#174). This fills
-// from clock + pid + a counter through xorshift so that
-// File::create_temporary gets unpredictable-enough names (its
-// MustBeNew open is what actually prevents collisions). It must
-// not be used for keys, tokens or anything security-shaped; when
-// #174 lands, this is replaced by reading the random device.
-void fill_with_random(Bytes bytes)
+// Fail closed. Upstream AK/Random.cpp static_asserts on an
+// unknown OS, and r9 has no entropy device yet (#174); the
+// restricted Rust std likewise terminates rather than supply
+// predictable bytes (#180/#187). This symbol is the general
+// upstream randomness entry point — callers may use it for
+// security — so it must never be backed by a clock/PID-seeded
+// generator, however narrow the first caller (create_temporary
+// names) looks. Until #174 lands, asking for randomness aborts
+// the process with the reason, and entropy-dependent operations
+// such as File::create_temporary are unsupported. When #174
+// lands, this reads the random device and only fails if that
+// read fails.
+void fill_with_random(Bytes)
 {
-    static u64 state = 0;
-    if (state == 0) {
-        struct timespec ts = {};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        state = static_cast<u64>(ts.tv_sec) * 1000000007ull
-            ^ static_cast<u64>(ts.tv_nsec)
-            ^ (static_cast<u64>(getpid()) << 32)
-            ^ 0x9e3779b97f4a7c15ull;
-        if (state == 0)
-            state = 0x2545f4914f6cdd1dull;
-    }
-    for (size_t i = 0; i < bytes.size(); ++i) {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        bytes[i] = static_cast<u8>(state >> 32);
-    }
+    static constexpr char message[] =
+        "r9: AK::fill_with_random: secure entropy unavailable "
+        "(native entropy device not implemented, #174)\n";
+    (void)::write(2, message, sizeof(message) - 1);
+    abort();
 }
 
 } // namespace AK

@@ -81,6 +81,11 @@ fn parse_record(record: &[u8]) -> Option<(Entry<'_>, u64)> {
 /// The fields of one complete stat record that a POSIX-shaped
 /// struct stat carries (#179, for LibCore): mode with its directory
 /// bit, length, access/modify times, and the qid path as inode.
+/// The record's type field is the serving device's letter, as
+/// Plan 9's Dir.type: it is what tells a seekable regular tree
+/// (the boot tree '/', the environment 'e') from a device whose
+/// reads may block ('c', '|', 'p', …), which the mode alone
+/// cannot, as r9 has no DMDEVICE bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StatFields {
     pub mode: u32,
@@ -88,6 +93,7 @@ pub struct StatFields {
     pub atime: u32,
     pub mtime: u32,
     pub qid_path: u64,
+    pub dev: u16,
 }
 
 /// Parse one complete stat record (size prefix included), or None
@@ -98,8 +104,8 @@ pub fn stat_fields(buf: &[u8]) -> Option<StatFields> {
         return None;
     }
     let mut r = Reader::new(&buf[2..]);
-    let _type = r.u16()?;
-    let _dev = r.u32()?;
+    let dev = r.u16()?;
+    let _dev_no = r.u32()?;
     let _qid_type = r.u8()?;
     let _vers = r.u32()?;
     let qid_path = r.u64()?;
@@ -111,7 +117,7 @@ pub fn stat_fields(buf: &[u8]) -> Option<StatFields> {
     let _uid = r.str()?;
     let _gid = r.str()?;
     let _muid = r.str()?;
-    Some(StatFields { mode, length, atime, mtime, qid_path })
+    Some(StatFields { mode, length, atime, mtime, qid_path, dev })
 }
 
 /// Read the current file length from one complete native fstat record.
@@ -212,6 +218,7 @@ mod tests {
                 atime: 100,
                 mtime: 200,
                 qid_path: 77,
+                dev: b'p' as u16,
             })
         );
         assert_eq!(stat_fields(&buf[..buf.len() - 1]), None);

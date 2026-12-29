@@ -2,6 +2,7 @@
 // plus the production C++ runtime (#146): operator new/delete from
 // ../cxx_runtime.cpp on the same shared heap, one _start in the archive.
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,10 @@ extern "C" int r9_tls_test_fork();
 extern "C" bool r9_tls_test_wait(int);
 extern "C" int r9_tls_test_exec(bool);
 extern "C" [[noreturn]] void r9_tls_test_exit();
+extern "C" int r9_fd_test_fork();
+extern "C" bool r9_fd_test_wait(int);
+extern "C" int r9_fd_test_exec_cloexec(int, int);
+extern "C" [[noreturn]] void r9_fd_test_exit();
 
 namespace {
 [[noreturn]] void fail(const char* detail) {
@@ -188,6 +193,75 @@ void file_stdio_test() {
 }
 
 
+// The POSIX fd surface (#179/#191) in the guest: exclusive
+// create refused without touching an existing file, O_NONBLOCK
+// honoured only where I/O cannot block, and a descriptor
+// created O_CLOEXEC closed across exec while a control
+// descriptor survives.
+void fd_flags_test() {
+    const char path[] = "/env/r9-cabi-fd-flags";
+    remove(path);
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    check(fd >= 3, "fd open create");
+    check(write(fd, "sentinel", 8) == 8 && close(fd) == 0, "fd sentinel write");
+    // The destructive combination: O_CREAT|O_EXCL|O_TRUNC on an
+    // existing file must refuse (ENOSYS, no atomic
+    // create-exclusive yet) and leave the contents intact.
+    errno = 0;
+    check(open(path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0600) == -1 && errno == ENOSYS,
+          "exclusive truncating open refused");
+    fd = open(path, O_RDONLY);
+    char bytes[16] = {};
+    check(fd >= 3 && read(fd, bytes, sizeof bytes) == 8 &&
+              memcmp(bytes, "sentinel", 8) == 0 && close(fd) == 0,
+          "sentinel survives exclusive refusal");
+    // Exclusive create of a missing name refuses too, and
+    // creates nothing.
+    const char missing[] = "/env/r9-cabi-fd-missing";
+    remove(missing);
+    errno = 0;
+    check(open(missing, O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == ENOSYS,
+          "exclusive create refused");
+    errno = 0;
+    check(open(missing, O_RDONLY) == -1 && errno == ENOENT,
+          "exclusive refusal created nothing");
+    // O_NONBLOCK on a regular file is honoured (it cannot
+    // block) and reported by F_GETFL; on the console it is
+    // refused before opening, and F_SETFL cannot set it there.
+    fd = open(path, O_RDONLY | O_NONBLOCK);
+    check(fd >= 3 && (fcntl(fd, F_GETFL) & O_NONBLOCK) != 0, "nonblock regular file");
+    check(read(fd, bytes, sizeof bytes) == 8 && close(fd) == 0, "nonblock read");
+    errno = 0;
+    check(open("/dev/cons", O_RDONLY | O_NONBLOCK) == -1 && errno == ENOSYS,
+          "nonblock console refused");
+    fd = open("/dev/cons", O_RDONLY);
+    check(fd >= 3, "console open");
+    errno = 0;
+    check(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == ENOSYS,
+          "fcntl nonblock console refused");
+    check(close(fd) == 0, "console close");
+    // Create-with-CLOEXEC then exec: the child creates a new
+    // file O_CLOEXEC (the creation path that used to drop
+    // OCEXEC), opens the sentinel without it as a control, and
+    // execs cabismoke in cloexec-check mode, which proves the
+    // created descriptor is closed and the control survived.
+    const char created[] = "/env/r9-cabi-fd-cloexec";
+    remove(created);
+    int pid = r9_fd_test_fork();
+    check(pid >= 0, "fd fork");
+    if (pid == 0) {
+        int cloexec_fd = open(created, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        int control_fd = open(path, O_RDONLY);
+        check(cloexec_fd >= 3 && control_fd >= 3 && cloexec_fd != control_fd,
+              "child create cloexec and control");
+        r9_fd_test_exec_cloexec(cloexec_fd, control_fd);
+        fail("cloexec child exec returned");
+    }
+    check(r9_fd_test_wait(pid), "cloexec child did not complete exec");
+    check(remove(created) == 0 && remove(path) == 0, "fd flags cleanup");
+    check(puts("cabi: fd open flags ok") >= 0, "fd flags marker");
+}
+
 void env_test() {
     const char name[] = "r9-cabi-env";
     const char path[] = "/env/r9-cabi-env";
@@ -312,6 +386,23 @@ bool not_before(timespec a, timespec b) {
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
     check(compiler_ctor_ran && !manual_callbacks_done, "production C++ constructor");
+    if (argc == 4 && strcmp(argv[1], "cloexec-check") == 0) {
+        auto parse_fd = [](const char* text) {
+            int value = 0;
+            for (; *text >= '0' && *text <= '9'; ++text)
+                value = value * 10 + (*text - '0');
+            return *text == '\0' ? value : -1;
+        };
+        int cloexec_fd = parse_fd(argv[2]);
+        int control_fd = parse_fd(argv[3]);
+        errno = 0;
+        check(cloexec_fd >= 3 && lseek(cloexec_fd, 0, SEEK_CUR) == -1 && errno == EBADF,
+              "created O_CLOEXEC descriptor survived exec");
+        check(control_fd >= 3 && lseek(control_fd, 0, SEEK_CUR) >= 0,
+              "control descriptor closed by exec");
+        check(puts("cabi: create CLOEXEC closed on exec ok") >= 0, "cloexec marker");
+        r9_fd_test_exit();
+    }
     if (argc == 2 && strcmp(argv[1], "tls-reset") == 0) {
         check_tls_initial();
         check(puts("cabi: static TLS exec reset ok") >= 0, "TLS reset marker");
@@ -320,6 +411,7 @@ extern "C" void main(int argc, const char* const* argv) {
     tls_test();
     heap_test();
     file_stdio_test();
+    fd_flags_test();
     env_test();
     const char source[] = "abcabc";
     char buffer[12];
