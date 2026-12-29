@@ -66,12 +66,13 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp
-    # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp;
-    # only the three mutation-type fly strings, no DOM runs.
-    upstream/LibWeb/DOM/MutationType.cpp)
+    upstream/simdutf/simdutf.cpp)
 include(GenerateExportHeader)
-generate_export_header(akhello EXPORT_MACRO_NAME WEB_API
+# First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
+# OBJECT library (GenerateExportHeader requires a library target, as upstream
+# LibWeb is one); only the three mutation-type fly strings, no DOM runs.
+add_library(libweb_mutation_type OBJECT upstream/LibWeb/DOM/MutationType.cpp)
+generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
     EXPORT_FILE_NAME generated/LibWeb/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
@@ -100,4 +101,13 @@ set_source_files_properties(upstream/simdutf/simdutf.cpp PROPERTIES
     COMPILE_OPTIONS "-w;-DSIMDUTF_NO_THREADS=1;-DSIMDUTF_NO_PORTABILITY_WARNING=1")
 target_compile_definitions(akhello PRIVATE SIMDUTF_NO_THREADS=1)
 target_link_options(akhello PRIVATE -Wl,--gc-sections)
-target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})
+target_include_directories(libweb_mutation_type PRIVATE
+    ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
+target_compile_options(libweb_mutation_type PRIVATE -nostdinc -nostdinc++
+    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
+    -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    -fvisibility=hidden -ffunction-sections -fdata-sections -femulated-tls)
+target_link_libraries(akhello PRIVATE libweb_mutation_type ${R9_CABI_ARCHIVE})
