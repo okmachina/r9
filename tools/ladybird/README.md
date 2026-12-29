@@ -68,6 +68,57 @@ and only this works:
   needs exactly this. Casts that must traverse a virtual base
   abort loudly.
 
+## AK-shaped compile probe (#155)
+
+Hand-written headers in `include/ak/`, namespace `AK`, in the shape
+of Ladybird's AK layer — **not upstream Ladybird code, and none
+copied**. They prove the AK programming model compiles and runs on
+the std subset merged on main (`<vector>`, `<string_view>`,
+`<string>`, `<optional>`, `<span>`, `<memory>`, `<algorithm>`,
+`<array>`, `<type_traits>`, `<utility>`, `<new>`, `<cstddef>`,
+`<cstdint>`, `<typeinfo>`; containers/chrono/atomic are still
+unmerged #139), and they are exercised in `cxxhello` in the aarch64 guest smoke (exact marker
+`cxxhello: ak probe ok (String+Vector+ErrorOr+RefPtr)`):
+
+- `<ak/Error.h>`: `AK::Error` (code + borrowed message) and
+  `AK::ErrorOr<T>` / `ErrorOr<void>` value-or-error returns;
+  reading the wrong side traps (no exceptions to throw).
+- `<ak/Try.h>`: `AK_TRY(expr)` propagates an error from the
+  enclosing `ErrorOr`-returning function (upstream spelling `TRY`;
+  prefixed so a probe header does not squat on a bare macro).
+- `<ak/String.h>`: `AK::StringView` over `std::string_view` and
+  owning `AK::String` (15-byte SSO, heap past that, always
+  NUL-terminated, aliased append safe), validating
+  `String::from_utf8()` returning `ErrorOr<String>`, `substring()`,
+  FNV-1a `hash()` (not upstream's hash values).
+- `<ak/Vector.h>`: `AK::Vector<T>` over the merged `std::vector`
+  (`append`/`emplace`/`take_last`/`contains`/`find_index`).
+- `<ak/RefPtr.h>`: intrusive `AK::RefCounted<T>`, `AK::RefPtr<T>`,
+  `AK::NonnullRefPtr<T>`, `adopt_ref`, `make_ref_counted`,
+  fallible `try_make_ref_counted` returning `ErrorOr<...>`.
+  Assignment is aliasing-safe when the source wrapper lives inside
+  the sole-owned current pointee (`p = p->child`,
+  `p = std::move(p->child)`, and the `NonnullRefPtr` equivalents),
+  and converting constructors are derived-to-base only, requiring
+  a virtual destructor on the base so deletion through the base
+  destroys the derived object.
+
+Honest limits of the probe: it is a compile-shape scaffold and
+gap-finder, not AK. No `FlyString`/`StringBuilder`/`Utf16String`,
+no Unicode beyond UTF-8 validation (no case folding, graphemes or
+normalisation), no `HashMap`/`HashSet`/`Optional`/`Span`/
+`OwnPtr`/`WeakPtr`, no `try_append` (the merged `std::vector`
+allocation path is abort-on-OOM, so a fallible append would be
+faked), `find_index`/`bytes()` use the merged `std::optional`/
+`std::span` as stand-ins for `AK::Optional`/`ReadonlyBytes`, the
+refcount is a plain non-atomic unsigned
+(single-threaded only; no `<atomic>`/threads on main yet), and
+moving a `NonnullRefPtr` copies it (adds a reference) so the
+moved-from object stays non-null. Real AK remains #131: pinned
+upstream Lagom compiling against this runtime, with its exact
+missing-header/symbol list — this probe does not substitute for
+that, it de-risks the shapes it will need.
+
 Honest limits: no exceptions (failed throwing `operator new` aborts
 with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no
 `<set>`/`<shared_ptr>`/`<thread>` yet, no
