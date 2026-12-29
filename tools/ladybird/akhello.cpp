@@ -1264,6 +1264,19 @@ extern "C" void main(int, char const* const*)
             "Bitmap::create_shareable not ENOSYS");
         expect(!bitmap->anonymous_buffer().is_valid(),
             "plain Bitmap unexpectedly anonymous-buffer backed");
+        // No POSIX pread/pwrite impersonation (#239 review): the
+        // native syspread moves the channel offset, so the C
+        // exports fail closed ENOSYS rather than silently moving a
+        // shared fd's position. Asserted on a real fd.
+        {
+            char pread_buf[2] = {};
+            errno = 0;
+            expect(::pread(0, pread_buf, sizeof(pread_buf), 0) == -1 && errno == ENOSYS,
+                "pread not ENOSYS");
+            errno = 0;
+            expect(::pwrite(1, pread_buf, sizeof(pread_buf), 0) == -1 && errno == ENOSYS,
+                "pwrite not ENOSYS");
+        }
         // Geometry TUs: Point/Rect/Size arithmetic + to_byte_string.
         Gfx::IntRect rect { 1, 2, 4, 3 };
         expect(rect.contains(Gfx::IntPoint { 4, 4 }) && !rect.contains(Gfx::IntPoint { 5, 4 })

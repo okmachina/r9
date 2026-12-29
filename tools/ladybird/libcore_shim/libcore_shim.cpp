@@ -235,6 +235,25 @@ extern "C" int munmap(void*, size_t)
     return -1;
 }
 
+// No POSIX pread/pwrite (#239 review): r9's native syspread moves
+// the channel offset even at an explicit offset, and syspwrite
+// ignores the offset on OAPPEND channels, so wrapping them would
+// impersonate positional I/O while silently moving a shared/duped
+// fd's sequential position. AnonymousBuffer::snapshot fails
+// closed ENOSYS until a real positional primitive (or the native
+// 9P file interface #242 requires for shared resources) exists.
+extern "C" ssize_t pread(int, void*, size_t, off_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" ssize_t pwrite(int, const void*, size_t, off_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
 // No file locking on r9: File::try_lock_until_closed surfaces this
 // as an error, honestly, instead of a lock that locks nothing.
 extern "C" int flock(int, int)

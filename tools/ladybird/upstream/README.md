@@ -375,6 +375,7 @@ needs LibIPC Encoder/Decoder/File), so
 `Core::System::anon_create`/`mmap`/`munmap` are ENOSYS shims in
 `libcore_shim`, so `Bitmap::create_shareable` fails closed
 (asserted in the guest) instead of heap-faking shared memory.
-`pread`/`pwrite` in r9-cabi are real (Plan 9 pread/pwrite at an
-explicit offset), for AnonymousBuffer's snapshot path. See
+`pread`/`pwrite` are ENOSYS shims (r9's native syspread moves
+the channel offset, so it is not POSIX positional I/O and is not
+dressed as such), so AnonymousBuffer snapshot fails closed. See
 GAPS.md (#239).

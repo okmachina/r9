@@ -751,8 +751,16 @@ limits, nothing stubbed silently:
   shareable memory would silently break the cross-process
   contract, so none is offered. `create_with_anonymous_buffer`
   likewise cannot be fed a valid buffer until anon/mmap exists.
-  `pread`/`pwrite` (AnonymousBuffer snapshot) are real r9-cabi
-  exports over Plan 9 pread/pwrite.
+  `pread`/`pwrite` (AnonymousBuffer snapshot) are ENOSYS shims,
+  asserted in the guest: r9's native syspread unconditionally
+  advances the channel offset even at an explicit offset and
+  syspwrite ignores the offset on OAPPEND channels, so wrapping
+  them would impersonate POSIX positional I/O while silently
+  moving a shared/duped fd's sequential position. Snapshot fails
+  closed until a real positional primitive exists. Per #242,
+  future shared-bitmap resources are native 9P file interfaces,
+  not a second IPC mechanism; upstream ShareableBitmap IPC is
+  compatibility surface only.
 - **No Painter/fill/blit API, no Font/ImageFormats/HarfBuzz/
   `libgfx_rust`, no rendering.** Bitmap itself has no fill or
   blit; the guest proof fills via `set_pixel`/scanline and uses
