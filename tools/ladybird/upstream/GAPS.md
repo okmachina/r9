@@ -403,3 +403,17 @@ module graph; the probe excludes that graph, its C++ FFI generation,
 and CSS standalone fly-string test helpers. Actual build metadata
 asserts that LibIPC and LibCore are not compiled. No CSS parser
 embedding, style computation, layout or rendering is claimed.
+
+## LibGC generated RustFFI header (#231)
+
+The existing pinned native std mixed TextCodec build already generates
+a real cbindgen header; LibURL, LibHTTP and LibUnicode are also checked
+from their actual build scripts. The mixed native archive now adds the
+real LibGC Rust crate. Its upstream cbindgen.toml and build.rs from the
+checksum-verified source pin generate LibGC/RustFFI.h with locked
+cbindgen 0.29.2. The C++ guest uses that header (not hand-written ABI
+declarations), compares descriptor layout to the linked Rust type, and
+calls the actual sparse pool and card-table FFI. This leaves actual
+HeapRegion/BlockAllocator publication, registered base copies, Member
+barrier and collection to #210. The production WebCommon/RustFFI,
+CSS/IDL/IPC generators and DOM embedding remain separate.

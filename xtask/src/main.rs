@@ -1748,6 +1748,13 @@ impl SmokeStep {
             )
         {
             Some("actual LibTextCodec mixed guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual LibGC Rust/C++ generated FFI: descriptor, pool and card table ok",
+                "stdcodec: exited",
+            )
+        {
+            Some("actual LibGC generated FFI guest smoke did not complete".to_string())
         } else if !before("cabi: static TLS exec reset ok", "cabi: static TLS fork and exec ok")
             || !before("cabi: static TLS fork and exec ok", "cabi: shared Rust/C/C++ heap ok")
         {
@@ -1845,6 +1852,7 @@ impl SmokeStep {
                     );
                     println!("actual LibWeb CSS lexer guest smoke: ok (tokens, preprocessing, real Infra helpers; no style computation)");
                     println!("actual LibTextCodec mixed guest smoke: ok");
+                    println!("actual LibGC generated FFI guest smoke: ok");
                     if self.entropy_smoke {
                         println!(
                             "native secure entropy guest smoke: ok (boot seed, bounded reads, std and getrandom)"

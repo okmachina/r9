@@ -4,6 +4,7 @@
 #include <string.h>
 using namespace TextCodec::FFI;
 extern "C" bool r9_textcodec_streaming_probe();
+void r9_gc_generated_ffi_probe();
 namespace {
 void expect(bool ok, const char* message) {
     if (!ok) { fputs(message, stderr); fputc('\n', stderr); abort(); }
@@ -55,5 +56,6 @@ extern "C" int r9_mixed_main(int, char const* const*) {
            && out.length == 2 && memcmp(out.bytes,"ab",2)==0 && out.errors == 1, "unmappable callback");
     expect(r9_textcodec_streaming_probe(), "actual streaming reset/fatal");
     puts("r9 actual LibTextCodec Rust/C++ FFI: Shift_JIS callbacks and streaming ok");
+    r9_gc_generated_ffi_probe();
     return 0;
 }
