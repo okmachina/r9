@@ -66,7 +66,16 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp)
+    upstream/simdutf/simdutf.cpp
+    # LibThreading closure (#214): upstream Thread + ThreadPOSIX +
+    # AK Mutex/ConditionVariable POSIX TUs + LibCore ThreadQoS,
+    # byte-identical at the pin, over the labelled single-thread
+    # pthread shim. ThreadPool.cpp is vendored but NOT linked: its
+    # ctor MUSTs starting 4 workers, impossible until #143.
+    upstream/AK/MutexPOSIX.cpp upstream/AK/ConditionVariablePOSIX.cpp
+    upstream/LibThreading/Thread.cpp upstream/LibThreading/ThreadPOSIX.cpp
+    upstream/LibCore/Platform/ThreadQoS.cpp
+    libthreading_shim/libthreading_shim.cpp)
 include(GenerateExportHeader)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
@@ -88,6 +97,7 @@ generate_export_header(libwebcommon_preferred_color_scheme
     EXPORT_FILE_NAME generated/LibWebCommon/Export.h)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/libthreading_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
