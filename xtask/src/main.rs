@@ -1155,7 +1155,7 @@ const SERVE_OUTPUT: [&str; 142] = [
     "akhello: AK::Format ok",
     "akhello: posix_memalign + partial_ordering regressions ok",
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
-    "akhello: AK::fill_with_random #c/random ok",
+    "akhello: AK::fill_with_random unavailable unseeded (fail closed) ok",
     "akhello: LibCore ElapsedTimer + sleep_ms ok",
     "akhello: LibCore File write/read/seek/stat ok",
     "akhello: LibCore File append/buffered ok",
@@ -1193,8 +1193,19 @@ const SERVE_OUTPUT: [&str; 142] = [
     "% sh: exited",
 ];
 
-fn smoke_serve_output(network: bool) -> Vec<&'static str> {
+fn smoke_serve_output(network: bool, entropy: bool) -> Vec<&'static str> {
     let mut output = SERVE_OUTPUT.to_vec();
+    if entropy {
+        // Seeded boot: akhello's fill_with_random regression
+        // takes the seeded branch (see akhello.cpp).
+        let at = output
+            .iter()
+            .position(|&line| {
+                line == "akhello: AK::fill_with_random unavailable unseeded (fail closed) ok"
+            })
+            .expect("fill_with_random smoke output");
+        output[at] = "akhello: AK::fill_with_random #c/random ok";
+    }
     if network {
         let dns = output
             .iter()
@@ -1534,7 +1545,7 @@ impl SmokeStep {
             (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
                 .then_some(p + ENV_OUTPUT.len())
         });
-        let serve_output = smoke_serve_output(self.network_smoke);
+        let serve_output = smoke_serve_output(self.network_smoke, self.entropy_smoke);
         let serve_ok = env_at.is_some_and(|p| {
             lines.len() >= p + serve_output.len()
                 && lines[p..p + serve_output.len()] == serve_output
@@ -2408,9 +2419,9 @@ mod external_smoke_tests {
     #[test]
     fn external_sequence_preserves_normal_smoke() {
         assert_eq!(smoke_input(false), SHELL_INPUT);
-        assert_eq!(smoke_serve_output(false), SERVE_OUTPUT);
+        assert_eq!(smoke_serve_output(false, false), SERVE_OUTPUT);
         let input = smoke_input(true);
-        let output = smoke_serve_output(true);
+        let output = smoke_serve_output(true, false);
         assert_eq!(input.len(), SHELL_INPUT.len() + 5);
         assert_eq!(output.len(), SERVE_OUTPUT.len() + 15);
         assert!(input.contains(&b"ndbdns 10.0.2.2 15354 &\r".as_slice()));

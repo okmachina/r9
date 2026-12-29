@@ -33,6 +33,9 @@
 #include <time.h>
 #include <sys/stat.h>
 
+// cabi secure-random entry (user/cabi/src/fd.rs, #c/random).
+extern "C" int r9_secure_random(void*, size_t);
+
 namespace {
 
 [[noreturn]] void fail(char const* message)
@@ -334,22 +337,33 @@ extern "C" void main(int, char const* const*)
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
 
-    // AK::fill_with_random over #c/random (#174/#201): two
-    // fills are neither all-zero nor equal. (Equality of two
-    // honest 32-byte fills is a 2^-256 event, not a flake.)
+    // AK::fill_with_random over #c/random (#174/#201). The
+    // ordinary smoke boot is unseeded by design and entropy
+    // fails closed there; the entropy-smoke lane boots seeded.
+    // Probe availability through cabi first (calling
+    // fill_with_random unseeded would abort, as it should):
+    // unseeded, assert the refusal; seeded, two fills are
+    // neither all-zero nor equal (equality of two honest
+    // 32-byte fills is a 2^-256 event, not a flake). xtask
+    // expects the line matching the lane.
     {
-        u8 first[32] = {};
-        u8 second[32] = {};
-        AK::fill_with_random({ first, sizeof(first) });
-        AK::fill_with_random({ second, sizeof(second) });
-        bool any_nonzero = false;
-        bool differ = false;
-        for (size_t i = 0; i < sizeof(first); ++i) {
-            any_nonzero |= first[i] != 0;
-            differ |= first[i] != second[i];
+        u8 probe[32] = {};
+        if (r9_secure_random(probe, sizeof(probe)) != 0) {
+            print_line("akhello: AK::fill_with_random unavailable unseeded (fail closed) ok");
+        } else {
+            u8 first[32] = {};
+            u8 second[32] = {};
+            AK::fill_with_random({ first, sizeof(first) });
+            AK::fill_with_random({ second, sizeof(second) });
+            bool any_nonzero = false;
+            bool differ = false;
+            for (size_t i = 0; i < sizeof(first); ++i) {
+                any_nonzero |= first[i] != 0;
+                differ |= first[i] != second[i];
+            }
+            expect(any_nonzero && differ, "fill_with_random predictable or empty");
+            print_line("akhello: AK::fill_with_random #c/random ok");
         }
-        expect(any_nonzero && differ, "fill_with_random predictable or empty");
-        print_line("akhello: AK::fill_with_random #c/random ok");
     }
 
     // LibCore closure (#179): pinned upstream Core::File/Handle/
