@@ -807,6 +807,13 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn dup2(old: c_int, new: c_int) -> c_int {
+        if old < 0 || new < 0 {
+            // Native dup treats -1 as "allocate a descriptor",
+            // so a negative POSIX target must refuse here,
+            // before the native call can consume a slot the
+            // caller believes was never touched.
+            return fail(EBADF, -1);
+        }
         if old == new {
             // POSIX: dup2 to itself succeeds if old is open.
             // The kernel dup validates the descriptor itself —

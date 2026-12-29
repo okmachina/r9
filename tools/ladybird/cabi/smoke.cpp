@@ -283,6 +283,19 @@ void fd_flags_test() {
     check(fd >= 3 && dup2(fd, fd) == fd, "dup2 console to itself");
     check((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY, "getfl console access");
     check(close(fd) == 0, "console self-dup close");
+    // dup2 to a negative target refuses without allocating:
+    // native dup reads -1 as "lowest free", so the wrapper
+    // must reject it before the native call, or a descriptor
+    // slot leaks. The next open reusing the freed number
+    // proves no slot was consumed.
+    fd = open(path, O_RDONLY);
+    check(fd >= 3 && close(fd) == 0, "dup2 negative setup");
+    errno = 0;
+    check(dup2(1, -1) == -1 && errno == EBADF, "dup2 negative target refused");
+    errno = 0;
+    check(dup2(-1, 1) == -1 && errno == EBADF, "dup2 negative source refused");
+    int reopened = open(path, O_RDONLY);
+    check(reopened == fd && close(reopened) == 0, "dup2 negative leaked no slot");
     // F_GETFL reports the access mode, not only status flags.
     fd = open(path, O_RDWR);
     check(fd >= 3 && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR, "getfl rdwr access");
