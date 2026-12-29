@@ -206,25 +206,27 @@ extern "C" int flock(int, int)
 
 namespace AK {
 
-// Fail closed. Upstream AK/Random.cpp static_asserts on an
-// unknown OS, and r9 has no entropy device yet (#174); the
-// restricted Rust std likewise terminates rather than supply
-// predictable bytes (#180/#187). This symbol is the general
-// upstream randomness entry point — callers may use it for
-// security — so it must never be backed by a clock/PID-seeded
-// generator, however narrow the first caller (create_temporary
-// names) looks. Until #174 lands, asking for randomness aborts
-// the process with the reason, and entropy-dependent operations
-// such as File::create_temporary are unsupported. When #174
-// lands, this reads the random device and only fails if that
-// read fails.
-void fill_with_random(Bytes)
+// Upstream AK/Random.cpp static_asserts on an unknown OS, so
+// the shim supplies the symbol over r9's native secure random
+// device: r9_secure_random (user/cabi/src/fd.rs) reads
+// #c/random through libc::secure_random (#174/#201, boot-seed
+// bootstrapped, direct # name so a replaced /dev cannot
+// substitute bytes). Fail closed: if entropy is unavailable
+// the process aborts with the reason rather than supply
+// predictable bytes from a clock/PID-seeded generator, however
+// narrow the first caller (create_temporary names) looks.
+// create_temporary still cannot complete: it needs MustBeNew,
+// which is ENOSYS (no atomic create-exclusive yet).
+extern "C" int r9_secure_random(void*, size_t);
+void fill_with_random(Bytes bytes)
 {
-    static constexpr char message[] =
-        "r9: AK::fill_with_random: secure entropy unavailable "
-        "(native entropy device not implemented, #174)\n";
-    (void)::write(2, message, sizeof(message) - 1);
-    abort();
+    if (r9_secure_random(bytes.data(), bytes.size()) != 0) {
+        static constexpr char message[] =
+            "r9: AK::fill_with_random: secure entropy unavailable "
+            "(#c/random read failed, #174)\n";
+        (void)::write(2, message, sizeof(message) - 1);
+        abort();
+    }
 }
 
 } // namespace AK
