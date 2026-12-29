@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -67,7 +67,7 @@ if [ "${1:-}" = --lint ]; then
         -p r9_icu_id_parity -- -Dwarnings
 fi
 cargo_bin="$(dirname "$RUSTC")/cargo"
-export RUSTC_WRAPPER="$here/gc-rustc-wrapper.sh"
+export RUSTC_WRAPPER="$here/native-rustc-wrapper.sh"
 unset LADYBIRD_STATIC_FLY_STRINGS LADYBIRD_LINKS_AK LADYBIRD_BUILDS_AK
 "$cargo_bin" -Zjson-target-spec -Zbuild-std=std,panic_abort \
     -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_probe \
@@ -96,7 +96,7 @@ for name, symbols in {
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p libcompress_rust -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
