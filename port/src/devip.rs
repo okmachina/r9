@@ -1111,6 +1111,14 @@ fn reap(conv: &Arc<Conv>) {
     let pending: Vec<u32> = {
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
+        // End the conversation under the same lock that drains
+        // pending: a late ACK holding a stale Arc must see Closed
+        // and refuse its child, never queue into a listener that
+        // is being removed.  (Final close need not hang up first:
+        // ctl can close while data stays open, and the last data
+        // or directory close triggers no hangup.)
+        inner.state = State::Closed;
+        inner.eof = true;
         inner.pending.drain(..).collect()
     };
     for id in pending {
@@ -2567,9 +2575,13 @@ mod tests {
         // with its ctl still open, and its final channel closing
         // so reap removes it entirely.  Either way the late ACK
         // must refuse and remove the child, not orphan it.
-        for (port, close_listener) in [(41019u16, false), (41020, true)] {
+        // Mode 2 is the data-fd variant: ctl closes while data
+        // stays open (no hangup), then the final data close reaps
+        // a listener still in Listen.
+        for (port, mode) in [(41019u16, 0), (41020, 1), (41021, 2)] {
             let (listen_ctl, lid) = clone("tcp");
             write(&listen_ctl, format!("announce 0.0.0.0!{port}").as_bytes()).expect("announce");
+            let listen_data = (mode == 2).then(|| data("tcp", lid));
             // A SYN spawns the accepted child in SynReceived; it is
             // in no pending queue until the handshake ACK lands.
             let client = Ep { ip: LOOPBACK, port: port + 1000 };
@@ -2603,22 +2615,41 @@ mod tests {
             let ack = child.inner.ilock(&LockNode::new()).snd_nxt;
             assert_eq!(child.inner.ilock(&LockNode::new()).refs, 0);
             assert_eq!(child.inner.ilock(&LockNode::new()).state, State::SynReceived);
-            if close_listener {
-                drop(listen_ctl);
-                assert!(conv_by_id(P_TCP, lid).is_none(), "listener reaped on final close");
-            } else {
-                write(&listen_ctl, b"hangup").expect("listener hangup");
+            match mode {
+                0 => {
+                    write(&listen_ctl, b"hangup").expect("listener hangup");
+                }
+                1 => {
+                    drop(listen_ctl);
+                    assert!(conv_by_id(P_TCP, lid).is_none(), "listener reaped on final close");
+                }
+                _ => {
+                    let listener_conv = conv_by_id(P_TCP, lid).expect("listener conv");
+                    drop(listen_ctl);
+                    assert_eq!(
+                        listener_conv.inner.ilock(&LockNode::new()).state,
+                        State::Listen,
+                        "ctl close with data open does not hang up"
+                    );
+                    drop(listen_data);
+                    assert!(conv_by_id(P_TCP, lid).is_none(), "listener reaped on data close");
+                    assert_eq!(
+                        listener_conv.inner.ilock(&LockNode::new()).state,
+                        State::Closed,
+                        "reap ends Listen atomically with the pending drain"
+                    );
+                }
             }
             ip_input(&tcp_packet(client, listener, 101, ack, ACK, &[]));
+            // STACK first, then the child guard: never hold the
+            // conversation lock while taking the stack lock.
+            let removed = conv_by_id(P_TCP, child.id).is_none();
             let node = LockNode::new();
             let inner = child.inner.ilock(&node);
             assert!(
-                conv_by_id(P_TCP, child.id).is_none(),
-                "orphan child removed (close_listener={close_listener}): \
-                 state {:?} refs {} listener {:?}",
-                inner.state,
-                inner.refs,
-                inner.listener
+                removed,
+                "orphan child removed (mode={mode}): state {:?} refs {} listener {:?}",
+                inner.state, inner.refs, inner.listener
             );
             drop(inner);
             remove(&client_conv);
