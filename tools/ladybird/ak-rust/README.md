@@ -220,3 +220,43 @@ regex validator is used. JS execution, bytecode compilation, runtime,
 GC, C++ parser entry points and complete Unicode/regex/Intl support
 remain separate work. CI requires the guest's actual parser marker in
 both native std-smoke lanes.
+
+## Actual LibGC Rust region and block pool (#210, partial)
+
+The pinned upstream `Libraries/LibGC/Rust` crate builds using actual
+LibAllocator and the pinned Crossbeam dependencies. The scratch overlay
+adds the r9 OS backend, uses allocator-api2's existing no_std alloc
+feature, and opts only those three Crossbeam crates into restricted std
+on the native target. This opt-in is not evidence of working worker
+threads. The pinned nightly's atomic method rename is mechanical.
+
+The Rust guest reserves 64 GiB of sparse native address space, aligns a
+32 GiB region inside it, and passes that region to upstream
+`rust_gc_heap_region_init`. Native VM release currently permits only a
+whole reservation, so the unused alignment padding stays reserved and
+unmapped (as upstream does on Windows). The upstream 4 GiB low and 2 MiB
+high guards stay uncommitted and the guest checks real child protection
+faults at both boundaries. This does not allocate 64 GiB of RAM.
+
+The original LibGC descriptor-table constructor reserves the real 64 MiB
+card-table address space and corresponding sparse descriptor/external
+byte tables. The r9 backend rounds metadata commits to 4 KiB and tracks
+committed intervals so overlapping requests commit only holes without
+zeroing the live neighbors. Heap chunks use native commit. The upstream
+block pool hands out 129 actual 16 KiB blocks across two 2 MiB chunks;
+the fixture checks block addresses, initial zeroes, direct writes to
+their corresponding actual card bytes, preservation of earlier cards,
+and the upstream committed frontier. The full region lives until process
+teardown. The ELF must contain the genuine upstream region, descriptor,
+card and block-allocation entry points, not replacements.
+
+This is the native Rust block pool and real sparse metadata proof,
+**not** the C++ HeapRegion/BlockAllocator publication, registered base
+copies, Member barrier, collection, concurrent marking or background
+decommit worker. Those need their real C++ and native threading
+dependencies before integration; no fake base, card table or worker
+is installed. The aarch64 guest executes this proof. The x86-64 page
+table model admits 128 TiB user VA, but its native userspace VM syscall
+execution is not demonstrated by this test; RISC-V has no userspace VM
+implementation in the checked boot path. #210 remains open for the
+actual C++ publication/barrier closure.

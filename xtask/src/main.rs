@@ -1665,6 +1665,13 @@ impl SmokeStep {
             Some("actual LibJS parser guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGC Rust: aligned 32 GiB sparse region, protected guards, block pool and real card table ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibGC Rust region guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1798,6 +1805,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibJS parser guest smoke: ok (Unicode identifiers, AST, diagnostics; no JS execution)"
+                    );
+                    println!(
+                        "actual LibGC Rust region guest smoke: ok (aligned reservation, guards, block pool, card table)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {
