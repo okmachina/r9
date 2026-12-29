@@ -814,8 +814,9 @@ const SHELL_INPUT: [&[u8]; 88] = [
     b"fixture fid-access\r",
     b"cat /proc/cookies\r",
     b"unmount /proc\r",
-    // The C++23 runtime subset (#125): global ctor, vector heap,
-    // string_view, exact output asserted in SERVE_OUTPUT.
+    // The C++23 runtime subset (#125, #146): global ctor allocating on
+    // the shared heap, C/C++ cross-reuse, vector, string_view; exact
+    // output asserted in SERVE_OUTPUT.
     b"cxxhello\r",
     b"exportfs boot /bin &\r",
     b"sleep 1\r",
@@ -1006,7 +1007,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 113] = [
+const SERVE_OUTPUT: [&str; 114] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1093,6 +1094,7 @@ const SERVE_OUTPUT: [&str; 113] = [
     "fixture.r9.test hop=landed",
     "% unmount /proc",
     "% cxxhello",
+    "cxxhello: shared heap cross-reuse ok",
     "hello from C++23 on r9: vector+string_view+ctor ok",
     "cxxhello: atexit destructors ok",
     "% exportfs boot /bin &",
@@ -2093,11 +2095,15 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
     }
     let dir = workspace().join("target").join(target).join(profile.dir());
     if arch == Arch::Aarch64 {
-        // The C++23 hello (#125): clang + CMake, copied beside the Rust
-        // user programs so the kernel embeds it as /bin/cxxhello.
+        // The C++23 hello (#125, #146): clang + CMake against the same
+        // native archive as cabismoke (one startup, one shared heap),
+        // copied beside the Rust user programs so the kernel embeds it
+        // as /bin/cxxhello.
         let out = workspace().join("target").join("cxxhello");
         let mut cmd = Command::new("sh");
-        cmd.arg(workspace().join("tools/ladybird/build-hello.sh")).arg(&out);
+        cmd.arg(workspace().join("tools/ladybird/build-hello.sh"))
+            .arg(&out)
+            .arg(dir.join("libr9_cabi.a"));
         if verbose {
             println!("Executing {cmd:?}");
         }

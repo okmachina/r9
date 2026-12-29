@@ -1,4 +1,4 @@
-# One native user heap for Rust and C (#137)
+# One native user heap for Rust, C and C++ (#137, #146)
 
 The previous user libc allocator grew brk for every allocation and never
 reclaimed anything. A real browser cannot use that heap, nor can it link a
@@ -40,8 +40,15 @@ the unsafe ownership boundaries.
 
 ## Native API and invariant
 
-`UserHeap` mediates Rust GlobalAlloc and the C ABI `malloc`, `calloc`,
-`free`, `realloc`, `aligned_alloc`. All share one serialized brk and
+`UserHeap` mediates Rust GlobalAlloc, the C ABI `malloc`, `calloc`,
+`free`, `realloc`, `aligned_alloc`, and (since #146) C++
+`operator new`/`new[]`/`delete`/`delete[]` in all sized, aligned and
+nothrow forms, which forward to `malloc`/`aligned_alloc`/`free` in
+`tools/ladybird/cxx_runtime.cpp`. Exceptions are off: a failed
+throwing `operator new` aborts with a message, the nothrow forms
+return nullptr. There is one startup as well as one heap: r9-libc's
+`_start` calls the C++ runtime's weak `r9_cxx_init`/`r9_cxx_fini`
+hooks around `main` when that runtime is linked. All share one serialized brk and
 intrusive reclaiming heap. Host tests run with a fixed fake arena, not
 the host's allocation API. Region ownership is exclusive; free entries
 are sorted and disjoint; all sizes and header addresses are aligned.
@@ -77,6 +84,11 @@ reuse, calloc/overflow, realloc preservation on failure, page alignment,
 and repeated splits and coalesces. A fixture-only feature calls Rust's
 GlobalAlloc across the C boundary. CI requires its exact success
 marker before the existing C ABI guest exit, full shell transcript
-and deterministic external networking. No changes to other agents'
-runtime branches; Muse's real C++ startup/new/delete will adopt this
-allocator in a coordinated follow-up.
+and deterministic external networking. Since #146 the aarch64
+`cxxhello` guest program also runs the production C++ runtime on
+this heap under the same `_start`: a global constructor allocates
+before `main`, and exact-address cross-reuse is asserted both ways
+(`operator new` → C `free` → `malloc`, `malloc` → sized
+`operator delete`, array and aligned forms) before the existing
+vector/string_view transcript; `cabismoke` links the same production
+operators instead of fixture ones.

@@ -70,9 +70,11 @@ the same reclaiming native Rust heap (see [user heap](../../../docs/user-heap.md
 The fixture-only `guest-test` feature links a Rust allocation/deallocation
 probe to the C/C++ caller, verifying cross-language reuse. Normal archive
 builds omit those test symbols. It includes Rust libc's `_start` and
-allocator. Integration with #127/#131 must choose one runtime entry and
-direct actual C++ operators to this common allocation ABI, not link two
-independent runtimes together.
+allocator. Since #146 that `_start` is the one runtime entry for C++
+too: it calls the production C++ runtime's weak init/fini hooks
+(`../cxx_runtime.cpp`, linked into both `cxxhello` and this smoke)
+around `main`, and operator new/delete forward to this archive's
+malloc family on the shared heap — no second startup or C++ heap.
 Exceptions, constructors, TLS, POSIX sockets, general libc++, full Lagom,
 LibWeb and rendering are not claimed by this slice. Networking remains
 native `/net` and mounted DNS.

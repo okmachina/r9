@@ -1,5 +1,6 @@
-// Actual C++23 link test, using only the r9 C ABI headers and static library.
-// No C++ startup or allocator from the separate #127 experiment.
+// Actual C++23 link test, using only the r9 C ABI headers and static library,
+// plus the production C++ runtime (#146): operator new/delete from
+// ../cxx_runtime.cpp on the same shared heap, one _start in the archive.
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -7,14 +8,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
-
-// Fixture-only C++ allocation entry points: no separate C++ heap.
-void* operator new(size_t n) {
-    if (void* p = malloc(n)) return p;
-    abort();
-}
-void operator delete(void* p) noexcept { free(p); }
-void operator delete(void* p, size_t) noexcept { free(p); }
+#include <new>
 
 extern "C" void* r9_heap_test_rust_alloc(size_t);
 extern "C" void r9_heap_test_rust_free(void*, size_t);
@@ -44,7 +38,16 @@ void heap_test() {
     free(r);
     void* cpp = ::operator new(128);
     check(cpp == c, "C++ reuses Rust block");
-    ::operator delete(cpp);
+    ::operator delete(cpp, 128); // sized delete, production runtime
+    void* arr = ::operator new[](128);
+    check(arr == c, "C++ array new reuses block");
+    free(arr); // C free of an operator new[] block
+    void* aligned_cpp = ::operator new(100, std::align_val_t{256}, std::nothrow);
+    check(aligned_cpp && reinterpret_cast<__UINTPTR_TYPE__>(aligned_cpp) % 256 == 0,
+          "aligned nothrow new");
+    ::operator delete(aligned_cpp, 100, std::align_val_t{256});
+    check(::operator new(static_cast<size_t>(-1), std::nothrow) == nullptr,
+          "nothrow new SIZE_MAX null");
 
     auto* p = static_cast<unsigned char*>(calloc(31, 7));
     check(p != nullptr, "calloc");

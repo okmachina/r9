@@ -10,6 +10,8 @@
 //! one can still build its library, and test it, on the host.
 
 #![cfg_attr(not(test), no_std)]
+// Weak C++ init/fini hooks in the one program startup (runtime.rs, #146).
+#![cfg_attr(target_os = "none", feature(linkage))]
 
 extern crate alloc;
 
