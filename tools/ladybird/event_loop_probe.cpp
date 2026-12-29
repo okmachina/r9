@@ -367,15 +367,16 @@ int count_live_procs() {
     std::size_t off = 0;
     while (off + 2 <= n) {
         std::size_t size = buf[off] | (static_cast<std::size_t>(buf[off + 1]) << 8);
-        // Record body: type/dev/qid/mode/times/length (41 bytes),
-        // then the name as a length-prefixed string.
-        if (size < 43 || off + 2 + size > n) fail("cxxloop: /proc record malformed");
+        // Record body: type/dev/qid/mode/times/length (39 bytes,
+        // as user/libc dir::parse_record walks it), then the name
+        // as a length-prefixed string.
+        if (size < 41 || off + 2 + size > n) fail("cxxloop: /proc record malformed");
         const unsigned char* body = buf + off + 2;
-        std::size_t name_len = body[41] | (static_cast<std::size_t>(body[42]) << 8);
-        if (43 + name_len > size) fail("cxxloop: /proc name malformed");
+        std::size_t name_len = body[39] | (static_cast<std::size_t>(body[40]) << 8);
+        if (41 + name_len > size) fail("cxxloop: /proc name malformed");
         bool numeric = name_len > 0;
         for (std::size_t i = 0; i < name_len; ++i)
-            if (body[43 + i] < '0' || body[43 + i] > '9') numeric = false;
+            if (body[41 + i] < '0' || body[41 + i] > '9') numeric = false;
         if (numeric) ++procs;
         off += 2 + size;
     }
