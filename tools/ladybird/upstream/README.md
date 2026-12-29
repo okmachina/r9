@@ -112,3 +112,39 @@ freestanding C++ headers `<concepts>`, `<limits>`, `<bit>`,
 wrapper headers. `akhello` guest proof now covers AK::String,
 StringBuilder, Utf8View and AK::Format (`String::formatted` with
 zmij float output), asserted in aarch64 smoke.
+
+## LibTextCodec closure (#176)
+
+11 files under `LibTextCodec/`, byte-identical to the pinned commit
+(verified by git blob hash against the pin): the C++ layer
+(`Decoder.h/.cpp`, `Encoder.h/.cpp`, `Forward.h`, upstream
+`CMakeLists.txt` for provenance) and the Rust crate
+(`Rust/Cargo.toml`, `Rust/build.rs`, `Rust/cbindgen.toml`,
+`Rust/src/lib.rs`, `Rust/src/streaming_decoder.rs`). Same
+BSD-2-Clause licence as above; every file keeps its copyright
+header.
+
+Upstream's core is that Rust crate over `encoding_rs` 0.8.44 (the
+WHATWG Encoding Standard; no ICU). It uses std — `catch_unwind`,
+`Vec`, `sync::Once`, `thread::panicking`, `process::abort` — plus
+path dependencies on `AK/Rust`, `Libraries/RustAllocator`,
+`Meta/RustBuildSupport` and `Libraries/RustPanic.rs` /
+`RustDemangle.rs`, none of which are vendored here. r9 has no Rust
+std target yet, so the crate is vendored for provenance and its FFI
+contract but **not compiled**.
+
+What runs instead, hand-written and labelled in
+`tools/ladybird/textcodec_shim/`: `RustFFI.h` (declarations matching
+the Rust `#[no_mangle]` signatures and symbol names, standing in
+for upstream's cbindgen output), `LibTextCodec/Export.h` (empty
+`TEXTCODEC_API`, as CMake's `generate_export_header` emits for a
+static target), and `textcodec_shim.cpp` implementing the four FFI
+functions for UTF-8, UTF-16LE, UTF-16BE and windows-1252 with
+WHATWG label matching and replacement/fatal error handling. Every
+other WHATWG encoding fails cleanly (no decoder / `false`) rather
+than returning wrong bytes; see `GAPS.md`. The upstream C++
+`Decoder`/`Encoder` — BOM sniffing, output-encoding mapping,
+isomorphic decode/encode — is the real code and runs in the
+`akhello` aarch64 guest proof (UTF-8 replacement and fatal mode,
+UTF-16LE/BE decode, BOM sniff, windows-1252 decode/encode with
+unmappable reporting, isomorphic round-trip).

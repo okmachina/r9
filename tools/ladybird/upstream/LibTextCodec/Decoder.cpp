@@ -1,0 +1,224 @@
+/*
+ * Copyright (c) 2020, Andreas Kling <andreas@ladybird.org>
+ * Copyright (c) 2022, Jelle Raaijmakers <jelle@ladybird.org>
+ * Copyright (c) 2023, Sam Atkins <atkinssj@serenityos.org>
+ * Copyright (c) 2024, Simon Wanner <simon@skyrising.xyz>
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+#include <AK/StringBuilder.h>
+#include <AK/Utf16StringBuilder.h>
+#include <LibTextCodec/Decoder.h>
+#include <RustFFI.h>
+
+namespace TextCodec {
+
+namespace {
+
+struct DecodeContext {
+    StringBuilder builder;
+    ErrorOr<void> result {};
+};
+
+struct Utf16DecodeContext {
+    Utf16StringBuilder builder;
+};
+
+void append_decoded_bytes(void* context, u8 const* data, size_t length)
+{
+    auto& decode_context = *static_cast<DecodeContext*>(context);
+    if (decode_context.result.is_error())
+        return;
+    decode_context.result = decode_context.builder.try_append(StringView { data, length });
+}
+
+void append_decoded_utf16(void* context, u16 const* data, size_t length)
+{
+    auto& decode_context = *static_cast<Utf16DecodeContext*>(context);
+    decode_context.builder.append(Utf16View { reinterpret_cast<char16_t const*>(data), length });
+}
+
+}
+
+Optional<Decoder> decoder_for(StringView label)
+{
+    auto encoding = get_standardized_encoding(label);
+    return encoding.has_value() ? Decoder { *encoding } : Optional<Decoder> {};
+}
+
+Optional<Decoder> decoder_for(Utf16View label)
+{
+    auto encoding = get_standardized_encoding(label);
+    return encoding.has_value() ? Decoder { *encoding } : Optional<Decoder> {};
+}
+
+Optional<StringView> get_standardized_encoding(StringView encoding)
+{
+    u8 const* encoding_name = nullptr;
+    size_t encoding_name_length = 0;
+    auto succeeded = FFI::textcodec_rust_get_standardized_encoding(
+        reinterpret_cast<u8 const*>(encoding.characters_without_null_termination()),
+        encoding.length(),
+        &encoding_name,
+        &encoding_name_length);
+    if (!succeeded) {
+        // NB: Pages often give an empty label, such as <script charset="">. That is not worth logging.
+        if (!encoding.trim_whitespace().is_empty())
+            dbgln("TextCodec: Unrecognized encoding: {}", encoding);
+        return {};
+    }
+    return StringView { encoding_name, encoding_name_length };
+}
+
+Optional<StringView> get_standardized_encoding(Utf16View encoding)
+{
+    if (!encoding.is_ascii()) {
+        dbgln("TextCodec: Unrecognized encoding: {}", encoding);
+        return {};
+    }
+
+    if (encoding.has_latin1_storage()) {
+        auto ascii = encoding.ascii_span();
+        return get_standardized_encoding(StringView { ascii.data(), ascii.size() });
+    }
+
+    StringBuilder builder;
+    for (auto code_point : encoding)
+        builder.append(static_cast<char>(code_point));
+    auto ascii_string = builder.to_string_without_validation();
+    return get_standardized_encoding(ascii_string.bytes_as_string_view());
+}
+
+ErrorOr<String> Decoder::to_utf8(ReadonlyBytes input, ErrorMode error_mode) const
+{
+    DecodeContext context { .builder = StringBuilder(input.size()) };
+    auto succeeded = FFI::textcodec_rust_decode_to_utf8(
+        reinterpret_cast<u8 const*>(m_encoding.characters_without_null_termination()),
+        m_encoding.length(),
+        input.data(),
+        input.size(),
+        error_mode == ErrorMode::Fatal,
+        &context,
+        append_decoded_bytes);
+    if (!succeeded)
+        return Error::from_string_literal("Failed to decode input");
+    TRY(context.result);
+    return context.builder.to_string_without_validation();
+}
+
+ErrorOr<Utf16String> Decoder::to_utf16(ReadonlyBytes input) const
+{
+    // OPTIMIZATION: Decode UTF-8 with simdutf, which validates while converting and replaces ill-formed sequences as
+    //               the Encoding Standard's UTF-8 decoder does. Like the FFI path below, this keeps a leading BOM.
+    if (m_encoding == "UTF-8"sv)
+        return Utf16String::from_utf8_with_replacement_character(StringView { input }, Utf16String::WithBOMHandling::No);
+
+    Utf16DecodeContext context { .builder = Utf16StringBuilder(input.size()) };
+    auto succeeded = FFI::textcodec_rust_decode_to_utf16(
+        reinterpret_cast<u8 const*>(m_encoding.characters_without_null_termination()),
+        m_encoding.length(),
+        input.data(),
+        input.size(),
+        &context,
+        append_decoded_utf16);
+    if (!succeeded)
+        return Error::from_string_literal("Failed to decode input");
+    return context.builder.to_string();
+}
+
+// https://encoding.spec.whatwg.org/#bom-sniff
+static Optional<StringView> bom_sniff(ReadonlyBytes input)
+{
+    // 1. Let BOM be the result of peeking 3 bytes from ioQueue, converted to a byte sequence.
+    // 2. For each of the rows in the table below, starting with the first one and going down,
+    //    if BOM starts with the bytes given in the first column, then return the encoding given
+    //    in the cell in the second column of that row. Otherwise, return null.
+
+    // Byte Order Mark | Encoding
+    // --------------------------
+    // 0xEF 0xBB 0xBF  | UTF-8
+    // 0xFE 0xFF       | UTF-16BE
+    // 0xFF 0xFE       | UTF-16LE
+    auto bom = StringView { input };
+    if (bom.starts_with("\xEF\xBB\xBF"sv))
+        return "UTF-8"sv;
+    if (bom.starts_with("\xFE\xFF"sv))
+        return "UTF-16BE"sv;
+    if (bom.starts_with("\xFF\xFE"sv))
+        return "UTF-16LE"sv;
+    return {};
+}
+
+// https://encoding.spec.whatwg.org/#decode
+static Decoder decoder_for_decode(Decoder fallback_decoder, ReadonlyBytes& input)
+{
+    // 1. Let BOMEncoding be the result of BOM sniffing ioQueue.
+    // 2. If BOMEncoding is non-null:
+    if (auto bom_encoding = bom_sniff(input); bom_encoding.has_value()) {
+        // 1. Set encoding to BOMEncoding.
+        // 2. Read three bytes from ioQueue, if BOMEncoding is UTF-8; otherwise read two bytes. (Do nothing with those bytes.)
+        input = input.slice(*bom_encoding == "UTF-8"sv ? 3 : 2);
+        return *decoder_for(*bom_encoding);
+    }
+    return fallback_decoder;
+}
+
+// https://encoding.spec.whatwg.org/#decode
+ErrorOr<String> decode_to_utf8(ReadonlyBytes input, Decoder fallback_decoder, ErrorMode error_mode)
+{
+    auto decoder = decoder_for_decode(fallback_decoder, input);
+
+    // 3. Process a queue with an instance of encoding’s decoder, ioQueue, output, and "replacement".
+    // 4. Return output.
+    // NB: XML documents decode with the fatal error mode instead.
+    return decoder.to_utf8(input, error_mode);
+}
+
+// https://encoding.spec.whatwg.org/#decode
+ErrorOr<Utf16String> decode_to_utf16(ReadonlyBytes input, Decoder fallback_decoder)
+{
+    auto decoder = decoder_for_decode(fallback_decoder, input);
+    return decoder.to_utf16(input);
+}
+
+// https://encoding.spec.whatwg.org/#get-an-output-encoding
+StringView get_output_encoding(StringView encoding)
+{
+    // 1. If encoding is replacement or UTF-16BE/LE, then return UTF-8.
+    if (encoding.is_one_of_ignoring_ascii_case("replacement"sv, "utf-16le"sv, "utf-16be"sv))
+        return "UTF-8"sv;
+
+    // 2. Return encoding.
+    return encoding;
+}
+
+// https://infra.spec.whatwg.org/#isomorphic-decode
+String isomorphic_decode(StringView input)
+{
+    // To isomorphic decode a byte sequence input, return a string whose code point length is equal to input’s length
+    // and whose code points have the same values as the values of input’s bytes, in the same order.
+    // NB: This is essentially spec-speak for "Decode as ISO-8859-1 / Latin-1".
+    StringBuilder builder(input.length());
+
+    for (auto byte : input.bytes())
+        builder.append_code_point(byte);
+
+    return builder.to_string_without_validation();
+}
+
+// https://infra.spec.whatwg.org/#isomorphic-decode
+Utf16String isomorphic_decode_to_utf16(StringView input)
+{
+    // To isomorphic decode a byte sequence input, return a string whose code point length is equal to input’s length
+    // and whose code points have the same values as the values of input’s bytes, in the same order.
+    // NB: This is essentially spec-speak for "Decode as ISO-8859-1 / Latin-1".
+    Utf16StringBuilder builder(input.length());
+
+    for (auto byte : input.bytes())
+        builder.append_code_point(byte);
+
+    return builder.to_string();
+}
+
+}
