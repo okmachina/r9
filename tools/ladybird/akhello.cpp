@@ -53,6 +53,11 @@
 // (CMakeLists.txt); LengthUnit + ratio/classification only, no
 // Length TU, CSSOM or layout yet.
 #include <LibWeb/CSS/Units.h>
+// LibWeb CSS Keyword (#276): generated/LibWeb/CSS/Keyword.h is a
+// build product of the pinned upstream generator over vendored
+// Keywords.json (CMakeLists.txt); keyword table + name mapping
+// only, no CSS parser, CSSOM or style computation yet.
+#include <LibWeb/CSS/Keyword.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -977,6 +982,66 @@ extern "C" void main(int, char const* const*)
             "Units is_viewport_relative wrong");
     }
     print_line("akhello: LibWeb CSS Units ok (generated Units.h/cpp, no Length/CSSOM/layout)");
+    // LibWeb CSS Keyword (#276): generated Keyword.cpp from the
+    // pinned generator + Keywords.json (780 keywords at the pin).
+    // Name lookup is ASCII case-insensitive in both StringView and
+    // Utf16View forms, unknown/empty names yield no keyword, and
+    // the reverse mappings (StringView + Utf16FlyString) round-trip,
+    // including vendor-prefixed and digit-bearing names. This is
+    // not style computation: no CSS parser, CSSOM or layout runs,
+    // and Keyword::Invalid stringifies to upstream's placeholder.
+    {
+        using Web::CSS::Keyword;
+        expect(Web::CSS::keyword_from_string("auto"sv) == Keyword::Auto,
+            "Keyword from_string auto wrong");
+        expect(Web::CSS::keyword_from_string("AUTO"sv) == Keyword::Auto,
+            "Keyword from_string AUTO not case-insensitive");
+        expect(Web::CSS::keyword_from_string("-webkit-flex"sv) == Keyword::WebkitFlex,
+            "Keyword from_string -webkit-flex wrong");
+        expect(Web::CSS::keyword_from_string("a98-rgb"sv) == Keyword::A98Rgb,
+            "Keyword from_string a98-rgb wrong");
+        expect(Web::CSS::keyword_from_string("revert-layer"sv) == Keyword::RevertLayer,
+            "Keyword from_string revert-layer wrong");
+        expect(Web::CSS::keyword_from_string("zoom-in"sv) == Keyword::ZoomIn,
+            "Keyword from_string zoom-in wrong");
+        expect(!Web::CSS::keyword_from_string("not-a-keyword-xyz"sv).has_value(),
+            "Keyword from_string unknown must be empty");
+        expect(!Web::CSS::keyword_from_string(""sv).has_value(),
+            "Keyword from_string empty must be empty");
+        static constexpr char16_t inherit_units[] = u"inherit";
+        expect(Web::CSS::keyword_from_string(AK::Utf16View { inherit_units, 7 }) == Keyword::Inherit,
+            "Keyword from_string Utf16View inherit wrong");
+        static constexpr char16_t block_units[] = u"BLOCK";
+        expect(Web::CSS::keyword_from_string(AK::Utf16View { block_units, 5 }) == Keyword::Block,
+            "Keyword from_string Utf16View BLOCK not case-insensitive");
+        expect(Web::CSS::string_from_keyword(Keyword::Auto) == "auto"sv,
+            "Keyword string_from_keyword auto wrong");
+        expect(Web::CSS::string_from_keyword(Keyword::NegativeInfinity) == "-infinity"sv,
+            "Keyword string_from_keyword -infinity wrong");
+        expect(Web::CSS::string_from_keyword(Keyword::None) == "none"sv,
+            "Keyword string_from_keyword none wrong");
+        expect(Web::CSS::string_from_keyword(Keyword::Invalid) == "(invalid CSS::Keyword)"sv,
+            "Keyword string_from_keyword Invalid wrong");
+        expect(Web::CSS::utf16_fly_string_from_keyword(Keyword::Block) == "block"sv,
+            "Keyword utf16_fly_string_from_keyword block wrong");
+        expect(Web::CSS::keyword_from_string(
+                   Web::CSS::utf16_fly_string_from_keyword(Keyword::WebkitFlex).view())
+                == Keyword::WebkitFlex,
+            "Keyword fly-string round-trip wrong");
+        expect(Web::CSS::is_css_wide_keyword("inherit"sv)
+                && Web::CSS::is_css_wide_keyword("REVERT-LAYER"sv)
+                && !Web::CSS::is_css_wide_keyword("auto"sv),
+            "Keyword is_css_wide_keyword StringView wrong");
+        expect(Web::CSS::is_css_wide_keyword(AK::Utf16View { inherit_units, 7 })
+                && !Web::CSS::is_css_wide_keyword(AK::Utf16View { block_units, 5 }),
+            "Keyword is_css_wide_keyword Utf16View wrong");
+        expect(Web::CSS::is_css_wide_keyword(Keyword::Unset)
+                && Web::CSS::is_css_wide_keyword(Keyword::Initial)
+                && !Web::CSS::is_css_wide_keyword(Keyword::Auto)
+                && !Web::CSS::is_css_wide_keyword(Keyword::Invalid),
+            "Keyword is_css_wide_keyword Keyword wrong");
+    }
+    print_line("akhello: LibWeb CSS Keyword ok (generated Keyword.h/cpp, no parser/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —
