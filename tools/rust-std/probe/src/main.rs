@@ -8,9 +8,42 @@ fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.as_slice() == ["stdprobe", "random"] {
         println!("r9 std random: requesting secure entropy");
+        let mut bytes = [0x55; 32];
+        assert!(getrandom::fill(&mut bytes).is_err());
+        let fd = libc::open(c"#c/random", libc::OREAD | libc::OCEXEC);
+        assert!(fd >= 0);
+        let mut untouched = [0x55; 16];
+        assert!(libc::read(fd, &mut untouched) < 0);
+        assert!(untouched == [0x55; 16]);
+        assert_eq!(libc::close(fd), 0);
+        println!("r9 getrandom: unseeded rejected");
         let mut map = std::collections::HashMap::new();
         map.insert(1u32, 2u32);
         panic!("secure entropy unexpectedly available without a native source");
+    }
+    if args.as_slice() == ["stdprobe", "random-seeded"] {
+        let mut first = vec![0u8; 8193];
+        let mut second = vec![0u8; 8193];
+        getrandom::fill(&mut first).expect("trusted boot entropy");
+        assert!(libc::secure_random(&mut second));
+        // Smoke checks not statistical proof; these catch constant/reused output.
+        assert!(first != second);
+        assert!(libc::open(c"#c/random", libc::OWRITE) < 0);
+        let fd = libc::open(c"#c/random", libc::OREAD | libc::OCEXEC);
+        assert!(fd >= 0);
+        let mut direct = vec![0x55; 4097];
+        assert_eq!(libc::pread(fd, &mut direct, 0), 4096);
+        assert!(direct[4096] == 0x55);
+        let mut next = vec![0; 4096];
+        assert_eq!(libc::pread(fd, &mut next, 0), 4096);
+        assert!(direct[..4096] != next);
+        assert_eq!(libc::close(fd), 0);
+        assert!(first.iter().any(|&b| b != 0));
+        let mut map = std::collections::HashMap::new();
+        map.insert(1u32, 2u32);
+        assert_eq!(map.get(&1), Some(&2));
+        println!("r9 std and getrandom: seeded native entropy ok");
+        return;
     }
     assert_eq!(args, ["stdprobe", "native"]);
     let mut v = Vec::new();
@@ -37,3 +70,6 @@ fn main() {
     assert!(std::io::stderr().write_all(b"closed native fd").is_err());
     println!("r9 std io error: ok");
 }
+
+#[path = "../../getrandom-r9.rs"]
+mod getrandom_r9;

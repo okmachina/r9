@@ -105,6 +105,9 @@ el1:	// In EL1
 	adrp	x0, stacktop
 	add	x0, x0, #:lo12:stacktop
 	mov	sp, x0
+	// Reserve a 32-byte boot entropy handoff on the same physical stack.
+	sub	sp, sp, #32
+	mov	x1, sp
 
 	mov	x0, x27			// DTB pointer
 	bl	pre_mmu_init
@@ -126,6 +129,8 @@ higher_half:
 	// higher half, we can set up the initial stack using the virtual address.
 	ldr	x0, =stacktop
 	mov	sp, x0
+	sub	sp, sp, #32
+	mov	x1, sp
 
 	// Jump to rust, passing the DTB's physical address
 	mov	x0, x27

@@ -86,6 +86,39 @@ impl<'a> DeviceTree<'a> {
         FdtHeader::new(dtb_buf, false).map(|header| Self { data: dtb_buf, header })
     }
 
+    /// Consume the trusted bootloader's 32-byte /chosen/rng-seed property
+    /// before the DTB is mapped read-only. The property is never exposed
+    /// to userspace. All-zero, missing, duplicate and non-32-byte seeds
+    /// fail closed. The caller supplies an initialized zeroed output.
+    pub fn take_rng_seed(data: &mut [u8], out: &mut [u8; 32]) {
+        out.fill(0);
+        let (start, len) = {
+            let Ok(tree) = DeviceTree::new(data) else { return };
+            let Some(root) = tree.root() else { return };
+            let mut chosen = tree.children(&root).filter(|n| tree.node_name(n) == Some("chosen"));
+            let Some(node) = chosen.next() else { return };
+            if chosen.next().is_some() {
+                return;
+            }
+            let mut seeds =
+                tree.properties(&node).filter(|p| tree.property_name(p) == Some("rng-seed"));
+            let Some(prop) = seeds.next() else { return };
+            if seeds.next().is_some() || tree.property_value_bytes(&prop).is_none() {
+                return;
+            }
+            (tree.header.off_dt_struct as usize + prop.value_start, prop.value_len)
+        };
+        let Some(bytes) = data.get_mut(start..start + len) else { return };
+        if bytes.len() == out.len() {
+            // FDT property payload bytes are initialized by the bootloader.
+            out.copy_from_slice(bytes);
+        }
+        for byte in bytes {
+            // SAFETY: property bytes are exclusively borrowed and writable.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+    }
+
     /// Return slice containing `structs` area in FDT
     fn structs(&self) -> &[mem::MaybeUninit<u8>] {
         let start = self.header.off_dt_struct as usize;
@@ -760,6 +793,82 @@ impl Range {
                 }
                 None
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seed_tests {
+    use super::*;
+    use std::vec::Vec;
+
+    // Minimal spec-conformant DTB with a root /chosen node and arbitrary
+    // rng-seed properties. No fixture seed enters the kernel generator.
+    fn dtb(properties: &[&[u8]]) -> Vec<u8> {
+        let mut tree = Vec::new();
+        let word = |v: &mut Vec<u8>, n: u32| v.extend(n.to_be_bytes());
+        word(&mut tree, 1);
+        word(&mut tree, 0);
+        word(&mut tree, 1);
+        tree.extend(b"chosen\0\0");
+        for data in properties {
+            word(&mut tree, 3);
+            word(&mut tree, data.len() as u32);
+            word(&mut tree, 0);
+            tree.extend(*data);
+            tree.resize(align4(tree.len()), 0);
+        }
+        word(&mut tree, 2);
+        word(&mut tree, 2);
+        word(&mut tree, 9);
+        let strings = b"rng-seed\0";
+        let mut blob = Vec::new();
+        for n in [
+            0xd00dfeed,
+            (56 + tree.len() + strings.len()) as u32,
+            56,
+            (56 + tree.len()) as u32,
+            40,
+            17,
+            16,
+            0,
+            strings.len() as u32,
+            tree.len() as u32,
+        ] {
+            word(&mut blob, n);
+        }
+        blob.resize(56, 0);
+        blob.extend(tree);
+        blob.extend(strings);
+        blob
+    }
+
+    #[test]
+    fn seed_consumed_and_zeroed_once() {
+        let seed = [0x9c; 32];
+        let mut blob = dtb(&[&seed]);
+        let mut out = [0; 32];
+        DeviceTree::take_rng_seed(&mut blob, &mut out);
+        assert_eq!(out, seed);
+        let tree = DeviceTree::new(&blob).unwrap();
+        let chosen = tree.children(&tree.root().unwrap()).next().unwrap();
+        let p = tree.property(&chosen, "rng-seed").unwrap();
+        assert!(
+            unsafe { tree.property_value_bytes(&p).unwrap().assume_init_ref() }
+                .iter()
+                .all(|&b| b == 0)
+        );
+        DeviceTree::take_rng_seed(&mut blob, &mut out);
+        assert_eq!(out, [0; 32]);
+    }
+
+    #[test]
+    fn absent_short_and_duplicate_seed_not_accepted() {
+        let s = [7; 32];
+        for properties in [&[][..], &[&s[..31]][..], &[&s[..], &s[..]][..]] {
+            let mut out = [0xff; 32];
+            DeviceTree::take_rng_seed(&mut dtb(properties), &mut out);
+            assert_eq!(out, [0; 32]);
         }
     }
 }

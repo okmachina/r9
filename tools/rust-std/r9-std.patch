@@ -75,15 +75,18 @@
          mod linux;
 --- /dev/null
 +++ b/std/src/sys/random/r9.rs
-@@ -0,0 +1,13 @@
-+// Until a secure native entropy device exists, terminate without supplying
-+// bytes or a predictable HashMap seed. This restricted target has no unwind.
-+pub fn fill_bytes(_: &mut [u8]) {
+@@ -0,0 +1,16 @@
++// Native device, never a predictable fallback.
++pub fn fill_bytes(buf: &mut [u8]) {
 +    unsafe extern "C" {
++        fn r9_std_secure_random(p: *mut u8, len: usize) -> bool;
 +        fn r9_std_write(fd: i32, p: *const u8, len: usize) -> isize;
 +        fn r9_std_exit(code: i32) -> !;
 +    }
-+    let message = b"r9 secure randomness unavailable (native entropy device not implemented)\n";
++    if unsafe { r9_std_secure_random(buf.as_mut_ptr(), buf.len()) } {
++        return;
++    }
++    let message = b"r9 secure randomness unavailable\n";
 +    unsafe {
 +        r9_std_write(2, message.as_ptr(), message.len());
 +        r9_std_exit(1)

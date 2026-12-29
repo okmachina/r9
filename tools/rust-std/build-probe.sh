@@ -37,7 +37,7 @@ if [ "$("$RUSTC" --print sysroot)" != "$isolated" ]; then
     exit 1
 fi
 unset RUSTFLAGS
-export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s\037%s\037%s\037%s' -C "link-arg=-T$root/user/lib/user.ld" -C link-arg=-zmax-page-size=4096 -C link-arg=--strip-debug)"
+export CARGO_ENCODED_RUSTFLAGS="$(printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s' --cfg 'getrandom_backend="custom"' -C "link-arg=-T$root/user/lib/user.ld" -C link-arg=-zmax-page-size=4096 -C link-arg=--strip-debug)"
 cd "$here/probe"
 # Cargo's json-target-spec opt-in and restricted_std feature are deliberate;
 # this target does not claim a complete standard library port.

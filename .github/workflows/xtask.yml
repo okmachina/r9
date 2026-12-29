@@ -135,8 +135,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install QEMU and clang
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld cmake patch
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld cmake patch device-tree-compiler
       - name: Lint experimental std guest
         run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
       - name: Native Rust std guest smoke
         run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --verbose
+      - name: Native secure entropy guest smoke
+        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --entropy-smoke --verbose

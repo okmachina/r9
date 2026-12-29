@@ -727,6 +727,47 @@ unsafe extern "C" fn r9_std_read(fd: i32, p: *mut u8, len: usize) -> isize {
 unsafe extern "C" fn r9_std_write(fd: i32, p: *const u8, len: usize) -> isize {
     unsafe { pwrite_raw(fd, p, len, -1) }
 }
+/// Fill the entire output from the native console random device. Direct
+/// # names don't cross mounts, so a replaced /dev can't substitute bytes.
+pub fn secure_random(buf: &mut [u8]) -> bool {
+    // SAFETY: buf is a valid writable slice.
+    unsafe { secure_random_raw(buf.as_mut_ptr(), buf.len()) }
+}
+
+/// # Safety
+/// The caller must supply a writable range of len bytes (possibly uninitialized).
+unsafe fn secure_random_raw(p: *mut u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let fd = open(c"#c/random", OREAD | OCEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let mut done = 0;
+    while done < len {
+        // SAFETY: the caller guarantees the entire buffer; done < len.
+        let n = unsafe { pread_raw(fd, p.add(done), len - done, -1) };
+        if n <= 0 || n as usize > len - done {
+            break;
+        }
+        done += n as usize;
+    }
+    let _ = close(fd);
+    if done != len {
+        // Do not return partially filled output as entropy.
+        unsafe { p.write_bytes(0, len) };
+        return false;
+    }
+    true
+}
+
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_secure_random(p: *mut u8, len: usize) -> bool {
+    unsafe { secure_random_raw(p, len) }
+}
+
 #[cfg(target_os = "r9")]
 #[unsafe(no_mangle)]
 extern "C" fn r9_std_errno() -> i32 {

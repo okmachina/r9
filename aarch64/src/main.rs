@@ -179,9 +179,10 @@ fn print_stacks() {
 /// dtb_pa is the physical address of the DTB structure, which is mapped at
 /// KZERO + dtb_pa.
 #[unsafe(no_mangle)]
-pub extern "C" fn main9(dtb_pa: usize) {
+pub extern "C" fn main9(dtb_pa: usize, seed: &mut [u8; 32]) {
     mach::init();
     trap::init();
+    port::entropy::init(seed);
 
     // Nothing needs the boot identity map in ttbr0_el1 any more.  Replace it
     // with the empty user root, so low addresses, including null, fault.
@@ -218,6 +219,19 @@ pub extern "C" fn main9(dtb_pa: usize) {
     println!();
     println!("r9 from the Internet");
     println!("DTB found at: {:#x}", dtb_va);
+    if port::entropy::available() {
+        let root = dt.root().expect("boot entropy FDT root");
+        let chosen = dt
+            .children(&root)
+            .find(|n| dt.node_name(n) == Some("chosen"))
+            .expect("boot entropy chosen");
+        let prop = dt.property(&chosen, "rng-seed").expect("boot entropy property");
+        let bytes = dt.property_value_bytes(&prop).expect("boot entropy bytes");
+        // SAFETY: the bootloader provided the initialized property, which
+        // pre_mmu_init cleared in place before it became read-only.
+        assert!(bytes.len() == 32 && unsafe { bytes.assume_init_ref() }.iter().all(|&b| b == 0));
+        println!("boot entropy: initialized, handoff cleared");
+    }
     println!("midr_el1: {:?}", MidrEl1::read());
     println!("Counter frequency: {} Hz", port::clock::frequency().expect("no clock"));
     println!("sctlr_el1: {:#x}", {
@@ -530,7 +544,15 @@ fn stdprobe_random_start() {
 }
 
 #[cfg(feature = "std-smoke")]
+fn stdprobe_random_seeded_start() {
+    exec(STDPROBE, &[b"stdprobe", b"random-seeded"])
+}
+
+#[cfg(feature = "std-smoke")]
 fn run_std_random() -> bool {
+    if port::entropy::available() {
+        return run_program("stdprobe-random-seeded", stdprobe_random_seeded_start);
+    }
     let Ok(p) = port::proc::newproc::<Aarch64>(stdprobe_random_start) else { return false };
     let status = port::proc::run(p);
     if status != b"std program error" {
