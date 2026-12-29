@@ -37,6 +37,30 @@
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
 #include <LibGC/Ptr.h>
+// LibGfx groundwork (#233): pinned upstream Color header closure
+// (AK/Math.h + LibIPC/Forward.h declarations only) and the first
+// LibGfx TU in the guest, RasterizerData.cpp. No Color.cpp (its
+// IPC codec/to_string surface is declared, not linkable, until
+// Dot's LibIPC #216), no Point/Rect/Size (generated IPC codecs),
+// no Bitmap/Font/rendering — upstream/GAPS.md.
+#include <LibGfx/AffineTransform.h>
+#include <LibGfx/Color.h>
+#include <LibGfx/ColorFilterType.h>
+#include <LibGfx/CompositingAndBlendingOperator.h>
+#include <LibGfx/ExportFormat.h>
+#include <LibGfx/Forward.h>
+#include <LibGfx/FourCC.h>
+#include <LibGfx/GradientInterpolation.h>
+#include <LibGfx/InterpolationColorSpace.h>
+#include <LibGfx/Matrix4x4.h>
+#include <LibGfx/PixelRange.h>
+#include <LibGfx/RasterizerData.h>
+#include <LibGfx/ScalingMode.h>
+#include <LibGfx/StrokeStyle.h>
+#include <LibGfx/Vector3.h>
+#include <LibGfx/WindingRule.h>
+
+extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 
 #include <compare>
 #include <errno.h>
@@ -126,6 +150,25 @@ struct ProbeValue : GC::NanBoxedValue {
         value.m_value.encoded = GC::CANON_NAN_BITS;
         return value;
     }
+};
+
+// Pinned upstream LibGfx RasterizerData (#233): a derived probe
+// whose destructor count proves both destruction paths — the
+// Rust-owned void* slot destroyed through the real
+// RasterizerData.cpp TU (ladybird_gfx_rasterizer_data_destroy)
+// and RasterizerDataSlot<T> (AK::call_once + OwnPtr). This is
+// not a font, typeface or image frame; no rasterizer exists yet.
+int probe_rasterizer_destroyed = 0;
+
+struct ProbeRasterizerData final : Gfx::RasterizerData {
+    explicit ProbeRasterizerData(int value)
+        : value(value)
+    {
+    }
+
+    ~ProbeRasterizerData() override { ++probe_rasterizer_destroyed; }
+
+    int value;
 };
 
 } // namespace
@@ -707,6 +750,233 @@ extern "C" void main(int, char const* const*)
         expect(!action_ran, "Thread action ran without a thread");
     }
     print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread try_start ENOSYS (no thread started)");
+
+    // LibGfx groundwork (#233): upstream Color value arithmetic
+    // (header-only; Color.cpp/IPC codec not linkable yet, #216),
+    // AffineTransform/FloatMatrix4x4 identity, FourCC, the small
+    // enum headers, and RasterizerData through the real TU.
+    // Only builtin-lowered AK/Math ops run here (rint via
+    // round_to); ladybird_math_* transcendentals are declared
+    // in AK/MathFunctions.h, not provided — GAPS.md.
+    {
+        using Gfx::Color;
+
+        Color color { 10, 20, 30 };
+        expect(color.red() == 10 && color.green() == 20 && color.blue() == 30
+                && color.alpha() == 255 && color.value() == 0xff0a141eu,
+            "LibGfx Color channels/value wrong");
+        expect(Color { Color::Red } == Color(255, 0, 0)
+                && Color { Color::Transparent }.alpha() == 0
+                && Color { Color::White } == Color(255, 255, 255),
+            "LibGfx Color named colours wrong");
+        // from_rgba swaps the outer bytes into BGRA8888 value
+        // order (0xAARRGGBB); from_bgra takes the value as-is.
+        expect(Color::from_rgba(0x44332211) == Color(0x11, 0x22, 0x33, 0x44)
+                && Color::from_bgra(0x44112233) == Color(0x11, 0x22, 0x33, 0x44),
+            "LibGfx Color from_rgba/from_bgra wrong");
+
+        // blend: opaque black under half-alpha white is mid grey;
+        // transparent destination / transparent source short-circuit.
+        expect(Color(0, 0, 0).blend(Color(255, 255, 255, 128))
+                == Color(128, 128, 128, 255),
+            "LibGfx Color blend wrong");
+        expect(Color { Color::Transparent }.blend(Color(1, 2, 3, 4))
+                == Color(1, 2, 3, 4),
+            "LibGfx Color blend over transparent wrong");
+        expect(Color(9, 8, 7).blend(Color(1, 2, 3, 0)) == Color(9, 8, 7),
+            "LibGfx Color blend of transparent source wrong");
+
+        // interpolate: equal alphas, straight channel mix,
+        // round_to<u8>(127.5) == 128 (rint, ties to even).
+        expect(Color(0, 0, 0).interpolate(Color(255, 255, 255), 0.5f)
+                == Color(128, 128, 128, 255),
+            "LibGfx Color interpolate wrong");
+        expect(Color(0, 0, 0).interpolate(Color(255, 255, 255), 0.0f)
+                == Color(0, 0, 0),
+            "LibGfx Color interpolate weight 0 wrong");
+
+        // mixed_with with differing alphas takes the premultiplied
+        // path: opaque red mixed halfway to transparent blue stays
+        // red at half alpha, it does not go purple.
+        expect(Color(255, 0, 0, 255).mixed_with(Color(0, 0, 255, 0), 0.5f)
+                == Color(255, 0, 0, 128),
+            "LibGfx Color mixed_with premultiplied wrong");
+        expect(Color(0, 0, 0).mixed_with(Color(255, 255, 255), 0.5f)
+                == Color(128, 128, 128, 255),
+            "LibGfx Color mixed_with equal alpha wrong");
+
+        expect(color.with_alpha(128) == Color(10, 20, 30, 128),
+            "LibGfx Color with_alpha unpremultiplied wrong");
+        expect(color.with_alpha(128, Gfx::AlphaType::Premultiplied)
+                == Color(5, 10, 15, 128),
+            "LibGfx Color with_alpha premultiplied wrong");
+        expect(Gfx::is_valid_alpha_type(0) && Gfx::is_valid_alpha_type(1)
+                && !Gfx::is_valid_alpha_type(2),
+            "LibGfx is_valid_alpha_type wrong");
+
+        // lightened: 1.2x per channel, clamped at 255, alpha kept.
+        expect(Color(100, 150, 250, 200).lightened() == Color(120, 180, 255, 200),
+            "LibGfx Color lightened wrong");
+
+        // Runtime-fed arithmetic (Dot review): the cases above are
+        // mostly constants, which the compiler could in principle
+        // fold. Feed blend/interpolate/mixed_with/with_alpha/
+        // lightened channels, alphas, weights and amount through
+        // volatile storage so the header arithmetic itself must run
+        // in the guest; expected values are the exact results of
+        // the upstream formulas for these inputs. This still only
+        // proves the builtin-lowered ops those formulas use (rint
+        // via round_to in interpolate/mixed_with); no
+        // ladybird_math_* transcendental is claimed.
+        {
+            volatile u8 blend_dst[] = { 10, 20, 30, 200 };
+            volatile u8 blend_src[] = { 200, 100, 50, 100 };
+            // General blend path (neither alpha 0 nor 255):
+            // d = 255*(200+100) - 200*100 = 56500, a = d/255 = 221.
+            expect(Color(blend_dst[0], blend_dst[1], blend_dst[2], blend_dst[3])
+                    .blend(Color(blend_src[0], blend_src[1], blend_src[2], blend_src[3]))
+                    == Color(95, 56, 39, 221),
+                "LibGfx Color runtime blend wrong");
+
+            volatile u8 interp_from[] = { 10, 20, 30, 40 };
+            volatile u8 interp_to[] = { 200, 210, 220, 230 };
+            volatile float interp_weight = 0.25f;
+            expect(Color(interp_from[0], interp_from[1], interp_from[2], interp_from[3])
+                    .interpolate(
+                        Color(interp_to[0], interp_to[1], interp_to[2], interp_to[3]),
+                        interp_weight)
+                    == Color(58, 68, 78, 88),
+                "LibGfx Color runtime interpolate wrong");
+
+            volatile u8 mixed_from[] = { 200, 0, 0, 200 };
+            volatile u8 mixed_to[] = { 0, 0, 200, 100 };
+            volatile float mixed_weight = 0.5f;
+            // Differing alphas: premultiplied path, mixed alpha 150.
+            expect(Color(mixed_from[0], mixed_from[1], mixed_from[2], mixed_from[3])
+                    .mixed_with(
+                        Color(mixed_to[0], mixed_to[1], mixed_to[2], mixed_to[3]),
+                        mixed_weight)
+                    == Color(133, 0, 67, 150),
+                "LibGfx Color runtime mixed_with wrong");
+
+            volatile u8 alpha_color[] = { 102, 51, 204 };
+            volatile u8 runtime_alpha = 100;
+            Color runtime_color { alpha_color[0], alpha_color[1], alpha_color[2] };
+            expect(runtime_color.with_alpha(runtime_alpha)
+                    == Color(102, 51, 204, 100),
+                "LibGfx Color runtime with_alpha unpremultiplied wrong");
+            expect(runtime_color.with_alpha(runtime_alpha, Gfx::AlphaType::Premultiplied)
+                    == Color(40, 20, 80, 100),
+                "LibGfx Color runtime with_alpha premultiplied wrong");
+
+            volatile u8 light_color[] = { 100, 180, 40, 77 };
+            volatile float lighten_amount = 1.5f;
+            expect(Color(light_color[0], light_color[1], light_color[2], light_color[3])
+                    .lightened(lighten_amount)
+                    == Color(150, 255, 60, 77),
+                "LibGfx Color runtime lightened wrong");
+        }
+
+        expect(Color(0, 0, 0).distance_squared_to(Color(0, 0, 0)) == 0.0f
+                && Color(0, 0, 0).distance_squared_to(Color(255, 255, 255)) == 1.0f,
+            "LibGfx Color distance_squared_to wrong");
+
+        // AffineTransform default is identity (a..f = 1,0,0,1,0,0).
+        Gfx::AffineTransform affine;
+        expect(affine.a() == 1.0f && affine.b() == 0.0f && affine.c() == 0.0f
+                && affine.d() == 1.0f && affine.e() == 0.0f && affine.f() == 0.0f,
+            "LibGfx AffineTransform identity wrong");
+
+        auto matrix = Gfx::FloatMatrix4x4::identity();
+        bool identity = true;
+        for (size_t row = 0; row < 4; ++row)
+            for (size_t column = 0; column < 4; ++column)
+                identity = identity
+                    && matrix[row, column] == (row == column ? 1.0f : 0.0f);
+        expect(identity, "LibGfx FloatMatrix4x4 identity wrong");
+        matrix[0, 1] = 2.0f;
+        expect(matrix[0, 1] == 2.0f && matrix[1, 0] == 0.0f,
+            "LibGfx FloatMatrix4x4 element access wrong");
+
+        Gfx::FloatVector3 vector { 1.0f, 2.0f, 3.0f };
+        expect(vector.x == 1.0f && vector.y == 2.0f && vector.z == 3.0f,
+            "LibGfx FloatVector3 wrong");
+
+        Gfx::FourCC fourcc { "RGBA" };
+        expect(fourcc.to_u32() == 0x52474241u
+                && Gfx::FourCC::from_u32(0x52474241u) == fourcc
+                && Gfx::FourCC { "BGRA" } < fourcc,
+            "LibGfx FourCC wrong");
+
+        // Small enum headers parse and carry upstream values.
+        Gfx::GradientInterpolationMethod gradient;
+        expect(gradient.type == Gfx::GradientInterpolationMethod::Type::Rectangular
+                && gradient.rectangular_color_space == Gfx::RectangularColorSpace::Oklab
+                && gradient.polar_color_space == Gfx::PolarColorSpace::Oklch
+                && gradient.hue_interpolation_method
+                    == Gfx::HueInterpolationMethod::Shorter,
+            "LibGfx GradientInterpolationMethod defaults wrong");
+        expect(static_cast<int>(Gfx::CompositingAndBlendingOperator::Normal) == 1
+                && Gfx::ScalingMode::Bilinear != Gfx::ScalingMode::NearestNeighbor
+                && Gfx::WindingRule::EvenOdd != Gfx::WindingRule::Nonzero
+                && Gfx::CapStyle::Round != Gfx::CapStyle::Butt
+                && Gfx::JoinStyle::Bevel != Gfx::JoinStyle::Miter
+                && Gfx::InterpolationColorSpace::SRGB
+                    != Gfx::InterpolationColorSpace::LinearRGB
+                && Gfx::ColorFilterType::Sepia != Gfx::ColorFilterType::Brightness
+                && Gfx::PixelRange::Extended != Gfx::PixelRange::Standard
+                && static_cast<int>(Gfx::ExportFormat::RGBA8888) == 9
+                && Gfx::ExportFlags::PremultiplyAlpha == 1
+                && Gfx::ExportFlags::FlipY == 2,
+            "LibGfx enum headers wrong");
+
+        // RasterizerData: ensure into a Rust-owned void* slot
+        // (made once, same object on re-ask), then destroy through
+        // the real RasterizerData.cpp TU — first LibGfx TU linked.
+        expect(probe_rasterizer_destroyed == 0, "LibGfx probe destroyed early");
+        void* slot = nullptr;
+        int makes = 0;
+        auto& ensured = Gfx::ensure_rasterizer_data<ProbeRasterizerData>(slot,
+            [&makes] {
+                ++makes;
+                return AK::make<ProbeRasterizerData>(42);
+            });
+        expect(makes == 1 && ensured.value == 42 && slot == &ensured,
+            "LibGfx ensure_rasterizer_data wrong");
+        auto& ensured_again = Gfx::ensure_rasterizer_data<ProbeRasterizerData>(slot,
+            [&makes] {
+                ++makes;
+                return AK::make<ProbeRasterizerData>(7);
+            });
+        expect(makes == 1 && &ensured_again == &ensured && ensured_again.value == 42,
+            "LibGfx ensure_rasterizer_data re-made data");
+        ladybird_gfx_rasterizer_data_destroy(slot);
+        slot = nullptr;
+        expect(probe_rasterizer_destroyed == 1,
+            "LibGfx rasterizer_data_destroy did not run derived dtor");
+
+        // RasterizerDataSlot<T>: AK::call_once (AK/Once.h) makes
+        // it once; OwnPtr destroys it at scope exit.
+        {
+            Gfx::RasterizerDataSlot<ProbeRasterizerData> data_slot;
+            int slot_makes = 0;
+            auto& held = data_slot.get([&slot_makes] {
+                ++slot_makes;
+                return AK::make<ProbeRasterizerData>(11);
+            });
+            auto& held_again = data_slot.get([&slot_makes] {
+                ++slot_makes;
+                return AK::make<ProbeRasterizerData>(13);
+            });
+            expect(slot_makes == 1 && held.value == 11 && &held_again == &held,
+                "LibGfx RasterizerDataSlot wrong");
+            expect(probe_rasterizer_destroyed == 1,
+                "LibGfx RasterizerDataSlot destroyed early");
+        }
+        expect(probe_rasterizer_destroyed == 2,
+            "LibGfx RasterizerDataSlot did not destroy at scope exit");
+    }
+    print_line("akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

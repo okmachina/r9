@@ -1044,7 +1044,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 138] = [
+const SERVE_OUTPUT: [&str; 139] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1158,6 +1158,9 @@ const SERVE_OUTPUT: [&str; 138] = [
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).
     "akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread try_start ENOSYS (no thread started)",
+    // LibGfx groundwork (#233): Color header closure + first LibGfx
+    // TU (RasterizerData.cpp) in the guest; no Bitmap/Font/rendering.
+    "akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

@@ -491,3 +491,49 @@ calls the actual sparse pool and card-table FFI. This leaves actual
 HeapRegion/BlockAllocator publication, registered base copies, Member
 barrier and collection to #210. The production WebCommon/RustFFI,
 CSS/IDL/IPC generators and DOM embedding remain separate.
+
+## LibGfx groundwork (#233)
+
+Vendored and linked as described in `README.md` here. Honest
+limits, nothing stubbed silently:
+
+- **No `LibGfx/Color.cpp`.** It includes `<LibIPC/Encoder.h>` /
+  `<LibIPC/Decoder.h>` (Dot's #216), so everything `Color.h`
+  declares out-of-line is declared, not linkable: `to_string`,
+  `to_utf16_string_without_alpha`, `serialize_a_srgb_value`,
+  `to_byte_string`, `from_string`, `from_named_css_color_string`,
+  `suggested_foreground_color`, `relative_luminance`,
+  `contrast_ratio`, the `AK::Formatter<Gfx::Color>` and the IPC
+  `encode`/`decode` specializations. Only the header-inline value
+  arithmetic runs. `LibIPC/Forward.h` here is declarations only;
+  no Encoder/Decoder/Message exists on r9 yet.
+- **No Point/Rect/Size.** `LibGfx/{Point,Rect,Size}.h`
+  unconditionally include generated `LibGfx/{Point,Rect,Size}
+  Codecs.h` (`compile_ipc` in upstream `LibGfx/CMakeLists.txt`,
+  vendored for provenance). That generation is IPC-codec
+  territory (#216); no codec header was hand-faked, so geometry
+  types — and everything including them (CornerRadii, PathData,
+  Palette, ColorSpace, …) — wait for it.
+- **No Bitmap/Font/ImageFormats/HarfBuzz/`libgfx_rust`, no
+  rendering.** Upstream LibGfx links LibCore/LibCrypto/
+  LibFileSystem/LibTextCodec/LibIPC/LibUnicode, JPEG, HarfBuzz
+  and the Rust crate (see the vendored CMakeLists.txt); none of
+  that is provided. `RasterizerData` is the one TU whose closure
+  (AK Atomic/Once/NonnullOwnPtr/kmalloc) is already native; the
+  probe data in akhello is not a font/typeface/image frame and
+  no rasterizer exists to ask for it.
+- **`ladybird_math_*` transcendentals declared, not provided.**
+  `AK/MathFunctions.h` declares the LLVM-libc math surface
+  (`ladybird_math_sin`, `…_pow`, `…_sincos`, …); AK/Math.h
+  templates forwarding to them will not link. Only
+  builtin-lowered ops (fabs/rint/round/sqrt/fmod/remainder,
+  ceil/floor/trunc) are usable today, and the guest proof uses
+  only `rint` (via `round_to`). Providing the transcendentals
+  honestly (LLVM libc subset or equivalent) is its own slice.
+- `AK/Once.h` is single-threaded in effect: `call_once` runs
+  over AK::Mutex and the single-thread pthread shim (#214);
+  there is no contention to arbitrate until threads land (#143).
+- Next honest steps, in order: Dot's #216 LibIPC wire groundwork
+  unblocks `Color.cpp` and the `compile_ipc` Point/Rect/Size
+  codecs; then geometry TUs, then Bitmap/Font against HarfBuzz
+  and `libgfx_rust` decisions.
