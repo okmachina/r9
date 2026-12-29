@@ -32,6 +32,8 @@ pub const PWRITE: u64 = 51;
 /// Serve a 9P tree on a connection: the next number, as Plan 9's
 /// sys.h numbers its calls, and r9's are sparse.
 pub const SERVE: u64 = 52;
+/// Wait for read-ready file descriptors (r9 extension, not Plan 9 ABI).
+pub const WAITREAD: u64 = 53;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

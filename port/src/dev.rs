@@ -44,6 +44,13 @@ pub trait Dev: Sync {
     /// devread.
     fn read(&self, c: &Arc<Chan>, buf: &mut [u8], offset: u64) -> crate::Result<u64>;
 
+    /// Nonconsuming read readiness (data, EOF or read error). Devices must
+    /// opt in and publish changes; generic files/9P have no such contract.
+    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<bool> {
+        let _ = c;
+        Err(ENOTSUP)
+    }
+
     /// Write `buf` at `offset`, and return the bytes written, as Plan 9's
     /// devwrite.
     fn write(&self, c: &Arc<Chan>, buf: &[u8], offset: u64) -> crate::Result<u64>;

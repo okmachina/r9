@@ -1466,6 +1466,8 @@ impl SmokeStep {
             ))
         } else if !has("user thread pointer context: ok") {
             Some("the guest thread pointer fork/yield/exec regression did not pass".to_string())
+        } else if !has("pipe readiness: ok") {
+            Some("the guest nonconsuming pipe readiness smoke test did not pass".to_string())
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1565,6 +1567,7 @@ impl SmokeStep {
                     );
                 }
                 println!("user thread pointer context guest smoke: ok (fork/yield/exec)");
+                println!("pipe readiness guest smoke: ok (data/cancel/timeout/EOF)");
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
                 println!("native environment and shared C/C++ exit registry guest smoke: ok");
