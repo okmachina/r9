@@ -769,8 +769,10 @@ extern "C" void main(int, char const* const*)
                 && Color { Color::Transparent }.alpha() == 0
                 && Color { Color::White } == Color(255, 255, 255),
             "LibGfx Color named colours wrong");
-        expect(Color::from_rgba(0x11223344) == Color(0x11, 0x22, 0x33, 0x44)
-                && Color::from_bgra(0x44332211) == Color(0x11, 0x22, 0x33, 0x44),
+        // from_rgba swaps the outer bytes into BGRA8888 value
+        // order (0xAARRGGBB); from_bgra takes the value as-is.
+        expect(Color::from_rgba(0x44332211) == Color(0x11, 0x22, 0x33, 0x44)
+                && Color::from_bgra(0x44112233) == Color(0x11, 0x22, 0x33, 0x44),
             "LibGfx Color from_rgba/from_bgra wrong");
 
         // blend: opaque black under half-alpha white is mid grey;
