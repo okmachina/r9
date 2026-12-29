@@ -193,6 +193,7 @@ fn main() {
                 clap::arg!(--verbose "Print commands"),
                 clap::arg!(--semihosting "Lint the kernel with its semihosting feature, as smoke --semihosting builds it"),
                 clap::arg!(--"network-smoke" "Lint opt-in GENET networking smoke"),
+                clap::arg!(--"std-smoke" "Lint opt-in restricted Rust std guest"),
             ]),
         )
         .subcommand(clap::Command::new("check").about("Runs check").args(&[
@@ -228,6 +229,7 @@ fn main() {
                         .default_value("default"),
                     clap::arg!(--verbose "Print commands"),
                     clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
+                    clap::arg!(--"std-smoke" "Run the opt-in restricted Rust std guest (requires aarch64 and semihosting)"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
                     ),
@@ -329,12 +331,33 @@ fn network_smoke(matches: &clap::ArgMatches) -> bool {
     matches.try_get_one::<bool>("network-smoke").ok().flatten().copied().unwrap_or(false)
 }
 
+fn std_smoke(matches: &clap::ArgMatches) -> bool {
+    matches.try_get_one::<bool>("std-smoke").ok().flatten().copied().unwrap_or(false)
+}
+
+/// Build the guest with the isolated Rust std PAL; do not modify installed rust-src.
+fn build_std_probe(lint: bool, verbose: bool) -> Result<PathBuf> {
+    let mut cmd = Command::new("sh");
+    cmd.arg(workspace().join("tools/rust-std/build-probe.sh"));
+    if lint {
+        cmd.arg("--lint");
+    }
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    if !annotated_status(&mut cmd)?.success() {
+        return Err("build restricted std guest failed".into());
+    }
+    Ok(workspace().join("target/r9-std-probe/stdprobe"))
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
     profile: Profile,
     semihosting: bool,
     network_smoke: bool,
+    std_smoke: bool,
     verbose: bool,
 }
 
@@ -345,9 +368,10 @@ impl BuildStep {
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
         let network_smoke = network_smoke(matches);
+        let std_smoke = std_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, network_smoke, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, std_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
@@ -356,6 +380,10 @@ impl BuildStep {
         let mut cmd = Command::new(cargo());
         cmd.arg("build");
         set_user_bin(&mut cmd, &user_bin);
+        if self.std_smoke {
+            cmd.env("R9_STD_PROBE", build_std_probe(false, self.verbose)?);
+            cmd.arg("--features").arg("aarch64/std-smoke");
+        }
 
         apply_to_build_step(
             &mut cmd,
@@ -1276,6 +1304,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 struct SmokeStep {
     qemu: QemuStep,
     network_smoke: bool,
+    std_smoke: bool,
 }
 
 impl SmokeStep {
@@ -1291,10 +1320,13 @@ impl SmokeStep {
             semihosting: semihosting(matches),
             verbose: verbose(matches),
         };
-        Self { qemu, network_smoke: network_smoke(matches) }
+        Self { qemu, network_smoke: network_smoke(matches), std_smoke: std_smoke(matches) }
     }
 
     fn validate(&self) -> Result<()> {
+        if self.std_smoke && (self.qemu.arch != Arch::Aarch64 || !self.qemu.semihosting) {
+            return Err("std-smoke requires aarch64 and semihosting".into());
+        }
         if self.network_smoke && (self.qemu.arch != Arch::Aarch64 || !self.qemu.semihosting) {
             return Err("network-smoke requires aarch64 and semihosting".into());
         }
@@ -1526,6 +1558,19 @@ impl SmokeStep {
             } else {
                 "the serve round-trip isn't right".to_string()
             })
+        } else if self.std_smoke
+            && (!before("r9 std proof: native 16", "r9 std io error: ok")
+                || !before("r9 std io error: ok", "stdprobe: exited")
+                || !before(
+                    "r9 std random: requesting secure entropy",
+                    "r9 secure randomness unavailable (native entropy device not implemented)",
+                )
+                || !before(
+                    "r9 secure randomness unavailable (native entropy device not implemented)",
+                    "stdprobe-random: rejected",
+                ))
+        {
+            Some("native restricted std guest smoke did not complete".to_string())
         } else if !before("cabi: static TLS exec reset ok", "cabi: static TLS fork and exec ok")
             || !before("cabi: static TLS fork and exec ok", "cabi: shared Rust/C/C++ heap ok")
         {
@@ -1590,6 +1635,11 @@ impl SmokeStep {
                 println!(
                     "static ELF TLS guest smoke: ok (C++ constructor, fork, failed exec, exec reset)"
                 );
+                if self.std_smoke {
+                    println!(
+                        "native restricted std guest smoke: ok (argv, allocator, stdio error, secure entropy rejection)"
+                    );
+                }
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
                 println!("native environment and shared C/C++ exit registry guest smoke: ok");
@@ -1879,6 +1929,7 @@ struct ClippyStep {
     profile: Profile,
     semihosting: bool,
     network_smoke: bool,
+    std_smoke: bool,
     verbose: bool,
 }
 
@@ -1889,12 +1940,16 @@ impl ClippyStep {
         let profile = Profile::from(matches);
         let semihosting = semihosting(matches);
         let network_smoke = network_smoke(matches);
+        let std_smoke = std_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, network_smoke, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, std_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
+        if self.std_smoke && (self.arch != Arch::Aarch64 || !self.semihosting) {
+            return Err("std-smoke requires aarch64 and semihosting".into());
+        }
         if self.network_smoke && (self.arch != Arch::Aarch64 || !self.semihosting) {
             return Err("network-smoke requires aarch64 and semihosting".into());
         }
@@ -1908,6 +1963,10 @@ impl ClippyStep {
         let mut cmd = Command::new(cargo());
         cmd.arg("clippy");
         set_user_bin(&mut cmd, &user_bin);
+        if self.std_smoke {
+            cmd.env("R9_STD_PROBE", build_std_probe(true, self.verbose)?);
+            cmd.arg("--features").arg("aarch64/std-smoke");
+        }
 
         apply_to_clippy_step(&mut cmd, &self.config);
 

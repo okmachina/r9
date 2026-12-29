@@ -1,0 +1,14 @@
+# Separate experimental target so normal workspace builds remain no_std.
+[workspace]
+[package]
+name = "r9_std_probe"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+r9-libc = { path = "../../../user/libc" }
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = false
+[profile.release]
+panic = "abort"

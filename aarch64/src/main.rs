@@ -429,6 +429,8 @@ fn run_user() -> bool {
             ok = false;
         }
     }
+    #[cfg(feature = "std-smoke")]
+    let ok = ok && run_program("stdprobe", stdprobe_start) && run_std_random();
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -501,4 +503,32 @@ fn cabismoke_start() {
 /// The shell, reading commands typed at the console until ^D.
 fn sh_start() {
     exec(SH, &[b"sh"])
+}
+
+#[cfg(feature = "std-smoke")]
+static STDPROBE: &[u8] = include_bytes!(env!("R9_STD_PROBE"));
+
+#[cfg(feature = "std-smoke")]
+fn stdprobe_start() {
+    exec(STDPROBE, &[b"stdprobe", b"native"])
+}
+
+#[cfg(feature = "std-smoke")]
+fn stdprobe_random_start() {
+    exec(STDPROBE, &[b"stdprobe", b"random"])
+}
+
+#[cfg(feature = "std-smoke")]
+fn run_std_random() -> bool {
+    let Ok(p) = port::proc::newproc::<Aarch64>(stdprobe_random_start) else { return false };
+    let status = port::proc::run(p);
+    if status != b"std program error" {
+        println!(
+            "stdprobe-random: unexpected exit {}",
+            alloc::string::String::from_utf8_lossy(&status)
+        );
+        return false;
+    }
+    println!("stdprobe-random: rejected");
+    true
 }
