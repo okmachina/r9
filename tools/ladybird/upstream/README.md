@@ -589,3 +589,32 @@ guest (not akhello, whose lane has no Rust std/`RustFFI.h`, and
 not other architectures); upstream's `allocator` feature for
 `libtextcodec_rust` is still not enabled (#194 boundary). Header/
 HeaderList now link over these wrappers in stdhttp (#250). See GAPS.md.
+
+## LibWeb CSS Units generation (#270)
+
+Three more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, verified by `cmp`
+against the pin; blob hashes `2003f7ca` Units.json, `80b9d6a1`
+generator, `f3d07e87` css_dimensions.py), BSD-2-Clause with their
+upstream copyright headers intact:
+
+    LibWeb/CSS/Units.json
+    Meta/Generators/generate_libweb_css_units.py
+    Meta/Utils/css_dimensions.py
+
+(`Meta/Utils/utils.py`, the generator's other helper, was already
+vendored byte-identical by #235.) These are the recorded generation
+inputs for `LibWeb/CSS/Units.h`/`Units.cpp`, which do not exist in
+the upstream tree: upstream `generate_css_implementation()`
+(`Meta/CMake/libweb_generators.cmake`) runs
+`invoke_py_generator("Units.cpp", "generate_libweb_css_units.py",
+CSS/Units.json, "CSS/Units.h", "CSS/Units.cpp", arguments -j
+CSS/Units.json)`. The akhello build now runs that same step into
+`generated/LibWeb/CSS/`; the generated header/TU are never checked
+in or hand-edited. The generated TU links into akhello (closure:
+AK `Utf16FlyString` + generated `LibWeb/Export.h`, both already
+native) and the guest proof asserts `LengthUnit` names,
+`ratio_between_units` absolute conversions and the
+absolute/font/container/viewport classification switches, in the
+aarch64 smoke. No `Length` TU, CSS parser, CSSOM, style
+computation or layout runs — see GAPS.md (#270).

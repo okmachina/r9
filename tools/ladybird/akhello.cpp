@@ -48,6 +48,11 @@
 // computation, painting or rendering runs yet — upstream/GAPS.md.
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/PixelUnits.h>
+// LibWeb CSS Units (#270): generated/LibWeb/CSS/Units.h is a build
+// product of the pinned upstream generator over vendored Units.json
+// (CMakeLists.txt); LengthUnit + ratio/classification only, no
+// Length TU, CSSOM or layout yet.
+#include <LibWeb/CSS/Units.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -914,6 +919,64 @@ extern "C" void main(int, char const* const*)
             "SystemColor selection light black wrong");
     }
     print_line("akhello: LibWebCommon PixelUnits + SystemColor ok (no layout/painting yet)");
+    // LibWeb CSS Units (#270): generated Units.cpp from the pinned
+    // generator + Units.json. Absolute ratios are the CSS canonical
+    // px conversions (1in = 96px, 1pc = 16px, 1pt = 4/3px,
+    // 1cm = 96/2.54px, 1mm = 96/25.4px, 1Q = 96/101.6px); the
+    // classification switches must partition font/container/
+    // viewport-relative units exactly as generated. This is not
+    // style computation: no Length, parser, CSSOM or layout runs,
+    // and ratio_between_units on a non-absolute unit is upstream
+    // VERIFY_NOT_REACHED, so it is not exercised here.
+    {
+        using Web::CSS::LengthUnit;
+        auto near = [](double got, double want) {
+            return fabs(got - want) <= 1e-12 * (1.0 + fabs(want));
+        };
+        expect(Web::CSS::to_string(LengthUnit::Px) == "px"sv, "Units to_string px wrong");
+        expect(Web::CSS::to_string(LengthUnit::Q) == "Q"sv, "Units to_string Q wrong");
+        expect(Web::CSS::to_string(LengthUnit::Rem) == "rem"sv, "Units to_string rem wrong");
+        expect(Web::CSS::to_string(LengthUnit::Cqmin) == "cqmin"sv, "Units to_string cqmin wrong");
+        expect(Web::CSS::to_string(LengthUnit::Dvmax) == "dvmax"sv, "Units to_string dvmax wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Px, LengthUnit::Px), 1.0),
+            "Units ratio px/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::In, LengthUnit::Px), 96.0),
+            "Units ratio in/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Pc, LengthUnit::Px), 16.0),
+            "Units ratio pc/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Pt, LengthUnit::Px), 4.0 / 3.0),
+            "Units ratio pt/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Cm, LengthUnit::Px), 96.0 / 2.54),
+            "Units ratio cm/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Mm, LengthUnit::Px), 96.0 / 25.4),
+            "Units ratio mm/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Q, LengthUnit::Px), 96.0 / 101.6),
+            "Units ratio Q/px wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::In, LengthUnit::Cm), 2.54),
+            "Units ratio in/cm wrong");
+        expect(near(Web::CSS::ratio_between_units(LengthUnit::Mm, LengthUnit::Cm), 0.1),
+            "Units ratio mm/cm wrong");
+        expect(Web::CSS::is_absolute(LengthUnit::Px) && Web::CSS::is_absolute(LengthUnit::In)
+                && Web::CSS::is_absolute(LengthUnit::Q) && !Web::CSS::is_absolute(LengthUnit::Em)
+                && !Web::CSS::is_absolute(LengthUnit::Vw) && !Web::CSS::is_absolute(LengthUnit::Cqw),
+            "Units is_absolute wrong");
+        expect(Web::CSS::is_font_relative(LengthUnit::Em) && Web::CSS::is_font_relative(LengthUnit::Rem)
+                && Web::CSS::is_font_relative(LengthUnit::Lh) && !Web::CSS::is_font_relative(LengthUnit::Px)
+                && !Web::CSS::is_font_relative(LengthUnit::Vh),
+            "Units is_font_relative wrong");
+        expect(Web::CSS::is_container_relative(LengthUnit::Cqw)
+                && Web::CSS::is_container_relative(LengthUnit::Cqmin)
+                && !Web::CSS::is_container_relative(LengthUnit::Vw)
+                && !Web::CSS::is_container_relative(LengthUnit::Em),
+            "Units is_container_relative wrong");
+        expect(Web::CSS::is_viewport_relative(LengthUnit::Vw) && Web::CSS::is_viewport_relative(LengthUnit::Dvh)
+                && Web::CSS::is_viewport_relative(LengthUnit::Svmax)
+                && Web::CSS::is_viewport_relative(LengthUnit::Lvmin)
+                && !Web::CSS::is_viewport_relative(LengthUnit::Cqw)
+                && !Web::CSS::is_viewport_relative(LengthUnit::Px),
+            "Units is_viewport_relative wrong");
+    }
+    print_line("akhello: LibWeb CSS Units ok (generated Units.h/cpp, no Length/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —
