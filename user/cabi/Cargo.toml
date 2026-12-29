@@ -8,9 +8,13 @@ default-target = "aarch64-unknown-none"
 
 [features]
 guest-test = []
+guest-std-probe = []
 
 [lib]
 crate-type = ["staticlib"]
 
-[target.'cfg(target_os = "none")'.dependencies]
+[target.'cfg(any(target_os = "none", target_os = "r9"))'.dependencies]
 r9-libc = { path = "../libc" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }

@@ -65,7 +65,7 @@ impl Registry {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
     use super::{Entry, Registry};
     use crate::native::{EINVAL, ENOMEM, set_errno};

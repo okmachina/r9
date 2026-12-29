@@ -260,3 +260,19 @@
 +pub fn panic_output() -> Option<Stderr> {
 +    Some(Stderr::new())
 +}
+--- a/std/src/rt.rs
++++ b/std/src/rt.rs
+@@ -209,3 +209,13 @@
+         sigpipe,
+     )
+ }
++
++// r9's native C++ launcher uses the real std initialization and cleanup.
++#[cfg(all(target_os = "r9", not(test)))]
++pub unsafe fn r9_lang_start(
++    main: &(dyn Fn() -> i32 + Sync + crate::panic::RefUnwindSafe),
++    argc: isize,
++    argv: *const *const u8,
++) -> isize {
++    lang_start_internal(main, argc, argv, 0)
++}

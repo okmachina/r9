@@ -59,3 +59,26 @@ because no secure entropy device exists. It must never reach the fallback
 panic indicating that insecure randomness was returned. The ordinary kernel,
 network, TLS and shell regression tests are retained. The dedicated CI job
 runs this opt-in guest path on pull requests alongside all ordinary checks.
+
+## C++ with native Rust std (mixed archive)
+
+The native std probe build also constructs `libr9_cabi.a` for the real
+`aarch64-unknown-r9` target, in a single Cargo dependency graph with std
+and r9-libc. The freestanding C++ program links only that archive, not
+the no_std C ABI archive in addition. The C++ launcher exports
+`r9_mixed_main(int, const char *const *)`; our Rust archive supplies the
+`main` called by native r9-libc's one `_start`. A target-scoped overlay
+wrapper calls real Rust `lang_start_internal` (initialization and
+cleanup); C++ constructors, the entry and C++ finalizers run inside its
+body. Normal return propagates zero/nonzero status using r9's native
+exit strings, and finalizers run before std flushes output. As before,
+immediate C or Rust exits and aborts do not promise Rust cleanup and the
+underlying restricted std still does not imply threads or entropy.
+
+The std-smoke guest runs both successful and nonzero-return cases. The
+mixed fixture calls Rust std from a C++ constructor, entry and destructor,
+checks native argv, allocates with Rust std, frees with C, verifies C
+reuse and releases via Rust std, and checks exact lifecycle markers and
+the failure status. The native C ABI's `strlen` is supplied by r9-libc
+on the r9 target (one definition), so no duplicated implementation,
+startup, allocator or compiler runtime is linked.

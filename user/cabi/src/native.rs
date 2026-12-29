@@ -31,6 +31,7 @@ extern "C" fn __errno_location() -> *mut c_int {
 }
 
 /// Caller provides a valid, NUL-terminated C string.
+#[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     let mut len = 0;
@@ -41,6 +42,11 @@ unsafe extern "C" fn strlen(s: *const c_char) -> usize {
         len += 1;
     }
     len
+}
+
+#[cfg(target_os = "r9")]
+unsafe extern "C" {
+    fn strlen(s: *const c_char) -> usize;
 }
 
 #[unsafe(no_mangle)]

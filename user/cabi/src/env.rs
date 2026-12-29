@@ -35,7 +35,7 @@ fn normalize_value(value: &mut [u8]) {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
     use super::{NAME_MAX, VALUE_MAX, normalize_value, path_for};
     use crate::native::{EINVAL, EIO, EOVERFLOW, set_errno};
