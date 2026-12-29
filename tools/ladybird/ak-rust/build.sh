@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/Cargo.lock" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -63,3 +63,50 @@ grep -q "Type:.*EXEC" "$cache/stdak.readelf"
 grep -q "Machine:.*AArch64" "$cache/stdak.readelf"
 grep -q "LOAD" "$cache/stdak.readelf"
 mv "$cache/stdak.tmp" "$cache/stdak"
+
+# A single native std/C ABI/AK/LibTextCodec static archive. The generated
+# cbindgen header comes from this exact Cargo build, never a handwritten ABI.
+"$cargo_bin" -Zjson-target-spec -Zbuild-std=std,panic_abort \
+    -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_textcodec \
+    --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
+    --message-format=json-render-diagnostics > "$cache/textcodec-build.json"
+header_dir=$(python3 - "$cache/textcodec-build.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+items = []
+for line in Path(sys.argv[1]).read_text().splitlines():
+    entry = json.loads(line)
+    if entry.get("reason") == "build-script-executed" and "libtextcodec_rust" in entry.get("package_id", ""):
+        items.append(Path(entry["out_dir"]))
+assert len(items) == 1 and (items[0] / "RustFFI.h").is_file(), items
+print(items[0])
+PYTHON
+)
+if [ "${1:-}" = --lint ]; then
+    "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p r9_ak_textcodec \
+        --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
+fi
+cxx=
+for candidate in clang++-23 clang++-19 clang++-18 clang++-17 clang++; do
+    if command -v "$candidate" >/dev/null 2>&1; then cxx=$candidate; break; fi
+done
+[ -n "$cxx" ] || { echo "clang++ required for actual native TextCodec fixture" >&2; exit 1; }
+ladybird="$root/tools/ladybird"
+"$cxx" --target=aarch64-unknown-none -ffreestanding -fno-exceptions -frtti \
+    -fno-stack-protector -std=c++23 -nostdinc -nostdinc++ \
+    -isystem "$("$cxx" -print-resource-dir)/include" \
+    -I"$ladybird/include" -I"$ladybird/cabi/include" -I"$header_dir" -Wall -Wextra -Werror -O2 \
+    -nostdlib -static -fuse-ld=lld -Wl,-m,aarch64elf -Wl,-zmax-page-size=4096 \
+    -Wl,--gc-sections -Wl,-u,_start -Wl,--strip-debug -T"$root/user/lib/user.ld" \
+    "$here/textcodec.cpp" "$ladybird/cxx_runtime.cpp" \
+    "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_ak_textcodec.a" -o "$cache/stdcodec.tmp"
+readelf -h -l "$cache/stdcodec.tmp" > "$cache/stdcodec.readelf"
+grep -q "Type:.*EXEC" "$cache/stdcodec.readelf"
+grep -q "Machine:.*AArch64" "$cache/stdcodec.readelf"
+grep -q "LOAD" "$cache/stdcodec.readelf"
+readelf -sW "$cache/stdcodec.tmp" > "$cache/stdcodec.symbols"
+for symbol in _start main strlen malloc free r9_std_allocate textcodec_rust_get_standardized_encoding textcodec_rust_decode_to_utf8 textcodec_rust_decode_to_utf16 textcodec_rust_encode_from_utf8; do
+    awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdcodec.symbols"
+done
+mv "$cache/stdcodec.tmp" "$cache/stdcodec"

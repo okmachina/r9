@@ -11,7 +11,7 @@ guest-test = []
 guest-std-probe = []
 
 [lib]
-crate-type = ["staticlib"]
+crate-type = ["staticlib", "rlib"]
 
 [target.'cfg(any(target_os = "none", target_os = "r9"))'.dependencies]
 r9-libc = { path = "../libc" }

@@ -46,7 +46,7 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -57,6 +57,36 @@ edition = "2024"
 [dependencies]
 ak = {{ path = "../AK/Rust" }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
+[lints]
+workspace = true
+''')
+
+# The real LibTextCodec Rust crate uses an optional allocator feature.
+# Do not enable it: r9's native std and C ABI already share one heap.
+replace(source / "Libraries/LibTextCodec/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
+# The native target is panic=abort. Its actual std runtime aborts, so
+# there is no unwind to mark in the unlinked C++ panic hook.
+panic = source / "Libraries/RustPanic.rs"
+replace(panic, '    fn ladybird_rust_panic_will_abort();', '    #[cfg(not(all(target_os = "r9", panic = "abort")))]\n    fn ladybird_rust_panic_will_abort();')
+replace(panic, '#[allow(dead_code)]\npub fn abort_on_panic', '''#[cfg(all(target_os = "r9", panic = "abort"))]
+pub fn abort_on_panic<F: FnOnce() -> R, R>(f: F) -> R { f() }
+
+#[cfg(not(all(target_os = "r9", panic = "abort")))]
+#[allow(dead_code)]
+pub fn abort_on_panic''')
+mixed = source / "r9-mixed"
+(mixed / "src").mkdir(parents=True, exist_ok=True)
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes())
+(mixed / "Cargo.toml").write_text(f'''[package]
+name = "r9_ak_textcodec"
+version = "0.1.0"
+edition = "2024"
+[lib]
+crate-type = ["staticlib"]
+[dependencies]
+r9-cabi = {{ path = "{(native.parent / "cabi").as_posix()}" }}
+libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
+ak = {{ path = "../AK/Rust" }}
 [lints]
 workspace = true
 ''')
