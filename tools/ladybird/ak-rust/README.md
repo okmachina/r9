@@ -308,3 +308,27 @@ over r9's native shared allocator; no second heap is installed. The
 existing allocator-api2 alloc-only dependency overlay is retained.
 Both native std-smoke lanes require the exact tokenizer marker before
 guest exit.
+
+## Actual LibWeb CSS syntax lexer (#225)
+
+Builds pinned upstream `libweb_css_syntax` and real
+`libwebcommon_rust` Infra modules on the native std target. The checked
+scratch overlay adds a default `full` feature that retains WebCommon's
+original module/dependency graph for ordinary consumers, while CSS
+selects a no-default-features dependency for Infra only. The existing
+Infra implementations remain unchanged; C++ FFI header generation is
+skipped only for the Infra-only feature selection. The lockfile may
+resolve optional LibIPC/LibCore dependencies, but CI inspects the actual
+Cargo build messages and requires both CSS and WebCommon to have no
+enabled features and that neither native LibIPC nor LibCore is built.
+The CSS crate's standalone fly-string test feature is not enabled.
+
+The guest runs the genuine lexer and input/value helpers, with assertions
+for escaped identifiers, comment/whitespace flags, signed dimensions,
+percentages, ID hashes, escaped strings, URL and malformed URL/string
+tokens, EOF, CRLF preprocessing and component-boundary whitespace
+(including whitespace inside an unclosed function). The latter calls
+the actual WebCommon Infra helper. This is CSS lexical tokenization,
+not production fly-string interning, complete CSS parser/component tree,
+computed styles, layout or rendering. Both native std smoke lanes
+require the marker.

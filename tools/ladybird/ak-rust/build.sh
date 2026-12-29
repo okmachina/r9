@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -78,12 +78,22 @@ python3 - "$cache/native-rust-build.json" <<'PYTHON'
 import json, sys
 from pathlib import Path
 items = {"libunicode_rust": [], "libhttp_rust": [], "liburl_rust": []}
+# CSS lexing uses the genuine infra-only WebCommon dependency, not a
+# transport port or standalone C++ fly-string test implementation.
+css_features = {}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
+    if entry.get("reason") == "compiler-artifact":
+        name = entry["target"]["name"]
+        assert name not in ("libipc_rust", "libcore_rust"), name
+        if name in ("libwebcommon_rust", "libweb_css_syntax"):
+            css_features[name] = entry["features"]
     if entry.get("reason") == "build-script-executed":
         for name in items:
             if name in entry.get("package_id", ""):
                 items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
+assert css_features == {"libwebcommon_rust": [], "libweb_css_syntax": []}, css_features
+print("Native CSS build: real WebCommon infra-only feature boundary; no LibIPC/LibCore compiled")
 for name, symbols in {
     "libunicode_rust": ("icu_iso_date_to_calendar_date", "icu_calendar_date_to_iso_date"),
     "libhttp_rust": ("http_is_token", "http_header_list_extract_length"),
@@ -96,7 +106,7 @@ for name, symbols in {
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p libcompress_rust -p libweb_html_tokenizer -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p libjs_parser -p libgc_rust -p libcompress_rust -p libweb_html_tokenizer -p libweb_css_syntax -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
