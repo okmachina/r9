@@ -1,0 +1,8 @@
+// Freestanding C++ subset for r9 (#170): C header in std::, hand-written wrapper, not libc++.
+#pragma once
+#include <stdlib.h>
+namespace std {
+using ::malloc; using ::calloc; using ::realloc; using ::aligned_alloc;
+using ::free; using ::abort; using ::getenv; using ::setenv;
+using ::atexit; using ::exit; using ::_Exit;
+} // namespace std

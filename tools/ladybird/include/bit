@@ -1,0 +1,44 @@
+// Freestanding C++ subset for r9 (#170): bit_cast/endian/counting
+// from compiler builtins. Hand-written, not libc++.
+#pragma once
+#include <type_traits>
+namespace std {
+enum class endian {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    little = 0, big = 1, native = little
+#else
+    little = 0, big = 1, native = big
+#endif
+};
+template <typename To, typename From>
+constexpr To bit_cast(From const& from) noexcept {
+    static_assert(sizeof(To) == sizeof(From));
+    return __builtin_bit_cast(To, from);
+}
+template <typename T> constexpr int countl_zero(T x) noexcept {
+    if (x == 0) return static_cast<int>(sizeof(T) * 8);
+    if constexpr (sizeof(T) <= sizeof(unsigned int))
+        return __builtin_clz(static_cast<unsigned int>(x)) - static_cast<int>(sizeof(unsigned int) * 8 - sizeof(T) * 8);
+    else
+        return __builtin_clzll(static_cast<unsigned long long>(x));
+}
+template <typename T> constexpr int countr_zero(T x) noexcept {
+    if (x == 0) return static_cast<int>(sizeof(T) * 8);
+    if constexpr (sizeof(T) <= sizeof(unsigned int))
+        return __builtin_ctz(static_cast<unsigned int>(x));
+    else
+        return __builtin_ctzll(static_cast<unsigned long long>(x));
+}
+template <typename T> constexpr int popcount(T x) noexcept {
+    if constexpr (sizeof(T) <= sizeof(unsigned int))
+        return __builtin_popcount(static_cast<unsigned int>(x));
+    else
+        return __builtin_popcountll(static_cast<unsigned long long>(x));
+}
+template <typename T> constexpr T byteswap(T x) noexcept {
+    if constexpr (sizeof(T) == 2) return static_cast<T>(__builtin_bswap16(static_cast<unsigned short>(x)));
+    else if constexpr (sizeof(T) == 4) return static_cast<T>(__builtin_bswap32(static_cast<unsigned int>(x)));
+    else if constexpr (sizeof(T) == 8) return static_cast<T>(__builtin_bswap64(static_cast<unsigned long long>(x)));
+    else return x;
+}
+} // namespace std
