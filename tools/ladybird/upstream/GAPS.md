@@ -415,3 +415,14 @@ limits, nothing stubbed silently:
 - Next honest step is Dot's #143 (shared-memory procs, TPIDR_EL0,
   rendezvous/futex); after it, `pthread_create` becomes real,
   ThreadPool links, and this section shrinks.
+
+## Actual LibWeb CSS syntax lexer native closure (#225)
+
+The pinned CSS lexer now runs over the actual WebCommon Infra
+implementation, using an explicit infra-only Cargo feature boundary
+rather than replacing WebCommon or pretending native LibIPC exists.
+Full/default WebCommon still retains its upstream dependency and
+module graph; the probe excludes that graph, its C++ FFI generation,
+and CSS standalone fly-string test helpers. Actual build metadata
+asserts that LibIPC and LibCore are not compiled. No CSS parser
+embedding, style computation, layout or rendering is claimed.

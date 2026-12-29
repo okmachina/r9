@@ -1692,6 +1692,13 @@ impl SmokeStep {
             Some("actual LibWeb HTML tokenizer guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibWeb CSS lexer: preprocessing, escaped identifiers, dimensions, percentages, hash, string, URL, malformed tokens and Infra whitespace ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibWeb CSS lexer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1835,6 +1842,7 @@ impl SmokeStep {
                     println!(
                         "actual LibWeb HTML tokenizer guest smoke: ok (standalone names, no DOM)"
                     );
+                    println!("actual LibWeb CSS lexer guest smoke: ok (tokens, preprocessing, real Infra helpers; no style computation)");
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {
                         println!(

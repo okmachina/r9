@@ -10,6 +10,8 @@ use r9_native as _;
 mod compress_probe;
 #[path = "html-probe.rs"]
 mod html_probe;
+#[path = "css-probe.rs"]
+mod css_probe;
 #[path = "gc-probe.rs"]
 mod gc_probe;
 #[path = "getrandom-r9.rs"]
@@ -158,6 +160,7 @@ fn main() {
     gc_probe::gc_region_probe();
     compress_probe::compress_fixture();
     html_probe::html_fixture();
+    css_probe::css_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
