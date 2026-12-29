@@ -19,7 +19,7 @@ extern crate alloc;
 use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
 use core::ptr;
-use libc::{OCEXEC, OWRITE, close, exec, exits, fork, open, rerrstr, wait};
+use libc::{OCEXEC, OWRITE, close, exec, exits, fork, open, rerrstr, sleep, wait};
 use sys::EXEC;
 
 mod namespace;
@@ -90,6 +90,28 @@ fn fp_zero() -> bool {
     q.iter().all(|&r| r == 0) && fpcr == 0 && fpsr == 0
 }
 
+// r9 currently has no ELF TLS allocator or shared-memory threads. Test
+// only the architectural thread pointer: zero on fresh/exec entry, the
+// actual register inherited by fork, isolated across scheduler switches.
+const PARENT_TP: u64 = 0x1234_5678_9abc_def0;
+const CHILD_TP: u64 = 0xfedc_ba98_7654_3210;
+
+fn get_tp() -> u64 {
+    let value;
+    // SAFETY: EL0 may read its own thread pointer register.
+    unsafe {
+        core::arch::asm!("mrs {value}, tpidr_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn set_tp(value: u64) {
+    // SAFETY: this program has no TLS and owns its writable EL0 register.
+    unsafe {
+        core::arch::asm!("msr tpidr_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Check that exec of `name` with `argv` fails with `want`.
 fn fails(name: &CStr, argv: &[&CStr], want: &str) {
     if exec(name, argv) != -1 {
@@ -125,19 +147,36 @@ fn the_failures() {
     fails(c"/bin/echo", &[big], "virtual memory allocation failed");
 }
 
-/// Fork a child that execs this program with OCEXEC and FP state to lose,
+/// Fork a child that execs this program with OCEXEC, FP state and a thread pointer to lose,
 /// and check its exit names the file.
 fn the_child() {
+    set_tp(PARENT_TP);
     let pid = fork();
     if pid < 0 {
         exits("exectest: fork");
     }
     if pid == 0 {
+        if get_tp() != PARENT_TP {
+            exits("exectest: fork lost live thread pointer");
+        }
+        set_tp(CHILD_TP);
+        for _ in 0..4 {
+            sleep(0);
+            if get_tp() != CHILD_TP {
+                exits("exectest: child thread pointer changed across yield");
+            }
+        }
         if open(c"#c/cons", OWRITE | OCEXEC) != 3 || open(c"#c/cons", OWRITE) != 4 {
             exits("exectest: open");
         }
         exec_dirty(c"/bin/exectest", &[c"x".as_ptr(), c"child".as_ptr(), ptr::null()]);
         exits("exectest: exec");
+    }
+    for _ in 0..4 {
+        sleep(0);
+        if get_tp() != PARENT_TP {
+            exits("exectest: parent thread pointer changed across yield");
+        }
     }
     let Some(w) = wait() else {
         exits("exectest: wait");
@@ -146,6 +185,10 @@ fn the_child() {
     if w.pid != pid || w.msg() != alloc::format!("exectest {pid}: child").as_bytes() {
         exits("exectest: the child's exit");
     }
+    if get_tp() != PARENT_TP {
+        exits("exectest: parent thread pointer changed across wait");
+    }
+    set_tp(0);
 }
 
 /// Whether this is the child: its one argument is "child".
@@ -157,6 +200,9 @@ fn is_child(argc: usize, argv: *const *const u8) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: usize, argv: *const *const u8) {
     let fp_zero = fp_zero();
+    if get_tp() != 0 {
+        exits("exectest: thread pointer survived fresh process/exec");
+    }
     if is_child(argc, argv) {
         if !fp_zero {
             exits("exectest: FP state survived exec");
@@ -166,7 +212,11 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
         }
         exits("child");
     }
+    set_tp(PARENT_TP);
     the_failures();
+    if get_tp() != PARENT_TP {
+        exits("exectest: failed exec cleared thread pointer");
+    }
     the_child();
     pipe::smoke();
     namespace::smoke();

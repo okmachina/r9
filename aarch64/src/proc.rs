@@ -248,6 +248,32 @@ impl ProcArch for Aarch64 {
         }
     }
 
+    fn user_tp_read() -> u64 {
+        #[cfg(not(test))]
+        {
+            let value;
+            // SAFETY: TPIDR_EL0 is user-readable/writable state; the
+            // kernel does not use it except on fatal stack overflow.
+            unsafe {
+                core::arch::asm!("mrs {value}, tpidr_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+            }
+            value
+        }
+        #[cfg(test)]
+        {
+            0
+        }
+    }
+
+    #[cfg_attr(test, expect(unused_variables, reason = "host tests have no user thread pointer"))]
+    fn user_tp_write(value: u64) {
+        #[cfg(not(test))]
+        // SAFETY: TPIDR_EL0 is user state, not a kernel pointer.
+        unsafe {
+            core::arch::asm!("msr tpidr_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+        }
+    }
+
     /// wfi ends on a pending IRQ even with IRQs masked: an IRQ is a wakeup
     /// event regardless of PSTATE.I (Arm ARM DDI 0487 M.d, D1.7.2.1).
     fn idle() {

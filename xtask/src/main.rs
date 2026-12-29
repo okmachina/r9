@@ -1464,6 +1464,8 @@ impl SmokeStep {
                 "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
                 fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
             ))
+        } else if !has("user thread pointer context: ok") {
+            Some("the guest thread pointer fork/yield/exec regression did not pass".to_string())
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
         } else if !factor_exact {
@@ -1562,6 +1564,7 @@ impl SmokeStep {
                         "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
                     );
                 }
+                println!("user thread pointer context guest smoke: ok (fork/yield/exec)");
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
                 println!("native environment and shared C/C++ exit registry guest smoke: ok");
