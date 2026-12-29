@@ -1647,12 +1647,15 @@ impl SmokeStep {
         {
             Some("native mixed Rust/C++ std guest smoke did not complete".to_string())
         } else if self.std_smoke
-            && !before(
+            && (!before(
                 "r9 actual AK Rust: native zone decommit/recommit, zeroed memory, secondary stack, Unicode decode, monotonic clock ok",
+                "r9 actual libjs_abi: NaN-box tags, builtin ids, locations, helper-call and direct-getter descriptors ok (no JS executed)",
+            ) || !before(
+                "r9 actual libjs_abi: NaN-box tags, builtin ids, locations, helper-call and direct-getter descriptors ok (no JS executed)",
                 "stdak: exited",
-            )
+            ))
         {
-            Some("actual AK/Rust native guest smoke did not complete".to_string())
+            Some("actual AK/Rust + libjs_abi native guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",

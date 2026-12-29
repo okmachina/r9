@@ -40,13 +40,15 @@ replace(ak / "build.rs", '    if env::var_os("LADYBIRD_LINKS_AK").is_some()', ' 
 replace(ak / "src/row_block.rs", ".fetch_update(", ".try_update(")
 for name in ["region-r9.rs", "clock-r9.rs"]:
     (ak / "src" / name).write_bytes((here / name).read_bytes())
+# libjs_abi (Libraries/LibJS/ABI) is added as a workspace member only;
+# its sources and manifest are not modified (byte-identical at the pin).
 # Keep upstream workspace lints and pinned Cargo.lock, not its unrelated
 # members. Cargo will retain only the dependency closure when locking.
 manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -58,6 +60,7 @@ edition = "2024"
 ak = {{ path = "../AK/Rust" }}
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
+libjs_abi = {{ path = "../Libraries/LibJS/ABI" }}
 # ICU provider's debug fallback pulls std::eprintln on non-none targets.
 # Select its real no_std log facade instead, retaining debug assertions.
 icu_provider = {{ version = "=2.4.0", default-features = false, features = ["logging"] }}
