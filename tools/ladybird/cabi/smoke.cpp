@@ -22,6 +22,18 @@ extern "C" bool r9_fd_test_wait(int);
 extern "C" int r9_fd_test_exec_cloexec(int, int);
 extern "C" [[noreturn]] void r9_fd_test_exit();
 extern "C" int r9_secure_random(void*, size_t);
+// cabi's fchmod/stat (fd.rs); no sys/stat.h in the cabi
+// headers, and struct stat is r9's own layout (mode, size,
+// atime, mtime, ino — keep in sync with fd.rs).
+extern "C" int fchmod(int, unsigned);
+extern "C" int stat(const char*, void*);
+struct r9_stat {
+    unsigned st_mode;
+    long st_size;
+    long st_atime;
+    long st_mtime;
+    unsigned long st_ino;
+};
 extern "C" int r9_fd_test_pipe(int*, int*);
 
 namespace {
@@ -376,6 +388,56 @@ void fd_flags_test() {
     check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
               memcmp(bytes, "sentinel!", 9) == 0 && close(fd) == 0,
           "sentinel survives ftruncate refusals");
+    // fchmod gates differently from ftruncate: a path-only
+    // or closed descriptor refuses EBADF before fwstat (an
+    // O_PATH fwstat on a proc file would reach devproc's
+    // procmode change), while an ordinary read-only
+    // descriptor may change the mode where the tree
+    // permits. #p/<pid>/ctl's stat mode is the procmode,
+    // so the change — and its absence — are observable.
+    {
+        // No getpid/snprintf in the cabi archive: read the
+        // pid from #c/pid and build "#p/<pid>/ctl" by hand.
+        char ctl_path[64] = "#p/";
+        fd = open("#c/pid", O_RDONLY);
+        check(fd >= 3, "fchmod pid open");
+        char pid_text[32] = {};
+        int pid_len = read(fd, pid_text, sizeof pid_text - 1);
+        check(pid_len > 0 && close(fd) == 0, "fchmod pid read");
+        int at = 3;
+        // #c/pid is right-aligned in NUMSIZE with a trailing
+        // space (devcons): copy the digits, skip the padding.
+        for (int i = 0; i < pid_len; ++i)
+            if (pid_text[i] >= '0' && pid_text[i] <= '9')
+                ctl_path[at++] = pid_text[i];
+        check(at > 3, "fchmod pid digits");
+        for (const char* suffix = "/ctl"; *suffix; ++suffix)
+            ctl_path[at++] = *suffix;
+        ctl_path[at] = '\0';
+        r9_stat before {};
+        check(stat(ctl_path, &before) == 0, "fchmod ctl stat before");
+        unsigned procmode = before.st_mode & 0777;
+        fd = open(ctl_path, O_RDONLY | O_PATH);
+        check(fd >= 3, "fchmod path-only open");
+        errno = 0;
+        check(fchmod(fd, 0600) == -1 && errno == EBADF, "fchmod path-only refused");
+        check(close(fd) == 0, "fchmod path-only close");
+        r9_stat after {};
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == procmode,
+              "fchmod path-only changed procmode");
+        fd = open(ctl_path, O_RDONLY);
+        check(fd >= 3 && close(fd) == 0, "fchmod closed setup");
+        errno = 0;
+        check(fchmod(fd, 0600) == -1 && errno == EBADF, "fchmod closed refused");
+        fd = open(ctl_path, O_RDONLY);
+        check(fd >= 3, "fchmod readonly open");
+        check(fchmod(fd, 0640) == 0, "fchmod readonly allowed");
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == 0640,
+              "fchmod readonly procmode applied");
+        check(fchmod(fd, procmode) == 0 && close(fd) == 0, "fchmod restore procmode");
+        check(stat(ctl_path, &after) == 0 && (after.st_mode & 0777) == procmode,
+              "fchmod procmode restored");
+    }
     // r9_secure_random(NULL, 0) is a no-op, not UB.
     check(r9_secure_random(nullptr, 0) == 0, "secure random null zero");
     errno = 0;

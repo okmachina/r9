@@ -245,6 +245,21 @@ pub(super) fn ftruncate_gate(access: Option<i32>, path_only: bool) -> Result<(),
     }
 }
 
+/// Whether fchmod may issue its fwstat mode change: any
+/// descriptor the kernel proves open, read-only included
+/// (POSIX allows fchmod on a read-only descriptor where
+/// the tree permits), but never a path-only one — an
+/// O_PATH descriptor must not mutate metadata, and on
+/// #p/<pid>/status the fwstat would reach devproc's
+/// procmode change. Unknown access metadata rejects.
+/// Pure, host-testable.
+pub(super) fn fchmod_gate(access: Option<i32>, path_only: bool) -> Result<(), i32> {
+    match access {
+        Some(_) if !path_only => Ok(()),
+        _ => Err(9), // EBADF
+    }
+}
+
 /// Map a Plan 9 error string onto the errno LibCore checks for.
 /// r9 name errors quote the offending name before the device error,
 /// so match on the suffix, as stdio's missing check does.
@@ -274,7 +289,7 @@ pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
 mod native {
     use super::{
         EACCES, EISDIR, ENOTDIR, FdInfo, access_from_dup_mode, errno_from_errstr, fd_listing_info,
-        ftruncate_gate, nonblocking_supported, plan_open,
+        fchmod_gate, ftruncate_gate, nonblocking_supported, plan_open,
     };
     use crate::native::{EBADF, EINVAL, EIO, ENOSYS, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
@@ -963,6 +978,16 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn fchmod(fd: c_int, mode: c_uint) -> c_int {
+        // As ftruncate, prove the descriptor before the
+        // metadata fwstat — but read-only is allowed here;
+        // only path-only and unknown/closed descriptors
+        // refuse, touching nothing.
+        let access = dup_info(fd).map(|(access, _, _)| access);
+        // SAFETY: single-threaded ABI.
+        let path_only = unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) };
+        if let Err(error) = fchmod_gate(access, path_only) {
+            return fail(error, -1);
+        }
         let record = libc::nulldir(mode & 0o777);
         if libc::fwstat(fd, &record) < 0 { fail_from_errstr(-1) } else { 0 }
     }
@@ -1226,6 +1251,17 @@ mod tests {
         assert_eq!(ftruncate_gate(Some(0), true), Err(9));
         assert_eq!(ftruncate_gate(None, false), Err(9));
         assert_eq!(ftruncate_gate(None, true), Err(9));
+        // fchmod differs only in the read-only case: any
+        // proven-open non-path descriptor may change mode
+        // where the tree permits; path-only and unknown
+        // metadata refuse EBADF before fwstat.
+        assert_eq!(fchmod_gate(Some(0), false), Ok(()));
+        assert_eq!(fchmod_gate(Some(1), false), Ok(()));
+        assert_eq!(fchmod_gate(Some(2), false), Ok(()));
+        assert_eq!(fchmod_gate(Some(0), true), Err(9));
+        assert_eq!(fchmod_gate(Some(2), true), Err(9));
+        assert_eq!(fchmod_gate(None, false), Err(9));
+        assert_eq!(fchmod_gate(None, true), Err(9));
     }
 
     #[test]

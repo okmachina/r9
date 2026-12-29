@@ -263,7 +263,9 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   descriptor (or unknown access metadata) refuses EBADF
   and touches nothing, since Plan 9 metadata operations
   do not themselves enforce POSIX truncate restrictions
-  on a mounted length-changing tree.
+  on a mounted length-changing tree. fchmod's fwstat is
+  gated likewise except that read-only is allowed where
+  the tree permits; O_PATH and unknown/closed refuse.
 - `AK::fill_with_random` reads the native secure random device
   (#c/random via libc::secure_random, #174/#201) and aborts if
   entropy is unavailable rather than supply predictable bytes.
