@@ -1,0 +1,64 @@
+#pragma once
+#include <cstddef>
+namespace std {
+template <typename CharT>
+class basic_string_view {
+  public:
+    using value_type = CharT;
+    using size_type = size_t;
+    static constexpr size_type npos = static_cast<size_type>(-1);
+    constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}
+    constexpr basic_string_view(const CharT* s, size_type n) noexcept : data_(s), size_(n) {}
+    constexpr basic_string_view(const CharT* s) noexcept : data_(s), size_(0) {
+        while (s && s[size_]) ++size_;
+    }
+    constexpr const CharT* data() const noexcept { return data_; }
+    constexpr size_type size() const noexcept { return size_; }
+    constexpr size_type length() const noexcept { return size_; }
+    constexpr bool empty() const noexcept { return size_ == 0; }
+    constexpr const CharT& operator[](size_type i) const noexcept { return data_[i]; }
+    constexpr const CharT* begin() const noexcept { return data_; }
+    constexpr const CharT* end() const noexcept { return data_ + size_; }
+    constexpr basic_string_view substr(size_type pos, size_type n = npos) const noexcept {
+        if (pos > size_) pos = size_;
+        size_type avail = size_ - pos;
+        return {data_ + pos, n < avail ? n : avail};
+    }
+    constexpr bool starts_with(basic_string_view p) const noexcept {
+        return size_ >= p.size_ && substr(0, p.size_) == p;
+    }
+    constexpr bool ends_with(basic_string_view p) const noexcept {
+        return size_ >= p.size_ && substr(size_ - p.size_) == p;
+    }
+    constexpr size_type find(basic_string_view needle, size_type pos = 0) const noexcept {
+        // Subtraction-based bound: i + needle.size_ wraps for a huge
+        // pos (npos), which used to walk off the end. Check pos first,
+        // then compare against size_ - needle.size_ (no wrap: the
+        // needle fits, checked just above).
+        if (pos > size_) return npos;
+        if (needle.empty()) return pos;
+        if (needle.size_ > size_ - pos) return npos;
+        for (size_type i = pos; i <= size_ - needle.size_; ++i)
+            if (substr(i, needle.size_) == needle) return i;
+        return npos;
+    }
+    constexpr int compare(basic_string_view o) const noexcept {
+        size_type n = size_ < o.size_ ? size_ : o.size_;
+        for (size_type i = 0; i < n; ++i)
+            if (data_[i] != o.data_[i]) return data_[i] < o.data_[i] ? -1 : 1;
+        if (size_ == o.size_) return 0;
+        return size_ < o.size_ ? -1 : 1;
+    }
+    friend constexpr bool operator==(basic_string_view a, basic_string_view b) noexcept {
+        return a.compare(b) == 0;
+    }
+    friend constexpr bool operator!=(basic_string_view a, basic_string_view b) noexcept {
+        return !(a == b);
+    }
+
+  private:
+    const CharT* data_;
+    size_type size_;
+};
+using string_view = basic_string_view<char>;
+} // namespace std
