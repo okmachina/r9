@@ -16,6 +16,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: LibJS probe categoriser fixture
         run: sh tools/ladybird/libjs-probe.sh --self-test
+      - name: LibWeb probe categoriser fixture
+        run: sh tools/ladybird/libweb-probe.sh --self-test
       - name: Install clang for cxxhello
         run: sudo apt-get update && sudo apt-get install -y clang lld cmake
       - name: Clippy aarch64
