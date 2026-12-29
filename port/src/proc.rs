@@ -246,6 +246,7 @@ fn alloc<A: ProcArch>(
         errstr: [0; sys::ERRMAX],
         state: State::Ready,
         fp: A::Fp::default(),
+        user_tp: 0,
         quantum_end: 0,
         next: ptr::null_mut(),
         qnext: ptr::null_mut(),
@@ -332,7 +333,7 @@ fn child_env<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<crate::devenv::Eg
 /// RFMEM needs segments shared between address spaces, which r9
 /// doesn't have yet, so it's Ebadarg.  The child's memory is a copy
 /// of the parent's, made
-/// now, and its FP state is the parent's at the call.
+/// now, and its FP state and thread pointer are the parent's at the call.
 pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     let both = |a, b| flags & (a | b) == a | b;
     if both(RFFDG, RFCFDG) || both(RFNAMEG, RFCNAMEG) || both(RFENVG, RFCENVG) {
@@ -387,6 +388,7 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     child.bss = parent.bss;
     child.text = parent.text;
     A::fp_save(&mut child.fp);
+    child.user_tp = A::user_tp_read();
     if flags & RFNOWAIT == 0 {
         adopt(parent, &mut child);
     }
@@ -460,6 +462,7 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
     // The kernel doesn't use the FP/SIMD registers, so they hold a process's
     // own until the scheduler loads the next one's.
     A::fp_restore(&p.fp);
+    A::user_tp_write(p.user_tp);
     // While it runs, the process is reached only through up, so the Box gives
     // way to its raw pointer until it switches back.
     let up = Box::into_raw(p);
@@ -473,7 +476,10 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
     let mut p = unsafe { Box::from_raw(up) };
     if p.state != State::Exited {
         A::fp_save(&mut p.fp);
+        p.user_tp = A::user_tp_read();
     }
+    // No user context is active on the scheduler.
+    A::user_tp_write(0);
     match p.state {
         State::Running => ready(p),
         State::Sleeping | State::Queueing | State::Stopped => {
@@ -1405,6 +1411,23 @@ mod tests {
         assert!(orphan.parent.is_none());
         assert_eq!(state(&p).1, 3, "not counted");
         reap_all([child, shared, empty, orphan, p]);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn rfork_captures_live_user_tp() {
+        let mut parent = newproc::<Fake>(start).unwrap();
+        assert_eq!(parent.user_tp, 0);
+        // The saved slot is deliberately stale: rfork must capture
+        // the live register, not the last scheduler snapshot.
+        parent.user_tp = 17;
+        Fake::user_tp_write(0x1234);
+        rfork_from(&mut parent, RFPROC).expect("rfork");
+        let child = next().expect("the child");
+        assert_eq!(child.user_tp, 0x1234);
+        assert_eq!(Fake::user_tp_read(), 0x1234);
+        Fake::user_tp_write(0);
+        reap_all([child, parent]);
         assert_eq!(held(), (0, 0));
     }
 

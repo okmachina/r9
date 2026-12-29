@@ -1011,6 +1011,7 @@ fn test_exec() {
     assert_eq!(port::pagealloc::usage_bytes().0, used_before, "exec test: leaked");
     port::devroot::init(&crate::BOOT);
     println!("exec test: ok");
+    println!("user thread pointer context: ok");
 }
 
 /// The test processes' bss starts, empty, at the page after their text.

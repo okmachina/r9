@@ -189,6 +189,13 @@ pub trait ProcArch: MMU + Sized + 'static {
     /// Load this CPU's FP/SIMD registers from `fp`.
     fn fp_restore(fp: &Self::Fp);
 
+    /// Read the current user thread pointer. Like FP state, this is
+    /// live while a process runs and saved in Proc while it is inactive.
+    fn user_tp_read() -> u64;
+
+    /// Install a user thread pointer; zero is the initial/exec state.
+    fn user_tp_write(value: u64);
+
     /// Wait for an interrupt, with IRQs masked: a pending IRQ ends the wait
     /// anyway, and the caller unmasks to take it.
     fn idle();
@@ -353,6 +360,8 @@ pub struct Proc<A: ProcArch> {
     pub(crate) state: State,
     /// Its FP/SIMD registers, while it isn't running.
     pub(crate) fp: A::Fp,
+    /// The user thread pointer while the process is not running.
+    pub(crate) user_tp: u64,
     /// The tick at which its quantum runs out, set when it's dispatched.
     pub(crate) quantum_end: u64,
     /// The next process on the run queue.

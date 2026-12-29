@@ -3,9 +3,9 @@
 //! permissions, and a console that records what's written to it.  Tests run in
 //! parallel threads, so its state is per thread.
 
+use crate::console::{self, Uart};
 use crate::dat::RunQueue;
 use crate::dat::{Access, MMU, Perm, Proc, ProcArch, ProcMem, PutError, UserRegs};
-use crate::console::{self, Uart};
 use crate::mcslock::Lock;
 use crate::mem::{PAGE_SIZE_4K, PhysAddr};
 use crate::pagealloc::PageAllocError;
@@ -32,6 +32,8 @@ thread_local! {
     static CONS_OUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// Whether IRQs were masked as each byte was written to the console.
     static CONS_MASKED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    /// The fake live user thread pointer.
+    static USER_TP: Cell<u64> = const { Cell::new(0) };
     /// The current process, set by set_up.
     static UP: Cell<*mut Proc<Fake>> = const { Cell::new(core::ptr::null_mut()) };
     static RUN_QUEUE: &'static Lock<RunQueue<Fake>> = Box::leak(Box::new(Lock::new("run_queue", RunQueue::new())));
@@ -285,6 +287,14 @@ impl ProcArch for Fake {
     fn fp_save(_fp: &mut ()) {}
 
     fn fp_restore(_fp: &()) {}
+
+    fn user_tp_read() -> u64 {
+        USER_TP.with(Cell::get)
+    }
+
+    fn user_tp_write(value: u64) {
+        USER_TP.with(|tp| tp.set(value));
+    }
 
     fn idle() {
         unreachable!("host tests don't idle")
