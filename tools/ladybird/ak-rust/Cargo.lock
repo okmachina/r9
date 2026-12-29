@@ -625,6 +625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "libweb_html_tokenizer"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "liballocator",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -738,6 +746,7 @@ dependencies = [
  "libjs_parser",
  "libunicode_rust",
  "liburl_rust",
+ "libweb_html_tokenizer",
  "r9-libc",
 ]
 

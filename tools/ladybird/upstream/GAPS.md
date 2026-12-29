@@ -298,3 +298,15 @@ first vendored LibWeb TU needs:
   the 179 cbindgen `*RustFFI.h` headers, CSS generator output
   (PropertyID/Keyword/… tables), HTML entity/known-name tables
   (Dot's #219), and the IDL bindings. None may be hand-faked.
+
+## Actual LibWeb HTML tokenizer native standalone closure (#219)
+
+The native Rust std probe builds and calls the pinned upstream HTML
+tokenizer with actual generated named-character-reference and known-name
+tables. It uses the original standalone name representation, explicitly
+selected for the probe only; the C++ static fly-string identity and
+fragment FFI still require their real generated/linked implementation.
+The original LibAllocator collections-only System allocator backend
+uses the native shared heap without enabling a second native allocator.
+This validates tokenization, attributes, incremental entity expansion
+and malformed reference recovery, not DOM/tree-building or rendering.
