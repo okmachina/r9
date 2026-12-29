@@ -173,7 +173,10 @@ jobs:
 
   smoke-std-aarch64:
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    # Lint plus two full native builds can exceed 15 minutes as the
+    # pinned Ladybird closure grows. QEMU's per-smoke deadline and the
+    # separately bounded apt step remain unchanged.
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:

@@ -5,6 +5,9 @@ use libhttp_rust as _;
 use libtextcodec_rust as _;
 use r9_cabi as _;
 
+#[path = "gfx-process-state.rs"]
+mod gfx_process_state;
+
 #[unsafe(no_mangle)]
 extern "C" fn r9_textcodec_streaming_probe() -> bool {
     let encoding =

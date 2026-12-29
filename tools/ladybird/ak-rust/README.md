@@ -555,3 +555,39 @@ depth and node/byte bounds. These are headless data/geometry tests; no
 filter is painted, and no actual display-list transport, font or Skia
 renderer is claimed. The future compositor 9P export still needs
 per-client resource/generation budgets and real render/readback validation.
+
+## Actual non-text LibGfx Path geometry and data (#265)
+
+The checked scratch root selects the pinned upstream Path, including
+arcs, curves, geometry, hit-testing, measurement, stroke, SVG text
+serialization (not font text), and in-process path FFI. The original
+numeric modules and FFI sources are compared byte-for-byte against
+the verified archive. The narrow root overlay removes the glyph/font
+outline cache, text-on-path methods and their cache-only test, and
+exposes the existing contour iterator for the native non-text probe.
+
+Native strict decode and bounded export entry points use the original
+little-endian v1 path encoding with conservative pre-allocation
+limits of 64 KiB, 4096 verbs, 8192 points and 4096 conic weights;
+checked encoded size must also fit. The upstream convenience decode
+and C++ FFI deliberately map malformed input to an empty path; they
+are not the untrusted display-list validation API. Actual compositor
+admission still needs full resource quotas and work bounds for all
+subsequent measure/stroke/raster operations (in particular complex
+curves and dash work); the data cap alone is not that guarantee.
+
+Each native probe executable owns one process-local monotonic atomic
+counter at the pinned RustProcessState callback ABI. Path identity
+recognizes unchanged in-process snapshots; it is not a wire resource
+identifier, not a substitute for 9P names. Exhaustion fails closed.
+The real native Rust guest tests independent wire golden, geometry
+bounds, fill hit testing, distance/contour measurement, ellipse
+round trip, stable identity and invalidation on mutation, padding,
+non-finite values, truncation, oversized counts and byte limits.
+The mixed C++ guest calls the actual generated Path FFI on a separate
+wire golden, verifies contours, and destroys the native Rust object.
+
+No pixel rendering, font shaping, display-list validator or
+compositor service is established by this internal numerical/data
+proof. Both native std lanes retain existing actual Bitmap PNG
+assertions and PR artifacts, not full browser screenshots.

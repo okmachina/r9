@@ -48,8 +48,32 @@ static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompre
     fputc('\n', stdout);
 }
 
+// Actual generated in-process path ABI: independent little-endian v1
+// wire for a line, inspect native contours and free the original object.
+// Strict peer validation is a separate Rust proof; upstream C++ FFI
+// intentionally maps malformed input to empty geometry.
+static void check_path()
+{
+    u8 bytes[] {
+        1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 128, 63, 0, 0, 0, 64,
+        0, 0, 128, 64, 0, 0, 192, 64
+    };
+    auto* path = Gfx::FFI::path_geometry_decode(bytes, sizeof(bytes));
+    expect(path != nullptr, "path FFI decode");
+    Gfx::FFI::PathGeometryData data {};
+    Gfx::FFI::path_geometry_data(path, &data);
+    expect(data.verb_count == 2 && data.point_count == 2 && data.conic_weight_count == 0 && data.fill_rule == 0, "path FFI contour counts");
+    expect(data.verbs[0] == 0 && data.verbs[1] == 1, "path FFI verbs");
+    expect(data.points[0].x == 1 && data.points[0].y == 2 && data.points[1].x == 4 && data.points[1].y == 6, "path FFI points");
+    Gfx::FFI::path_geometry_destroy(path);
+    puts("r9 actual C++ Path FFI: native decoded contours and lifetime ok");
+}
+
 extern "C" int r9_mixed_main(int, char const* const*)
 {
+    check_path();
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

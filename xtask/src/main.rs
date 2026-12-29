@@ -1961,6 +1961,20 @@ impl SmokeStep {
             Some("actual LibGfx filter guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGfx Path: strict wire, shape bounds, hit test and measure ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibGfx Path guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual C++ Path FFI: native decoded contours and lifetime ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual LibGfx Path FFI guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual C++ PNGWriter: Bitmap, generated Rust FFI, decoded pixels, metadata and native close ok",
                 "stdgfx: exited",
             )
