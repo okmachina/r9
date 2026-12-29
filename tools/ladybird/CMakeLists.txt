@@ -43,7 +43,13 @@ target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 # no Backtrace library found, into the build tree — never hand-edited.
 configure_file(upstream/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
 configure_file(upstream/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
+# Pinned upstream LibGC cell/pointer header closure (#209):
+# upstream/LibGC/*.h byte-identical to the pin, plus libgc_shim/
+# (labelled, not upstream): LibGC/Export.h for CMake's
+# generate_export_header output and the pre-region registration
+# state. No Heap/BlockAllocator/libgc_rust yet — upstream/GAPS.md.
 add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
+    libgc_shim/libgc_shim.cpp
     upstream/AK/Error.cpp upstream/AK/kmalloc.cpp
     upstream/AK/String.cpp upstream/AK/StringBase.cpp
     upstream/AK/StringBuilder.cpp upstream/AK/ByteString.cpp
@@ -61,12 +67,16 @@ target_include_directories(akhello PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/libgc_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
     -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti
     -Wall -Wextra -Werror -Wno-user-defined-literals -Wno-unknown-warning-option
+    # LibGC/Cell.h (#209) uses offsetof on the non-standard-layout
+    # Cell for its embedder offsets; upstream silences the same
+    # warning in Cell.cpp. Vendored files stay byte-identical.
+    -Wno-invalid-offsetof
     -ffunction-sections -fdata-sections -femulated-tls)
 # simdutf (#170): pinned 9.5.0 amalgamation, matching upstream
 # vcpkg.json; no threads on r9 yet, scalar/NEON runtime dispatch is

@@ -19,6 +19,10 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibGC/Cell.h>
+#include <LibGC/Member.h>
+#include <LibGC/NanBoxedValue.h>
+#include <LibGC/Ptr.h>
 
 #include <compare>
 #include <errno.h>
@@ -69,6 +73,45 @@ AK::ErrorOr<int> always_fails()
 {
     return AK::Error::from_errno(ENOMEM);
 }
+
+// Pinned upstream LibGC cell/pointer closure (#209): a derived
+// GC::Cell with a GC::Member edge, exercised through upstream
+// Ptr/Ref/Member/compress/identity_hash/NanBoxedValue. This is a
+// stack probe object, NOT a heap cell: no LibGC heap, region or
+// collector exists on r9 yet (libgc_shim/, upstream/GAPS.md).
+class ProbeCell final : public GC::Cell {
+public:
+    ProbeCell(int value, ProbeCell* child_cell = nullptr)
+        : child(child_cell)
+        , m_value(value)
+    {
+    }
+
+    virtual AK::StringView class_name() const override { return "ProbeCell"sv; }
+
+    int value() const { return m_value; }
+    GC::Member<ProbeCell> child;
+
+private:
+    int m_value;
+};
+
+struct ProbeValue : GC::NanBoxedValue {
+    static ProbeValue cell(GC::Cell* cell)
+    {
+        ProbeValue value;
+        value.m_value.encoded = GC::SHIFTED_IS_CELL_PATTERN
+            | GC::NanBoxedValue::encode_pointer_bits(cell);
+        return value;
+    }
+
+    static ProbeValue nan()
+    {
+        ProbeValue value;
+        value.m_value.encoded = GC::CANON_NAN_BITS;
+        return value;
+    }
+};
 
 } // namespace
 
@@ -328,6 +371,79 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    // Pinned upstream LibGC (#209): Cell/Ptr/Ref/Member,
+    // compressed pointers, identity hash and NanBoxedValue cell
+    // tagging, all upstream header code. Pre-region state is
+    // asserted, not assumed: base 0 and a null card table mean
+    // no heap region has been reserved and Member assignment
+    // (write barrier) must not be used yet — construction only.
+    // With base 0 the upstream arithmetic is exact at r9's low
+    // user addresses; when Dot's #210 reserves the real 32 GiB
+    // region these base/card-table expectations must change.
+    {
+        expect(GC::heap_region_base() == 0 && js_heap_region_base == 0,
+            "LibGC heap region base not pre-region 0");
+        expect(gc_card_table == nullptr, "LibGC card table not null pre-region");
+        expect(GC::HEAP_REGION_SIZE == 32ull * 1024 * 1024 * 1024,
+            "LibGC heap region size");
+        expect(GC::compress(nullptr) == 0 && GC::decompress(0) == 0,
+            "LibGC compressed null round-trip");
+
+        ProbeCell child { 2 };
+        ProbeCell parent { 40, &child };
+        expect(parent.class_name() == "ProbeCell"sv, "LibGC Cell class_name");
+        expect(parent.cell_kind() == GC::CellKind::Other, "LibGC Cell kind");
+        expect(parent.state() == GC::Cell::State::Live, "LibGC Cell state");
+
+        GC::Ptr<ProbeCell> null_ptr;
+        expect(!null_ptr && null_ptr == nullptr, "LibGC Ptr null");
+        GC::Ptr<ProbeCell> parent_ptr { parent };
+        GC::Ref<ProbeCell> child_ref { child };
+        expect(parent_ptr && parent_ptr->value() == 40, "LibGC Ptr deref");
+        expect(child_ref->value() == 2, "LibGC Ref deref");
+        GC::Ptr<GC::Cell> parent_as_cell { parent_ptr };
+        expect(parent_as_cell.ptr() == static_cast<GC::Cell*>(&parent),
+            "LibGC Ptr derived-to-Cell conversion");
+        expect(parent_ptr != child_ref, "LibGC Ptr inequality");
+
+        // Member construction compresses; ptr() decompresses.
+        // No assignment: that is the write barrier, which needs
+        // the real card table (#210).
+        GC::Member<ProbeCell> member { child };
+        GC::Member<ProbeCell> empty_member;
+        GC::NonnullMember<ProbeCell> nonnull_member { child_ref };
+        expect(!empty_member && empty_member == nullptr, "LibGC Member null");
+        expect(member && member.ptr() == &child && member->value() == 2,
+            "LibGC Member compressed round-trip");
+        expect(member == child_ref && nonnull_member == member,
+            "LibGC Member equality");
+        expect(member.compressed() == GC::compress(&child),
+            "LibGC Member compressed bits");
+        expect(GC::decompress(member.compressed())
+                == reinterpret_cast<FlatPtr>(&child),
+            "LibGC decompress round-trip");
+        expect(parent.child.ptr() == &child && parent.child->value() == 2,
+            "LibGC Member edge in cell");
+
+        // Identity hash: fast path sets the hashed bit and
+        // returns the compressed address, stably.
+        u32 hash = GC::identity_hash(&child);
+        expect(hash == member.compressed(), "LibGC identity_hash value");
+        expect(GC::identity_hash(&child) == hash, "LibGC identity_hash stable");
+
+        // NanBoxedValue: cell tagging + pointer encode/extract
+        // through upstream constants and helpers.
+        auto boxed = ProbeValue::cell(&child);
+        expect(boxed.is_cell() && !boxed.is_nan(), "LibGC NanBoxedValue is_cell");
+        expect(&boxed.as_cell() == static_cast<GC::Cell*>(&child),
+            "LibGC NanBoxedValue as_cell round-trip");
+        expect(boxed.extract_pointer<ProbeCell>() == &child,
+            "LibGC NanBoxedValue extract_pointer");
+        auto nan = ProbeValue::nan();
+        expect(nan.is_nan() && !nan.is_cell(), "LibGC NanBoxedValue NaN");
+    }
+    print_line("akhello: LibGC Cell/Ptr/Member/NanBoxedValue ok (pre-region, no heap/collector yet)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }
