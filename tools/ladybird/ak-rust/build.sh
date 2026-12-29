@@ -52,24 +52,30 @@ unset LADYBIRD_STATIC_FLY_STRINGS LADYBIRD_LINKS_AK LADYBIRD_BUILDS_AK
 "$cargo_bin" -Zjson-target-spec -Zbuild-std=std,panic_abort \
     -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_probe \
     --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
-    --message-format=json-render-diagnostics > "$cache/unicode-build.json"
-# Confirm the actual upstream build script generated the calendar FFI header
-# for this exact build; no guessed declarations or unrelated cache entries.
-python3 - "$cache/unicode-build.json" <<'PYTHON'
+    --message-format=json-render-diagnostics > "$cache/native-rust-build.json"
+# Only actual cbindgen output from the exact build.
+python3 - "$cache/native-rust-build.json" <<'PYTHON'
 import json, sys
 from pathlib import Path
-items = []
+items = {"libunicode_rust": [], "libhttp_rust": []}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
-    if entry.get("reason") == "build-script-executed" and "libunicode_rust" in entry.get("package_id", ""):
-        items.append(Path(entry["out_dir"]) / "RustFFI.h")
-assert len(items) == 1 and items[0].is_file(), items
-header = items[0].read_text()
-assert "icu_iso_date_to_calendar_date" in header and "icu_calendar_date_to_iso_date" in header
+    if entry.get("reason") == "build-script-executed":
+        for name in items:
+            if name in entry.get("package_id", ""):
+                items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
+for name, symbols in {
+    "libunicode_rust": ("icu_iso_date_to_calendar_date", "icu_calendar_date_to_iso_date"),
+    "libhttp_rust": ("http_is_token", "http_header_list_extract_length"),
+}.items():
+    headers = items[name]
+    assert len(headers) == 1 and headers[0].is_file(), (name, headers)
+    header = headers[0].read_text()
+    assert all(symbol in header for symbol in symbols), name
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
@@ -78,9 +84,14 @@ grep -q "Type:.*EXEC" "$cache/stdak.readelf"
 grep -q "Machine:.*AArch64" "$cache/stdak.readelf"
 grep -q "LOAD" "$cache/stdak.readelf"
 readelf -sW "$cache/stdak.tmp" > "$cache/stdak.symbols"
-for symbol in _start main icu_iso_date_to_calendar_date icu_calendar_date_to_iso_date; do
+for symbol in _start main icu_iso_date_to_calendar_date icu_calendar_date_to_iso_date http_is_token http_extract_header_values http_header_list_extract_length http_parse_single_range_header_value http_header_list_sort_and_combine; do
     awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdak.symbols"
 done
+# This is deliberately the header closure, not a crypto or SQLite port.
+if grep -Eq ' (EVP_|OPENSSL_|RAND_|CRYPTO_|sqlite3_)' "$cache/stdak.symbols"; then
+    echo "unexpected crypto/SQLite symbols in HTTP header fixture" >&2
+    exit 1
+fi
 mv "$cache/stdak.tmp" "$cache/stdak"
 
 # A single native std/C ABI/AK/LibTextCodec static archive. The generated

@@ -1662,6 +1662,13 @@ impl SmokeStep {
             Some("actual LibUnicode Rust guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibHTTP Rust: header callbacks, framing and range FFI ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibHTTP Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibTextCodec Rust/C++ FFI: Shift_JIS callbacks and streaming ok",
                 "stdcodec: exited",
             )
@@ -1743,6 +1750,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibUnicode Rust guest smoke: ok (ICU4X calendars, ASCII identifier properties)"
+                    );
+                    println!(
+                        "actual LibHTTP Rust guest smoke: ok (header callbacks, framing and ranges)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {

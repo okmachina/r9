@@ -46,7 +46,7 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -56,6 +56,7 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 ak = {{ path = "../AK/Rust" }}
+libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
 # ICU provider's debug fallback pulls std::eprintln on non-none targets.
 # Select its real no_std log facade instead, retaining debug assertions.
@@ -67,6 +68,14 @@ workspace = true
 
 # The real LibTextCodec Rust crate uses an optional allocator feature.
 # Do not enable it: r9's native std and C ABI already share one heap.
+# Real LibHTTP's cpp feature generates its FFI and pulls the upstream
+# LibCrypto crate for disk-cache keys. The header-only guest never calls
+# those functions; no OpenSSL symbols are implemented or linked by r9.
+replace(source / "Libraries/LibHTTP/Rust/src/lib.rs", '// The unit tests link through it', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n// The unit tests link through it')
+# Optional LibURL is resolved (not built) by Cargo; inherit workspace lints
+# as the other pinned members do instead of leaving a manifest warning.
+replace(source / "Libraries/LibURL/Rust/Cargo.toml", 'ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }', 'ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }\n\n[lints]\nworkspace = true')
+replace(source / "Libraries/LibCrypto/Rust/src/lib.rs", 'use core::ffi::{CStr, c_int, c_uint};', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\nuse core::ffi::{CStr, c_int, c_uint};')
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
 # and remain unlinked in this isolated Rust executable.
