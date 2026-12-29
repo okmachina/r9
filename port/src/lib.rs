@@ -23,6 +23,7 @@ pub mod devproc;
 pub mod devroot;
 pub mod devsrv;
 pub mod elf;
+pub mod entropy;
 pub mod error;
 pub mod exec;
 #[cfg(test)]

@@ -36,18 +36,22 @@ Supported in this slice:
 
 Missing: filesystem, networking, clock/time, environment variables beyond
 argv, process spawning, full error mapping, unwinding/backtraces, shared-memory
-threads, secure entropy, and complete `libc`/`getrandom` platform bindings.
+threads and complete `libc`/platform bindings. Native secure entropy now works
+when the bootloader provides a trusted seed (#174).
 Unsupported upstream PAL fallbacks must not be interpreted as real r9 support.
-In particular randomness is deliberately fail-closed: it terminates without
-returning bytes or a predictable `HashMap` seed. #174 tracks the real entropy
-source; #75 tracks the full target. #172's actual upstream LibURL Rust closure
-still requires those facilities and dependencies.
+Randomness uses the native `#c/random` device (direct # path bypasses
+namespace mounts); unseeded boot or exhaustion terminates std without a
+predictable HashMap seed. The getrandom 0.4 custom backend is verified in
+the probe; downstream crates must explicitly select it and link the adapter.
+See entropy.md for the trust boundary and remaining limitations. #75 tracks
+the full target.
 
 ## Actual guest test
 
 ```sh
 cargo xtask clippy --arch aarch64 --semihosting --std-smoke
 cargo xtask smoke --arch aarch64 --semihosting --std-smoke
+cargo xtask smoke --arch aarch64 --semihosting --std-smoke --entropy-smoke
 ```
 
 This builds a real Rust executable using `std`, boots the regular kernel and
@@ -55,8 +59,8 @@ starts it via native ELF exec. The fixture verifies argv, formatting and
 output, vector allocation, over-aligned `alloc_zeroed`/realloc/release, and an
 error on writing to a closed native descriptor. A separate guest process
 requests a randomized `HashMap`; its exact diagnostic/nonempty exit is required
-because no secure entropy device exists. It must never reach the fallback
-panic indicating that insecure randomness was returned. The ordinary kernel,
+on an unseeded boot. The seeded lane checks real std and getrandom output,
+including read splitting, against the native bootloader-seeded device. The ordinary kernel,
 network, TLS and shell regression tests are retained. The dedicated CI job
 runs this opt-in guest path on pull requests alongside all ordinary checks.
 
@@ -73,7 +77,7 @@ cleanup); C++ constructors, the entry and C++ finalizers run inside its
 body. Normal return propagates zero/nonzero status using r9's native
 exit strings, and finalizers run before std flushes output. As before,
 immediate C or Rust exits and aborts do not promise Rust cleanup and the
-underlying restricted std still does not imply threads or entropy.
+underlying restricted std still does not imply threads or an entropy source on every platform.
 
 The std-smoke guest runs both successful and nonzero-return cases. The
 mixed fixture calls Rust std from a C++ constructor, entry and destructor,

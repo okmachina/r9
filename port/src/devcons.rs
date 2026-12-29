@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicI64, Ordering};
 
-use crate::chan::{Chan, OREAD, Qid, QTDIR, QTFILE, openmode};
+use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::clock;
 use crate::console::{self, putstrn};
 use crate::dev::{self, Dev, readstr};
@@ -36,6 +36,7 @@ const ROOT_MODE: u32 = 0o555;
 const CONS_PATH: u64 = 1;
 const TIME_PATH: u64 = 2;
 const PID_PATH: u64 = 3;
+const RANDOM_PATH: u64 = 4;
 
 /// The width of a formatted number, as Plan 9's NUMSIZE and VLNUMSIZE: the
 /// digits right-aligned, then a space.
@@ -47,6 +48,7 @@ const FILES: &[File] = &[
     File { name: "cons", path: CONS_PATH, mode: 0o660, length: 0 },
     File { name: "time", path: TIME_PATH, mode: 0o664, length: (NUMSIZE + 3 * VLNUMSIZE) as u64 },
     File { name: "pid", path: PID_PATH, mode: 0o444, length: NUMSIZE as u64 },
+    File { name: "random", path: RANDOM_PATH, mode: 0o444, length: 0 },
 ];
 
 fn file(path: u64) -> Option<&'static File> {
@@ -202,6 +204,7 @@ impl Dev for Cons {
                 let pid = proc::current_pid().ok_or(ENOTSUP)?;
                 Ok(readstr(offset, buf, format!("{pid:>w$} ", w = NUMSIZE - 1).as_bytes()))
             }
+            RANDOM_PATH => Ok(crate::entropy::read(buf)? as u64),
             _ => Err(ENOTSUP),
         }
     }
@@ -232,7 +235,8 @@ mod tests {
     }
 
     /// A 1 kHz clock, so a count is a millisecond, whose count the test sets.
-    static CLOCK: clock::Ops = clock::Ops { now: || NOW.get(), frequency: || 1000, set_timer: |_| {} };
+    static CLOCK: clock::Ops =
+        clock::Ops { now: || NOW.get(), frequency: || 1000, set_timer: |_| {} };
 
     /// What a read of `c` at `offset` gives, into a buffer of `n` bytes.
     fn read(c: &Arc<Chan>, offset: u64, n: usize) -> crate::Result<std::vec::Vec<u8>> {

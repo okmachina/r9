@@ -1,5 +1,7 @@
 #pragma once
 #include <cstddef>
+// This freestanding implementation provides the C++23 std::unreachable.
+#define __cpp_lib_unreachable 202202L
 namespace std {
 template <typename T> struct remove_reference { using type = T; };
 template <typename T> struct remove_reference<T&> { using type = T; };

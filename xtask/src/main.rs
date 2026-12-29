@@ -230,6 +230,7 @@ fn main() {
                     clap::arg!(--verbose "Print commands"),
                     clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
                     clap::arg!(--"std-smoke" "Run the opt-in restricted Rust std guest (requires aarch64 and semihosting)"),
+                    clap::arg!(--"entropy-smoke" "Use QEMU bootloader-provided secure entropy (requires std-smoke)").requires("std-smoke"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
                     ),
@@ -1328,6 +1329,7 @@ struct SmokeStep {
     qemu: QemuStep,
     network_smoke: bool,
     std_smoke: bool,
+    entropy_smoke: bool,
 }
 
 impl SmokeStep {
@@ -1343,7 +1345,12 @@ impl SmokeStep {
             semihosting: semihosting(matches),
             verbose: verbose(matches),
         };
-        Self { qemu, network_smoke: network_smoke(matches), std_smoke: std_smoke(matches) }
+        Self {
+            qemu,
+            network_smoke: network_smoke(matches),
+            std_smoke: std_smoke(matches),
+            entropy_smoke: matches.get_flag("entropy-smoke"),
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -1361,7 +1368,28 @@ impl SmokeStep {
         }
     }
 
-    fn run(self) -> Result<()> {
+    fn run(mut self) -> Result<()> {
+        if self.entropy_smoke {
+            // QEMU's ARM loader randomizes existing rng-seed properties
+            // from qemu_guest_getrandom_nofail on reset. This file contains
+            // only a zero placeholder, not a seed. No host seed passed on
+            // the command line, in logs or persisted in the guest image.
+            let config = self.qemu.config.qemu.as_mut().ok_or("missing QEMU configuration")?;
+            let base = config.dtb.as_ref().ok_or("entropy smoke requires a DTB")?;
+            let template = workspace().join("target/entropy-smoke-template.dtb");
+            std::fs::copy(workspace().join(base), &template)?;
+            let status = Command::new("fdtput")
+                .arg("-t")
+                .arg("bx")
+                .arg(&template)
+                .args(["/chosen", "rng-seed"])
+                .args(["00"; 32])
+                .status()?;
+            if !status.success() {
+                return Err("couldn't add QEMU rng-seed placeholder to DTB".into());
+            }
+            config.dtb = Some(template.to_string_lossy().into_owned());
+        }
         match self.qemu.arch {
             Arch::X86_64 => return x86_smoke::run(self.qemu.command(true)?),
             Arch::Riscv64 => return riscv_smoke::run(self.qemu.command(true)?),
@@ -1584,14 +1612,23 @@ impl SmokeStep {
         } else if self.std_smoke
             && (!before("r9 std proof: native 16", "r9 std io error: ok")
                 || !before("r9 std io error: ok", "stdprobe: exited")
-                || !before(
-                    "r9 std random: requesting secure entropy",
-                    "r9 secure randomness unavailable (native entropy device not implemented)",
-                )
-                || !before(
-                    "r9 secure randomness unavailable (native entropy device not implemented)",
-                    "stdprobe-random: rejected",
-                ))
+                || if self.entropy_smoke {
+                    !before(
+                        "boot entropy: initialized, handoff cleared",
+                        "r9 std and getrandom: seeded native entropy ok",
+                    ) || !before(
+                        "r9 std and getrandom: seeded native entropy ok",
+                        "stdprobe-random-seeded: exited",
+                    )
+                } else {
+                    !before(
+                        "r9 std random: requesting secure entropy",
+                        "r9 getrandom: unseeded rejected",
+                    ) || !before(
+                        "r9 getrandom: unseeded rejected",
+                        "r9 secure randomness unavailable",
+                    ) || !before("r9 secure randomness unavailable", "stdprobe-random: rejected")
+                })
         {
             Some("native restricted std guest smoke did not complete".to_string())
         } else if self.std_smoke
@@ -1689,7 +1726,7 @@ impl SmokeStep {
                 );
                 if self.std_smoke {
                     println!(
-                        "native restricted std guest smoke: ok (argv, allocator, stdio error, secure entropy rejection)"
+                        "native restricted std guest smoke: ok (argv, allocator, stdio error)"
                     );
                     println!(
                         "native mixed Rust/C++ std guest smoke: ok (constructors, argv, shared heap, destructors, status)"
@@ -1698,6 +1735,15 @@ impl SmokeStep {
                         "actual AK/Rust native guest smoke: ok (zone, secondary stack, Unicode decode, monotonic clock)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
+                    if self.entropy_smoke {
+                        println!(
+                            "native secure entropy guest smoke: ok (boot seed, bounded reads, std and getrandom)"
+                        );
+                    } else {
+                        println!(
+                            "native unseeded entropy guest smoke: ok (getrandom error and std fails closed)"
+                        );
+                    }
                 }
                 println!(
                     "native VM region guest smoke: ok (reserve, protect, commit, private fork, exec, release)"

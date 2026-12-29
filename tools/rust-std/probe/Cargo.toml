@@ -5,6 +5,7 @@ name = "r9_std_probe"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+getrandom = "=0.4.2"
 r9-libc = { path = "../../../user/libc" }
 [profile.dev]
 panic = "abort"
