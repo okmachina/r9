@@ -143,6 +143,32 @@ foreach(type Point Rect Size)
 endforeach()
 add_custom_target(libgfx_codecs DEPENDS ${R9_IPC_OUTPUTS})
 add_dependencies(akhello libgfx_codecs)
+# LibHTTP Cookie codecs (#193): the genuine cbindgen LibHTTP/RustFFI.h
+# includes LibHTTP/Cookie/Cookie.h, which includes the generated
+# CookieCodecs.h. Upstream LibHTTP/CMakeLists.txt runs
+# compile_ipc(Cookie/Cookie.ipc Cookie/CookieCodecs.h); same recorded
+# step here with the pinned generator and inputs, empty export macro
+# (ladybird_lib(LibHTTP http) has no EXPLICIT_SYMBOL_EXPORT), into
+# generated/LibHTTP/Cookie/ — never hand-written. Only the header is
+# consumed (by the stdhttp guest via build-http.py); no Cookie TU or
+# codec implementation is linked yet.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h
+        ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.cpp
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE} ${R9_IPC_GENERATOR}
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibHTTP/Cookie/Cookie.ipc
+        --output ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h
+        --implementation ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.cpp
+        --header-name Cookie/CookieCodecs.h --library LibHTTP --export-macro=
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibHTTP/Cookie/Cookie.ipc
+        ${R9_IPC_GENERATOR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+add_custom_target(libhttp_cookie_codecs DEPENDS
+    ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h)
+add_dependencies(akhello libhttp_cookie_codecs)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.

@@ -380,6 +380,33 @@ fn build_ipc_probe(user_bin: &Option<PathBuf>, std_probe: &Path, verbose: bool) 
     Ok(output)
 }
 
+fn build_http_probe(std_probe: &Path, verbose: bool) -> Result<PathBuf> {
+    let output = std_probe.with_file_name("stdhttp");
+    let cxx_build = workspace().join("target/cxxhello");
+    // build_std_probe and build_user have just generated these inputs.
+    // Pass them explicitly; a standalone invocation must not guess at a
+    // previous checkout's build cache.
+    let mut cmd = Command::new("python3");
+    cmd.arg(workspace().join("tools/ladybird/ak-rust/build-http.py"))
+        .arg("--mixed-archive")
+        .arg(std_probe.with_file_name("libr9_ak_textcodec.a"))
+        .arg("--mixed-generated")
+        .arg(std_probe.with_file_name("mixed-generated"))
+        .arg("--cxx-cache")
+        .arg(cxx_build.join("CMakeCache.txt"))
+        .arg("--ak-headers")
+        .arg(cxx_build.join("generated"))
+        .arg("--output")
+        .arg(&output);
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    if !annotated_status(&mut cmd)?.success() {
+        return Err("build actual LibHTTP C++ core guest failed".into());
+    }
+    Ok(output)
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
@@ -415,6 +442,7 @@ impl BuildStep {
             cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
             cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
+            cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -1847,6 +1875,13 @@ impl SmokeStep {
             Some("actual LibHTTP Rust guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibHTTP C++ core: is_token via libhttp_rust, quoted-string, method, status and structured fields ok",
+                "stdhttp: exited",
+            )
+        {
+            Some("actual LibHTTP C++ core guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibTextCodec Rust/C++ FFI: Shift_JIS callbacks and streaming ok",
                 "stdcodec: exited",
             )
@@ -2316,6 +2351,7 @@ impl ClippyStep {
             cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
             cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
+            cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }

@@ -430,3 +430,22 @@ and generated FFI, actual compositor, display lists, Skia, font and
 surface lifecycle still need integration. Any cross-process frame data
 must travel through native 9P file resources (#245), never descriptor
 passing or a parallel IPC bus.
+
+## Actual pinned LibHTTP C++ core over libhttp_rust (#193)
+
+The mixed native archive now also builds genuine `libhttp_rust`
+(`cpp` feature, no allocator/disk-cache/link-header, as #204), and
+its real cbindgen header is extracted as `LibHTTP/RustFFI.h` from
+that exact build. `build-http.py` compiles the vendored byte-identical
+upstream `LibHTTP/{HTTP,Method,StructuredFields}.cpp` TUs (plus the
+AK closure and `AK/Base64`) and links them against that archive into
+the `stdhttp` guest; upstream `HTTP::is_token` therefore calls the
+actual Rust `http_is_token`. The build asserts singleton defined
+`http_is_token`, the genuine LibHTTP symbols, and no EVP/OpenSSL/
+SQLite symbols. The guest asserts token/quoted-string/method/status/
+structured-fields behaviour including malformed input, and xtask
+requires its exact line before `stdhttp: exited` in std-smoke.
+
+Header/HeaderList closure (#250, blocked on LibTextCodec C++) and
+client fetch over Plan 9 `/net` files (#251) are separate slices;
+no transport, TLS, cookies or cache are claimed here.

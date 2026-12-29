@@ -295,7 +295,7 @@ pub(super) fn fchmod_gate(access: Option<i32>, path_only: bool) -> Result<(), i3
 // fopen report the same refusal the same way.
 pub(super) use crate::stdio::errno_from_errstr;
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
     use super::{
         EACCES, EISDIR, FdInfo, access_from_dup_mode, append_from_dup_mode,
@@ -1155,7 +1155,7 @@ mod native {
         }
     }
 }
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 pub(super) use native::{forget_fd, path_only_flag, track_stdio_fd};
 
 #[cfg(test)]

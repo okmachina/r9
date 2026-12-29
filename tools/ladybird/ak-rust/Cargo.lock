@@ -875,6 +875,7 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "libgc_rust",
+ "libhttp_rust",
  "libtextcodec_rust",
  "r9-cabi",
  "r9-libc",

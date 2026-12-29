@@ -413,3 +413,55 @@ independent known bytes and truncated decoding. Ordinary akhello
 consumes generated declarations; the codecs and Color.cpp are
 linked in stdipc only. No extra IPC transport, shared bitmap,
 Painter, rendering, or substitute upstream algorithms.
+
+## LibHTTP core TUs over genuine libhttp_rust (#193)
+
+Verbatim upstream sources from pin `0c23a87c218d70221dbcd3380a990470c8609e74`
+(checksum-verified tarball, `cmp`-verified, BSD-2-Clause, original
+copyright headers intact):
+
+    LibHTTP/Forward.h           (blob 00b4b7d7e978f60e016d19112eadf098bc2da9ed)
+    LibHTTP/HTTP.h              (blob c413df041b44a4ab1943f0cc2a92f670c2814000)
+    LibHTTP/HTTP.cpp            (blob a99dcdad01400ee1f33255450a847f9229df1ae5)
+    LibHTTP/Method.h            (blob 7f70f0a539bfe39119f06c6e730e02944418e2cc)
+    LibHTTP/Method.cpp          (blob 5a3ad932f8138a93a90da10fc8c10c13d8ebb4f6)
+    LibHTTP/Status.h            (blob a4a6696b4b9e0049b0f65949b5d783d9e8e2e704)
+    LibHTTP/StructuredFields.h  (blob ec73a9efd194c6f37dbe166a04ca252ceae389a2)
+    LibHTTP/StructuredFields.cpp (blob bd556d8a34b21122eb7dc841cdc435ee76ca2a10)
+    LibHTTP/CMakeLists.txt      (blob 92ed58e907b20f7368318d242e6f4083fa56d6eb, provenance)
+    AK/Base64.h                 (blob bbe6aebc467c6f6f406c97db740d70f7e04ff46e)
+    AK/Base64.cpp               (blob ff74076202dc646ea17298961339cfd7ae1d8b48)
+    LibHTTP/Cookie/Cookie.h     (blob b9f9fc9cd81412fd1370fdd98e6f29f6a2802ad5, header only)
+    LibHTTP/Cookie/Cookie.ipc   (blob 113e06014154fdc423bd99b0864abcb2ea6c0e21, generator input)
+    LibCore/SharedVersion.h     (blob 03ea0ae9248416432764431b6f8241b5f22a7fd9, header only)
+    LibURL/Forward.h            (blob 7ae880f3bab531b204e3cc7c5d1dc20243f25772, header only)
+
+The genuine cbindgen `LibHTTP/RustFFI.h` includes
+`LibHTTP/Cookie/Cookie.h`, which includes the generated
+`CookieCodecs.h`; CMake runs the pinned compile_ipc generator on
+the vendored `Cookie.ipc` (empty export macro, as upstream) into
+`generated/LibHTTP/Cookie/`. No Cookie TU or codec implementation
+is linked.
+
+These are the LibHTTP core TUs whose closure is AK-only.
+`HTTP::is_token` delegates to `FFI::http_is_token` from the genuine
+`libhttp_rust` crate (#204, `cpp` feature, no allocator/disk-cache/
+link-header): `LibHTTP/RustFFI.h` is the real cbindgen header from
+the exact mixed-archive Cargo build, never hand-written, and there
+is no `http_is_token` stand-in anywhere. The `stdhttp` guest
+(`ak-rust/http-probe.cpp`, labelled r9 fixture; `ak-rust/build-http.py`)
+links these TUs against that archive and asserts token validation,
+quoted-string collection, method normalization/forbidden/CORS rules,
+status reason phrases, and StructuredFields list/dictionary/item
+parsing including malformed input, in the aarch64 std-smoke. The
+build requires singleton defined `http_is_token` and forbids
+EVP/OpenSSL/SQLite symbols: the `cpp` feature's `libcrypto_rust`
+declarations stay uncalled and gc-sections-dropped.
+
+Not vendored: `Header`/`HeaderList`/`RustInterop` (Header.cpp needs
+LibIPC Encoder/Decoder and the LibTextCodec C++ closure — #250),
+`HttpRequest`/`Cookie`/`Proxy`/`Authentication`/`HSTS`/
+`ContentDisposition`/`NetworkIsolationKey`/`Port`/cache, and any
+client fetch: LibHTTP at this pin has no client (that is
+LibRequests over sockets/TLS upstream); r9 transport over Plan 9
+`/net` files is #251. No TLS (real OpenSSL, #186/#198). See GAPS.md.
