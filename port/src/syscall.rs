@@ -32,7 +32,7 @@ use crate::uaccess::{
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT,
     MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
-    WSTAT,
+    WAITREAD, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -70,6 +70,7 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         SLEEP => syssleep::<A>(&args),
         RFORK => sysrfork::<A>(&args),
         PIPE => syspipe::<A>(&args),
+        WAITREAD => syswaitread::<A>(&args),
         _ => {
             println!("bad sys call number {nr}");
             pexit::<A>(b"sys: bad sys call")
@@ -737,6 +738,65 @@ fn exits_status<A: ProcArch>(ptr: usize) -> Vec<u8> {
     let mut buf = [0; ERRMAX - 1];
     let n = copy_str_from_user::<A>(&mut buf, ptr);
     buf[..n].to_vec()
+}
+
+/// waitread(mask, timeout_ms): bit n names descriptor n, including a
+/// caller-owned cancellation pipe if desired. Return the ready subset,
+/// zero on timeout, -1 on error. A negative timeout means indefinite
+/// (-1 only); zero takes a snapshot. Readiness is advisory, never a
+/// reservation of bytes against another reader. Capture channel references
+/// once, so descriptor recycling cannot silently substitute a new file.
+fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let mask = args[0];
+    let timeout = args[1] as i64;
+    if mask == 0 || mask >> NOPEN != 0 || !(-1..=i64::from(u32::MAX)).contains(&timeout) {
+        return Err(EBADARG.into());
+    }
+    let chans = with_fds::<A, _>(|fds| {
+        let mut chans = [const { None }; NOPEN];
+        for (fd, chan) in chans.iter_mut().enumerate() {
+            if mask & (1 << fd) != 0 {
+                *chan = Some(fdtochan(fds, fd as u64, Some(OREAD))?);
+            }
+        }
+        Ok::<_, Error>(chans)
+    })?;
+    let deadline = if timeout > 0 {
+        let hz = crate::clock::frequency().ok_or(crate::error::ENOTSUP)?;
+        let now = crate::clock::now().ok_or(crate::error::ENOTSUP)?;
+        let counts = crate::clock::to_counts(Duration::from_millis(timeout as u64), hz);
+        Some((now.checked_add(counts).ok_or(EBADARG)?, hz))
+    } else {
+        None
+    };
+    let watch = crate::readiness::Watch::new()?;
+    loop {
+        watch.begin_scan();
+        let mut ready = 0;
+        for (fd, chan) in chans.iter().enumerate() {
+            if let Some(chan) = chan
+                && chan.dev().read_ready(chan)?
+            {
+                ready |= 1 << fd;
+            }
+        }
+        if ready != 0 || timeout == 0 {
+            return Ok(ready);
+        }
+        if let Some((deadline, hz)) = deadline {
+            let now = crate::clock::now().ok_or(crate::error::ENOTSUP)?;
+            if now >= deadline {
+                return Ok(0);
+            }
+            // Round up the residual duration to keep a sub-nanosecond
+            // clock tick from becoming a zero-length spinning timeout.
+            let duration = crate::clock::to_duration(deadline - now, hz)
+                .saturating_add(Duration::from_nanos(1));
+            tsleep::<A>(watch.rendez(), || watch.changed(), duration);
+        } else {
+            crate::proc::sleep::<A>(watch.rendez(), || watch.changed());
+        }
+    }
 }
 
 /// sleep(ms): yield if zero or negative, else sleep at least one tick, as

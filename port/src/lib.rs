@@ -43,6 +43,7 @@ pub mod pgrp;
 pub mod proc;
 pub mod proctab;
 pub mod qio;
+mod readiness;
 pub mod segment;
 pub mod serve;
 pub mod str;
