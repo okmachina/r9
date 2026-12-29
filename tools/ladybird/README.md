@@ -98,3 +98,39 @@ order AK will hit them, are:
    (prerequisites audit); TLS model.
 5. mmap/segment API for JS GC arenas; monotonic clock; entropy
    device; poll over many /net fds for the LibCore event loop.
+
+## LibURL-shaped URL parser (#158)
+
+`include/url/URL.h` — hand-written WHATWG-URL-ish subset, namespace
+`URL`, **no upstream Ladybird code copied**. Based on main's merged
+std-subset headers (`std::string`/`string_view`/`optional`/`vector`);
+the AK-shaped headers are only on unmerged PR #157, so this does not
+stack on it — swapping `std::string` for `AK::String` once #157
+lands is mechanical.
+
+Works: scheme/authority (userinfo/host/port)/path/query/fragment,
+special schemes (http/https/ws/wss/ftp/file) with default-port
+elision, backslash-as-slash and WHATWG ignore-slashes
+(`http:///path` → host `path`, as in browsers; `file:///path` is
+empty host + `/path`), opaque paths (`mailto:`, `data:`, `about:`),
+relative resolution against a base (empty, `?query`, `#fragment`,
+`//authority`, `/absolute`, merged relative path, same-scheme
+`https:rel.html`), dot-segment removal incl. `%2e` spellings,
+percent-encode sets per component, strict percent-decode (`+`
+stays literal), decimal IPv4 in 1–4 part forms (`127.1` →
+`127.0.0.1`), bracketed IPv6 validation (incl. embedded IPv4 tail),
+serialization, serialized origin, typed `ParseError` values.
+Guest-proven in `cxxhello` (exact marker
+`cxxhello: url parser ok (LibURL-shaped subset)`, asserted in the
+xtask aarch64 smoke transcript).
+
+Honest limits: no IDNA/punycode (non-ASCII host is `InvalidHost`,
+not a conversion), no hex/octal IPv4 parts, IPv6 is validated and
+lowercased but not canonically recompressed, no Windows
+drive-letter handling, no WHATWG validation-error taxonomy (a
+stray `%` in a path stays literal, as in browsers; the strict
+decoder reports it), no setters (`set_host` etc.) yet, input is
+assumed UTF-8 bytes (non-ASCII path/query/fragment bytes are
+percent-encoded byte-wise, no UTF-8 validation), allocation
+failure aborts via the std-subset string. Real LibURL remains part
+of the pinned-upstream work (#131).

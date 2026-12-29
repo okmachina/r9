@@ -1007,7 +1007,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 115] = [
+const SERVE_OUTPUT: [&str; 116] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1095,6 +1095,7 @@ const SERVE_OUTPUT: [&str; 115] = [
     "% unmount /proc",
     "% cxxhello",
     "cxxhello: shared heap cross-reuse ok",
+    "cxxhello: url parser ok (LibURL-shaped subset)",
     "hello from C++23 on r9: vector+string+optional+ctor+rtti ok",
     "cxxhello: atexit destructors ok",
     "cxxhello: shared C/C++ atexit order ok",

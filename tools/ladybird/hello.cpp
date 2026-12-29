@@ -30,6 +30,7 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <url/URL.h>
 
 namespace {
 
@@ -41,6 +42,63 @@ bool write_all(std::string_view s) {
     fputs(msg, stderr);
     fputc('\n', stderr);
     abort();
+}
+
+
+// LibURL-shaped parser checks (#158): exact serializations, relative
+// resolution, opaque paths, and error cases. The marker line is
+// asserted in the xtask aarch64 smoke transcript.
+void check_url_parser() {
+    using Url = URL::URL;
+    auto expect = [](std::string_view in, std::string_view want, const Url* base = nullptr) {
+        auto r = Url::parse(in, base);
+        if (!r || std::string_view(r.url->serialize()) != want) fail("cxx: url parse/serialize wrong");
+    };
+    auto expect_err = [](std::string_view in, URL::ParseError want, const Url* base = nullptr) {
+        auto r = Url::parse(in, base);
+        if (r || r.error != want) fail("cxx: url error case wrong");
+    };
+    expect("https://User:Pass@Example.COM:443/a/b/../c/./d?x=1 2#frag ment",
+           "https://User:Pass@example.com/a/c/d?x=1%202#frag%20ment");
+    expect("http://example.com", "http://example.com/");
+    expect("http:\\\\example.com\\a\\b", "http://example.com/a/b");
+    expect("file:///etc/hosts", "file:///etc/hosts");
+    expect("file://localhost/etc/hosts", "file:///etc/hosts");
+    expect("mailto:user@example.com?subject=hi there",
+           "mailto:user@example.com?subject=hi%20there");
+    expect("http://127.1/", "http://127.0.0.1/");
+    expect("http://[2001:DB8::1]:8080/x", "http://[2001:db8::1]:8080/x");
+    expect("foo:///path", "foo:///path");
+    auto base = Url::parse("https://example.com/a/b/c.html?q=1#top");
+    if (!base) fail("cxx: url base parse wrong");
+    const Url* b = &*base.url;
+    expect("", "https://example.com/a/b/c.html?q=1", b);
+    expect("#new", "https://example.com/a/b/c.html?q=1#new", b);
+    expect("?q=2", "https://example.com/a/b/c.html?q=2", b);
+    expect("../up.html", "https://example.com/a/up.html", b);
+    expect("/abs/path", "https://example.com/abs/path", b);
+    expect("//other.example/x", "https://other.example/x", b);
+    expect("https:rel.html", "https://example.com/a/b/rel.html", b);
+    auto opaque = Url::parse("about:blank");
+    if (!opaque || !opaque.url->cannot_be_a_base()) fail("cxx: url opaque wrong");
+    expect_err("rel", URL::ParseError::OpaqueBase, &*opaque.url);
+    expect_err("", URL::ParseError::EmptyInput);
+    expect_err("/just/a/path", URL::ParseError::MissingScheme);
+    expect_err("1http://example.com/", URL::ParseError::InvalidScheme);
+    expect_err("http://:8080/path", URL::ParseError::MissingHost);
+    expect_err("http://example.com:99999/", URL::ParseError::PortOutOfRange);
+    expect_err("http://example.com:8o/", URL::ParseError::InvalidPort);
+    expect_err("http://999.1.1.1/", URL::ParseError::InvalidIPv4);
+    expect_err("http://[::1::2]/", URL::ParseError::InvalidIPv6);
+    if (std::string_view(URL::percent_encode("a b/c", URL::PercentEncodeSet::Component)) != "a%20b%2Fc")
+        fail("cxx: url percent-encode wrong");
+    auto dec = URL::percent_decode("a%20b+c");
+    if (!dec || std::string_view(*dec) != "a b+c" || URL::percent_decode("a%zz"))
+        fail("cxx: url percent-decode wrong");
+    if (std::string_view(base.url->serialized_origin()) != "https://example.com")
+        fail("cxx: url origin wrong");
+    if (!write_all("cxxhello: url parser ok (LibURL-shaped subset)\n"))
+        fail("cxx: url marker write failed");
 }
 
 int g_ctor_value = 0;
@@ -1085,6 +1143,7 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             if (!real || real(21) != 42) fail("cxx: function from fp wrong");
         }
     }
+    check_url_parser();
     std::string_view msg = "hello from C++23 on r9: vector+string+optional+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)
         fail("cxx: string_view wrong");
