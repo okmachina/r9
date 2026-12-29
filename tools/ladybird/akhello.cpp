@@ -19,6 +19,7 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibWeb/DOM/MutationType.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -453,6 +454,27 @@ extern "C" void main(int, char const* const*)
         expect(nan.is_nan() && !nan.is_cell(), "LibGC NanBoxedValue NaN");
     }
     print_line("akhello: LibGC Cell/Ptr/Member/NanBoxedValue ok (pre-region, no heap/collector yet)");
+
+    // First real LibWeb TU (#222): vendored upstream
+    // DOM/MutationType.cpp, compiled against the generated
+    // LibWeb/Export.h (CMake GenerateExportHeader, as upstream).
+    // The three mutation-type names are upstream's own fly-string
+    // literals; characterData is long enough to take the interned
+    // heap path, so identity must match a fresh intern of the same
+    // content. This is not DOM: no node, document or parser runs.
+    {
+        using namespace Web::DOM::MutationType;
+        expect(attributes == "attributes"sv, "MutationType::attributes wrong");
+        expect(characterData == "characterData"sv, "MutationType::characterData wrong");
+        expect(childList == "childList"sv, "MutationType::childList wrong");
+        expect(attributes != characterData && characterData != childList
+                && attributes != childList,
+            "MutationType names not distinct");
+        expect(characterData
+                == AK::Utf16FlyString::from_ascii_without_validation("characterData"sv),
+            "MutationType::characterData not interned identity");
+    }
+    print_line("akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

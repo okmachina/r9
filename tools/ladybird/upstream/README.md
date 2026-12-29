@@ -146,3 +146,26 @@ synthetic in-region offset (a real Member round-trip truncates
 pre-region; see GAPS.md), asserted in aarch64 smoke with the
 pre-region state (base 0, null card table) asserted explicitly. No heap region,
 allocation or collection yet — see `GAPS.md`.
+
+## First LibWeb TU + generated Export.h (#222)
+
+Two more files, byte-identical to the pinned commit (verified by
+`cmp` against the pin), BSD-2-Clause with their upstream copyright
+headers intact:
+
+    LibWeb/DOM/MutationType.cpp
+    LibWeb/DOM/MutationType.h
+
+These are upstream `Libraries/LibWeb/DOM/MutationType.{cpp,h}` —
+the smallest LibWeb translation unit, defining the three
+mutation-type fly strings. It includes `<LibWeb/Export.h>`, which
+does not exist in the upstream tree: it is a CMake
+`GenerateExportHeader` product. The akhello build now runs that
+same recorded generation step (`EXPORT_MACRO_NAME WEB_API`, as
+upstream `ladybird_generate_export_header` does) into the build
+tree; the generated header is never checked in or hand-edited.
+`akhello` asserts the three names and the interned identity of
+`characterData` in the aarch64 guest smoke. No DOM runs — see
+GAPS.md (#222) for why `libweb_css_syntax` is blocked on
+`libwebcommon_rust` → `libipc_rust`/`libc` and what remains
+ungenerated.
