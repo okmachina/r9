@@ -43,9 +43,19 @@ template <typename T> struct atomic {
     T fetch_and(T v, memory_order o = memory_order::seq_cst) noexcept { return __atomic_fetch_and(&value_, v, detail::to_builtin(o)); }
     T fetch_or(T v, memory_order o = memory_order::seq_cst) noexcept { return __atomic_fetch_or(&value_, v, detail::to_builtin(o)); }
     T fetch_xor(T v, memory_order o = memory_order::seq_cst) noexcept { return __atomic_fetch_xor(&value_, v, detail::to_builtin(o)); }
-    T operator++() noexcept { return fetch_add(1) + 1; }
+    // Prefix forms compute the new value from the fetch result in
+    // unsigned arithmetic and convert back: signed atomic arithmetic
+    // wraps at INT_MAX/INT_MIN, and ordinary `fetch_add(1) + 1`
+    // would signed-overflow (UB) exactly there. The conversion to T
+    // is modulo 2^N (C++20 two's complement), so this is the wrapped
+    // value, with no reload after the atomic update.
+    T operator++() noexcept {
+        return static_cast<T>(static_cast<unsigned long long>(fetch_add(1)) + 1ULL);
+    }
     T operator++(int) noexcept { return fetch_add(1); }
-    T operator--() noexcept { return fetch_sub(1) - 1; }
+    T operator--() noexcept {
+        return static_cast<T>(static_cast<unsigned long long>(fetch_sub(1)) - 1ULL);
+    }
     T operator--(int) noexcept { return fetch_sub(1); }
     operator T() const noexcept { return load(); }
     T operator=(T v) noexcept { store(v); return v; }

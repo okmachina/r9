@@ -6,7 +6,8 @@
 #pragma once
 #include <atomic>
 #include <utility>
-extern "C" [[noreturn]] void r9_exits(const char*);
+#include <stdio.h>
+#include <stdlib.h>
 namespace std {
 class mutex {
     atomic_flag flag_{};
@@ -16,7 +17,7 @@ public:
     mutex& operator=(const mutex&) = delete;
     void lock() {
         if (flag_.test_and_set(memory_order::acquire))
-            ::r9_exits("cxx: mutex deadlock (single-thread subset)");
+            { ::fputs("cxx: mutex deadlock (single-thread subset)""\n", stderr); ::abort(); }
     }
     bool try_lock() noexcept { return !flag_.test_and_set(memory_order::acquire); }
     void unlock() noexcept { flag_.clear(memory_order::release); }

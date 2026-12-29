@@ -8,7 +8,8 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
-extern "C" [[noreturn]] void r9_exits(const char*);
+#include <stdio.h>
+#include <stdlib.h>
 namespace std {
 template <typename T> struct hash;
 template <> struct hash<bool> { size_t operator()(bool v) const noexcept { return v ? 1 : 0; } };
@@ -117,7 +118,7 @@ public:
     void swap(function& o) noexcept { function t(move(*this)); *this = move(o); o = move(t); }
     explicit operator bool() const noexcept { return ops_ != nullptr; }
     R operator()(Args... a) const {
-        if (!ops_) ::r9_exits("cxx: empty std::function called");
+        if (!ops_) { ::fputs("cxx: empty std::function called""\n", stderr); ::abort(); }
         return ops_->call(const_cast<void*>(ptr()), forward<Args>(a)...);
     }
 };

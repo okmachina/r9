@@ -41,9 +41,17 @@ public:
         bool operator!=(const_iterator o) const { return p != o.p; }
     };
     map() = default;
-    map(const map& o) { for (auto& n : o.items_) items_.push_back(make_unique<Node>(n->first, n->second)); }
+    explicit map(const Compare& cmp) : cmp_(cmp) {}
+    // Comparator state is part of the ordering invariant: the nodes
+    // are sorted under o's cmp_, so a copy must carry that cmp_, not
+    // a default-constructed one, or lower()/contains() search under
+    // a different order than the storage was sorted by.
+    map(const map& o) : cmp_(o.cmp_) { for (auto& n : o.items_) items_.push_back(make_unique<Node>(n->first, n->second)); }
     map(map&&) noexcept = default;
-    map& operator=(const map& o) { if (this != &o) { map t(o); items_.swap(t.items_); } return *this; }
+    map& operator=(const map& o) {
+        if (this != &o) { map t(o); items_.swap(t.items_); swap(cmp_, t.cmp_); }
+        return *this;
+    }
     map& operator=(map&&) noexcept = default;
     size_type size() const noexcept { return items_.size(); }
     bool empty() const noexcept { return items_.empty(); }

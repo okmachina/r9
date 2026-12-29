@@ -1,21 +1,23 @@
 // Freestanding C++ subset for r9 (#138). steady_clock only, over
-// Plan 9 #c/time monotonic counter via r9_monotonic_ns() in the shim.
+// the native C ABI clock_gettime(CLOCK_MONOTONIC) (Plan 9 #c/time
+// count/frequency, converted in user/cabi) — no second clock parser.
 // No system_clock: r9 has no verified UTC, and faking it is worse
 // than absence. Durations are int64 counts of a fixed period.
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <ratio>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
 #include <type_traits>
-extern "C" long long r9_monotonic_ns();
-extern "C" [[noreturn]] void r9_exits(const char*);
 namespace std {
 namespace chrono {
 namespace detail {
 // a*b/c truncating toward zero, no __int128 division (no compiler-rt
 // in the freestanding link): bitwise 128/64 long division.
 constexpr int64_t mul_div(int64_t a, int64_t b, int64_t c) {
-    bool neg = (a < 0) != (b < 0) != (c < 0);
+    bool neg = ((a < 0) != (b < 0)) != (c < 0);
     unsigned long long ua = a < 0 ? 0ULL - static_cast<unsigned long long>(a) : static_cast<unsigned long long>(a);
     unsigned long long ub = b < 0 ? 0ULL - static_cast<unsigned long long>(b) : static_cast<unsigned long long>(b);
     unsigned long long uc = c < 0 ? 0ULL - static_cast<unsigned long long>(c) : static_cast<unsigned long long>(c);
@@ -121,12 +123,18 @@ struct steady_clock {
     using time_point = chrono::time_point<steady_clock>;
     static constexpr bool is_steady = true;
     static time_point now() noexcept {
-        long long ns = ::r9_monotonic_ns();
-        // -1 is the shim's failure sentinel, not an instant: abort
-        // explicitly rather than fabricate a (backwards) time_point
-        // from a clock that promises monotonicity.
-        if (ns < 0) ::r9_exits("cxx: steady_clock::now: monotonic clock unavailable");
-        return time_point(duration(ns));
+        ::timespec ts{};
+        // A failed clock read is not an instant: abort explicitly
+        // rather than fabricate a (backwards) time_point from a
+        // clock that promises monotonicity.
+        if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 ||
+            ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L ||
+            ts.tv_sec > (9223372036854775807LL - ts.tv_nsec) / 1000000000LL) {
+            ::fputs("cxx: steady_clock::now: monotonic clock unavailable\n", stderr);
+            ::abort();
+        }
+        return time_point(duration(
+            static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec));
     }
 };
 } // namespace chrono

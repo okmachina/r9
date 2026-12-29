@@ -7,7 +7,8 @@
 #include <memory>
 #include <utility>
 #include <vector>
-extern "C" [[noreturn]] void r9_exits(const char*);
+#include <stdio.h>
+#include <stdlib.h>
 namespace std {
 namespace detail {
 // Checked capacity arithmetic for unordered_map::reserve: the
@@ -104,7 +105,7 @@ public:
     }
     void reserve(size_type n) {
         size_t cap = detail::unordered_map_capacity_for(n, sizeof(Slot));
-        if (cap == 0) ::r9_exits("cxx: unordered_map reserve size overflow");
+        if (cap == 0) { ::fputs("cxx: unordered_map reserve size overflow""\n", stderr); ::abort(); }
         if (cap > slots_.size()) rehash(cap);
     }
     iterator begin() noexcept { iterator it{slots_.data(), slots_.data() + slots_.size()}; while (it.p != it.last && !it.p->node) ++it.p; return it; }
@@ -119,7 +120,7 @@ public:
         if (slots_.empty()) rehash(8);
         else if (used_ >= detail::unordered_map_usable(slots_.size())) {
             if (slots_.size() > detail::unordered_map_max_capacity(sizeof(Slot)) / 2)
-                ::r9_exits("cxx: unordered_map size overflow");
+                { ::fputs("cxx: unordered_map size overflow""\n", stderr); ::abort(); }
             rehash(slots_.size() * 2);
         }
         size_t i = hash_(v.first) & mask();
