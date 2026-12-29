@@ -1044,7 +1044,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 136] = [
+const SERVE_OUTPUT: [&str; 137] = [
     "% ls /net",
     "tcp/",
     "udp/",
