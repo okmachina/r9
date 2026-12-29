@@ -6,6 +6,8 @@
 mod clock;
 #[cfg(target_os = "none")]
 mod native;
+#[cfg(any(test, target_os = "none"))]
+mod stdio;
 
 // Linked only into the guest fixture archive, not the normal C ABI.
 #[cfg(all(target_os = "none", feature = "guest-test"))]

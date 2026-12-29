@@ -8,19 +8,19 @@ use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
 
-const EIO: c_int = 5;
-const EBADF: c_int = 9;
+pub(super) const EIO: c_int = 5;
+pub(super) const EBADF: c_int = 9;
 const ENOMEM: c_int = 12;
-const EINVAL: c_int = 22;
+pub(super) const EINVAL: c_int = 22;
+pub(super) const EMFILE: c_int = 24;
 const ENOSYS: c_int = 38;
-const EOVERFLOW: c_int = 75;
-const EOF: c_int = -1;
+pub(super) const EOVERFLOW: c_int = 75;
 
 // r9 has processes, but no supported C thread/TLS ABI. This storage and
 // the unbuffered stream state are for the one-thread-per-process subset.
 static mut ERRNO: c_int = 0;
 
-fn set_errno(error: c_int) {
+pub(super) fn set_errno(error: c_int) {
     // SAFETY: no concurrent C threads in this ABI.
     unsafe { ERRNO = error };
 }
@@ -111,6 +111,7 @@ extern "C" fn strerror(error: c_int) -> *mut c_char {
         EBADF => c"Bad file descriptor",
         ENOMEM => c"Out of memory",
         EINVAL => c"Invalid argument",
+        EMFILE => c"Too many open files",
         ENOSYS => c"Function not implemented",
         EOVERFLOW => c"Value too large",
         _ => c"Unknown error",
@@ -281,148 +282,4 @@ unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_int {
     // SAFETY: caller supplied a writable timespec.
     unsafe { out.write(Timespec { tv_sec: sec, tv_nsec: nsec }) };
     0
-}
-
-/// FILE remains opaque to C callers. No buffering or dynamically allocated
-/// files: the first slice covers the three inherited descriptors.
-struct Stream {
-    fd: c_int,
-    failed: bool,
-}
-static mut IN: Stream = Stream { fd: 0, failed: false };
-static mut OUT: Stream = Stream { fd: 1, failed: false };
-static mut ERR: Stream = Stream { fd: 2, failed: false };
-
-#[unsafe(no_mangle)]
-static mut stdin: *mut Stream = &raw mut IN;
-#[unsafe(no_mangle)]
-static mut stdout: *mut Stream = &raw mut OUT;
-#[unsafe(no_mangle)]
-static mut stderr: *mut Stream = &raw mut ERR;
-
-/// Validate an opaque pointer without dereferencing arbitrary memory.
-fn stream(file: *mut Stream) -> Option<&'static mut Stream> {
-    if file == &raw mut IN || file == &raw mut OUT || file == &raw mut ERR {
-        // SAFETY: pointers are to the static stream objects; calls are
-        // not reentrant and the platform has no C thread support.
-        Some(unsafe { &mut *file })
-    } else {
-        set_errno(EBADF);
-        None
-    }
-}
-
-fn transfer_size(size: usize, count: usize, stream: &mut Stream) -> Option<usize> {
-    let bytes = size.checked_mul(count).filter(|&n| n <= isize::MAX as usize);
-    if bytes.is_none() {
-        stream.failed = true;
-        set_errno(EOVERFLOW);
-    }
-    bytes
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn fwrite(
-    input: *const c_void,
-    size: usize,
-    count: usize,
-    file: *mut Stream,
-) -> usize {
-    if size == 0 || count == 0 {
-        return 0;
-    }
-    let Some(s) = stream(file) else { return 0 };
-    let Some(total) = transfer_size(size, count, s) else { return 0 };
-    if s.fd == 0 {
-        s.failed = true;
-        set_errno(EBADF);
-        return 0;
-    }
-    let mut done = 0;
-    while done < total {
-        // SAFETY: C promises total readable bytes of object representation.
-        // No Rust slice is formed from potentially uninitialized padding.
-        let n = unsafe { libc::pwrite_raw(s.fd, input.cast::<u8>().add(done), total - done, -1) };
-        if n <= 0 || n as usize > total - done {
-            s.failed = true;
-            set_errno(EIO);
-            break;
-        }
-        done += n as usize;
-    }
-    done / size
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn fputs(text: *const c_char, file: *mut Stream) -> c_int {
-    // SAFETY: caller supplies a valid C string.
-    let n = unsafe { strlen(text) };
-    let Some(s) = stream(file) else { return EOF };
-    if s.fd == 0 {
-        s.failed = true;
-        set_errno(EBADF);
-        return EOF;
-    }
-    if unsafe { fwrite(text.cast(), 1, n, file) } == n { 0 } else { EOF }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn fputc(c: c_int, file: *mut Stream) -> c_int {
-    let byte = c as u8;
-    // SAFETY: one initialized byte lives until fwrite returns.
-    if unsafe { fwrite((&raw const byte).cast(), 1, 1, file) } == 1 {
-        c_int::from(byte)
-    } else {
-        EOF
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn puts(text: *const c_char) -> c_int {
-    // SAFETY: caller supplies a C string; stdout is initialized.
-    if unsafe { fputs(text, stdout) } == EOF || fputc(b'\n'.into(), unsafe { stdout }) == EOF {
-        EOF
-    } else {
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn putchar(c: c_int) -> c_int {
-    // SAFETY: static stream pointer is initialized and single-threaded.
-    fputc(c, unsafe { stdout })
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn ferror(file: *mut Stream) -> c_int {
-    stream(file).map_or(1, |s| c_int::from(s.failed))
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn clearerr(file: *mut Stream) {
-    if let Some(s) = stream(file) {
-        s.failed = false;
-    }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn fileno(file: *mut Stream) -> c_int {
-    stream(file).map_or(-1, |s| s.fd)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn fflush(file: *mut Stream) -> c_int {
-    // There is no pending buffered data. NULL means flush all output
-    // streams, and succeeds; input flushing is explicitly unsupported.
-    if file.is_null() {
-        return 0;
-    }
-    match stream(file) {
-        Some(s) if s.fd != 0 => 0,
-        Some(_) => {
-            set_errno(EINVAL);
-            EOF
-        }
-        None => EOF,
-    }
 }

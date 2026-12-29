@@ -60,7 +60,7 @@ impl<'a> Reader<'a> {
 
 /// One entry from a stat record, or None for a record that runs
 /// short, as a short read ends a directory listing.
-fn parse_record(record: &[u8]) -> Option<Entry<'_>> {
+fn parse_record(record: &[u8]) -> Option<(Entry<'_>, u64)> {
     let mut r = Reader::new(record);
     let _type = r.u16()?;
     let _dev = r.u32()?;
@@ -70,12 +70,23 @@ fn parse_record(record: &[u8]) -> Option<Entry<'_>> {
     let mode = r.u32()?;
     let _atime = r.u32()?;
     let _mtime = r.u32()?;
-    let _length = r.u64()?;
+    let length = r.u64()?;
     let name = r.str()?;
     let _uid = r.str()?;
     let _gid = r.str()?;
     let _muid = r.str()?;
-    Some(Entry { name, is_dir: mode & DMDIR != 0 })
+    Some((Entry { name, is_dir: mode & DMDIR != 0 }, length))
+}
+
+/// Read the current file length from one complete native fstat record.
+/// The channel's cached open-time length may be stale after writes.
+pub fn stat_length(buf: &[u8]) -> Option<u64> {
+    let size = u16::from_le_bytes(buf.get(..2)?.try_into().ok()?) as usize;
+    if size + 2 != buf.len() {
+        return None;
+    }
+    let (entry, length) = parse_record(&buf[2..])?;
+    (!entry.is_dir).then_some(length)
 }
 
 /// A stat record that changes nothing but the mode, as Plan 9's
@@ -116,7 +127,7 @@ pub fn entries(buf: &[u8]) -> Vec<Entry<'_>> {
         if size == 0 || rest.len() < 2 + size {
             break;
         }
-        if let Some(entry) = parse_record(&rest[2..2 + size]) {
+        if let Some((entry, _)) = parse_record(&rest[2..2 + size]) {
             out.push(entry);
         }
         rest = &rest[2 + size..];
@@ -127,6 +138,15 @@ pub fn entries(buf: &[u8]) -> Vec<Entry<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_size_is_current_file_length() {
+        let mut buf = record("file", 0o666);
+        buf[33..41].copy_from_slice(&12345_u64.to_le_bytes());
+        assert_eq!(stat_length(&buf), Some(12345));
+        assert_eq!(stat_length(&buf[..buf.len() - 1]), None);
+        assert_eq!(stat_length(&record("dir", DMDIR)), None);
+    }
 
     /// A stat record for `name`, as the kernel encodes it: the size,
     /// then the fields, the strings empty but for the name.

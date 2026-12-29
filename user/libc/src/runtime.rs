@@ -222,8 +222,17 @@ pub fn seek(fd: i32, n: i64, kind: i32) -> i64 {
 /// Read into `buf` from `fd` at offset `off`, or at the current offset if
 /// it's -1.  Return the count read, 0 at the end of the file, or -1.
 pub fn pread(fd: i32, buf: &mut [u8], off: i64) -> isize {
-    syscall(PREAD, fd as u64, buf.as_mut_ptr().addr() as u64, buf.len() as u64, off as u64, 0, 0)
-        as isize
+    // SAFETY: buf describes writable memory for its length.
+    unsafe { pread_raw(fd, buf.as_mut_ptr(), buf.len(), off) }
+}
+
+/// Read into C object storage that need not have been initialized. No
+/// Rust reference to uninitialized bytes is formed.
+/// # Safety
+/// `buf` must describe `len` writable bytes of userspace memory for the
+/// duration of this syscall.
+pub unsafe fn pread_raw(fd: i32, buf: *mut u8, len: usize, off: i64) -> isize {
+    syscall(PREAD, fd as u64, buf.addr() as u64, len as u64, off as u64, 0, 0) as isize
 }
 
 /// Read into `buf` from `fd`, as Plan 9's read: pread at the current offset.
