@@ -627,7 +627,7 @@ limits, nothing stubbed silently:
   over AK::Mutex and the single-thread pthread shim (#214);
   there is no contention to arbitrate until threads land (#143).
 - Further work follows the #235 real Color/geometry wire fixture,
-  #240 Painter, then Font against HarfBuzz and `libgfx_rust`
+  #240 graphics closure, then Font against HarfBuzz and `libgfx_rust`
   decisions. Geometry and Color compatibility codecs do not imply
   a transport or an actual rendering stack.
 ## ladybird_math transcendentals / libm surface (#236)
@@ -751,8 +751,8 @@ limits, nothing stubbed silently:
   `libgfx_rust`, no rendering.** Bitmap itself has no fill or
   blit; the guest proof fills via `set_pixel`/scanline and uses
   upstream `clone`/`cropped`/`diff` as the copy-shaped ops.
-  Painter is Dot's #240, after LibIPC.
-- Next honest steps: #240 actual Painter over this Bitmap, with
+  Actual compositor/graphics closure is Dot's #240, after LibIPC.
+- Next honest steps: #240 actual graphics closure over this Bitmap, with
   #235 Color/geometry available in the wire fixture. Shared
   bitmap resources need an actual named 9P file interface (#245),
   not a separate handle-transfer IPC mechanism.
@@ -777,3 +777,18 @@ or codec implementations. No Color parsing or geometry codec claim
 for other architectures, no live IPC transport, shared bitmap,
 Painter, image decoding, layout, or rendering. IPC remains 9P (#242);
 these upstream codecs are only payload compatibility where needed.
+
+## LibGfx PNG frame encoder and actual compositor boundary (#240)
+
+The verified pin does not contain the old LibGfx Painter header or TU.
+Actual painting is in `Services/Compositor/SkiaPainter.cpp` with
+LibCompositing's Rust display-list machinery. Do not port a nonexistent
+legacy Painter or claim rendering from a local Bitmap fixture.
+The native std fixture now compiles the archive's unchanged
+`LibGfx/Rust/src/png_encoder.rs` with the original locked `png` dependency.
+Guest decode/readback verifies RGBA/BGRA stride, alpha conversion and
+metadata, and rejects invalid dimensions/stride and failed writes.
+The C++ `PNGWriter.cpp`/generated Rust FFI, display lists and Skia
+backend remain unlinked. This is encoding preexisting pixels, not
+rasterization, rendering, or browser integration. #245 tracks the native
+9P file contract for the actual compositor service boundary.

@@ -1797,6 +1797,13 @@ impl SmokeStep {
             Some("actual LibWeb CSS lexer guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGfx PNG encoder: RGBA/BGRA stride, alpha, readback and rejected writes ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibGfx PNG encoder guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok",
                 "stdak: exited",
             )
@@ -1961,6 +1968,9 @@ impl SmokeStep {
                         "actual LibIPC C++ data-wire guest smoke: ok (round-trip and malformed input)"
                     );
                     println!("actual LibGfx Color and generated geometry codec guest smoke: ok");
+                    println!(
+                        "actual LibGfx PNG encoding guest smoke: ok (pixel readback; no rasterization)"
+                    );
 
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     println!("actual LibGC generated FFI guest smoke: ok");

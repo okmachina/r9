@@ -8,16 +8,22 @@ use r9_native as _;
 
 #[path = "compress-probe.rs"]
 mod compress_probe;
-#[path = "html-probe.rs"]
-mod html_probe;
 #[path = "css-probe.rs"]
 mod css_probe;
 #[path = "gc-probe.rs"]
 mod gc_probe;
 #[path = "getrandom-r9.rs"]
 mod getrandom_backend;
+#[path = "html-probe.rs"]
+mod html_probe;
 #[path = "parser-probe.rs"]
 mod parser_probe;
+// Pinned archive source, not a replacement renderer or a port of all LibGfx.
+mod png_encoder {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../Libraries/LibGfx/Rust/src/png_encoder.rs"));
+}
+#[path = "png-probe.rs"]
+mod png_probe;
 #[path = "unicode-identifier-r9.rs"]
 mod unicode_identifier;
 
@@ -161,6 +167,7 @@ fn main() {
     compress_probe::compress_fixture();
     html_probe::html_fixture();
     css_probe::css_fixture();
+    png_probe::png_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no

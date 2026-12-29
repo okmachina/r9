@@ -18,7 +18,8 @@ done
 case "$target:$name" in
     *aarch64-unknown-r9.json:crossbeam_deque|*aarch64-unknown-r9.json:crossbeam_epoch|*aarch64-unknown-r9.json:crossbeam_utils|\
     *aarch64-unknown-r9.json:alloc_stdlib|*aarch64-unknown-r9.json:brotli_decompressor|*aarch64-unknown-r9.json:brotli|\
-    *aarch64-unknown-r9.json:flate2|*aarch64-unknown-r9.json:zlib_rs)
+    *aarch64-unknown-r9.json:flate2|*aarch64-unknown-r9.json:zlib_rs|\
+    *aarch64-unknown-r9.json:png|*aarch64-unknown-r9.json:crc32fast|*aarch64-unknown-r9.json:fdeflate|*aarch64-unknown-r9.json:simd_adler32)
         exec "$compiler" "$@" '-Zcrate-attr=feature(restricted_std)' ;;
 esac
 exec "$compiler" "$@"
