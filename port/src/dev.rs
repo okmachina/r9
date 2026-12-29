@@ -80,6 +80,45 @@ pub trait Dev: Sync {
         None
     }
 
+    /// The largest append this file takes as one indivisible
+    /// unit, if appending to it is indivisible at all: the
+    /// environment tree, whose append selects the live end and
+    /// writes under its lock, so the whole guest write is the
+    /// atomic unit and a longer one is refused whole (Etoobig)
+    /// rather than split. The bound is the device's hard
+    /// limit, declared here so the syscall layer can refuse an
+    /// oversized append before it reserves or copies a kernel
+    /// buffer of the caller's chosen length — the device
+    /// rejecting it after the copy would still have let the
+    /// caller pressure the kernel heap. None keeps the
+    /// syscall layer's chunking (the offset-ignoring console
+    /// and pipe appends).
+    fn append_limit(&self, c: &Arc<Chan>) -> Option<usize> {
+        let _ = c;
+        None
+    }
+
+    /// Write with the append decision the caller captured:
+    /// `append` is the channel's OAPPEND state as the syscall
+    /// layer read it once, before chunking, and the device
+    /// must honour that one decision rather than re-read the
+    /// channel flag, which a concurrent fdctl on a shared
+    /// channel can toggle mid-write. Chunking, the device's
+    /// end selection and the offset update then cannot
+    /// disagree about whether this write appends. Devices
+    /// whose write ignores the offset (console, pipe) or
+    /// never appends take the default.
+    fn write_append(
+        &self,
+        c: &Arc<Chan>,
+        buf: &[u8],
+        offset: u64,
+        append: bool,
+    ) -> crate::Result<u64> {
+        let _ = append;
+        self.write(c, buf, offset)
+    }
+
     /// Close the file, as Plan 9's close, when the channel's last reference
     /// is being dropped, from Chan's Drop, as cclose does at a zero count.
     fn close(&self, c: &Chan);

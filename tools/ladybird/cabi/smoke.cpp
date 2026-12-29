@@ -147,7 +147,16 @@ void file_stdio_test() {
     // so fopen "a+" fails honestly rather than seek-and-write.
     check(fopen("/bin", "a+") == nullptr && fopen("/bin", "w+") == nullptr,
           "refuse update open on existing boot directory");
-    check(fopen(readonly_path, "a+") == nullptr, "refuse append open on boot file");
+    // The refusal is ENOSYS (append cannot be atomic here),
+    // reported as it happened, not a generic EIO; and it is
+    // decided from the failed open's own error, with no stat
+    // probe re-entering the refused tree.
+    errno = 0;
+    check(fopen(readonly_path, "a+") == nullptr && errno == ENOSYS,
+          "refuse append open on boot file");
+    errno = 0;
+    check(fopen(readonly_path, "a") == nullptr && errno == ENOSYS,
+          "refuse append-only open on boot file");
     ro = fopen(readonly_path, "w+");
     check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
           "refuse write on existing boot file");
@@ -157,9 +166,16 @@ void file_stdio_test() {
           "failed update leaves original boot bytes");
     const char path[] = "#e/r9-cabi-file-test";
     remove(path);
-    check(fopen(path, "r") == nullptr, "fopen missing file");
+    errno = 0;
+    check(fopen(path, "r") == nullptr && errno == ENOENT, "fopen missing file");
+    // Append of a missing name in a tree that can append
+    // creates it: the failed open's ENOENT is what authorizes
+    // the create fallback.
+    FILE* f = fopen(path, "a");
+    check(f && fputc('A', f) == 'A' && fclose(f) == 0, "fopen append creates missing");
+    check(remove(path) == 0, "remove append-created file");
     check(fopen(path, "nonsense") == nullptr && errno == EINVAL, "invalid fopen mode");
-    FILE* f = fopen(path, "wb+");
+    f = fopen(path, "wb+");
     check(f && fileno(f) >= 3, "fopen create update");
     const unsigned char data[] = {0x41, 0, 0x42, 0x80, 0xff};
     check(fwrite(data, 1, sizeof data, f) == sizeof data && fflush(f) == 0,
@@ -722,6 +738,40 @@ void fd_flags_test() {
         check(remove(race_path) == 0, "append race cleanup");
         check(puts("cabi: append atomic across processes ok") >= 0, "append race marker");
     }
+    // Bounded indivisible append: a valid append past the
+    // 256-byte chunk lands whole in one device call, and an
+    // append past the environment bound (16300) is refused
+    // whole (EFBIG) before the kernel reserves or copies a
+    // buffer of the caller's chosen length, leaving bytes
+    // and offset exactly as they were.
+    {
+        const char big_path[] = "/env/r9-cabi-append-big";
+        remove(big_path);
+        fd = open(big_path, O_RDWR | O_CREAT, 0600);
+        check(fd >= 3 && write(fd, "base", 4) == 4 && close(fd) == 0,
+              "append big base write");
+        fd = open(big_path, O_WRONLY | O_APPEND);
+        check(fd >= 3, "append big open");
+        static char chunk[300];
+        memset(chunk, 'z', sizeof chunk);
+        check(write(fd, chunk, sizeof chunk) == 300, "append past chunk whole");
+        check(lseek(fd, 0, SEEK_CUR) == 304, "append big offset at new end");
+        static char oversized[16301];
+        memset(oversized, 'y', sizeof oversized);
+        errno = 0;
+        check(write(fd, oversized, sizeof oversized) == -1 && errno == EFBIG,
+              "oversized append refused");
+        check(lseek(fd, 0, SEEK_CUR) == 304, "oversized append left offset intact");
+        check(close(fd) == 0, "append big close");
+        fd = open(big_path, O_RDONLY);
+        static char whole[512];
+        check(fd >= 3 && read(fd, whole, sizeof whole) == 304 &&
+                  memcmp(whole, "base", 4) == 0,
+              "oversized append left bytes intact");
+        for (int i = 4; i < 304; ++i)
+            check(whole[i] == 'z', "append big bytes whole");
+        check(close(fd) == 0 && remove(big_path) == 0, "append big cleanup");
+    }
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
     // OCEXEC), opens the sentinel without it as a control, and
@@ -927,6 +977,24 @@ extern "C" void main(int argc, const char* const* argv) {
         check(fcntl(fd, F_SETFL, O_APPEND) == -1 && errno == ENOSYS,
               "append setfl mounted accepted");
         check((fcntl(fd, F_GETFL) & O_APPEND) == 0, "append setfl refusal left flag clear");
+        // fopen append refuses the same way, ENOSYS as it
+        // happened: the decision rests on the failed open's
+        // own error, with no stat probe re-entering the
+        // mounted server the kernel refused to cross into
+        // (a stat here would be an RPC that can rendezvous),
+        // and a missing mounted name is not created either.
+        errno = 0;
+        check(fopen("/bin/echo", "a") == nullptr && errno == ENOSYS,
+              "fopen append mounted accepted");
+        errno = 0;
+        check(fopen("/bin/echo", "a+") == nullptr && errno == ENOSYS,
+              "fopen append-update mounted accepted");
+        errno = 0;
+        check(fopen("/bin/r9-append-created", "a") == nullptr && errno == ENOSYS,
+              "fopen append create in mounted tree accepted");
+        errno = 0;
+        check(open("/bin/r9-append-created", O_RDONLY) == -1 && errno == ENOENT,
+              "fopen append refusal created a file");
         char magic[4] = {};
         check(read(fd, magic, sizeof magic) == 4 &&
                   magic[0] == 0x7f && magic[1] == 'E' && close(fd) == 0,

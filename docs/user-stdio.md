@@ -53,10 +53,13 @@ allocation or duplicate descriptor table. Only the usual
 r/w/a, optional b and optional + mode spellings are supported; exclusive
 open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
 fails, output fflush is a no-op, and fclose always releases its slot.
-After failed open, create fallback is permitted only for positively
-confirmed missing native stat, never permission/I/O failure or an existing
-file; this prevents an append/update from truncating a pre-existing file.
-Check-then-create is not atomic across arbitrary remote 9P servers.
-Native syscall failures map coarsely to EIO. C thread/TLS, signal-handler
+After failed open, create fallback is permitted only when the failed
+open itself reports the name missing (ENOENT), never on a permission,
+I/O or unsupported-append (ENOSYS) refusal or for an existing file; this
+prevents an append/update from truncating a pre-existing file, and no
+stat probe re-enters a mounted tree the kernel refused to cross into
+for OAPPEND. The fallback is not atomic against a concurrent creator.
+fopen reports the refusal it met (ENOSYS, ENOENT, EACCES, ...), not a
+blanket EIO. C thread/TLS, signal-handler
 reentrancy remain follow-ups. See [native environment and exit](user-env-exit.md)
 for getenv/setenv and common C/C++ atexit.

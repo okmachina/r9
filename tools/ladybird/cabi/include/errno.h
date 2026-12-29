@@ -26,6 +26,7 @@
 #define EEXIST 17
 #define ENOTDIR 20
 #define EISDIR 21
+#define EFBIG 27
 #define ENOSPC 28
 #define EPIPE 32
 #define ENAMETOOLONG 36

@@ -633,10 +633,15 @@ fn syspread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// is never held over user memory. On an OAPPEND channel the offset is
 /// ignored, explicit or not, and the device selects the file's live end
 /// under its lock in the same operation as the write: an environment
-/// write goes in one device call however long it is, so the whole guest
-/// write is the atomic unit, and the device leaves the channel's offset
-/// at the new end. Console and pipe appends keep their chunking, their
-/// writes already ignoring the offset.
+/// append goes in one device call up to the device's declared bound
+/// (Maxenvsize), so the whole guest write is the atomic unit, a longer
+/// append is refused whole before any kernel buffer is reserved or
+/// copied into, and the device leaves the channel's offset at the new
+/// end. Console and pipe appends keep their chunking, their writes
+/// already ignoring the offset. The append state is read once, here,
+/// and that one decision drives the chunking, the device write and
+/// the offset update: a concurrent fdctl toggling OAPPEND on the
+/// shared channel mid-write cannot make them disagree.
 fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, buf, len) = (args[0], args[1] as usize, args[2] as usize);
     validate_user_range::<A>(buf, len, Access::Read);
@@ -644,6 +649,7 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     if c.qid().kind == QTDIR {
         return Err(EISDIR.into());
     }
+    // The one append decision for this write (see above).
     let append = c.append();
     let (off, maintain) = if append { (0, false) } else { offset(&c, args[3])? };
     // An indivisible write longer than the file's unit is refused
@@ -652,16 +658,27 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     if write_unit.is_some_and(|max| len > max) {
         return Err(ETOOBIG.into());
     }
+    // An indivisible append longer than the device's hard bound
+    // is refused whole before the heap buffer below is reserved
+    // or any user bytes are copied: the bound is what the
+    // device could ever accept, so a caller asking for more
+    // cannot make the kernel allocate its chosen length first
+    // and only then be told no. Bytes and offset are untouched.
+    let append_limit = if append { c.dev().append_limit(&c) } else { None };
+    if append_limit.is_some_and(|max| len > max) {
+        return Err(ETOOBIG.into());
+    }
     // A pipe unit can be 64 KiB, too big for the stack, so it's allocated;
     // the console's 256-byte chunk stays on the stack.  An indivisible
     // write is allocated too, and goes in one device call.  The heap
     // buffer is reserved before the offset advances, so an ENOVMEM
     // failure leaves the channel exactly as it was.
     let pipe = c.dev().dc() == '|';
-    // An environment append is one device call, as above; the
-    // heap buffer is reserved before anything is written, so
-    // an ENOVMEM failure appends nothing.
-    let append_unit = append && c.dev().dc() == 'e';
+    // An indivisible append is one device call, as above, of
+    // at most the bound just checked; the heap buffer is
+    // reserved before anything is written, so an ENOVMEM
+    // failure appends nothing.
+    let append_unit = append_limit.is_some();
     let heap_unit = pipe || write_unit.is_some() || append_unit;
     let unit = if write_unit.is_some() || append_unit {
         len.max(1)
@@ -693,7 +710,7 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
             &mut stack[..n]
         };
         copy_from_user::<A>(chunk, buf + pos);
-        match c.dev().write(&c, chunk, off + pos as u64) {
+        match c.dev().write_append(&c, chunk, off + pos as u64, append) {
             Ok(m) => {
                 total += m as usize;
                 // A short write is where the device stopped, as one call of
@@ -721,13 +738,14 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
         }
     } else if let Some(e) = err {
         return Err(e.into());
-    } else if append && c.dev().dc() != 'e' {
+    } else if append && !append_unit {
         // A console or pipe append: the device ignored the
         // offset, so advance it by what was written, as a
-        // maintained write does. An environment append's
-        // offset is already the new end, set by the device
-        // under its lock; overwriting it here with a stale
-        // sum would lose exactly what atomicity bought.
+        // maintained write does. An indivisible (environment)
+        // append's offset is already the new end, set by the
+        // device under its lock from the same captured
+        // decision; overwriting it here with a stale sum
+        // would lose exactly what atomicity bought.
         c.set_offset(c.offset().wrapping_add(total as u64));
     }
     Ok(total as u64)

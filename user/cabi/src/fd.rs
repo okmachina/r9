@@ -59,8 +59,6 @@ pub(super) const O_PATH: i32 = 0o10000000;
 
 pub(super) const ENOENT: i32 = 2;
 pub(super) const EACCES: i32 = 13;
-pub(super) const EEXIST: i32 = 17;
-pub(super) const ENOTDIR: i32 = 20;
 pub(super) const EISDIR: i32 = 21;
 
 /// What a POSIX open becomes on Plan 9, decided purely so it is
@@ -292,40 +290,22 @@ pub(super) fn fchmod_gate(access: Option<i32>, path_only: bool) -> Result<(), i3
     }
 }
 
-/// Map a Plan 9 error string onto the errno LibCore checks for.
-/// r9 name errors quote the offending name before the device error,
-/// so match on the suffix, as stdio's missing check does.
-pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
-    const EIO: i32 = 5;
-    let ends = |suffix: &[u8]| error == suffix || error.ends_with(suffix);
-    if ends(b"file does not exist") || ends(b"does not exist") {
-        ENOENT
-    } else if ends(b"permission denied") || ends(b"access denied") {
-        EACCES
-    } else if ends(b"file exists") || ends(b"already exists") {
-        EEXIST
-    } else if ends(b"not a directory") {
-        ENOTDIR
-    } else if ends(b"is a directory") {
-        EISDIR
-    } else if ends(b"not supported") {
-        38 // ENOSYS: a device refusing what it does not implement.
-    } else if ends(b"fd out of range or not open") {
-        9 // EBADF
-    } else {
-        EIO
-    }
-}
+// The Plan 9 error-string to errno mapping is stdio's
+// (stdio::errno_from_errstr), shared so the fd surface and
+// fopen report the same refusal the same way.
+pub(super) use crate::stdio::errno_from_errstr;
 
 #[cfg(target_os = "none")]
 mod native {
     use super::{
-        EACCES, EISDIR, ENOTDIR, FdInfo, access_from_dup_mode, append_from_dup_mode,
+        EACCES, EISDIR, FdInfo, access_from_dup_mode, append_from_dup_mode,
         errno_from_errstr, fchmod_gate, fd_listing_info, ftruncate_gate, nonblocking_supported,
         plan_open,
     };
     use crate::native::{EBADF, EINVAL, EIO, ENOSYS, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
+
+    const ENOTDIR: i32 = 20;
 
     // Layout must match libcore_shim/sys/stat.h struct stat.
     #[repr(C)]

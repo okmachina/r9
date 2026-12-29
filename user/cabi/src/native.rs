@@ -14,6 +14,7 @@ pub(super) const ENOMEM: c_int = 12;
 pub(super) const EINVAL: c_int = 22;
 pub(super) const EMFILE: c_int = 24;
 pub(super) const ENOSYS: c_int = 38;
+pub(super) const EFBIG: c_int = 27;
 pub(super) const EOVERFLOW: c_int = 75;
 
 // r9 has processes, but no supported C thread/TLS ABI. This storage and
@@ -125,6 +126,7 @@ extern "C" fn strerror(error: c_int) -> *mut c_char {
         EINVAL => c"Invalid argument",
         EMFILE => c"Too many open files",
         ENOSYS => c"Function not implemented",
+        EFBIG => c"File too large",
         EOVERFLOW => c"Value too large",
         _ => c"Unknown error",
     };

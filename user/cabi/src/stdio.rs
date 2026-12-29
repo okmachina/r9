@@ -27,17 +27,68 @@ impl Mode {
     }
 }
 
+/// Map a Plan 9 error string onto the errno the C surface
+/// reports. r9 name errors quote the offending name before the
+/// device error, so match on the suffix. Shared by stdio and
+/// the POSIX fd surface (fd.rs), which must agree on what a
+/// refusal means: a device refusing what it does not implement
+/// ("not supported", e.g. OAPPEND on a mounted tree) is
+/// ENOSYS, never a generic EIO, and an oversized write is
+/// EFBIG. Pure, host-testable.
+pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
+    const ENOENT: i32 = 2;
+    const EIO: i32 = 5;
+    const EBADF: i32 = 9;
+    const EACCES: i32 = 13;
+    const EEXIST: i32 = 17;
+    const ENOTDIR: i32 = 20;
+    const EISDIR: i32 = 21;
+    const EFBIG: i32 = 27;
+    const ENOSYS: i32 = 38;
+    let ends = |suffix: &[u8]| error == suffix || error.ends_with(suffix);
+    if ends(b"file does not exist") || ends(b"does not exist") {
+        ENOENT
+    } else if ends(b"permission denied") || ends(b"access denied") {
+        EACCES
+    } else if ends(b"file exists") || ends(b"already exists") {
+        EEXIST
+    } else if ends(b"not a directory") {
+        ENOTDIR
+    } else if ends(b"is a directory") {
+        EISDIR
+    } else if ends(b"not supported") {
+        ENOSYS
+    } else if ends(b"read or write too large") {
+        EFBIG
+    } else if ends(b"fd out of range or not open") {
+        EBADF
+    } else {
+        EIO
+    }
+}
+
 /// Native create may replace/truncate an existing file on some
-/// mounted trees. Only a positive "not found" probe can authorize
-/// create fallback after a failed open, not a permission or I/O error.
+/// mounted trees, so only a kernel-proven "not found" from the
+/// failed open itself can authorize the create fallback — not
+/// a permission or I/O error, and not an ordinary stat probe:
+/// after an append open the kernel refused (a mounted tree it
+/// would not cross into for OAPPEND), a stat would re-enter
+/// that very server and can rendezvous indefinitely, undoing
+/// the refusal. The open's own error already distinguishes
+/// ENOENT (missing in a kernel tree, where create carries the
+/// same flags and the kernel re-proves the parent) from
+/// ENOSYS (append unsupported here), exactly as the POSIX fd
+/// surface's append open decides (fd.rs). Each attempt yields
+/// its fd and, on failure, the errno its error string maps to,
+/// so fopen reports the real refusal instead of EIO.
 fn open_or_create(
     mode: Mode,
-    open: impl FnOnce() -> i32,
-    definitely_missing: impl FnOnce() -> bool,
-    create: impl FnOnce() -> i32,
-) -> i32 {
-    let fd = open();
-    if fd < 0 && (mode.truncate || mode.append) && definitely_missing() { create() } else { fd }
+    open: impl FnOnce() -> (i32, i32),
+    create: impl FnOnce() -> (i32, i32),
+) -> (i32, i32) {
+    const ENOENT: i32 = 2;
+    let (fd, errno) = open();
+    if fd < 0 && (mode.truncate || mode.append) && errno == ENOENT { create() } else { (fd, errno) }
 }
 
 fn missing_error(error: &[u8]) -> bool {
@@ -71,7 +122,7 @@ pub(super) fn path_state(path: &core::ffi::CStr) -> PathState {
 
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
-    use super::{Mode, PathState, open_or_create, path_state};
+    use super::{Mode, errno_from_errstr, open_or_create};
     use crate::native::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_void};
     use core::ptr;
@@ -169,7 +220,20 @@ mod native {
         }
     }
 
-    fn open_file(path: &CStr, mode: Mode) -> c_int {
+    /// One native open/create attempt with the errno its
+    /// failure maps to, captured from the error string before
+    /// anything else can overwrite it.
+    fn attempt(fd: c_int) -> (c_int, c_int) {
+        if fd >= 0 {
+            return (fd, 0);
+        }
+        let mut error = [0; libc::ERRMAX];
+        libc::rerrstr(&mut error);
+        let n = error.iter().position(|&b| b == 0).unwrap_or(error.len());
+        (fd, errno_from_errstr(&error[..n]))
+    }
+
+    fn open_file(path: &CStr, mode: Mode) -> (c_int, c_int) {
         let access = match (mode.read, mode.write) {
             (true, true) => libc::ORDWR,
             (false, true) => libc::OWRITE,
@@ -181,14 +245,17 @@ mod native {
         // processes, and refuses the open where it cannot
         // (a mounted or boot tree) before anything is
         // created or truncated. The create fallback carries
-        // it too, and only a proven-missing name reaches it.
+        // it too, and only the failed open's own ENOENT — a
+        // proven-missing name — reaches it: no stat probe
+        // re-enters a mounted server the kernel just refused
+        // to cross into, and an unsupported-append refusal
+        // surfaces as ENOSYS (see open_or_create).
         let append = if mode.append { libc::OAPPEND } else { 0 };
         let flags = access | append | if mode.truncate { libc::OTRUNC } else { 0 };
         open_or_create(
             mode,
-            || libc::open(path, flags),
-            || path_state(path) == PathState::Missing,
-            || libc::create(path, access | append, 0o666),
+            || attempt(libc::open(path, flags)),
+            || attempt(libc::create(path, access | append, 0o666)),
         )
     }
 
@@ -227,9 +294,12 @@ mod native {
             set_errno(EMFILE);
             return ptr::null_mut();
         };
-        let fd = open_file(unsafe { CStr::from_ptr(path) }, mode);
+        let (fd, errno) = open_file(unsafe { CStr::from_ptr(path) }, mode);
         if fd < 0 {
-            set_errno(EIO);
+            // The refusal as it happened — ENOSYS for append
+            // where it cannot be atomic, ENOENT for a missing
+            // name — not an unconditional EIO.
+            set_errno(errno);
             return ptr::null_mut();
         }
         // The descriptor joins the POSIX fd surface's tracking
@@ -535,7 +605,7 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, missing_error, open_or_create};
+    use super::{Mode, errno_from_errstr, missing_error, open_or_create};
     use std::cell::Cell;
 
     #[test]
@@ -576,36 +646,59 @@ mod tests {
     }
     #[test]
     fn failed_open_does_not_create_over_an_existing_or_unknown_file() {
+        // The decision rests on the failed open's own errno
+        // alone — there is no stat probe to consult (the
+        // closures here are the whole interface). Only a
+        // proven-missing name (ENOENT) in a creating mode
+        // reaches create; an unsupported-append refusal
+        // (ENOSYS, a mounted/boot tree) and every other
+        // failure surface with their errno intact and create
+        // nothing.
+        const ENOENT: i32 = 2;
+        const EACCES: i32 = 13;
+        const ENOSYS: i32 = 38;
         let created = Cell::new(false);
         let create = || {
             created.set(true);
-            5
+            (5, 0)
         };
         for spelling in [b"a".as_slice(), b"a+", b"w", b"w+"] {
             let mode = Mode::parse(spelling).unwrap();
-            assert_eq!(open_or_create(mode, || -1, || false, create), -1);
-            assert!(!created.get());
+            for errno in [ENOSYS, EACCES] {
+                assert_eq!(open_or_create(mode, || (-1, errno), create), (-1, errno));
+                assert!(!created.get(), "{spelling:?} errno {errno} created");
+            }
         }
-        assert_eq!(open_or_create(Mode::parse(b"a+").unwrap(), || -1, || true, create), 5);
-        assert!(created.get());
+        for spelling in [b"a".as_slice(), b"a+", b"w", b"w+"] {
+            let mode = Mode::parse(spelling).unwrap();
+            assert_eq!(open_or_create(mode, || (-1, ENOENT), create), (5, 0));
+            assert!(created.get());
+            created.set(false);
+        }
+        // A read mode never creates, even for a missing name,
+        // and a successful open is the answer as it stands.
         assert_eq!(
-            open_or_create(
-                Mode::parse(b"r").unwrap(),
-                || -1,
-                || panic!("probe"),
-                || panic!("create")
-            ),
-            -1
+            open_or_create(Mode::parse(b"r").unwrap(), || (-1, ENOENT), || panic!("create")),
+            (-1, ENOENT)
         );
         assert_eq!(
-            open_or_create(
-                Mode::parse(b"w").unwrap(),
-                || 8,
-                || panic!("probe"),
-                || panic!("create")
-            ),
-            8
+            open_or_create(Mode::parse(b"w").unwrap(), || (8, 0), || panic!("create")),
+            (8, 0)
         );
+        // A create that itself fails reports its own errno.
+        assert_eq!(
+            open_or_create(Mode::parse(b"a").unwrap(), || (-1, ENOENT), || (-1, ENOSYS)),
+            (-1, ENOSYS)
+        );
+    }
+
+    #[test]
+    fn errstr_mapping_keeps_refusals_distinct() {
+        assert_eq!(errno_from_errstr(b"'/bin/echo' not supported"), 38, "ENOSYS");
+        assert_eq!(errno_from_errstr(b"'/env/new' file does not exist"), 2, "ENOENT");
+        assert_eq!(errno_from_errstr(b"read or write too large"), 27, "EFBIG");
+        assert_eq!(errno_from_errstr(b"permission denied"), 13, "EACCES");
+        assert_eq!(errno_from_errstr(b"something else"), 5, "EIO");
     }
 
     #[test]
