@@ -78,6 +78,36 @@ bypasses destructors). The audit of everything between this and Lagom is
 `docs/ladybird-prerequisites.md`; vendoring real libc++/libc++abi
 against this runtime surface is the next phase-2 step.
 
+## AK-shaped headers (#163)
+
+Hand-written headers in `include/ak/`, namespace `AK`, in the shape
+of Ladybird's AK layer — **no upstream Ladybird code**. Exercised in
+`cxxhello` (exact marker
+`cxxhello: ak stringbuilder+hashmap ok`):
+
+- `<ak/StringBuilder.h>`: `append` (view/string/char),
+  `append_repeated`, `appendff` with bare `{}` placeholders and
+  `{{`/`}}` escapes for bool/char/integral/string/pointer
+  arguments, `length`/`is_empty`/`clear`, `string_view()`,
+  `to_string()`. Limits: no format-spec mini-language (`{:x}`,
+  width, precision), no UTF-8 code-point append, placeholder/
+  argument mismatch aborts, and `to_string()` returns the merged
+  `std::string` — `AK::String` is still in unmerged #157 and this
+  rewires to it when that lands.
+- `<ak/HashMap.h>`: own open-addressing table (power-of-two,
+  linear probing, tombstones, rehash at 70% used load, tombstone
+  churn rehashes in place), `set` (reports new vs replaced),
+  `get` returning `std::optional<V*>` (borrowed; invalidated by
+  mutation), `contains`, `remove`, `clear`, `ensure_capacity`,
+  table-order iteration. Default hash traits (hand-written
+  splitmix64/FNV-1a) cover integral, pointer, `std::string` and
+  `std::string_view` keys; other keys need a Traits type. Limits:
+  no heterogeneous/FlyString lookup, no `HashTable`/
+  `OrderedHashMap`, keys mutable through iterators (don't).
+
+This is a compile-shape scaffold and gap-finder, not upstream AK;
+the pinned upstream compile (#131) remains the goal.
+
 ## Gap list toward real AK/Lagom (#131)
 
 Vendoring upstream Ladybird AK or real libc++/libc++abi was assessed

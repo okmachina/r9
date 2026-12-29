@@ -30,6 +30,8 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
+#include <ak/HashMap.h>
+#include <ak/StringBuilder.h>
 
 namespace {
 
@@ -1084,6 +1086,107 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             std::function<int(int)> real = real_fp;
             if (!real || real(21) != 42) fail("cxx: function from fp wrong");
         }
+    }
+    // AK-shaped StringBuilder + HashMap (#163): hand-written
+    // headers in include/ak/, no upstream Ladybird code.
+    {
+        AK::StringBuilder builder;
+        if (!builder.is_empty() || builder.length() != 0)
+            fail("ak: StringBuilder not initially empty");
+        builder.append("ladybird");
+        builder.append('-');
+        builder.appendff("ak {} {} {} {} {{literal}}", 42, -7, true,
+                         std::string_view("shape"));
+        builder.append_repeated('!', 3);
+        if (builder.to_string() !=
+            "ladybird-ak 42 -7 true shape {literal}!!!")
+            fail("ak: StringBuilder content wrong");
+        // Signed/unsigned extremes, incl. INT64_MIN.
+        AK::StringBuilder extremes;
+        extremes.appendff("{} {} {}",
+                          static_cast<std::int64_t>(-9223372036854775807LL - 1),
+                          static_cast<std::uint64_t>(18446744073709551615ULL),
+                          'x');
+        if (extremes.string_view() !=
+            "-9223372036854775808 18446744073709551615 x")
+            fail("ak: StringBuilder extremes wrong");
+        builder.clear();
+        if (!builder.is_empty() || !builder.to_string().empty())
+            fail("ak: StringBuilder clear wrong");
+        builder.appendff("again {}", 1);
+        if (std::move(builder).to_string() != "again 1")
+            fail("ak: StringBuilder reuse after clear wrong");
+
+        AK::HashMap<std::string, int> map;
+        if (!map.is_empty() || map.contains(std::string("missing")) ||
+            map.get(std::string("missing")).has_value())
+            fail("ak: HashMap empty state wrong");
+        if (!map.set(std::string("one"), 1) ||
+            !map.set(std::string("two"), 2))
+            fail("ak: HashMap set new key wrong");
+        if (map.set(std::string("one"), 11))
+            fail("ak: HashMap set existing key reported new");
+        auto one = map.get(std::string("one"));
+        if (!one.has_value() || **one != 11 || map.size() != 2)
+            fail("ak: HashMap get/replace wrong");
+        **one = 111; // borrowed pointer mutates in place
+        if (**map.get(std::string("one")) != 111)
+            fail("ak: HashMap borrowed pointer wrong");
+        // Growth past several rehashes, then tombstone churn:
+        // remove most, reinsert, contents must stay exact and the
+        // table must not grow without bound under churn.
+        for (int i = 0; i < 200; ++i) {
+            AK::StringBuilder key;
+            key.appendff("key-{}", i);
+            if (!map.set(key.to_string(), i * 3))
+                fail("ak: HashMap growth insert wrong");
+        }
+        if (map.size() != 202) fail("ak: HashMap growth size wrong");
+        for (int i = 0; i < 200; i += 2) {
+            AK::StringBuilder key;
+            key.appendff("key-{}", i);
+            if (!map.remove(key.to_string()))
+                fail("ak: HashMap remove wrong");
+        }
+        if (map.remove(std::string("key-0")))
+            fail("ak: HashMap double remove wrong");
+        std::size_t cap_after_growth = map.capacity();
+        for (int round = 0; round < 50; ++round) {
+            if (!map.set(std::string("churn"), round) ||
+                !map.remove(std::string("churn")))
+                fail("ak: HashMap churn wrong");
+        }
+        if (map.capacity() != cap_after_growth)
+            fail("ak: HashMap churn grew the table");
+        long long sum = 0;
+        std::size_t iterated = 0;
+        for (auto& entry : map) {
+            sum += entry.second;
+            ++iterated;
+        }
+        long long expected = 111 + 2;
+        for (int i = 1; i < 200; i += 2) expected += i * 3;
+        if (iterated != map.size() || sum != expected)
+            fail("ak: HashMap iteration wrong");
+        map.clear();
+        if (!map.is_empty() || map.contains(std::string("one")))
+            fail("ak: HashMap clear wrong");
+
+        // Integral keys, negative included; const access path.
+        AK::HashMap<int, std::string> by_int;
+        by_int.set(-1, std::string("neg"));
+        by_int.set(0, std::string("zero"));
+        by_int.ensure_capacity(64);
+        if (by_int.capacity() < 64 || by_int.size() != 2)
+            fail("ak: HashMap ensure_capacity wrong");
+        const auto& const_map = by_int;
+        auto neg = const_map.get(-1);
+        if (!neg.has_value() || **neg != "neg" ||
+            const_map.get(7).has_value())
+            fail("ak: HashMap const get wrong");
+
+        if (!write_all("cxxhello: ak stringbuilder+hashmap ok\n"))
+            fail("ak: marker write failed");
     }
     std::string_view msg = "hello from C++23 on r9: vector+string+optional+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)
