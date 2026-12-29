@@ -1,15 +1,25 @@
-// r9 guest fixture for the pinned upstream LibHTTP core TUs (#193).
-// This file is hand-written r9 test code, not upstream. Everything it
-// asserts runs in vendored upstream HTTP.cpp/Method.cpp/
-// StructuredFields.cpp (tools/ladybird/upstream/LibHTTP, byte-identical
-// at the Ladybird pin) linked against the genuine libhttp_rust crate
-// (#204): HTTP::is_token delegates to upstream FFI::http_is_token from
-// the real cbindgen RustFFI.h. No HTTP logic is reimplemented here.
+// r9 guest fixture for the pinned upstream LibHTTP core TUs (#193)
+// and Header/HeaderList closure (#250). This file is hand-written r9
+// test code, not upstream. Everything it asserts runs in vendored
+// upstream HTTP.cpp/Method.cpp/StructuredFields.cpp/Header.cpp/
+// HeaderList.cpp (tools/ladybird/upstream/LibHTTP, byte-identical at
+// the Ladybird pin) linked against the genuine libhttp_rust crate
+// (#204) through the real cbindgen RustFFI.h, the pinned LibTextCodec
+// C++ wrappers (#257) for isomorphic_encode, and the genuine LibIPC
+// Encoder/Decoder data wire from the checksum-verified archive (the
+// #216 stdipc closure; codec only, no transport — r9 IPC is 9P). No
+// HTTP logic is reimplemented here.
 #include <AK/GenericLexer.h>
+#include <AK/MemoryStream.h>
+#include <AK/Utf16View.h>
 #include <LibHTTP/HTTP.h>
+#include <LibHTTP/Header.h>
+#include <LibHTTP/HeaderList.h>
 #include <LibHTTP/Method.h>
 #include <LibHTTP/Status.h>
 #include <LibHTTP/StructuredFields.h>
+#include <LibIPC/Decoder.h>
+#include <LibIPC/Encoder.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -107,6 +117,210 @@ extern "C" int r9_mixed_main(int, char const* const*)
     expect(HTTP::StructuredFields::parse<HTTP::StructuredFields::Item>("\"unterminated"sv).is_error(), "sf item rejects unterminated string");
     expect(HTTP::StructuredFields::parse<HTTP::StructuredFields::Dictionary>("A=1"sv).is_error(), "sf dictionary rejects uppercase key");
 
-    puts("r9 actual LibHTTP C++ core: is_token via libhttp_rust, quoted-string, method, status and structured fields ok");
+    // Upstream Header.cpp helpers over genuine libhttp_rust FFI.
+    expect(HTTP::is_header_name("Content-Length"sv) && !HTTP::is_header_name("bad name"sv)
+            && !HTTP::is_header_name(""sv),
+        "is_header_name");
+    expect(HTTP::is_header_value("text/html"sv) && HTTP::is_header_value(""sv)
+            && HTTP::is_header_value("\t padded \t"sv) && !HTTP::is_header_value("bad\x01value"sv)
+            && !HTTP::is_header_value("bad\nvalue"sv),
+        "is_header_value");
+    expect(HTTP::normalize_header_value(" \t value \t "sv) == "value"sv, "normalize_header_value trims");
+    expect(HTTP::normalize_header_value("   "sv) == ""sv, "normalize_header_value all whitespace");
+    expect(HTTP::normalize_header_value("a b"sv) == "a b"sv, "normalize_header_value inner space kept");
+    {
+        auto split = HTTP::get_decode_and_split_header_value("\"1,2\", 3"sv);
+        expect(split.size() == 2 && split[0] == "1,2"sv && split[1] == "3"sv, "get_decode_and_split quoted");
+        auto latin1 = HTTP::get_decode_and_split_header_value("\xe9, b"sv);
+        expect(latin1.size() == 2 && latin1[0].bytes_as_string_view() == "\xc3\xa9"sv, "get_decode_and_split isomorphic decode");
+    }
+    {
+        Vector<ByteString> names { "B", "a", "b", "A-c" };
+        auto set = HTTP::convert_header_names_to_a_sorted_lowercase_set(names.span());
+        expect(set.size() == 3 && set[0] == "a"sv && set[1] == "a-c"sv && set[2] == "b"sv,
+            "sorted lowercase header name set");
+    }
+    {
+        // extract_header_values: list headers split, others verbatim,
+        // malformed list values rejected (upstream Rust test cases).
+        auto csp = HTTP::Header { "Content-Security-Policy", " default-src 'self' ,\x0c, img-src * " }.extract_header_values();
+        expect(csp.has_value() && csp->size() == 2 && (*csp)[0] == "default-src 'self'"sv && (*csp)[1] == "img-src *"sv,
+            "extract_header_values csp");
+        auto other = HTTP::Header { "X-Other", "a, b" }.extract_header_values();
+        expect(other.has_value() && other->size() == 1 && (*other)[0] == "a, b"sv, "extract_header_values verbatim");
+        expect(!HTTP::Header { "Accept-Ranges", "no no" }.extract_header_values().has_value(),
+            "extract_header_values malformed rejected");
+    }
+
+    // Forbidden request/response headers (Fetch), via libhttp_rust.
+    expect(HTTP::is_forbidden_request_header("cookie"sv, ""sv), "forbidden request cookie");
+    expect(HTTP::is_forbidden_request_header("Proxy-Authorization"sv, ""sv), "forbidden request proxy-auth");
+    expect(HTTP::is_forbidden_request_header("SEC-fetch-mode"sv, ""sv), "forbidden request sec- prefix");
+    expect(!HTTP::is_forbidden_request_header("Se"sv, ""sv), "forbidden request short name ok");
+    expect(!HTTP::is_forbidden_request_header("X-Custom"sv, "TRACE"sv), "forbidden request custom ok");
+    expect(HTTP::is_forbidden_request_header("X-HTTP-Method"sv, "GET, trace"sv), "forbidden request method override trace");
+    expect(!HTTP::is_forbidden_request_header("X-Method-Override"sv, "PUT"sv), "forbidden request method override put ok");
+    expect(HTTP::is_forbidden_response_header_name("set-cookie2"sv), "forbidden response set-cookie2");
+    expect(HTTP::is_forbidden_response_header_name("Set-Cookie"sv), "forbidden response set-cookie");
+    expect(!HTTP::is_forbidden_response_header_name("set-cookie3"sv), "forbidden response set-cookie3 ok");
+
+    // Range parsing and content-range building, via libhttp_rust.
+    {
+        auto range = HTTP::parse_single_range_header_value("bytes=0-9"sv, false);
+        expect(range.has_value() && range->start == Optional<u64> { 0 } && range->end == Optional<u64> { 9 }, "range closed");
+        range = HTTP::parse_single_range_header_value("bytes=5-"sv, false);
+        expect(range.has_value() && range->start == Optional<u64> { 5 } && !range->end.has_value(), "range open end");
+        range = HTTP::parse_single_range_header_value("bytes=-5"sv, false);
+        expect(range.has_value() && !range->start.has_value() && range->end == Optional<u64> { 5 }, "range suffix");
+        expect(!HTTP::parse_single_range_header_value("bytes=-"sv, false).has_value(), "range empty rejected");
+        expect(!HTTP::parse_single_range_header_value("bytes=9-0"sv, false).has_value(), "range inverted rejected");
+        expect(!HTTP::parse_single_range_header_value("bytes=0-9,"sv, false).has_value(), "range multi rejected");
+        expect(!HTTP::parse_single_range_header_value("items=0-9"sv, false).has_value(), "range unit rejected");
+        expect(!HTTP::parse_single_range_header_value("bytes = 0 - 9"sv, false).has_value(), "range whitespace strict");
+        range = HTTP::parse_single_range_header_value("bytes \t= 0 - 9"sv, true);
+        expect(range.has_value() && range->start == Optional<u64> { 0 } && range->end == Optional<u64> { 9 }, "range whitespace allowed");
+        expect(HTTP::build_content_range(0, 9, 100) == "bytes 0-9/100"sv, "build_content_range");
+    }
+
+    // Header::isomorphic_encode through pinned LibTextCodec C++ (#257):
+    // bytes/code points >= 0x80 map to themselves, never UTF-8 expanded.
+    {
+        auto header = HTTP::Header::isomorphic_encode("X-Test"sv, "caf\xe9"sv);
+        expect(header.name == "X-Test"sv && header.value == "caf\xe9"sv, "isomorphic_encode bytes identity");
+        auto utf16 = HTTP::Header::isomorphic_encode("X-Test"sv, u"caf\u00e9"sv);
+        expect(utf16.value == "caf\xe9"sv, "isomorphic_encode utf16 identity");
+    }
+
+    // Upstream HeaderList.cpp: append/get/set/combine/delete.
+    {
+        auto list = HTTP::HeaderList::create();
+        list->append({ "Accept", "a" });
+        list->append({ "X-Other", "x" });
+        list->append({ "accept", "b" }); // append reuses first spelling
+        expect(list->headers().size() == 3 && list->headers()[2].name == "Accept"sv, "append reuses name spelling");
+        expect(list->contains("ACCEPT"sv) && !list->contains("Missing"sv), "contains case-insensitive");
+        expect(list->get("ACCEPT"sv) == Optional<ByteString> { "a, b" }, "get joins values");
+        expect(!list->get("Missing"sv).has_value(), "get missing is null");
+        auto split = list->get_decode_and_split("accept"sv);
+        expect(split.has_value() && split->size() == 2 && (*split)[0] == "a"sv && (*split)[1] == "b"sv,
+            "get_decode_and_split");
+        auto unique = list->unique_names();
+        expect(unique.size() == 2 && unique[0] == "Accept"sv && unique[1] == "X-Other"sv, "unique_names");
+        list->delete_("accept"sv);
+        expect(list->headers().size() == 1 && list->headers()[0].name == "X-Other"sv, "delete_ removes all matching");
+    }
+    {
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> { { "X", "0" }, { "A", "1" }, { "B", "2" }, { "a", "3" }, { "A", "4" } });
+        list->set({ "a", "5" }); // keeps first position/spelling, drops rest
+        expect(list->headers().size() == 3 && list->headers()[1].name == "A"sv && list->headers()[1].value == "5"sv
+                && list->headers()[2].name == "B"sv,
+            "set keeps first header");
+        list->set({ "C", "6" });
+        expect(list->headers().size() == 4 && list->headers()[3].name == "C"sv, "set appends when absent");
+    }
+    {
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> { { "A", "1" }, { "B", "2" }, { "a", "3" } });
+        list->combine({ "a", "4" });
+        list->combine({ "C", "5" });
+        expect(list->headers().size() == 4 && list->headers()[0].value == "1, 4"sv && list->headers()[2].value == "3"sv
+                && list->headers()[3].name == "C"sv,
+            "combine joins into first");
+    }
+    {
+        // sort_and_combine via libhttp_rust: sorted lowercase names,
+        // values combined, each Set-Cookie kept separate.
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> {
+            { "Set-Cookie", "a=1" }, { "B", "2" }, { "a", "1" }, { "set-cookie", "b=2" }, { "b", "3" } });
+        auto sorted = list->sort_and_combine();
+        expect(sorted.size() == 4 && sorted[0].name == "a"sv && sorted[0].value == "1"sv
+                && sorted[1].name == "b"sv && sorted[1].value == "2, 3"sv
+                && sorted[2].name == "set-cookie"sv && sorted[2].value == "a=1"sv
+                && sorted[3].name == "set-cookie"sv && sorted[3].value == "b=2"sv,
+            "sort_and_combine keeps set-cookie separate");
+    }
+    {
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> { { "A", " 1 " }, { "B", "2" } });
+        auto normalized = list->with_normalized_values();
+        expect(normalized->headers()[0].value == "1"sv && normalized->headers()[1].value == "2"sv,
+            "with_normalized_values");
+    }
+
+    // extract_header_list_values / extract_length via libhttp_rust.
+    {
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> {
+            { "Access-Control-Allow-Headers", "a, b" },
+            { "access-control-allow-headers", "c" },
+            { "Accept-Ranges", "no no" } });
+        auto values = list->extract_header_list_values("Access-Control-Allow-Headers"sv);
+        expect(values.has<Vector<ByteString>>() && values.get<Vector<ByteString>>().size() == 3
+                && values.get<Vector<ByteString>>()[0] == "a"sv && values.get<Vector<ByteString>>()[2] == "c"sv,
+            "extract_header_list_values combines");
+        expect(list->extract_header_list_values("Accept-Ranges"sv).has<HTTP::HeaderList::ExtractHeaderParseFailure>(),
+            "extract_header_list_values malformed fails");
+        expect(list->extract_header_list_values("Missing"sv).has<Empty>(), "extract_header_list_values missing is null");
+    }
+    {
+        auto length_of = [](Vector<HTTP::Header> headers) {
+            return HTTP::HeaderList::create(move(headers))->extract_length();
+        };
+        expect(length_of({}).has<Empty>(), "extract_length absent is null");
+        auto length = length_of({ { "Content-Length", "42" } });
+        expect(length.has<u64>() && length.get<u64>() == 42, "extract_length value");
+        length = length_of({ { "Content-Length", "42, 42" } });
+        expect(length.has<u64>() && length.get<u64>() == 42, "extract_length duplicate same value");
+        length = length_of({ { "Content-Length", "42" }, { "content-length", "42" } });
+        expect(length.has<u64>() && length.get<u64>() == 42, "extract_length duplicate headers same value");
+        expect(length_of({ { "Content-Length", "42, 43" } }).has<HTTP::HeaderList::ExtractLengthFailure>(),
+            "extract_length duplicate differing values fails");
+        expect(length_of({ { "Content-Length", "42" }, { "Content-Length", "43" } })
+                .has<HTTP::HeaderList::ExtractLengthFailure>(),
+            "extract_length duplicate headers differing fails");
+        // Malformed lengths are null upstream (not a length, not failure):
+        // the transport (#251) must still reject them as framing errors.
+        expect(length_of({ { "Content-Length", "" } }).has<Empty>(), "extract_length empty is null");
+        expect(length_of({ { "Content-Length", "+42" } }).has<Empty>(), "extract_length signed is null");
+        expect(length_of({ { "Content-Length", "4 2" } }).has<Empty>(), "extract_length spaced is null");
+        expect(length_of({ { "Content-Length", "99999999999999999999" } }).has<Empty>(), "extract_length overflow is null");
+    }
+    {
+        auto list = HTTP::HeaderList::create(Vector<HTTP::Header> { { "Content-Range", "bytes 0-9/100" } });
+        auto values = list->extract_content_range_values();
+        expect(values.has<HTTP::HeaderList::ContentRangeValues>()
+                && values.get<HTTP::HeaderList::ContentRangeValues>().first_byte_pos == 0
+                && values.get<HTTP::HeaderList::ContentRangeValues>().last_byte_pos == 9
+                && values.get<HTTP::HeaderList::ContentRangeValues>().complete_length == Optional<u64> { 100 },
+            "extract_content_range_values");
+        auto star = HTTP::HeaderList::create(Vector<HTTP::Header> { { "Content-Range", "bytes 5-6/*" } })
+                        ->extract_content_range_values();
+        expect(star.has<HTTP::HeaderList::ContentRangeValues>()
+                && !star.get<HTTP::HeaderList::ContentRangeValues>().complete_length.has_value(),
+            "extract_content_range_values star");
+        expect(HTTP::HeaderList::create()->extract_content_range_values()
+                .has<HTTP::HeaderList::ExtractContentRangeFailure>(),
+            "extract_content_range_values absent fails");
+    }
+
+    // IPC encode/decode of Header (Header.cpp specializations) over the
+    // genuine LibIPC Encoder/Decoder data wire. Codec compatibility
+    // only: no transport, connection or descriptor passing (9P is r9 IPC).
+    {
+        IPC::MessageBuffer buffer;
+        IPC::Encoder encoder(buffer);
+        auto encoded = encoder.encode(HTTP::Header { "Content-Length", "42" });
+        expect(!encoded.is_error(), "ipc encode header");
+        expect(buffer.attachments().is_empty(), "ipc encode header no attachments");
+        Queue<IPC::Attachment> attachments;
+        FixedMemoryStream stream(buffer.data().span());
+        IPC::Decoder decoder(stream, attachments);
+        auto decoded = decoder.decode<HTTP::Header>();
+        expect(!decoded.is_error() && decoded.value().name == "Content-Length"sv && decoded.value().value == "42"sv,
+            "ipc decode header round-trip");
+        expect(stream.is_eof(), "ipc decode header consumed wire");
+        FixedMemoryStream short_stream(buffer.data().span().slice(0, 2));
+        IPC::Decoder truncated(short_stream, attachments);
+        expect(truncated.decode<HTTP::Header>().is_error(), "ipc decode header truncated rejected");
+    }
+
+    puts("r9 actual LibHTTP C++ core and Header/HeaderList: is_token via libhttp_rust, quoted-string, method, status, structured fields, header list append/get/set/combine/sort, extract length/values, forbidden headers, range and IPC header codec ok");
     return 0;
 }

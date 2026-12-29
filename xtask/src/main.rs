@@ -392,6 +392,8 @@ fn build_http_probe(std_probe: &Path, verbose: bool) -> Result<PathBuf> {
         .arg(std_probe.with_file_name("libr9_ak_textcodec.a"))
         .arg("--mixed-generated")
         .arg(std_probe.with_file_name("mixed-generated"))
+        .arg("--native-build-json")
+        .arg(std_probe.with_file_name("native-rust-build.json"))
         .arg("--cxx-cache")
         .arg(cxx_build.join("CMakeCache.txt"))
         .arg("--ak-headers")
@@ -1966,11 +1968,14 @@ impl SmokeStep {
             Some("actual LibHTTP Rust guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
-                "r9 actual LibHTTP C++ core: is_token via libhttp_rust, quoted-string, method, status and structured fields ok",
+                "r9 actual LibHTTP C++ core and Header/HeaderList: is_token via libhttp_rust, quoted-string, method, status, structured fields, header list append/get/set/combine/sort, extract length/values, forbidden headers, range and IPC header codec ok",
                 "stdhttp: exited",
             )
         {
-            Some("actual LibHTTP C++ core guest smoke did not complete".to_string())
+            Some(
+                "actual LibHTTP C++ core and Header/HeaderList guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 "r9 actual LibTextCodec C++ wrappers: Decoder/Encoder over libtextcodec_rust, BOM sniff, Shift_JIS, isomorphic encode/decode ok",

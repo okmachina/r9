@@ -414,7 +414,7 @@ consumes generated declarations; the codecs and Color.cpp are
 linked in stdipc only. No extra IPC transport, shared bitmap,
 Painter, rendering, or substitute upstream algorithms.
 
-## LibHTTP core TUs over genuine libhttp_rust (#193)
+## LibHTTP core + Header/HeaderList over genuine libhttp_rust (#193, #250)
 
 Verbatim upstream sources from pin `0c23a87c218d70221dbcd3380a990470c8609e74`
 (checksum-verified tarball, `cmp`-verified, BSD-2-Clause, original
@@ -428,6 +428,11 @@ copyright headers intact):
     LibHTTP/Status.h            (blob a4a6696b4b9e0049b0f65949b5d783d9e8e2e704)
     LibHTTP/StructuredFields.h  (blob ec73a9efd194c6f37dbe166a04ca252ceae389a2)
     LibHTTP/StructuredFields.cpp (blob bd556d8a34b21122eb7dc841cdc435ee76ca2a10)
+    LibHTTP/Header.h            (blob d5e9e7fff1f2864c2265a7a01e21a4ad26e264e6)
+    LibHTTP/Header.cpp          (blob d4061ef5c1dc8ce63059a6332d99d3ffc1743601)
+    LibHTTP/HeaderList.h        (blob 650a431cf072536e8a4582d9095529bccab98245)
+    LibHTTP/HeaderList.cpp      (blob 1a227971aa812ea7b3ce9ff5d9599448dda48603)
+    LibHTTP/RustInterop.h       (blob 730f65c843ea25a765c36cc98316a12adbf3222d)
     LibHTTP/CMakeLists.txt      (blob 92ed58e907b20f7368318d242e6f4083fa56d6eb, provenance)
     AK/Base64.h                 (blob bbe6aebc467c6f6f406c97db740d70f7e04ff46e)
     AK/Base64.cpp               (blob ff74076202dc646ea17298961339cfd7ae1d8b48)
@@ -443,28 +448,44 @@ the vendored `Cookie.ipc` (empty export macro, as upstream) into
 `generated/LibHTTP/Cookie/`. No Cookie TU or codec implementation
 is linked.
 
-These are the LibHTTP core TUs whose closure is AK-only.
-`HTTP::is_token` delegates to `FFI::http_is_token` from the genuine
-`libhttp_rust` crate (#204, `cpp` feature, no allocator/disk-cache/
-link-header): `LibHTTP/RustFFI.h` is the real cbindgen header from
-the exact mixed-archive Cargo build, never hand-written, and there
-is no `http_is_token` stand-in anywhere. The `stdhttp` guest
+`HTTP::is_token` and every Header/HeaderList rule delegate to
+`FFI::http_*` from the genuine `libhttp_rust` crate (#204, `cpp`
+feature, no allocator/disk-cache/link-header): `LibHTTP/RustFFI.h`
+is the real cbindgen header from the exact mixed-archive Cargo
+build, never hand-written, and there is no `http_*` stand-in
+anywhere. `Header::isomorphic_encode` calls the pinned LibTextCodec
+C++ wrappers (#257) over genuine `libtextcodec_rust`. Header.cpp's
+IPC encode/decode specializations link the genuine LibIPC
+Encoder/Decoder data wire compiled from the checksum-verified
+pinned archive exactly as in the stdipc guest (`build-ipc.py`,
+#216): codec compatibility only, no transport, connection or
+descriptor passing — r9 IPC is 9P. The `stdhttp` guest
 (`ak-rust/http-probe.cpp`, labelled r9 fixture; `ak-rust/build-http.py`)
-links these TUs against that archive and asserts token validation,
-quoted-string collection, method normalization/forbidden/CORS rules,
-status reason phrases, and StructuredFields list/dictionary/item
-parsing including malformed input, in the aarch64 std-smoke. The
-build requires singleton defined `http_is_token` and forbids
+links these TUs against that archive and asserts, in the aarch64
+std-smoke: token validation, quoted-string collection, method
+normalization/forbidden/CORS rules, status reason phrases,
+StructuredFields parsing including malformed input, header
+name/value validation and normalization, decode-and-split,
+forbidden request/response headers, single-range parsing,
+HeaderList append/get/set/combine/delete/sort_and_combine (each
+Set-Cookie kept separate), extract_header_list_values,
+extract_length (duplicate same-value accepted, differing values
+fail, malformed lengths null upstream), extract_content_range_values,
+isomorphic_encode identity, and an IPC Header encode/decode
+round-trip with truncated input rejected. The build filecmp-verifies
+every vendored LibHTTP/LibTextCodec file against the verified
+archive, requires each `http_*` provider symbol defined exactly
+once, and forbids LibIPC Transport/Connection and
 EVP/OpenSSL/SQLite symbols: the `cpp` feature's `libcrypto_rust`
 declarations stay uncalled and gc-sections-dropped.
 
-Not vendored: `Header`/`HeaderList`/`RustInterop` (Header.cpp needs
-LibIPC Encoder/Decoder and the LibTextCodec C++ closure — #250),
-`HttpRequest`/`Cookie`/`Proxy`/`Authentication`/`HSTS`/
+Not vendored: `HttpRequest`/`Cookie`/`Proxy`/`Authentication`/`HSTS`/
 `ContentDisposition`/`NetworkIsolationKey`/`Port`/cache, and any
 client fetch: LibHTTP at this pin has no client (that is
 LibRequests over sockets/TLS upstream); r9 transport over Plan 9
-`/net` files is #251. No TLS (real OpenSSL, #186/#198). See GAPS.md.
+`/net` files is #251, which must reject malformed Content-Length
+as a framing error even though extract_length returns null for it.
+No TLS (real OpenSSL, #186/#198). See GAPS.md.
 
 ## LibGfx actual PNGWriter C++ boundary (#240)
 
@@ -530,5 +551,5 @@ handwritten codec or FFI stand-in exists anywhere.
 Not claimed: the wrappers run only in this aarch64 mixed-std
 guest (not akhello, whose lane has no Rust std/`RustFFI.h`, and
 not other architectures); upstream's `allocator` feature for
-`libtextcodec_rust` is still not enabled (#194 boundary); Header/
-HeaderList themselves remain #250. See GAPS.md.
+`libtextcodec_rust` is still not enabled (#194 boundary). Header/
+HeaderList now link over these wrappers in stdhttp (#250). See GAPS.md.
