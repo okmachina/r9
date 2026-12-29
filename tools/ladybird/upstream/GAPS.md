@@ -315,3 +315,50 @@ Exact gaps, categorized:
   renderer seed all sit above this layer and remain blocked on
   real OpenSSL / the Rust crate. Nothing may paper over that
   by enabling the experiment flag in a shipped build.
+
+## Update (#193): LibHTTP core closed, rest of LibHTTP + LibRequests open
+
+Pinned upstream `HTTP::is_method`/`normalize_method`/
+`is_cors_safelisted_method`/`is_forbidden_method`, `is_token`,
+`collect_an_http_quoted_string` and the `Status.h` code/reason
+table build and run in the aarch64 guest, and the labelled r9
+client in `tools/ladybird/http_shim/` fetches the in-guest
+fixture through `/net/dns` + `/net/tcp` files. Exact gaps from
+that scoping, categorized:
+
+- **Rest of LibHTTP not vendored.** At the pin, `Header.cpp`,
+  `HeaderList`, `HttpRequest`, `Cookie/*`, `Proxy`,
+  `Authentication`, `HSTS/*`, `StructuredFields`, `Cache/*` and
+  `Port` depend on the `libhttp_rust` crate (header parsing/
+  normalization, cookie parsing, HSTS, disk cache over SQLite,
+  cache keys over OpenSSL via `libcrypto_rust`) and on LibURL
+  (`HttpRequest` holds a `URL::URL`; Dot's #172), LibIPC codecs
+  (`Header` IPC encode/decode, `Cookie.ipc`), LibUnicode and
+  LibRegex. Upstream CMake links all of those plus
+  `OpenSSL::Crypto`. The Rust crate needs a Rust std target
+  (#75) and `AK/Rust`, like LibTextCodec's (#176); only its
+  `http_is_token` is shimmed here, with `is_header_name`
+  semantics. Header-list/cookie/proxy behaviour therefore does
+  not exist on r9 yet — the shim client parses headers itself
+  (token-validated names, first-match lookup) and that parser is
+  r9 code to delete, not upstream behaviour to keep.
+- **No LibRequests, no TLS.** Client fetch upstream is
+  LibRequests over LibCore sockets + TLS (OpenSSL). The shim
+  client is plain HTTP/1.1 with `Connection: close`, one request
+  per connection: no TLS or certificate handling (blocked on
+  real OpenSSL, #186), no redirects, no cookies, no proxy, no
+  keep-alive/pooling, no request body, no compression, IPv4
+  only (ndb/dns `ip` records; no AAAA), header block capped at
+  64 KiB and body at 4 MiB. Chunked responses are decoded
+  (extensions tolerated, trailers dropped, not surfaced);
+  `Content-Length` is honoured and truncation is an error.
+- **URL parsing is not LibURL.** The shim takes method/host/
+  port/path separately and refuses non-origin-form paths and
+  control/whitespace bytes rather than parsing a URL; callers
+  with a URL string still need LibURL (#172) or the tab file
+  system's existing parser. IDNA/punycode hosts are refused by
+  the DNS-name check, not converted.
+- **DNS is one A record.** The client reads the first
+  `/net/dns` record and uses its IPv4 address; no Happy Eyeballs,
+  no caching, no TTL handling — that belongs to ndb/dns and
+  LibDNS, neither vendored.

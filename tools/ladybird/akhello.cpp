@@ -27,6 +27,13 @@
 #include <LibCrypto/Authentication/HMAC.h>
 #include <LibCrypto/Hash/Hash.h>
 #endif
+#ifdef R9_EXPERIMENTAL_HTTP_SHIM
+#include <AK/GenericLexer.h>
+#include <LibHTTP/HTTP.h>
+#include <LibHTTP/Method.h>
+#include <LibHTTP/Status.h>
+#include "http_client.h"
+#endif
 
 #include <compare>
 #include <errno.h>
@@ -638,6 +645,65 @@ extern "C" void main(int, char const* const*)
         print_line("akhello: LibCrypto HMAC ok");
     }
 #endif // R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
+
+    // LibHTTP core + /net client (#193, gated pending #204):
+    // HTTP.cpp links FFI::http_is_token from libhttp_rust. Dot's
+    // #204 proves the real pinned crate; until it merges and is
+    // linkable here, the hand-written http_shim stand-in must
+    // not ship by default (no handwritten standard FFI symbol),
+    // so the closure is vendored but unavailable by default,
+    // like LibCrypto hashes (#192). Under the explicit
+    // R9_EXPERIMENTAL_HTTP_SHIM experiment the proof below runs:
+    // Method/Status/HTTP byte-identical at the pin and the r9
+    // /net-files client fetching the in-guest fixture.
+#ifndef R9_EXPERIMENTAL_HTTP_SHIM
+    print_line("akhello: LibHTTP unavailable (real libhttp_rust provider pending, #204)");
+#else
+    print_line("akhello: WARNING experimental http_shim enabled (hand-written http_is_token)");
+    {
+        expect(HTTP::is_method("GET"sv) && HTTP::is_method("PROPFIND"sv) && !HTTP::is_method(""sv)
+                && !HTTP::is_method("GE T"sv),
+            "LibHTTP is_method");
+        expect(HTTP::is_cors_safelisted_method("POST"sv) && !HTTP::is_cors_safelisted_method("PUT"sv),
+            "LibHTTP is_cors_safelisted_method");
+        expect(HTTP::is_forbidden_method("trace"sv) && !HTTP::is_forbidden_method("GET"sv),
+            "LibHTTP is_forbidden_method");
+        expect(HTTP::normalize_method("get"sv) == "GET" && HTTP::normalize_method("PropFind"sv) == "PropFind",
+            "LibHTTP normalize_method");
+        expect(HTTP::is_token("Content-Type"sv) && !HTTP::is_token("Content Type"sv) && !HTTP::is_token(""sv),
+            "LibHTTP is_token");
+        expect(HTTP::is_valid_status_code(200) && !HTTP::is_valid_status_code(99)
+                && HTTP::reason_phrase_for_code(404) == "Not Found"sv,
+            "LibHTTP status codes");
+        AK::GenericLexer lexer("\"a\\\"b\" rest"sv);
+        expect(HTTP::collect_an_http_quoted_string(lexer, HTTP::HttpQuotedStringExtractValue::Yes) == "a\"b"sv,
+            "LibHTTP collect_an_http_quoted_string");
+        print_line("akhello: LibHTTP method/status/token ok");
+
+        auto page = r9::http::fetch("get"sv, "fixture.r9.test"sv, 80, "/"sv);
+        expect(!page.is_error(), "LibHTTP fetch fixture /");
+        expect(page.value().status_code == 200 && page.value().reason_phrase == "OK",
+            "LibHTTP fetch status");
+        expect(page.value().header("content-type"sv) == "text/html"sv, "LibHTTP fetch header");
+        expect(StringView(page.value().body).contains("<title>Fixture</title>"sv)
+                && StringView(page.value().body).contains("Fetched through /net."sv),
+            "LibHTTP fetch body");
+        print_line("akhello: LibHTTP fetch over /net/dns + /net/tcp ok");
+
+        auto chunked = r9::http::fetch("GET"sv, "fixture.r9.test"sv, 80, "/chunked"sv);
+        expect(!chunked.is_error() && chunked.value().status_code == 200, "LibHTTP fetch chunked status");
+        expect(StringView(chunked.value().body).contains("Decoded from chunks."sv)
+                && !StringView(chunked.value().body).contains("X-Fixture"sv),
+            "LibHTTP chunked body decoded, trailer dropped");
+        auto missing = r9::http::fetch("GET"sv, "fixture.r9.test"sv, 80, "/nope"sv);
+        expect(!missing.is_error() && missing.value().status_code == 404
+                && missing.value().reason_phrase == "Not Found",
+            "LibHTTP fetch 404");
+        expect(r9::http::fetch("GET"sv, "fixture.r9.test"sv, 80, "/a b"sv).is_error(),
+            "LibHTTP fetch refuses bad path");
+        print_line("akhello: LibHTTP chunked + 404 ok");
+    }
+#endif // R9_EXPERIMENTAL_HTTP_SHIM
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

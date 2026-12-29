@@ -192,3 +192,37 @@ real OpenSSL lands on Plan 9 files. Not vendored:
 the `LibCrypto/Rust` crate (RSA, EC, Ed25519/X25519, ML-KEM/
 ML-DSA, hybrid KEM, DER/X509, ciphers — all over OpenSSL FFI).
 Exact gaps: `GAPS.md`, #186/#198 update.
+
+## LibHTTP core closure + /net client (#193)
+
+7 files under `LibHTTP/`, byte-identical to the pinned commit
+(verified by git blob hash against the pin): `Method.h/.cpp`,
+`HTTP.h/.cpp`, `Status.h`, `Forward.h`, and upstream
+`CMakeLists.txt` for provenance. Same BSD-2-Clause licence as
+above; every file keeps its copyright header. This is the LibHTTP
+closure whose dependencies are AK-only: method validation/
+normalization (Fetch spec), token and quoted-string handling, and
+status-code validity/reason phrases.
+
+The rest of LibHTTP at this pin is not vendored: `Header`,
+`HeaderList`, `HttpRequest`, `Cookie`, `Proxy`, `Authentication`,
+`HSTS`, `StructuredFields`, `Cache` and `Port` link the
+`libhttp_rust` crate (`Rust/`, std Rust over `AK/Rust`, cbindgen
+`RustFFI.h`) and/or LibURL, LibIPC codecs, LibUnicode and
+LibRegex — see `GAPS.md`. `HTTP.cpp`'s one Rust call,
+`FFI::http_is_token`, is implemented by the labelled
+`tools/ladybird/http_shim/` (its `LibHTTP/RustFFI.h` stands in for
+the cbindgen header, textcodec_shim-style; same symbol, so the
+real crate is a link change later).
+
+LibHTTP has no client fetch at this pin — that is LibRequests,
+over LibCore sockets and TLS. Per epic #88's design (networking
+is Plan 9 `/net` files, DNS is the ndb/dns file server), the r9
+client lives in `http_shim/http_client.h`: resolve through
+`/net/dns`, dial through `/net/tcp/clone` + `ctl` + `data`, no
+sockets, request serialized with upstream `normalize_method`,
+response status checked with upstream `is_valid_status_code`.
+The `akhello` aarch64 guest proof fetches the in-guest fixture
+(`http://fixture.r9.test/` and `/chunked`, plus a 404) through
+those files, asserted in xtask. Plain HTTP only; exact limits in
+`GAPS.md`, #193 update.

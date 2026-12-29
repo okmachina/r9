@@ -5,8 +5,11 @@
 # Usage: tools/ladybird/build-hello.sh [output-dir] [libr9_cabi.a]
 # R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=1 additionally builds the
 # unaudited hand-written EVP shim experiment (#198, vectors
-# only). Default is OFF/fail-closed and this script asserts the
-# resulting akhello contains no EVP symbols.
+# only). R9_EXPERIMENTAL_HTTP_SHIM=1 likewise builds the
+# hand-written http_is_token stand-in + LibHTTP client (#193,
+# pending real libhttp_rust #204). Defaults are OFF/fail-closed
+# and this script asserts the resulting akhello contains no
+# EVP symbols and no http_is_token.
 # Without an archive argument the production archive (no guest-test
 # feature) is built with cargo first; xtask passes its own copy.
 set -eu
@@ -34,10 +37,16 @@ case "$experimental_crypto" in
     1|ON|on|true) experimental_crypto=ON ;;
     *) experimental_crypto=OFF ;;
 esac
+experimental_http=${R9_EXPERIMENTAL_HTTP_SHIM:-0}
+case "$experimental_http" in
+    1|ON|on|true) experimental_http=ON ;;
+    *) experimental_http=OFF ;;
+esac
 cmake -S "$here" -B "$out" -G "$gen" \
     -DCMAKE_TOOLCHAIN_FILE="$here/toolchain-r9-aarch64.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
     -DR9_EXPERIMENTAL_HANDWRITTEN_CRYPTO="$experimental_crypto" \
+    -DR9_EXPERIMENTAL_HTTP_SHIM="$experimental_http" \
     -DR9_CABI_ARCHIVE="$archive" >/dev/null
 cmake --build "$out" >/dev/null
 
@@ -66,4 +75,20 @@ else
         exit 1
     fi
     echo "akhello: no EVP symbols (fail closed, hashes unavailable)"
+fi
+
+# Same gate for http_is_token (#193/#204): absent by default,
+# present only under the explicit experiment.
+if readelf -sW "$out/akhello" | grep -qE ' http_is_token$'; then
+    if [ "$experimental_http" != ON ]; then
+        echo "akhello: http_is_token present in DEFAULT build -- hand-written FFI leaked" >&2
+        exit 1
+    fi
+    echo "akhello: WARNING experimental http_shim linked (hand-written http_is_token)"
+else
+    if [ "$experimental_http" = ON ]; then
+        echo "akhello: http experiment flag ON but no http_is_token linked" >&2
+        exit 1
+    fi
+    echo "akhello: no http_is_token (LibHTTP unavailable, real provider pending #204)"
 fi

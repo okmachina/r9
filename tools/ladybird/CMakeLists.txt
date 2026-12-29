@@ -129,3 +129,30 @@ if(R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO)
 endif()
 target_link_options(akhello PRIVATE -Wl,--gc-sections)
 target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})
+
+# LibHTTP core + /net client (#193, gated pending #204):
+# HTTP.cpp links FFI::http_is_token from the real libhttp_rust
+# crate, which Dot's #204 proves in the native guest but which
+# is not merged/linkable into akhello yet. The hand-written
+# http_shim stand-in for that symbol must not ship by default,
+# so by default Method.cpp/HTTP.cpp/http_shim.cpp are not
+# compiled, http_shim/ is not on the include path, and
+# build-hello.sh asserts akhello contains no http_is_token.
+# The experiment flag builds the closure + /net client for
+# transport work; delete http_shim's RustFFI stand-in and this
+# gate when #204's provider links here.
+option(R9_EXPERIMENTAL_HTTP_SHIM
+    "EXPERIMENT ONLY: build hand-written http_is_token shim + LibHTTP closure/client" OFF)
+if(R9_EXPERIMENTAL_HTTP_SHIM)
+    message(WARNING "R9_EXPERIMENTAL_HTTP_SHIM=ON: linking "
+        "hand-written http_is_token stand-in. Experiment only; "
+        "real provider is Dot's #204.")
+    target_sources(akhello PRIVATE
+        upstream/LibHTTP/Method.cpp
+        upstream/LibHTTP/HTTP.cpp
+        http_shim/http_shim.cpp)
+    target_include_directories(akhello PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/http_shim)
+    target_compile_definitions(akhello PRIVATE
+        R9_EXPERIMENTAL_HTTP_SHIM=1)
+endif()

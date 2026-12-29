@@ -1048,7 +1048,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 143] = [
+const SERVE_OUTPUT: [&str; 144] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1162,6 +1162,7 @@ const SERVE_OUTPUT: [&str; 143] = [
     "akhello: LibCore MustBeNew + truncate honestly unsupported ok",
     "akhello: LibCore open_regular_file_or_directory ok",
     "akhello: LibCrypto hashes unavailable (fail closed, no vetted crypto)",
+    "akhello: LibHTTP unavailable (real libhttp_rust provider pending, #204)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",
