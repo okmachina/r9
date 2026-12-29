@@ -1,0 +1,129 @@
+#pragma once
+#include <cstddef>
+#include <new>
+#include <utility>
+namespace std {
+// Minimal vector: contiguous storage via operator new, geometric growth,
+// move semantics. No allocator parameter, no exceptions: allocation
+// failure (including size arithmetic that would overflow) aborts in the
+// runtime (documented limit, #125). Storage always uses the aligned
+// operator new/delete pair with alignof(T), so over-aligned T is
+// supported, not silently under-aligned.
+template <typename T>
+class vector {
+  public:
+    using value_type = T;
+    using size_type = size_t;
+    vector() noexcept = default;
+    explicit vector(size_type n) { resize(n); }
+    vector(size_type n, const T& v) { reserve(n); for (size_type i=0;i<n;++i) push_back(v); }
+    vector(const vector& o) { reserve(o.size_); for (auto& v : o) push_back(v); }
+    vector(vector&& o) noexcept : data_(o.data_), size_(o.size_), cap_(o.cap_) {
+        o.data_ = nullptr; o.size_ = o.cap_ = 0;
+    }
+    vector& operator=(vector o) noexcept { swap(o); return *this; }
+    ~vector() { clear(); deallocate(data_); }
+    void swap(vector& o) noexcept {
+        std::swap(data_, o.data_); std::swap(size_, o.size_); std::swap(cap_, o.cap_);
+    }
+    size_type size() const noexcept { return size_; }
+    size_type capacity() const noexcept { return cap_; }
+    size_type max_size() const noexcept { return kMax / sizeof(T); }
+    bool empty() const noexcept { return size_ == 0; }
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    T* begin() noexcept { return data_; }
+    T* end() noexcept { return data_ + size_; }
+    const T* begin() const noexcept { return data_; }
+    const T* end() const noexcept { return data_ + size_; }
+    T& operator[](size_type i) noexcept { return data_[i]; }
+    const T& operator[](size_type i) const noexcept { return data_[i]; }
+    T& front() noexcept { return data_[0]; }
+    T& back() noexcept { return data_[size_ - 1]; }
+    void reserve(size_type n) {
+        if (n <= cap_) return;
+        T* fresh = allocate(n); // aborts if n > max_size()
+        for (size_type i = 0; i < size_; ++i) {
+            new (&fresh[i]) T(std::move(data_[i]));
+            data_[i].~T();
+        }
+        deallocate(data_);
+        data_ = fresh;
+        cap_ = n;
+    }
+    void resize(size_type n) {
+        if (n < size_) { for (size_type i = n; i < size_; ++i) data_[i].~T(); size_ = n; return; }
+        reserve(n);
+        for (size_type i = size_; i < n; ++i) new (&data_[i]) T();
+        size_ = n;
+    }
+    void clear() noexcept { for (size_type i = 0; i < size_; ++i) data_[i].~T(); size_ = 0; }
+    void push_back(const T& v) {
+        if (size_ < cap_) { new (&data_[size_++]) T(v); return; }
+        append_grow([&](T* dst) { new (dst) T(v); });
+    }
+    void push_back(T&& v) {
+        if (size_ < cap_) { new (&data_[size_++]) T(std::move(v)); return; }
+        append_grow([&](T* dst) { new (dst) T(std::move(v)); });
+    }
+    template <typename... Args> T& emplace_back(Args&&... args) {
+        if (size_ < cap_) {
+            new (&data_[size_]) T(std::forward<Args>(args)...);
+            return data_[size_++];
+        }
+        append_grow([&](T* dst) { new (dst) T(std::forward<Args>(args)...); });
+        return data_[size_ - 1];
+    }
+    void pop_back() noexcept { data_[--size_].~T(); }
+
+  private:
+    static constexpr size_type kMax = static_cast<size_type>(-1);
+
+    // No exceptions: an impossible size is an allocation failure, so
+    // route it through throwing operator new with a size the runtime
+    // rejects as overflow and aborts on, rather than wrapping
+    // n * sizeof(T) into a small block.
+    [[noreturn]] static void abort_too_large() {
+        operator new(kMax, align_val_t(alignof(T)));
+        __builtin_trap();
+    }
+    static T* allocate(size_type n) {
+        if (n > kMax / sizeof(T)) abort_too_large();
+        return static_cast<T*>(operator new(n * sizeof(T), align_val_t(alignof(T))));
+    }
+    static void deallocate(T* p) noexcept {
+        operator delete(p, align_val_t(alignof(T)));
+    }
+    // Capacity for one more element: doubling, capped at max_size(),
+    // never wrapping. Aborts when already at max_size().
+    size_type growth_capacity() const {
+        size_type limit = max_size();
+        if (cap_ >= limit) abort_too_large();
+        if (cap_ == 0) return limit < 4 ? limit : 4;
+        return cap_ > limit / 2 ? limit : cap_ * 2;
+    }
+    // Grow, constructing the appended element in the fresh storage
+    // BEFORE moving/destroying the old elements: the argument may
+    // alias an element (push_back(v[0]), emplace_back(v[0].x),
+    // push_back(std::move(v[0]))), and it must be read while the old
+    // storage is still alive.
+    template <typename Construct>
+    void append_grow(Construct construct_new) {
+        size_type fresh_cap = growth_capacity();
+        T* fresh = allocate(fresh_cap);
+        construct_new(&fresh[size_]);
+        for (size_type i = 0; i < size_; ++i) {
+            new (&fresh[i]) T(std::move(data_[i]));
+            data_[i].~T();
+        }
+        deallocate(data_);
+        data_ = fresh;
+        cap_ = fresh_cap;
+        ++size_;
+    }
+
+    T* data_ = nullptr;
+    size_type size_ = 0;
+    size_type cap_ = 0;
+};
+} // namespace std

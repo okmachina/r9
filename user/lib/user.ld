@@ -17,6 +17,8 @@ SECTIONS {
 	. = ALIGN(4096);
 	/* Keep the GOT file-backed before the zero-fill tail. */
 	.data : { *(.data*) *(.got .got.*) } :data
+	.preinit_array : { PROVIDE(__preinit_array_start = .); KEEP(*(.preinit_array*)) PROVIDE(__preinit_array_end = .); } :data
+	.init_array : { PROVIDE(__init_array_start = .); KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) .init_array)) PROVIDE(__init_array_end = .); } :data
 	.bss : { *(.bss*) *(COMMON) } :data
 	PROVIDE(end = .);
 	/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) }
