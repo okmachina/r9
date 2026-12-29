@@ -932,14 +932,17 @@ here. Honest limits, nothing stubbed silently:
   whose closure (LibURL, LibIPC Attachment/File/Message, …)
   exists only in the stdipc lane (#216/#235), not akhello. Those
   two specializations are declared, not linkable, in this lane.
+  The stdipc native data lane now links the actual PixelUnits.cpp,
+  not a substitute.
 - **Generated codecs are declarations only here.**
   `PixelUnitsCodecs.h` is produced by the pinned compile_ipc
   generator from vendored `PixelUnits.ipc` (DevicePixelPoint/
   Size/Rect, `--library LibWebCommon
   --export-macro=WEBCOMMON_API`); the generated implementation
   TU is not linked in akhello, for the same LibIPC reason.
-  Exercising it over the real wire belongs with the stdipc
-  fixture pattern (#235), assigned as a follow-up. Per #242,
+  The #268 follow-up exercises both actual generated DevicePixels
+  and CSSPixelPoint wire implementations in the stdipc fixture;
+  they remain declarations-only in akhello. Per #242,
   r9 IPC is 9P file resources in private namespaces; these
   upstream codecs are compatibility payload only, never a
   parallel transport, and no descriptor numbers cross processes.

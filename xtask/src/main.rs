@@ -1919,6 +1919,13 @@ impl SmokeStep {
             Some("actual LibGfx Color/geometry codec guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibWebCommon PixelUnits wire: raw CSS/device pixels, generated codecs, truncated input ok",
+                "stdipc: exited",
+            )
+        {
+            Some("actual LibWebCommon PixelUnits wire guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibCompress Rust: Brotli, zlib, deflate and gzip streaming, bounded output, independent fixtures and malformed input ok",
                 "stdak: exited",
             )

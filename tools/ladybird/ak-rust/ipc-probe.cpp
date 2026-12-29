@@ -7,6 +7,7 @@
 #include <LibGfx/Size.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Encoder.h>
+#include <LibWebCommon/PixelUnits.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -17,6 +18,20 @@ void check(bool ok, char const* description)
         fputs(description, stderr);
         fputs("\n", stderr);
         abort();
+    }
+}
+// These data records contain only fixed-width raw i32 values. Every
+// truncated prefix must fail the actual upstream decoder, not a substitute.
+template<typename T>
+void check_pixel_record(ReadonlyBytes bytes, T const& expected, Queue<IPC::Attachment>& attachments)
+{
+    FixedMemoryStream stream(bytes);
+    IPC::Decoder decoder(stream, attachments);
+    check(MUST(decoder.decode<T>()) == expected && stream.is_eof(), "PixelUnits decode or extent wrong");
+    for (size_t count = 0; count < bytes.size(); ++count) {
+        FixedMemoryStream truncated(bytes.slice(0, count));
+        IPC::Decoder partial(truncated, attachments);
+        check(partial.decode<T>().is_error(), "PixelUnits truncated record accepted");
     }
 }
 struct Packet {
@@ -164,4 +179,44 @@ extern "C" void main(int argc, char const* const*)
     IPC::Decoder truncated_color_decoder(truncated_color, attachments);
     check(truncated_color_decoder.decode<Gfx::Color>().is_error(), "truncated Color accepted");
     puts("r9 actual LibGfx Color and generated geometry codecs: CSS, luminance, wire and malformed input ok");
+
+    // Actual pinned CSSPixelPoint specializations from PixelUnits.cpp
+    // and the generated DevicePixelPoint/Size/Rect specializations.
+    // CSSPixels wire stores raw 1/64 fixed-point i32, not rounded int
+    // or IEEE float. DevicePixels is a distinct raw i32 type.
+    using Web::CSSPixels;
+    using Web::DevicePixels;
+    Web::CSSPixelPoint css { CSSPixels::from_raw(-97), CSSPixels::from_raw(160) };
+    Web::DevicePixelPoint device_point { DevicePixels(-2), DevicePixels(5) };
+    Web::DevicePixelSize device_size { DevicePixels(7), DevicePixels(11) };
+    Web::DevicePixelRect device_rect { DevicePixels(-9), DevicePixels(3), DevicePixels(19), DevicePixels(23) };
+    IPC::MessageBuffer pixel_buffer;
+    IPC::Encoder pixel_encoder(pixel_buffer);
+    MUST(pixel_encoder.encode(css));
+    MUST(pixel_encoder.encode(device_point));
+    MUST(pixel_encoder.encode(device_size));
+    MUST(pixel_encoder.encode(device_rect));
+    auto pixel_bytes = pixel_buffer.data().span();
+    Array<u8, 40> expected_pixels {
+        0x9f, 0xff, 0xff, 0xff, 0xa0, 0, 0, 0,
+        0xfe, 0xff, 0xff, 0xff, 5, 0, 0, 0,
+        7, 0, 0, 0, 11, 0, 0, 0,
+        0xf7, 0xff, 0xff, 0xff, 3, 0, 0, 0,
+        19, 0, 0, 0, 23, 0, 0, 0,
+    };
+    check(pixel_bytes == expected_pixels.span(), "PixelUnits independent raw i32 bytes wrong");
+    check(pixel_buffer.attachments().is_empty(), "PixelUnits unexpectedly uses attachments");
+    // Decode from independent bytes rather than only symmetric round-trip.
+    check_pixel_record(expected_pixels.span().slice(0, 8), css, attachments);
+    check_pixel_record(expected_pixels.span().slice(8, 8), device_point, attachments);
+    check_pixel_record(expected_pixels.span().slice(16, 8), device_size, attachments);
+    check_pixel_record(expected_pixels.span().slice(24, 16), device_rect, attachments);
+    FixedMemoryStream pixel_stream(pixel_bytes);
+    IPC::Decoder pixel_decoder(pixel_stream, attachments);
+    check(MUST(pixel_decoder.decode<Web::CSSPixelPoint>()) == css, "CSSPixelPoint fixed-point decode wrong");
+    check(MUST(pixel_decoder.decode<Web::DevicePixelPoint>()) == device_point, "DevicePixelPoint decode wrong");
+    check(MUST(pixel_decoder.decode<Web::DevicePixelSize>()) == device_size, "DevicePixelSize decode wrong");
+    check(MUST(pixel_decoder.decode<Web::DevicePixelRect>()) == device_rect, "DevicePixelRect decode wrong");
+    check(pixel_stream.is_eof(), "unexpected trailing PixelUnits data");
+    puts("r9 actual LibWebCommon PixelUnits wire: raw CSS/device pixels, generated codecs, truncated input ok");
 }
