@@ -129,10 +129,42 @@ fn external_tcp() -> ! {
 /// Guest regression for the /net lifecycle on the mounted tree
 /// (#133): a 127/8 alias round trip, datagrams larger than the
 /// syscall layer's old 256-byte chunk in both connected and
-/// headers mode, a conversation directory open/close, hangup
-/// freeing a listener's port, and a reset after partial data
+/// headers mode, a hung-up udp conversation refusing reconnect
+/// while its port is reused by another, a conversation
+/// directory open/close, hangup freeing a listener's port, and
+/// a reset after partial data
 /// reading as an error, not EOF.  One process: loopback delivery
 /// is synchronous, so each exchange completes in order.
+/// Open /net/udp/clone, returning its ctl fd and conversation id.
+fn udp_clone() -> (i32, u32) {
+    let ctl = open(c"/net/udp/clone", ORDWR);
+    if ctl < 0 {
+        fatal("net regression udp clone");
+    }
+    let mut id_buf = [0u8; 32];
+    let n = pread(ctl, &mut id_buf, 0);
+    if n <= 0 {
+        fatal("net regression udp clone id");
+    }
+    let id: u32 = core::str::from_utf8(&id_buf[..n as usize])
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| fatal("net regression udp clone id parse"));
+    (ctl, id)
+}
+
+/// Open a udp conversation's data file by id.
+fn udp_data(id: u32) -> i32 {
+    let path = alloc::format!("/net/udp/{id}/data\0");
+    // SAFETY: path is NUL-terminated and outlives the open.
+    let fd = open(unsafe { CStr::from_ptr(path.as_ptr().cast()) }, ORDWR);
+    if fd < 0 {
+        fatal("net regression udp data open");
+    }
+    fd
+}
+
 fn net_regression() -> ! {
     // UDP: headers-mode server on the alias, connected client.
     let mut server = announce_udp(IpAddr::from([127, 0, 0, 2]), 41101)
@@ -161,6 +193,52 @@ fn net_regression() -> ! {
     }
     drop(client);
     drop(server);
+
+    // UDP hangup is terminal and its port is reusable: A
+    // announces 41103 and hangs up with its ctl still open, B
+    // announces the same port, and A's reconnect to the exact
+    // sender B expects must be refused rather than stealing
+    // B's datagrams through demux's exact-remote match.  The
+    // sender's datagram then reaches B.
+    let (a_ctl, _a_id) = udp_clone();
+    let announce = b"announce 0.0.0.0!41103";
+    if pwrite(a_ctl, announce, 0) != announce.len() as isize {
+        fatal("net regression udp A announce");
+    }
+    if pwrite(a_ctl, b"hangup", 0) != 6 {
+        fatal("net regression udp A hangup");
+    }
+    let (b_ctl, b_id) = udp_clone();
+    if pwrite(b_ctl, announce, 0) != announce.len() as isize {
+        fatal("net regression udp B re-announce freed port");
+    }
+    let b_data = udp_data(b_id);
+    let (sender_ctl, sender_id) = udp_clone();
+    let sender_announce = b"announce 127.0.0.1!41104";
+    if pwrite(sender_ctl, sender_announce, 0) != sender_announce.len() as isize {
+        fatal("net regression udp sender announce");
+    }
+    let sender_connect = b"connect 127.0.0.1!41103";
+    if pwrite(sender_ctl, sender_connect, 0) != sender_connect.len() as isize {
+        fatal("net regression udp sender connect");
+    }
+    let sender = udp_data(sender_id);
+    let a_connect = b"connect 127.0.0.1!41104";
+    if pwrite(a_ctl, a_connect, 0) == a_connect.len() as isize {
+        fatal("net regression udp reconnect after hangup not refused");
+    }
+    if pwrite(sender, b"for-b", -1) != 5 {
+        fatal("net regression udp sender send");
+    }
+    let n = pread(b_data, &mut buf, -1);
+    if n != 5 || &buf[..5] != b"for-b" {
+        fatal("net regression udp datagram stolen from B");
+    }
+    close(sender);
+    close(sender_ctl);
+    close(b_data);
+    close(b_ctl);
+    close(a_ctl);
 
     // TCP on the alias, driven through the raw ctl files so the
     // hangup and the conversation directory are exercised too.

@@ -82,8 +82,8 @@ use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dat::Rendez;
 use crate::dev::{self, Dev, perm_ok};
 use crate::error::{
-    EBADCTL, EBADSHARP, ECONNREFUSED, ECONNRESET, EINUSE, ENONEXIST, ENOROUTE, ENOTDIR, ENOTSUP,
-    EPERM, ETOOBIG,
+    EBADCTL, EBADSHARP, ECONNREFUSED, ECONNRESET, EHUNGUP, EINUSE, ENONEXIST, ENOROUTE, ENOTDIR,
+    ENOTSUP, EPERM, ETOOBIG,
 };
 use crate::fcall::Stat;
 use crate::mcslock::{Lock, LockNode};
@@ -1228,6 +1228,12 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
     }
     let node = LockNode::new();
     let mut inner = conv.inner.ilock(&node);
+    // Revalidate under the lock that binds: a hangup or connect
+    // racing the scan above must not be overwritten back to
+    // Listen/Announced with this endpoint.
+    if inner.state != State::Idle {
+        return Err(EINUSE);
+    }
     // Keep the announced address: unspecified takes every local
     // address, a 127/8 alias takes only its own packets.
     inner.local = Some(Ep { ip: ep.ip, port });
@@ -1242,6 +1248,16 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         let port = if needs_port { Some(ephemeral(P_UDP)) } else { None };
         let node = LockNode::new();
         let mut inner = conv.inner.ilock(&node);
+        // Hangup is terminal for a conversation: a fresh clone
+        // is required, as in Plan 9.  Announce and ephemeral
+        // allocation ignore Closed bindings, so the port may
+        // already belong to another conversation; reactivating
+        // this one with its retained endpoint would make two
+        // owners of the port, and demux's exact-remote match
+        // would steal the new owner's datagrams.
+        if inner.state == State::Closed {
+            return Err(EHUNGUP);
+        }
         if !source.is_loopback()
             && (inner.headers || !matches!(inner.state, State::Idle | State::Announced))
         {
@@ -1258,7 +1274,7 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
             }
         }
         inner.remote = Some(remote);
-        if matches!(inner.state, State::Idle | State::Closed) {
+        if inner.state == State::Idle {
             inner.state = State::Announced;
         }
         inner.eof = false;
@@ -2043,6 +2059,44 @@ mod tests {
         assert_eq!(write(&other_ctl, b"frobnicate"), Err(EBADCTL));
         assert_eq!(write(&other_ctl, b"connect 192.0.2.1!53"), Err(ENOROUTE));
         assert_eq!(write(&other_ctl, b"connect ::1!53"), Err(ENOTSUP));
+    }
+
+    #[test]
+    fn udp_hangup_is_terminal_and_port_reuse_is_not_stolen() {
+        // A announces a port and hangs up with its ctl still
+        // open; B may then announce the same port (announce
+        // ignores Closed bindings).  A must not reconnect with
+        // its retained endpoint: two owners of the port would
+        // let demux's exact-remote match divert B's datagrams
+        // to A.  Hangup requires a fresh clone.
+        let (a_ctl, a_id) = clone("udp");
+        write(&a_ctl, b"announce 0.0.0.0!41022").expect("A announce");
+        write(&a_ctl, b"hangup").expect("A hangup");
+        let (b_ctl, b_id) = clone("udp");
+        write(&b_ctl, b"announce 0.0.0.0!41022").expect("B re-announces the freed port");
+        let b_data = data("udp", b_id);
+        // The sender B expects traffic from, at a known endpoint.
+        let (sender_ctl, sender_id) = clone("udp");
+        write(&sender_ctl, b"announce 127.0.0.1!41023").expect("sender announce");
+        write(&sender_ctl, b"connect 127.0.0.1!41022").expect("sender connect");
+        let sender = data("udp", sender_id);
+        // A's reconnect to that exact sender is refused, and A
+        // stays Closed; re-announcing A is refused too.
+        assert_eq!(write(&a_ctl, b"connect 127.0.0.1!41023"), Err(EHUNGUP));
+        assert_eq!(write(&a_ctl, b"announce 0.0.0.0!41024"), Err(EINUSE));
+        let a_conv = conv_by_id(P_UDP, a_id).expect("A still exists while ctl open");
+        assert_eq!(a_conv.inner.ilock(&LockNode::new()).state, State::Closed);
+        // The sender's datagram reaches B, the port's owner.
+        write(&sender, b"for-b").expect("sender send");
+        let mut buf = [0u8; 64];
+        let n = read(&b_data, &mut buf).expect("B recv") as usize;
+        assert_eq!(&buf[..n], b"for-b");
+        // The same refusal without port reuse: a connected
+        // conversation that hangs up cannot reconnect either.
+        let (c_ctl, _c_id) = clone("udp");
+        write(&c_ctl, b"connect 127.0.0.1!41022").expect("C connect");
+        write(&c_ctl, b"hangup").expect("C hangup");
+        assert_eq!(write(&c_ctl, b"connect 127.0.0.1!41022"), Err(EHUNGUP));
     }
 
     #[test]
