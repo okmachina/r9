@@ -958,3 +958,20 @@ here. Honest limits, nothing stubbed silently:
   LibWeb CSS/IDL generated surface; PixelUnits/SystemColor are
   prerequisites those layers compile against, not a rendering
   claim.
+
+### Non-text Path prerequisite (#265)
+
+The actual pinned LibGfx Path non-text algorithms (arcs, curves,
+geometry, measurement, hit test, stroke, SVG string, in-process FFI)
+are selected without glyph/font text-on-path dependencies. Checked
+scratch overlays add conservative bounds to native path encode/decode
+(64 KiB, 4096 verbs, 8192 points, 4096 weights) before allocation;
+the strict decode rejects malformed input rather than using the
+legacy empty fallback. A single process owner implements the upstream
+path identity callback for each native probe executable; not an IPC
+identifier. Native std Rust and mixed C++ FFI fixtures verify the
+actual wire/contours, lifetime and numerical behavior in CI. Additional
+work bounds for downstream curve/stroke/raster operations,
+LibCompositing tape/validator/resource closure, real font/text,
+Skia and private JetStream 9P frame service remain open. No
+painted pixels or page rendering are claimed by this slice.

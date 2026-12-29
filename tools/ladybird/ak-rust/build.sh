@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -36,7 +36,7 @@ tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/cbindgen.toml" | \
 # The matrix/SIMD and restored actual wire-derived numeric sources are
 # byte-identical. Only the explicit bounded filter/wire overlay changes
 # the upstream data codec and raw graph entry points.
-for file in matrix.rs matrix/columns.rs simd.rs trigonometry.rs geometry.rs color.rs corner_radii.rs paint_enums.rs; do
+for file in matrix.rs matrix/columns.rs simd.rs trigonometry.rs geometry.rs color.rs corner_radii.rs paint_enums.rs path/arcs.rs path/curves.rs path/geometry.rs path/hit_test.rs path/measure.rs path/stroke.rs path/ffi.rs path/svg_text.rs; do
     tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/src/$file" |         cmp - "Libraries/LibGfx/Rust/src/$file"
 done
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.

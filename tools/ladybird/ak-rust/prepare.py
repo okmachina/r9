@@ -53,7 +53,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -376,7 +376,7 @@ original_lib = (gfx / "src/lib.rs").read_text()
 assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'filter', 'geometry', 'matrix', 'paint_enums', 'png_encoder', 'trigonometry'))
+    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'filter', 'geometry', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry'))
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
 # Restore the upstream derives unchanged now that the genuine data-only codec
@@ -426,6 +426,67 @@ replace(filter_path, """    fn decode(decoder: &mut Decoder<'_>) -> Result<Self,
         }
         Ok(graph)
     }""")
+# Genuine upstream non-text Path closure. The scratch graph omits the
+# glyph/font cache and only its two public text-on-path methods, not the
+# geometry, curves, arcs, measure, hit test, stroke, encoding or FFI bodies.
+path_src = gfx / "src/path.rs"
+for line in ("use std::cell::RefCell;", "use foldhash::fast::RandomState;",
+             "use hashbrown::HashMap;", "use liballocator::BoxedSlice;", "mod glyph_outlines;"):
+    replace(path_src, line + "\n", "")
+path_text = path_src.read_text()
+glyph_start = "/// A shaped run of glyphs in one font, as the path operations below take one."
+stroke_start = "/// How a path is stroked, as `Path::stroke_to_fill()` takes it."
+method_start = "    /// The outlines of the given glyphs, as one path."
+method_end = "    /// The verbs of the contours of the path, each of which takes as many of the points as it stores."
+test_start = "    #[test]\n    fn cached_glyph_owns_its_outline()"
+test_end = "    #[test]\n    fn point_at_length_along_a_line()"
+for first, last in ((glyph_start, stroke_start), (method_start, method_end), (test_start, test_end)):
+    assert path_text.count(first) == 1 and path_text.count(last) == 1
+    assert path_text.index(first) < path_text.index(last)
+    path_text = path_text[:path_text.index(first)] + path_text[path_text.index(last):]
+path_src.write_text(path_text)
+replace(path_src, "pub use measure::PathVertex;", "pub use measure::{ContourMeasure, ContourMeasures, PathVertex};")
+replace(path_src, "    /// The point at the given distance along the path, followed by the path's tangent there.",
+        """    /// Native non-text clients can measure the original contour iterator directly.
+    pub fn contour_measures(&self) -> ContourMeasures<'_> {
+        ContourMeasure::contours_of(&self.geometry)
+    }
+
+    /// The point at the given distance along the path, followed by the path's tangent there.""")
+replace(path_src, "    /// The path that the bytes describe. Bytes that describe no path give an empty path.",
+        """    /// Native admission uses the strict decoder, not the legacy empty-path fallback.
+    pub fn try_from_serialized_bytes(bytes: &[u8]) -> Option<Path> {
+        encoding::decode(bytes).map(Self::from_geometry)
+    }
+
+    /// Native data export checks the exact count/byte budget before allocating.
+    pub fn try_serialize_to_bytes(&self) -> Option<Vec<u8>> {
+        encoding::fits_native_budget(self.verbs().len(), self.points().len(), self.conic_weights().len())
+            .then(|| self.serialize_to_bytes())
+    }
+
+    /// The path that the bytes describe. Bytes that describe no path give an empty path.""")
+encoding = gfx / "src/path/encoding.rs"
+replace(encoding, "const HEADER_SIZE: usize = 16;", """const HEADER_SIZE: usize = 16;
+// Native data admission limits, not a claim of a complete raster budget.
+const R9_MAX_PATH_BYTES: usize = 64 * 1024;
+const R9_MAX_PATH_VERBS: usize = 4096;
+const R9_MAX_PATH_POINTS: usize = 8192;
+const R9_MAX_PATH_WEIGHTS: usize = 4096;
+
+pub(super) fn fits_native_budget(verbs: usize, points: usize, weights: usize) -> bool {
+    if verbs > R9_MAX_PATH_VERBS || points > R9_MAX_PATH_POINTS || weights > R9_MAX_PATH_WEIGHTS {
+        return false;
+    }
+    HEADER_SIZE + padded_to_four(verbs) + points * 8 + weights * 4 <= R9_MAX_PATH_BYTES
+}""")
+replace(encoding, "    let verbs_end = HEADER_SIZE.checked_add(padded_to_four(verb_count))?;",
+        """    if bytes.len() > R9_MAX_PATH_BYTES
+        || !fits_native_budget(verb_count, point_count, conic_weight_count)
+    {
+        return None;
+    }
+    let verbs_end = HEADER_SIZE.checked_add(padded_to_four(verb_count))?;""")
 original_build = (gfx / "build.rs").read_text()
 assert original_build.count('ladybird_build_support::generate_crate_ffi_header("RustFFI.h");') == 1
 (gfx / "build.rs").write_text(original_build.split("use std::env;")[0] +
@@ -434,6 +495,7 @@ assert original_build.count('ladybird_build_support::generate_crate_ffi_header("
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
 (mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes())
+(mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "Cargo.toml").write_text(f'''[package]
 name = "r9_ak_textcodec"
 version = "0.1.0"

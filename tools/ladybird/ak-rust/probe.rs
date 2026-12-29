@@ -18,6 +18,10 @@ mod getrandom_backend;
 mod gfx_filter_probe;
 #[path = "gfx-geometry-probe.rs"]
 mod gfx_geometry_probe;
+#[path = "gfx-path-probe.rs"]
+mod gfx_path_probe;
+#[path = "gfx-process-state.rs"]
+mod gfx_process_state;
 #[path = "html-probe.rs"]
 mod html_probe;
 #[path = "parser-probe.rs"]
@@ -170,6 +174,7 @@ fn main() {
     png_probe::png_fixture();
     gfx_geometry_probe::geometry_fixture();
     gfx_filter_probe::filter_fixture();
+    gfx_path_probe::path_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
