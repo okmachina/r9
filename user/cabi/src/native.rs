@@ -21,7 +21,6 @@ pub(super) const EOVERFLOW: c_int = 75;
 // the unbuffered stream state are for the one-thread-per-process subset.
 static mut ERRNO: c_int = 0;
 
-#[cfg(target_os = "none")]
 pub(super) fn errno_value() -> c_int {
     // SAFETY: no concurrent C threads in this ABI.
     unsafe { ERRNO }

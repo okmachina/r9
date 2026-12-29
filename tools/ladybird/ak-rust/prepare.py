@@ -247,6 +247,7 @@ crate-type = ["staticlib"]
 r9-cabi = {{ path = "{(native.parent / "cabi").as_posix()}" }}
 libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
+libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
 ak = {{ path = "../AK/Rust" }}
 [lints]

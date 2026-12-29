@@ -229,15 +229,14 @@ mod native {
     /// fwrite, fseek and ftell refuse EBADF before any
     /// native transfer or seek, exactly as read/write/
     /// lseek do, instead of trusting the stream's
-    /// open-time mode. Only the none target has the POSIX
-    /// fd surface that can create O_PATH descriptors; the
-    /// r9 std lane has no such descriptor to gate.
+    /// open-time mode. The POSIX fd surface that can create
+    /// O_PATH descriptors runs on both guest targets (#193).
     fn path_only(s: &Stream) -> bool {
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "r9"))]
         {
             crate::fd::path_only_flag(s.fd)
         }
-        #[cfg(not(target_os = "none"))]
+        #[cfg(not(any(target_os = "none", target_os = "r9")))]
         {
             let _ = s;
             false
@@ -336,7 +335,7 @@ mod native {
         // this stream cannot leak into a later file that
         // reuses the descriptor number. Any tracking a
         // previous owner of the number left is replaced whole.
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "r9"))]
         crate::fd::track_stdio_fd(
             fd,
             match (mode.read, mode.write) {
@@ -374,7 +373,7 @@ mod native {
         // channel's flag and dies with the close.) Closing
         // the native descriptor directly, without this, was
         // the leak.
-        #[cfg(target_os = "none")]
+        #[cfg(any(target_os = "none", target_os = "r9"))]
         crate::fd::forget_fd(fd);
         if libc::close(fd) < 0 {
             set_errno(EIO);

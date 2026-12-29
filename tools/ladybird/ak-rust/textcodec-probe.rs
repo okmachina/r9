@@ -1,5 +1,6 @@
 #![feature(restricted_std)]
 use libgc_rust as _;
+use libhttp_rust as _;
 use libtextcodec_rust as _;
 use r9_cabi as _;
 

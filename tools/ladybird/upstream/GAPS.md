@@ -792,3 +792,27 @@ The C++ `PNGWriter.cpp`/generated Rust FFI, display lists and Skia
 backend remain unlinked. This is encoding preexisting pixels, not
 rasterization, rendering, or browser integration. #245 tracks the native
 9P file contract for the actual compositor service boundary.
+
+## LibHTTP core TUs linked, Header/transport open (#193)
+
+Pinned upstream `LibHTTP/{HTTP,Method,StructuredFields}.cpp` plus
+`Forward/HTTP/Method/Status/StructuredFields` headers and
+`AK/Base64` are vendored byte-identical and linked in the `stdhttp`
+aarch64 guest against the genuine `libhttp_rust` (#204) in the mixed
+native-std archive, through the real cbindgen `LibHTTP/RustFFI.h`
+from that exact build. No handwritten token check or FFI header
+remains; the stale #196 draft's gated shim was not carried over.
+
+Open, deliberately not shimmed:
+- `Header.cpp`/`HeaderList.cpp`/`RustInterop.h`: HeaderList calls
+  Header.cpp helpers; Header.cpp includes LibIPC Encoder/Decoder
+  and LibTextCodec C++ Decoder/Encoder (`isomorphic_encode`). The
+  LibTextCodec C++ wrapper closure is not on main — #250.
+- Client fetch over Plan 9 `/net` files (#251), carrying Dot's #196
+  review requirements (KeepEmpty TE/DNS labels, strict chunk/trailer
+  and aggregate limits, incremental decoding, 4MiB EOF probe,
+  HEAD/304 metadata). This slice contains no transport or response
+  parser of ours, so those points do not apply here.
+- `HttpRequest`, Cookie, Proxy, Authentication, HSTS, cache and
+  TLS/OpenSSL (#186/#198) remain unvendored/unlinked; the guest is
+  asserted free of EVP/OpenSSL/SQLite symbols.

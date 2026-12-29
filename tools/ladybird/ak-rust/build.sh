@@ -141,20 +141,23 @@ mv "$cache/stdak.tmp" "$cache/stdak"
     -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_textcodec \
     --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
     --message-format=json-render-diagnostics > "$cache/textcodec-build.json"
-# Retrieve both headers from this exact mixed Cargo build, namespace the
-# GC header as upstream CMake does. No checked-in/generated declarations.
+# Retrieve the headers from this exact mixed Cargo build, namespace the
+# GC and LibHTTP headers as upstream CMake does. No checked-in or
+# hand-written declarations: LibHTTP/RustFFI.h is the genuine cbindgen
+# output for the libhttp_rust provider (#204) that the vendored
+# LibHTTP C++ core TUs link against in the stdhttp guest (#193).
 header_dir="$cache/mixed-generated"
 python3 - "$cache/textcodec-build.json" "$header_dir" <<'PYTHON'
 import json, shutil, sys
 from pathlib import Path
-items = {"libtextcodec_rust": [], "libgc_rust": []}
+items = {"libtextcodec_rust": [], "libgc_rust": [], "libhttp_rust": []}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
     if entry.get("reason") == "build-script-executed":
         for name in items:
             if name in entry.get("package_id", ""):
                 items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
-for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h"}.items():
+for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h", "libhttp_rust": "LibHTTP/RustFFI.h"}.items():
     headers = items[name]
     assert len(headers) == 1 and headers[0].is_file(), (name, headers)
     dest = Path(sys.argv[2]) / relative
@@ -165,7 +168,7 @@ for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/Ru
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p r9_ak_textcodec \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p libhttp_rust -p r9_ak_textcodec \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cxx=
@@ -191,3 +194,8 @@ for symbol in _start main strlen malloc free r9_std_allocate textcodec_rust_get_
     awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdcodec.symbols"
 done
 mv "$cache/stdcodec.tmp" "$cache/stdcodec"
+# Publish the mixed archive beside stdcodec so xtask's build-http.py can
+# link the vendored LibHTTP C++ core TUs against this exact archive
+# (genuine libhttp_rust included) without guessing the Cargo target dir.
+cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_ak_textcodec.a" "$cache/libr9_ak_textcodec.a.tmp"
+mv "$cache/libr9_ak_textcodec.a.tmp" "$cache/libr9_ak_textcodec.a"
