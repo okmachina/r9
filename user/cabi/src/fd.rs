@@ -416,6 +416,19 @@ mod native {
         }
     }
 
+    /// The tracked O_PATH state of `fd`: a path-only
+    /// descriptor is not open for I/O, so every transfer or
+    /// position operation on it refuses EBADF — read/write
+    /// and lseek here, fread/fwrite/fseek/ftell in stdio,
+    /// which consults this before any native transfer
+    /// (including the append seek), because dup2 can put a
+    /// path-only descriptor under a live FILE. fstat,
+    /// fcntl, dup and close remain available, as on Linux.
+    pub fn path_only_flag(fd: c_int) -> bool {
+        // SAFETY: single-threaded ABI.
+        unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) }
+    }
+
     /// Whether an append write on `fd` must seek to the live
     /// end first. Only the verified offset-ignoring streams
     /// skip it: console ('c') and pipe ('|'), where append
@@ -753,8 +766,7 @@ mod native {
         if buf.is_null() && count > 0 {
             return fail(EINVAL, -1);
         }
-        // SAFETY: single-threaded ABI.
-        if unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) } {
+        if path_only_flag(fd) {
             return fail(EBADF, -1);
         }
         // SAFETY: caller contract above; pread_raw forms no slice.
@@ -769,8 +781,7 @@ mod native {
         if buf.is_null() && count > 0 {
             return fail(EINVAL, -1);
         }
-        // SAFETY: single-threaded ABI.
-        if unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) } {
+        if path_only_flag(fd) {
             return fail(EBADF, -1);
         }
         // SAFETY: single-threaded ABI.
@@ -785,6 +796,12 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn lseek(fd: c_int, offset: c_long, whence: c_int) -> c_long {
+        if path_only_flag(fd) {
+            // A path-only descriptor has no I/O position to
+            // move or report (Linux: EBADF); refusing here
+            // also keeps SEEK_END's fstat from running on it.
+            return fail(EBADF, -1);
+        }
         // SEEK_SET/CUR/END are 0/1/2, Plan 9 seek's kinds likewise.
         // SEEK_END uses the live fstat length, as stdio does: the
         // channel's open-time length may be stale after writes.
@@ -965,8 +982,7 @@ mod native {
         // and a failed metadata lookup is not proof of
         // write access. Nothing is touched on refusal.
         let access = dup_info(fd).map(|(access, _, _)| access);
-        // SAFETY: single-threaded ABI.
-        let path_only = unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) };
+        let path_only = path_only_flag(fd);
         if let Err(error) = ftruncate_gate(access, path_only) {
             return fail(error, -1);
         }
@@ -983,8 +999,7 @@ mod native {
         // only path-only and unknown/closed descriptors
         // refuse, touching nothing.
         let access = dup_info(fd).map(|(access, _, _)| access);
-        // SAFETY: single-threaded ABI.
-        let path_only = unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) };
+        let path_only = path_only_flag(fd);
         if let Err(error) = fchmod_gate(access, path_only) {
             return fail(error, -1);
         }
@@ -1139,7 +1154,9 @@ mod native {
     }
 }
 #[cfg(target_os = "none")]
-pub(super) use native::{append_flag, append_needs_seek, forget_fd, track_stdio_fd};
+pub(super) use native::{
+    append_flag, append_needs_seek, forget_fd, path_only_flag, track_stdio_fd,
+};
 
 #[cfg(test)]
 mod tests {

@@ -482,6 +482,86 @@ void fd_flags_test() {
                   memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,
               "stdio reuse overwrote, not appended");
     }
+    // A path-only descriptor dup2'd under a live FILE is
+    // not open for I/O, whatever the stream's open-time
+    // mode says: fread/fwrite/fseek/ftell and lseek all
+    // refuse EBADF before any native transfer (including
+    // an append seek), the destination bytes and the file
+    // are untouched, and restoring the saved descriptor
+    // makes the stream usable again. The sentinel here
+    // is the nine-byte "Sentinel!" restored above.
+    {
+        FILE* stream = fopen(path, "r");
+        check(stream != nullptr, "stdio path-only read fopen");
+        int stream_fd = fileno(stream);
+        int saved = dup(stream_fd);
+        check(saved >= 3, "stdio path-only read save");
+        int path_fd = open(path, O_RDONLY | O_PATH);
+        check(path_fd >= 3, "stdio path-only read open");
+        check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only read dup2");
+        check(close(path_fd) == 0, "stdio path-only read close source");
+        char buf[9];
+        memset(buf, '?', sizeof buf);
+        errno = 0;
+        check(fread(buf, 1, sizeof buf, stream) == 0 && ferror(stream) && errno == EBADF,
+              "stdio fread path-only refused");
+        check(memcmp(buf, "?????????", 9) == 0, "stdio fread path-only touched buffer");
+        errno = 0;
+        check(fgetc(stream) == EOF && errno == EBADF, "stdio fgetc path-only refused");
+        errno = 0;
+        check(fseek(stream, 0, SEEK_SET) == -1 && errno == EBADF,
+              "stdio fseek path-only refused");
+        errno = 0;
+        check(ftell(stream) == -1 && errno == EBADF, "stdio ftell path-only refused");
+        errno = 0;
+        check(lseek(stream_fd, 0, SEEK_SET) == -1 && errno == EBADF,
+              "lseek path-only refused");
+        errno = 0;
+        check(lseek(stream_fd, 0, SEEK_END) == -1 && errno == EBADF,
+              "lseek end path-only refused");
+        check(dup2(saved, stream_fd) == stream_fd, "stdio path-only read restore");
+        check(close(saved) == 0, "stdio path-only read close saved");
+        clearerr(stream);
+        check(fseek(stream, 0, SEEK_SET) == 0 &&
+                  fread(buf, 1, sizeof buf, stream) == sizeof buf &&
+                  memcmp(buf, "Sentinel!", 9) == 0,
+              "stdio path-only read restored stream reads");
+        check(fclose(stream) == 0, "stdio path-only read fclose");
+    }
+    {
+        FILE* stream = fopen(path, "r+");
+        check(stream != nullptr, "stdio path-only write fopen");
+        int stream_fd = fileno(stream);
+        int saved = dup(stream_fd);
+        check(saved >= 3, "stdio path-only write save");
+        // O_RDWR behind the flag: the access mode alone
+        // would permit the write; only O_PATH refuses it.
+        int path_fd = open(path, O_RDWR | O_PATH);
+        check(path_fd >= 3, "stdio path-only write open");
+        check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only write dup2");
+        check(close(path_fd) == 0, "stdio path-only write close source");
+        // Append set on the path-only descriptor must not
+        // get as far as its EOF seek either.
+        check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio path-only write set append");
+        errno = 0;
+        check(fwrite("X", 1, 1, stream) == 0 && ferror(stream) && errno == EBADF,
+              "stdio fwrite path-only refused");
+        errno = 0;
+        check(fputc('X', stream) == EOF && errno == EBADF, "stdio fputc path-only refused");
+        errno = 0;
+        check(fseek(stream, 0, SEEK_SET) == -1 && errno == EBADF,
+              "stdio fseek writable path-only refused");
+        errno = 0;
+        check(ftell(stream) == -1 && errno == EBADF, "stdio ftell writable path-only refused");
+        check(dup2(saved, stream_fd) == stream_fd, "stdio path-only write restore");
+        check(close(saved) == 0, "stdio path-only write close saved");
+        clearerr(stream);
+        check(fclose(stream) == 0, "stdio path-only write fclose");
+        fd = open(path, O_RDONLY);
+        check(fd >= 3 && read(fd, bytes, sizeof bytes) == 9 &&
+                  memcmp(bytes, "Sentinel!", 9) == 0 && close(fd) == 0,
+              "sentinel survives stdio path-only refusals");
+    }
     // Full descriptor table: fcntl still answers for a valid
     // descriptor (no spare descriptor needed), F_SETFL
     // append and proven-nonblock both work, and an

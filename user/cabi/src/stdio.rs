@@ -147,6 +147,28 @@ mod native {
         None
     }
 
+    /// Whether `s`'s descriptor is currently path-only.
+    /// dup2 can replace a live FILE's descriptor with an
+    /// O_PATH one (fd.rs copies the tracked flag), and a
+    /// path-only descriptor is not open for I/O: fread,
+    /// fwrite, fseek and ftell refuse EBADF before any
+    /// native transfer or seek, exactly as read/write/
+    /// lseek do, instead of trusting the stream's
+    /// open-time mode. Only the none target has the POSIX
+    /// fd surface that can create O_PATH descriptors; the
+    /// r9 std lane has no such descriptor to gate.
+    fn path_only(s: &Stream) -> bool {
+        #[cfg(target_os = "none")]
+        {
+            crate::fd::path_only_flag(s.fd)
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let _ = s;
+            false
+        }
+    }
+
     fn open_file(path: &CStr, mode: Mode) -> c_int {
         let access = match (mode.read, mode.write) {
             (true, true) => libc::ORDWR,
@@ -278,6 +300,10 @@ mod native {
             s.fail(EBADF);
             return 0;
         }
+        if path_only(s) {
+            s.fail(EBADF);
+            return 0;
+        }
         if s.eof {
             return 0;
         }
@@ -313,6 +339,13 @@ mod native {
         let Some(s) = stream(file) else { return 0 };
         let Some(total) = transfer_size(size, count, s) else { return 0 };
         if !s.mode.write {
+            s.fail(EBADF);
+            return 0;
+        }
+        // Before the append state is even consulted: a
+        // path-only descriptor must not be seeked to EOF,
+        // let alone written, however append was set on it.
+        if path_only(s) {
             s.fail(EBADF);
             return 0;
         }
@@ -446,6 +479,10 @@ mod native {
     #[unsafe(no_mangle)]
     extern "C" fn fseek(file: *mut Stream, offset: c_long, whence: c_int) -> c_int {
         let Some(s) = stream(file) else { return EOF };
+        if path_only(s) {
+            set_errno(EBADF);
+            return EOF;
+        }
         let pos = match whence {
             0 | 1 => libc::seek(s.fd, offset, whence),
             2 => seek_end(s.fd, offset),
@@ -465,6 +502,10 @@ mod native {
     #[unsafe(no_mangle)]
     extern "C" fn ftell(file: *mut Stream) -> c_long {
         let Some(s) = stream(file) else { return -1 };
+        if path_only(s) {
+            set_errno(EBADF);
+            return -1;
+        }
         let pos = libc::seek(s.fd, 0, 1);
         if pos < 0 {
             set_errno(EIO);
