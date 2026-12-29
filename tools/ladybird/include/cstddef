@@ -1,0 +1,10 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2, #125).
+// Hand-written for r9, not libc++: only what is listed in
+// tools/ladybird/README.md works. No exceptions, no RTTI, no threads.
+#pragma once
+namespace std {
+using size_t = __SIZE_TYPE__;
+using ptrdiff_t = __PTRDIFF_TYPE__;
+using nullptr_t = decltype(nullptr);
+enum class byte : unsigned char {};
+} // namespace std
