@@ -69,6 +69,8 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 #include <compare>
 #include <errno.h>
 #include <limits>
+#include <AK/Math.h>
+#include <math.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -952,9 +954,9 @@ extern "C" void main(int, char const* const*)
     // (header-only; Color.cpp/IPC codec not linkable yet, #216),
     // AffineTransform/FloatMatrix4x4 identity, FourCC, the small
     // enum headers, and RasterizerData through the real TU.
-    // Only builtin-lowered AK/Math ops run here (rint via
-    // round_to); ladybird_math_* transcendentals are declared
-    // in AK/MathFunctions.h, not provided — GAPS.md.
+    // Only builtin-lowered AK/Math ops run in this block (rint
+    // via round_to); the ladybird_math_* transcendentals are
+    // provided by #236 and asserted in the next block.
     {
         using Gfx::Color;
 
@@ -1174,6 +1176,88 @@ extern "C" void main(int, char const* const*)
             "LibGfx RasterizerDataSlot did not destroy at scope exit");
     }
     print_line("akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)");
+
+    // ladybird_math transcendentals (#236): the AK/MathFunctions.h
+    // surface, provided by the pinned libm crate through r9-libc
+    // wrappers and exported by the C ABI archive. Values asserted
+    // against known results, including large-argument reduction
+    // and the PR #237 review regressions; accuracy bounds are
+    // host-tested in user/libc/src/math.rs.
+    {
+        auto near = [](double got, double want) {
+            return fabs(got - want) <= 1e-12 * (1.0 + fabs(want));
+        };
+        expect(near(ladybird_math_sin(1.0), 0.8414709848078965), "ladybird_math_sin(1) wrong");
+        expect(near(ladybird_math_cos(1.0), 0.5403023058681398), "ladybird_math_cos(1) wrong");
+        expect(near(ladybird_math_tan(0.5), 0.5463024898437905), "ladybird_math_tan wrong");
+        expect(near(ladybird_math_asin(0.5), 0.5235987755982989), "ladybird_math_asin wrong");
+        expect(near(ladybird_math_acos(0.5), 1.0471975511965976), "ladybird_math_acos wrong");
+        expect(near(ladybird_math_atan(1.0), 0.7853981633974483), "ladybird_math_atan wrong");
+        expect(near(ladybird_math_atan2(3.0, 4.0), 0.6435011087932844), "ladybird_math_atan2 wrong");
+        expect(near(ladybird_math_exp(1.0), 2.718281828459045), "ladybird_math_exp wrong");
+        expect(near(ladybird_math_exp2(10.0), 1024.0), "ladybird_math_exp2 wrong");
+        expect(near(ladybird_math_expm1(1e-9), 1.0000000005e-9), "ladybird_math_expm1 tiny wrong");
+        expect(near(ladybird_math_log(10.0), 2.302585092994046), "ladybird_math_log wrong");
+        expect(near(ladybird_math_log2(1024.0), 10.0), "ladybird_math_log2 wrong");
+        expect(near(ladybird_math_log10(1000.0), 3.0), "ladybird_math_log10 wrong");
+        expect(near(ladybird_math_log1p(1e-9), 9.999999995e-10), "ladybird_math_log1p tiny wrong");
+        expect(near(ladybird_math_pow(2.0, 0.5), 1.4142135623730951), "ladybird_math_pow wrong");
+        expect(near(ladybird_math_hypot(3.0, 4.0), 5.0), "ladybird_math_hypot wrong");
+        expect(near(ladybird_math_cbrt(27.0), 3.0), "ladybird_math_cbrt wrong");
+        expect(near(ladybird_math_sinh(1.0), 1.1752011936438014), "ladybird_math_sinh wrong");
+        expect(near(ladybird_math_cosh(1.0), 1.5430806348152437), "ladybird_math_cosh wrong");
+        expect(near(ladybird_math_tanh(0.5), 0.46211715726000974), "ladybird_math_tanh wrong");
+        double s = 0.0, c = 0.0;
+        ladybird_math_sincos(1.0, &s, &c);
+        expect(near(s, 0.8414709848078965) && near(c, 0.5403023058681398),
+            "ladybird_math_sincos wrong");
+        float sf = 0.0f, cf = 0.0f;
+        ladybird_math_sincosf(1.0f, &sf, &cf);
+        expect(fabsf(sf - 0.84147096f) < 1e-6f && fabsf(cf - 0.5403023f) < 1e-6f,
+            "ladybird_math_sincosf wrong");
+        expect(fabsf(ladybird_math_sinf(1.0f) - 0.84147096f) < 1e-6f, "ladybird_math_sinf wrong");
+        expect(fabsf(ladybird_math_expf(1.0f) - 2.7182817f) < 1e-6f, "ladybird_math_expf wrong");
+        expect(fabsf(ladybird_math_powf(2.0f, 10.0f) - 1024.0f) < 1e-3f, "ladybird_math_powf wrong");
+        // Large-argument reduction.
+        expect(near(ladybird_math_sin(1e300), -0.8178819121159085), "ladybird_math_sin(1e300) wrong");
+        expect(near(ladybird_math_cos(1e300), -0.5753861119575491), "ladybird_math_cos(1e300) wrong");
+        // Plain C names and special cases.
+        expect(near(sin(1.0), 0.8414709848078965) && near(exp(1.0), 2.718281828459045),
+            "plain sin/exp wrong");
+        expect(floor(-1.5) == -2.0 && ceil(-1.5) == -1.0 && trunc(-1.5) == -1.0,
+            "floor/ceil/trunc wrong");
+        expect(round(2.5) == 3.0 && rint(2.5) == 2.0 && fabs(-3.0) == 3.0,
+            "round/rint/fabs wrong");
+        expect(fmod(-5.0, 3.0) == -2.0 && remainder(5.0, 3.0) == -1.0, "fmod/remainder wrong");
+        expect(isnan(ladybird_math_log(-1.0)) && isnan(ladybird_math_asin(2.0)),
+            "domain errors not NaN");
+        expect(isinf(ladybird_math_exp(1000.0)) && ladybird_math_exp(-1000.0) == 0.0,
+            "exp overflow/underflow wrong");
+        expect(isnan(ladybird_math_sin(INFINITY)), "sin(inf) not NaN");
+        // PR #237 review regressions, in the guest: fmod with an
+        // overflowing quotient terminates, nextafterf steps one
+        // float ulp, scalbn survives the full int exponent range,
+        // pow handles infinite bases and subnormal reciprocals,
+        // and signed zero survives the odd functions.
+        expect(fabs(fmod(1e300, 1e-300)) < 1e-300, "fmod huge quotient wrong");
+        expect(nextafterf(1.0f, 2.0f) > 1.0f && nextafterf(0.0f, 1.0f) > 0.0f,
+            "nextafterf not adjacent");
+        expect(isinf(scalbn(1.0, 2147483647)) && scalbn(1.0, -2147483647 - 1) == 0.0,
+            "scalbn int extremes wrong");
+        expect(isinf(ladybird_math_pow(-INFINITY, 0.5)), "pow(-inf, 0.5) not inf");
+        double tiny = ladybird_math_pow(1e155, -2.0);
+        expect(tiny > 0.0 && tiny < 2.3e-308, "pow subnormal reciprocal wrong");
+        expect(signbit(atan(-0.0)) && signbit(log1p(-0.0)), "signed zero lost");
+        // The upstream AK/Math.h templates forward to this surface.
+        expect(near(AK::sin(1.0), 0.8414709848078965), "AK::sin wrong");
+        expect(near(AK::pow(2.0, 0.5), 1.4142135623730951), "AK::pow wrong");
+        expect(near(AK::exp(1.0f), 2.7182817f), "AK::exp<float> wrong");
+        double aks = 0.0, akc = 0.0;
+        AK::sincos(1.0, aks, akc);
+        expect(near(aks, 0.8414709848078965) && near(akc, 0.5403023058681398),
+            "AK::sincos wrong");
+    }
+    print_line("akhello: ladybird_math transcendentals + libm surface ok (pinned libm provider, float variants)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

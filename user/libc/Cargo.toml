@@ -11,6 +11,10 @@ name = "libc"
 
 [dependencies]
 r9-sys = { path = "../../sys" }
+# The libm provider (#236): pinned exactly, checksum in the
+# workspace Cargo.lock. no_std musl-derived math; math.rs is only
+# thin wrappers over it. Bump deliberately, never by drift.
+libm = "=0.2.16"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }

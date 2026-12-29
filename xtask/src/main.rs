@@ -1048,7 +1048,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 147] = [
+const SERVE_OUTPUT: [&str; 148] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1171,6 +1171,7 @@ const SERVE_OUTPUT: [&str; 147] = [
     // LibGfx groundwork (#233): Color header closure + first LibGfx
     // TU (RasterizerData.cpp) in the guest; no Bitmap/Font/rendering.
     "akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)",
+    "akhello: ladybird_math transcendentals + libm surface ok (pinned libm provider, float variants)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

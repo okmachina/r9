@@ -781,6 +781,7 @@ dependencies = [
 name = "r9-libc"
 version = "0.1.0"
 dependencies = [
+ "libm",
  "r9-sys",
 ]
 

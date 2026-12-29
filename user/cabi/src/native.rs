@@ -239,20 +239,219 @@ extern "C" fn sqrt(x: f64) -> f64 {
     libc::sqrt(x)
 }
 
-/// The existing Plan 9 math function handles finite values; adapt the
-/// C ABI's signed-zero, infinity and NaN cases explicitly.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn modf(x: f64, integer: *mut f64) -> f64 {
-    let mut i = x;
-    let fraction = if x.is_nan() {
-        x
-    } else if x.is_infinite() {
-        0.0_f64.copysign(x)
-    } else {
-        let f = libc::modf(x, &mut i);
-        if f == 0.0 { f.copysign(x) } else { f }
-    };
+    let mut i = 0.0;
+    let fraction = libc::modf(x, &mut i);
     // SAFETY: caller supplies room for one double.
+    unsafe { integer.write(i) };
+    fraction
+}
+
+// The libm surface (#236): the plain C99 names and, for AK, the
+// `ladybird_math_*` names AK/MathFunctions.h declares at the
+// Ladybird pin, all forwarding to r9-libc's math module, which
+// is thin wrappers over the pinned `libm` crate (see
+// user/libc/src/math.rs for provenance). Float variants forward
+// to the provider's native f32 functions, never double-and-cast,
+// so nextafterf steps one float ulp. Domain errors return NaN
+// and overflow infinity; errno/fenv are not set.
+macro_rules! math_unary {
+    ($($name:ident => $ladybird:ident, $ladybird_f:ident, $name_f:ident);* $(;)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(x: f64) -> f64 {
+                libc::$name(x)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $ladybird(x: f64) -> f64 {
+                libc::$name(x)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $ladybird_f(x: f32) -> f32 {
+                libc::$name_f(x)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $name_f(x: f32) -> f32 {
+                libc::$name_f(x)
+            }
+        )*
+    };
+}
+
+math_unary! {
+    acos => ladybird_math_acos, ladybird_math_acosf, acosf;
+    asin => ladybird_math_asin, ladybird_math_asinf, asinf;
+    atan => ladybird_math_atan, ladybird_math_atanf, atanf;
+    cbrt => ladybird_math_cbrt, ladybird_math_cbrtf, cbrtf;
+    cos => ladybird_math_cos, ladybird_math_cosf, cosf;
+    cosh => ladybird_math_cosh, ladybird_math_coshf, coshf;
+    exp => ladybird_math_exp, ladybird_math_expf, expf;
+    exp2 => ladybird_math_exp2, ladybird_math_exp2f, exp2f;
+    expm1 => ladybird_math_expm1, ladybird_math_expm1f, expm1f;
+    log => ladybird_math_log, ladybird_math_logf, logf;
+    log10 => ladybird_math_log10, ladybird_math_log10f, log10f;
+    log1p => ladybird_math_log1p, ladybird_math_log1pf, log1pf;
+    log2 => ladybird_math_log2, ladybird_math_log2f, log2f;
+    sin => ladybird_math_sin, ladybird_math_sinf, sinf;
+    sinh => ladybird_math_sinh, ladybird_math_sinhf, sinhf;
+    tan => ladybird_math_tan, ladybird_math_tanf, tanf;
+    tanh => ladybird_math_tanh, ladybird_math_tanhf, tanhf
+}
+
+macro_rules! math_binary {
+    ($($name:ident => $ladybird:ident, $ladybird_f:ident, $name_f:ident);* $(;)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(x: f64, y: f64) -> f64 {
+                libc::$name(x, y)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $ladybird(x: f64, y: f64) -> f64 {
+                libc::$name(x, y)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $ladybird_f(x: f32, y: f32) -> f32 {
+                libc::$name_f(x, y)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $name_f(x: f32, y: f32) -> f32 {
+                libc::$name_f(x, y)
+            }
+        )*
+    };
+}
+
+math_binary! {
+    atan2 => ladybird_math_atan2, ladybird_math_atan2f, atan2f;
+    hypot => ladybird_math_hypot, ladybird_math_hypotf, hypotf;
+    pow => ladybird_math_pow, ladybird_math_powf, powf
+}
+
+/// AK's sincos pair, plus the plain C name some TUs expect.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_math_sincos(x: f64, sin_value: *mut f64, cos_value: *mut f64) {
+    let (s, c) = libc::sincos(x);
+    // SAFETY: caller supplies room for one double each, as
+    // AK/MathFunctions.h declares.
+    unsafe {
+        sin_value.write(s);
+        cos_value.write(c);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ladybird_math_sincosf(x: f32, sin_value: *mut f32, cos_value: *mut f32) {
+    let (s, c) = libc::sincosf(x);
+    // SAFETY: caller supplies room for one float each.
+    unsafe {
+        sin_value.write(s);
+        cos_value.write(c);
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sincos(x: f64, sin_value: *mut f64, cos_value: *mut f64) {
+    // SAFETY: same contract as ladybird_math_sincos.
+    unsafe { ladybird_math_sincos(x, sin_value, cos_value) }
+}
+
+// The rest of the plain C99 surface AK and LibGfx reach for
+// through <cmath>/<math.h>: rounding, classification helpers and
+// the remaining transcendentals r9-libc implements. No
+// ladybird_math_ names exist for these upstream.
+macro_rules! math_unary_plain {
+    ($($name:ident => $name_f:ident);* $(;)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(x: f64) -> f64 {
+                libc::$name(x)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $name_f(x: f32) -> f32 {
+                libc::$name_f(x)
+            }
+        )*
+    };
+}
+
+math_unary_plain! {
+    fabs => fabsf;
+    floor => floorf;
+    ceil => ceilf;
+    trunc => truncf;
+    round => roundf;
+    rint => rintf;
+    exp10 => exp10f;
+    asinh => asinhf;
+    acosh => acoshf;
+    atanh => atanhf
+}
+
+macro_rules! math_binary_plain {
+    ($($name:ident => $name_f:ident);* $(;)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            extern "C" fn $name(x: f64, y: f64) -> f64 {
+                libc::$name(x, y)
+            }
+            #[unsafe(no_mangle)]
+            extern "C" fn $name_f(x: f32, y: f32) -> f32 {
+                libc::$name_f(x, y)
+            }
+        )*
+    };
+}
+
+math_binary_plain! {
+    fmod => fmodf;
+    remainder => remainderf;
+    fmax => fmaxf;
+    fmin => fminf;
+    fdim => fdimf;
+    copysign => copysignf;
+    nextafter => nextafterf
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nearbyint(x: f64) -> f64 {
+    libc::rint(x)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn sqrtf(x: f32) -> f32 {
+    libc::sqrtf(x)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn scalbn(x: f64, n: c_int) -> f64 {
+    libc::scalbn(x, n)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn scalbnf(x: f32, n: c_int) -> f32 {
+    libc::scalbnf(x, n)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldexp(x: f64, n: c_int) -> f64 {
+    libc::ldexp(x, n)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn frexp(x: f64, exponent: *mut c_int) -> f64 {
+    let (fraction, e) = libc::frexp(x);
+    // SAFETY: caller supplies room for one int.
+    unsafe { exponent.write(e) };
+    fraction
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn modff(x: f32, integer: *mut f32) -> f32 {
+    // SAFETY: same contract as modf, for float.
+    let mut i = 0.0f32;
+    let fraction = libc::modff(x, &mut i);
+    // SAFETY: caller supplies room for one float.
     unsafe { integer.write(i) };
     fraction
 }

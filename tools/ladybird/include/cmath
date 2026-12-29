@@ -1,3 +1,29 @@
 // Freestanding C++ subset for r9 (#170): C header in std::, hand-written wrapper, not libc++.
 #pragma once
 #include <math.h>
+namespace std {
+using ::acos; using ::acosf; using ::asin; using ::asinf;
+using ::atan; using ::atanf; using ::atan2; using ::atan2f;
+using ::cos; using ::cosf; using ::sin; using ::sinf;
+using ::tan; using ::tanf; using ::cosh; using ::coshf;
+using ::sinh; using ::sinhf; using ::tanh; using ::tanhf;
+using ::acosh; using ::acoshf; using ::asinh; using ::asinhf;
+using ::atanh; using ::atanhf; using ::exp; using ::expf;
+using ::exp2; using ::exp2f; using ::expm1; using ::expm1f;
+using ::log; using ::logf; using ::log10; using ::log10f;
+using ::log2; using ::log2f; using ::log1p; using ::log1pf;
+using ::pow; using ::powf; using ::sqrt; using ::sqrtf;
+using ::cbrt; using ::cbrtf; using ::hypot; using ::hypotf;
+using ::ceil; using ::ceilf; using ::floor; using ::floorf;
+using ::trunc; using ::truncf; using ::round; using ::roundf;
+using ::rint; using ::rintf; using ::nearbyint;
+using ::fabs; using ::fabsf; using ::fmod; using ::fmodf;
+using ::remainder; using ::remainderf;
+using ::copysign; using ::copysignf;
+using ::fmax; using ::fmaxf; using ::fmin; using ::fminf;
+using ::fdim; using ::fdimf; using ::nextafter; using ::nextafterf;
+using ::scalbn; using ::scalbnf; using ::ldexp; using ::frexp;
+using ::modf; using ::modff;
+inline double abs(double x) { return ::fabs(x); }
+inline float abs(float x) { return ::fabsf(x); }
+} // namespace std
