@@ -357,34 +357,65 @@ pub unsafe fn unmap_kernel_page(va: usize) -> PhysAddr {
 }
 
 /// Unmap the 4KiB page at `va` in the active user address space, and return
-/// the page it mapped, or None if nothing is mapped there.  Its page tables
-/// stay until the address space is released.
+/// the page it mapped, or None if nothing is mapped there. Reclaim empty
+/// intermediate tables, including an incomplete path left by failed mapping.
+/// The active user address space is private to the current process.
 pub fn unmap_user_page(va: usize) -> Option<PhysAddr> {
+    use Level::*;
     check_mappable_va(va, RootPageTableType::User).ok()?;
-    let mut table = VmTraitImpl {}.active_root(RootPageTableType::User).ok()?;
-    // Follow the walk only through tables that exist: the recursive window
-    // address of a missing table faults.
-    for level in [Level::Level0, Level::Level1, Level::Level2] {
-        // SAFETY: table is an existing table, reached through the recursive
-        // window.
-        let entry = unsafe { (*table).entries[va_index(va, level)] };
+    let root = VmTraitImpl {}.active_root(RootPageTableType::User).ok()?;
+    let levels = [Level0, Level1, Level2, Level3];
+    let mut tables = [root; 4];
+    let mut depth = 0;
+    // Follow only valid table entries; the recursive window of a missing
+    // table faults. If a walk stops early we can still reclaim empty tables.
+    for level in [Level0, Level1, Level2] {
+        // SAFETY: tables[depth] is a live table reached through the window.
+        let entry = unsafe { (*tables[depth]).entries[va_index(va, level)] };
         if !entry.valid() || !entry.is_table(level) {
-            return None;
+            break;
         }
-        table =
-            recursive_table_addr(RootPageTableType::User, va, level.next().unwrap()) as *mut Table;
+        depth += 1;
+        tables[depth] =
+            recursive_table_addr(RootPageTableType::User, va, levels[depth]) as *mut Table;
     }
-    // SAFETY: table is va's existing level 3 table, as above.
-    let pte = unsafe { &raw mut (*table).entries[va_index(va, Level::Level3)] };
-    // SAFETY: as above.
-    let entry = unsafe { pte.read_volatile() };
-    if !entry.valid() {
-        return None;
+    let mut leaf = None;
+    if depth == 3 {
+        // SAFETY: the walk reached the existing leaf table.
+        let pte = unsafe { &raw mut (*tables[3]).entries[va_index(va, Level3)] };
+        let entry = unsafe { pte.read_volatile() };
+        if entry.valid() {
+            unsafe { pte.write_volatile(Entry::empty()) };
+            invalidate_va(va);
+            leaf = Some(entry.phys_addr());
+        }
     }
-    // SAFETY: as above.
-    unsafe { pte.write_volatile(Entry::empty()) };
-    invalidate_va(va);
-    Some(entry.phys_addr())
+    // Unlink empty children bottom-up. Never free the active root, and never
+    // remove a sibling's mapping. Keep the pages until the full TLB flush:
+    // the hardware may cache intermediate or recursive-window translations.
+    let mut retired = [None; 3];
+    while depth > 0 {
+        // SAFETY: the current table is still linked and privately owned.
+        let table = unsafe { &*tables[depth] };
+        if table.entries.iter().any(|e| e.valid()) {
+            break;
+        }
+        let pte = unsafe { &raw mut (*tables[depth - 1]).entries[va_index(va, levels[depth - 1])] };
+        let entry = unsafe { pte.read_volatile() };
+        retired[depth - 1] = Some(entry.phys_addr());
+        unsafe { pte.write_volatile(Entry::empty()) };
+        depth -= 1;
+    }
+    if retired.iter().any(Option::is_some) {
+        write_barrier();
+        // SAFETY: the unlinked tables cannot be reached by a new walk; a
+        // global invalidation also covers their recursive window aliases.
+        unsafe { invalidate_all_tlb_entries() };
+        for pa in retired.into_iter().flatten() {
+            port::pagealloc::free_physpage(pa).expect("vm: couldn't free an empty page table");
+        }
+    }
+    leaf
 }
 
 /// Remove any TLB entry for `va` on every CPU.

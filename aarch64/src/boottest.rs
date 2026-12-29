@@ -1241,6 +1241,19 @@ fn test_release() {
     assert_eq!(Aarch64::unput(page(1)), None);
     port::pagealloc::free_physpage(pa).expect("couldn't free the unput page");
 
+    // Sparse regions can repeatedly map and release widely separated
+    // pages. Intermediate tables must not accumulate until process exit.
+    let used_sparse = port::pagealloc::usage_bytes().0;
+    for va in [1usize << 30, 1usize << 39, (1usize << 39) + (1usize << 30)] {
+        let range = VirtRange::new(va, va + PAGE_SIZE_4K);
+        segment::map_zeroed::<Aarch64>(range).expect("couldn't map sparse page");
+        assert!(vm::user_page_ok(va, Read));
+        segment::unmap_and_free::<Aarch64>(range);
+        assert!(!vm::user_page_ok(va, Read));
+        assert_eq!(port::pagealloc::usage_bytes().0, used_sparse, "sparse unmap leaked tables");
+        assert!(vm::user_page_ok(page(4), Read), "sparse unmap removed sibling");
+    }
+
     let mut freed = 0;
     // SAFETY: nothing refers to memory through space after this.
     unsafe {

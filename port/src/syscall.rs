@@ -28,11 +28,12 @@ use crate::uaccess::{
     bad_address, copy_from_user, copy_str_from_user, copy_to_user, try_copy_str_from_user,
     validate_user_range,
 };
+use crate::vmregion;
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT,
     MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT,
-    WAITREAD, WSTAT,
+    VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -71,6 +72,14 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         RFORK => sysrfork::<A>(&args),
         PIPE => syspipe::<A>(&args),
         WAITREAD => syswaitread::<A>(&args),
+        VMRESERVE => vmregion::reserve::<A>(args[0] as usize).map_err(Error::from),
+        VMCOMMIT => vmregion::commit::<A>(args[0] as usize, args[1] as usize).map_err(Error::from),
+        VMDECOMMIT => {
+            vmregion::decommit::<A>(args[0] as usize, args[1] as usize).map_err(Error::from)
+        }
+        VMRELEASE => {
+            vmregion::release::<A>(args[0] as usize, args[1] as usize).map_err(Error::from)
+        }
         _ => {
             println!("bad sys call number {nr}");
             pexit::<A>(b"sys: bad sys call")
@@ -216,7 +225,8 @@ fn sysbrk_<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     assert!(!up.is_null(), "sysbrk_: no current process");
     // SAFETY: up is the running process, and nothing else refers to its bss
     // while it's in a syscall.
-    let r = ibrk::<A>(unsafe { &mut (*up).bss }, args[0] as usize)?;
+    let limit = vmregion::brk_limit::<A>(unsafe { &(*up).vm_regions });
+    let r = ibrk::<A>(unsafe { &mut (*up).bss }, args[0] as usize, limit)?;
     // SAFETY: as above.
     unsafe { (*up).info.set_bss((*up).bss) };
     Ok(r)

@@ -722,7 +722,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 88] = [
+const SHELL_INPUT: [&[u8]; 89] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -794,6 +794,7 @@ const SHELL_INPUT: [&[u8]; 88] = [
     // conversation directory open/close, listener hangup freeing
     // its port, and reset-after-partial-data as an error.
     b"fixture net-regression\r",
+    b"fixture vm-regression\r",
     b"fixture dns &\r",
     b"fixture http &\r",
     b"ndbdns 127.0.0.1 &\r",
@@ -1036,7 +1037,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 118] = [
+const SERVE_OUTPUT: [&str; 120] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1046,6 +1047,8 @@ const SERVE_OUTPUT: [&str; 118] = [
     "% fixture net-regression",
     "native /net readiness: ok",
     "native /net regression: ok",
+    "% fixture vm-regression",
+    "native VM region regression: ok",
     "% fixture dns &",
     "% fixture http &",
     "% ndbdns 127.0.0.1 &",
@@ -1640,6 +1643,9 @@ impl SmokeStep {
                         "native restricted std guest smoke: ok (argv, allocator, stdio error, secure entropy rejection)"
                     );
                 }
+                println!(
+                    "native VM region guest smoke: ok (reserve, protect, commit, private fork, exec, release)"
+                );
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
                 println!("native environment and shared C/C++ exit registry guest smoke: ok");

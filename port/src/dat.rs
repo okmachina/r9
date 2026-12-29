@@ -331,6 +331,8 @@ pub struct Proc<A: ProcArch> {
     /// Its text, rodata, data and stack, as Plan 9's seg[]: every page of
     /// each is mapped.
     pub(crate) segments: Vec<UserSegment>,
+    /// Private reserved VM intervals; only committed runs appear in segments.
+    pub(crate) vm_regions: Vec<VirtRange>,
     /// The bss, which brk_ grows and shrinks (Plan 9's BSEG): every page from
     /// its start, rounded up, to its end is mapped.  None until it's set.
     pub(crate) bss: Option<VirtRange>,

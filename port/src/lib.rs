@@ -51,5 +51,6 @@ pub mod syscall;
 mod tcpflow;
 pub mod timer;
 pub mod uaccess;
+mod vmregion;
 
 pub type Result<T> = core::result::Result<T, &'static str>;

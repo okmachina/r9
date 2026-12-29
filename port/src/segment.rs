@@ -37,6 +37,10 @@ pub(crate) fn copy_segments<A: ProcArch>(
     for s in segments.iter().chain(&bss) {
         for va in (s.range.start..s.range.end).step_by(PAGE_SIZE_4K) {
             assert!(A::user_page_ok(va, Access::Read), "rfork: {s:?} isn't mapped at {va:#x}");
+            if pages.try_reserve(1).is_err() {
+                free(&pages);
+                return Err(ENOVMEM);
+            }
             let Ok(pa) = allocate_physpage() else {
                 free(&pages);
                 return Err(ENOVMEM);
@@ -96,7 +100,11 @@ pub fn set_bss<A: ProcArch>(bss: VirtRange) {
 /// Move the end of `bss` to `addr`, rounded up to a page, as Plan 9's ibrk.
 /// Growing maps zeroed pages, and shrinking unmaps and frees them.  An `addr`
 /// of 0 returns the bss's start.  On failure, nothing changes.
-pub(crate) fn ibrk<A: MMU>(bss: &mut Option<VirtRange>, addr: usize) -> crate::Result<u64> {
+pub(crate) fn ibrk<A: MMU>(
+    bss: &mut Option<VirtRange>,
+    addr: usize,
+    limit: usize,
+) -> crate::Result<u64> {
     let Some(bss) = bss else {
         return Err(EBADARG);
     };
@@ -109,10 +117,8 @@ pub(crate) fn ibrk<A: MMU>(bss: &mut Option<VirtRange>, addr: usize) -> crate::R
     let Some(newtop) = addr.checked_next_multiple_of(PAGE_SIZE_4K) else {
         return Err(ENOVMEM);
     };
-    // There's one fixed stack, so this is the only other region to collide
-    // with.  An unmapped guard page is kept below it, so the stack can't run
-    // into the bss.  It also keeps newtop below UADDRTOP.
-    if newtop > A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K {
+    // The old stack guard and nearest VM reservation bound bss growth.
+    if newtop > limit.min(A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K) {
         return Err(ESOVERLAP);
     }
     if newtop < bss.end {
@@ -181,19 +187,28 @@ mod tests {
     #[test]
     fn ibrk_errors() {
         let mut none = None;
-        assert_eq!(ibrk::<Fake>(&mut none, BASE), Err(EBADARG), "no bss");
+        assert_eq!(ibrk::<Fake>(&mut none, BASE, USTKTOP), Err(EBADARG), "no bss");
 
         let bss = VirtRange::new(BASE, BASE + PAGE_SIZE_4K);
         let mut b = Some(bss);
-        assert_eq!(ibrk::<Fake>(&mut b, 0), Ok(BASE as u64));
-        assert_eq!(ibrk::<Fake>(&mut b, BASE - 1), Err(ENOVMEM), "below the bss");
+        assert_eq!(ibrk::<Fake>(&mut b, 0, USTKTOP), Ok(BASE as u64));
+        assert_eq!(ibrk::<Fake>(&mut b, BASE - 1, USTKTOP), Err(ENOVMEM), "below the bss");
         let stack = USTKTOP - <Fake as MMU>::USTKSIZE;
-        assert_eq!(ibrk::<Fake>(&mut b, stack + 1), Err(ESOVERLAP), "into the stack");
+        assert_eq!(ibrk::<Fake>(&mut b, stack + 1, USTKTOP), Err(ESOVERLAP), "into the stack");
         let guard = stack - PAGE_SIZE_4K;
-        assert_eq!(ibrk::<Fake>(&mut b, guard + 1), Err(ESOVERLAP), "into the guard page");
-        assert_eq!(ibrk::<Fake>(&mut b, usize::MAX), Err(ENOVMEM), "overflow");
+        assert_eq!(ibrk::<Fake>(&mut b, guard + 1, USTKTOP), Err(ESOVERLAP), "into the guard page");
+        assert_eq!(
+            ibrk::<Fake>(&mut b, BASE + 2 * PAGE_SIZE_4K, BASE + PAGE_SIZE_4K),
+            Err(ESOVERLAP),
+            "into uncommitted reservation"
+        );
+        assert_eq!(ibrk::<Fake>(&mut b, usize::MAX, USTKTOP), Err(ENOVMEM), "overflow");
         // The host page allocator has nothing free.
-        assert_eq!(ibrk::<Fake>(&mut b, BASE + 2 * PAGE_SIZE_4K), Err(ENOVMEM), "no memory");
+        assert_eq!(
+            ibrk::<Fake>(&mut b, BASE + 2 * PAGE_SIZE_4K, USTKTOP),
+            Err(ENOVMEM),
+            "no memory"
+        );
         assert_eq!(b, Some(bss));
         assert!(mapped().is_empty());
     }
@@ -202,8 +217,8 @@ mod tests {
     fn ibrk_within_the_last_page_changes_nothing() {
         let bss = VirtRange::new(BASE, BASE + PAGE_SIZE_4K);
         let mut b = Some(bss);
-        assert_eq!(ibrk::<Fake>(&mut b, BASE + 10), Ok(0));
-        assert_eq!(ibrk::<Fake>(&mut b, BASE + PAGE_SIZE_4K), Ok(0));
+        assert_eq!(ibrk::<Fake>(&mut b, BASE + 10, USTKTOP), Ok(0));
+        assert_eq!(ibrk::<Fake>(&mut b, BASE + PAGE_SIZE_4K, USTKTOP), Ok(0));
         assert_eq!(b, Some(bss));
         assert!(mapped().is_empty());
     }

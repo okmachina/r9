@@ -629,6 +629,157 @@ fn net_regression() -> ! {
     exits("");
 }
 
+const VM_PAGE: usize = 4096;
+
+fn vm_expect(ok: bool, what: &str) {
+    if !ok {
+        fatal(what);
+    }
+}
+
+fn vm_reserve(len: usize) -> usize {
+    let p = libc::vmreserve(len);
+    vm_expect(p > 0, "vmreserve");
+    p as usize
+}
+
+unsafe fn vm_read(addr: usize) -> u8 {
+    // SAFETY: the caller supplies a mapped user byte.
+    unsafe { core::ptr::with_exposed_provenance::<u8>(addr).read_volatile() }
+}
+
+unsafe fn vm_write(addr: usize, value: u8) {
+    // SAFETY: the caller supplies a committed data byte.
+    unsafe { core::ptr::with_exposed_provenance_mut::<u8>(addr).write_volatile(value) }
+}
+
+fn vm_fault(addr: usize) {
+    let pid = fork();
+    vm_expect(pid >= 0, "vm fault fork");
+    if pid == 0 {
+        // The child must die of a genuine protection fault, not return a
+        // plausible zero value for an uncommitted region.
+        // A raw load instruction is used for an intentional fault rather
+        // than a Rust reference or a volatile read of invalid Rust memory.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            core::arch::asm!("ldrb w8, [{addr}]", addr = in(reg) addr, out("w8") _, options(nostack, readonly, preserves_flags));
+        }
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            core::arch::asm!("mov al, byte ptr [{addr}]", addr = in(reg) addr, out("al") _, options(nostack, readonly, preserves_flags));
+        }
+        exits("reserved memory was readable");
+    }
+    let w = wait().unwrap_or_else(|| fatal("vm fault wait"));
+    let expected = alloc::format!("fixture {pid}: sys: trap: fault read va={addr:#x}");
+    vm_expect(
+        w.pid == pid && w.msg() == expected.as_bytes(),
+        "expected actual reserved-page fault",
+    );
+}
+
+fn vm_exec_reset(expected: &str) -> ! {
+    let expected = usize::from_str_radix(expected, 16).unwrap_or_else(|_| fatal("vm exec address"));
+    let p = vm_reserve(4 * VM_PAGE);
+    vm_expect(p == expected, "exec retained old VM reservations");
+    vm_expect(unsafe { libc::vmrelease(p, 4 * VM_PAGE) } == 0, "vm exec release");
+    exits("");
+}
+
+fn vm_regression() -> ! {
+    use libc::{vmcommit, vmdecommit, vmrelease, vmreserve};
+    let page = VM_PAGE;
+    vm_expect(vmreserve(0) == -1 && vmreserve(page - 1) == -1, "invalid vmreserve lengths");
+    let base = vm_reserve(4 * page);
+    let another = vm_reserve(page);
+    vm_expect(another + page <= base, "reserved VM ranges overlap");
+    vm_fault(base);
+    vm_expect(vmcommit(base + 1, page) == -1 && vmcommit(base, 5 * page) == -1, "invalid vmcommit");
+    vm_expect(vmcommit(base, 2 * page) == 0 && vmcommit(base, 2 * page) == -1, "VM double commit");
+    vm_expect(
+        unsafe { vm_read(base) == 0 && vm_read(base + page) == 0 },
+        "new VM bytes aren't zero",
+    );
+    unsafe {
+        vm_write(base, 0x42);
+        vm_write(base + page, 0x96);
+    }
+    vm_expect(vmcommit(base + page, 2 * page) == -1, "VM overlap commit accepted");
+    vm_fault(base + 2 * page);
+    vm_expect(unsafe { vm_read(base + page) == 0x96 }, "failed commit modified mapping");
+    vm_expect(vmcommit(base + 2 * page, 2 * page) == 0, "VM adjacent commit");
+    vm_expect(unsafe { vmdecommit(base + page, 2 * page) } == 0, "VM middle decommit");
+    vm_fault(base + page);
+    vm_expect(
+        unsafe { vm_read(base) == 0x42 && vm_read(base + 3 * page) == 0 },
+        "decommit damaged neighbors",
+    );
+    vm_expect(vmcommit(base + page, 2 * page) == 0, "VM recommit");
+    vm_expect(
+        unsafe { vm_read(base + page) == 0 && vm_read(base + 2 * page) == 0 },
+        "recommitted memory wasn't zero",
+    );
+    vm_expect(unsafe { vmrelease(base, page) } == -1, "partial reservation release accepted");
+    let huge_len = 1usize << 40;
+    let huge = vm_reserve(huge_len);
+    vm_expect(huge + huge_len <= another, "large reservation overlap");
+    vm_expect(libc::brk_(huge + page) == -1, "brk invaded an uncommitted reservation");
+    vm_expect(vmcommit(huge, huge_len) == -1, "oversized physical commit succeeded");
+    vm_expect(vmcommit(huge, page) == 0, "failed commit did not roll back");
+    vm_expect(unsafe { vmrelease(huge, huge_len) } == 0, "release sparse reservation");
+    vm_expect(
+        libc::exec(c"/bin/no-such-vm-fixture", &[c"missing"]) == -1,
+        "failed exec returned success",
+    );
+    vm_expect(unsafe { vm_read(base) == 0x42 }, "failed exec damaged VM");
+    let pid = fork();
+    vm_expect(pid >= 0, "VM private fork");
+    if pid == 0 {
+        vm_expect(unsafe { vm_read(base) == 0x42 }, "VM fork didn't inherit mapping");
+        unsafe {
+            vm_write(base, 0x51);
+        }
+        vm_expect(unsafe { vmdecommit(base + page, page) } == 0, "child VM metadata absent");
+        vm_expect(unsafe { vmrelease(base, 4 * page) } == 0, "child release");
+        exits("");
+    }
+    let w = wait().unwrap_or_else(|| fatal("VM child wait"));
+    vm_expect(w.pid == pid && w.msg().is_empty(), "VM child failed");
+    vm_expect(
+        unsafe { vm_read(base) == 0x42 && vm_read(base + page) == 0 },
+        "private fork aliases VM",
+    );
+    let pid = fork();
+    vm_expect(pid >= 0, "VM exec fork");
+    if pid == 0 {
+        let address = alloc::ffi::CString::new(alloc::format!("{base:x}")).unwrap();
+        let _ = libc::exec(c"/bin/fixture", &[c"fixture", c"vm-exec-reset", address.as_c_str()]);
+        fatal("VM exec returned");
+    }
+    let w = wait().unwrap_or_else(|| fatal("VM exec wait"));
+    vm_expect(w.pid == pid && w.msg().is_empty(), "VM exec reset failed");
+    vm_expect(unsafe { vmrelease(base, 4 * page) } == 0, "VM release");
+    vm_fault(base);
+    vm_expect(unsafe { vmrelease(another, page) } == 0, "VM release second region");
+    let reused = vm_reserve(4 * page);
+    vm_expect(reused == base, "released reservation not reused");
+    vm_expect(unsafe { vmrelease(reused, 4 * page) } == 0, "reused VM release");
+    let mut reserved = [0usize; 64];
+    for p in &mut reserved {
+        *p = vm_reserve(page);
+    }
+    vm_expect(vmreserve(page) == -1, "VM reservation metadata limit");
+    for p in reserved {
+        vm_expect(unsafe { vmrelease(p, page) } == 0, "release bounded reservations");
+    }
+    let last = vm_reserve(page);
+    vm_expect(last == base + 3 * page, "VM metadata slot not reusable");
+    vm_expect(unsafe { vmrelease(last, page) } == 0, "last reservation release");
+    fprint(1, format_args!("native VM region regression: ok\n"));
+    exits("");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
     let arg = if argc > 1 {
@@ -644,11 +795,16 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
         "external-udp" => external_udp(),
         "external-tcp" => external_tcp(),
         "net-regression" => net_regression(),
+        "vm-regression" => vm_regression(),
+        "vm-exec-reset" if argc == 3 => {
+            let expected = unsafe { CStr::from_ptr((*argv.add(2)).cast()) }.to_str().unwrap_or("");
+            vm_exec_reset(expected)
+        }
         _ => {
             fprint(
                 2,
                 format_args!(
-                    "usage: fixture dns|http|fid-access|external-udp|external-tcp|net-regression\n"
+                    "usage: fixture dns|http|fid-access|external-udp|external-tcp|net-regression|vm-regression\n"
                 ),
             );
             exits("usage");

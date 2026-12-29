@@ -237,6 +237,7 @@ fn alloc<A: ProcArch>(
         kstack,
         label,
         segments: Vec::new(),
+        vm_regions: Vec::new(),
         bss: None,
         fds: Some(fds),
         pgrp,
@@ -372,6 +373,15 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
         }
         return Ok(0);
     }
+    let mut regions = Vec::new();
+    regions.try_reserve_exact(parent.vm_regions.len()).map_err(|_| ENOVMEM)?;
+    regions.extend_from_slice(&parent.vm_regions);
+    let mut segments = Vec::new();
+    segments.try_reserve_exact(parent.segments.len()).map_err(|_| ENOVMEM)?;
+    segments.extend_from_slice(&parent.segments);
+    let mut mirror = Vec::new();
+    mirror.try_reserve_exact(segments.len()).map_err(|_| ENOVMEM)?;
+    mirror.extend_from_slice(&segments);
     let pgrp = child_namespace(parent, flags);
     let egrp = child_env(parent, flags);
     let mut child =
@@ -384,8 +394,11 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
         return Err(err);
     }
     child.dot = Some(parent.dot().clone());
-    child.segments = parent.segments.clone();
+    child.segments = segments;
+    child.vm_regions = regions;
+    child.info.set_segments(mirror);
     child.bss = parent.bss;
+    child.info.set_bss(parent.bss);
     child.text = parent.text;
     A::fp_save(&mut child.fp);
     child.user_tp = A::user_tp_read();
