@@ -884,11 +884,11 @@ Still open, deliberately not shimmed:
 
 The pinned `libgfx_rust` native lane now exposes the upstream numeric
 geometry, color, corner-radii, affine/4x4 matrix/SIMD and paint enum
-modules in addition to PNG encoding. The checked scratch overlay removes
-only the legacy wire imports and `Encode, Decode` derive entries in four
-math type modules; numeric bodies and all layout/allocator derives are
-unchanged. It neither builds `libipc_rust`/`libcore_rust` nor supplies
-fake wire types or transport. The matrix/columns and SIMD files are
+modules in addition to PNG encoding. The original #259 checked overlay
+removed only the legacy wire imports and `Encode, Decode` derive entries
+in four math type modules; #262 restores them using the genuine data-only
+codec. Numeric bodies and all layout/allocator derives are unchanged;
+no `libcore_rust`, fake wire types or host transport are built. The matrix/columns and SIMD files are
 verified byte-identical against the archive. The actual `zerocopy` derive
 is locked to 0.8.66 (upstream 0.8 semver range), with the existing genuine
 LibAllocator crate. Native std smoke asserts geometry/clipping, rounded
@@ -904,3 +904,15 @@ symbol in the pure Rust guest. Route native AK's Rust facade directly to
 the existing r9-libc pinned libm provider (#237); the mixed C ABI already uses
 the same implementation. No duplicate symbol or host math fallback. Non-r9
 upstream C math bindings are unchanged.
+
+### Rust filter prerequisite (#262)
+
+The formerly removed geometry/Color/paint wire derives are restored on
+the actual pinned data-only LibIPC Rust codec. The checked scratch root
+excludes host transport and endpoints entirely; the attachment collection
+is uninhabited, so no real descriptor or parallel IPC is possible. The
+native filter graph has explicit lower depth/byte/node limits to fit
+r9's guarded 64 KiB user stack; unvalidated recursive bounds inspection
+is not permitted. See the native probe README. Actual native filter
+painting, frame resource storage, path/font shaping, full display-list
+validation/replay, Skia raster and 9P compositor integration remain open.

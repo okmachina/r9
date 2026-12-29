@@ -320,8 +320,10 @@ Infra implementations remain unchanged; C++ FFI header generation is
 skipped only for the Infra-only feature selection. The lockfile may
 resolve optional LibIPC/LibCore dependencies, but CI inspects the actual
 Cargo build messages and requires both CSS and WebCommon to have no
-enabled features and that neither native LibIPC nor LibCore is built.
-The CSS crate's standalone fly-string test feature is not enabled.
+enabled features. Native LibCore and LibIPC transport remain excluded;
+#262 enables the genuine LibIPC Rust data-only codec solely for LibGfx
+filter/geometry, checked by its exact Cargo feature. The CSS crate's
+standalone fly-string test feature is not enabled.
 
 The guest runs the genuine lexer and input/value helpers, with assertions
 for escaped identifiers, comment/whitespace flags, signed dimensions,
@@ -417,8 +419,9 @@ compiles the original `Libraries/LibGfx/Rust/src/png_encoder.rs` directly
 from the checksum-verified archive in the native std fixture. No source
 algorithm is patched. The `png` dependency and its transitive checksums
 come from the original upstream lock; the restricted-std opt-in is
-limited to the relevant target crates. No LibIPC/LibCore or renderer is
-added to the Rust fixture dependency graph.
+limited to the relevant target crates. This encoder uses no transport,
+LibCore or renderer. The separate #262 filter closure adds only the
+genuine upstream Rust data codec.
 
 Both native guest lanes require the real encoder symbol and exercise
 padded 2x2 RGBA and premultiplied BGRA rows in default and fast modes,
@@ -525,6 +528,30 @@ The #240 geometry probe exercises actual upstream `LibGfx/Rust/src` math
 modules in the native std guest: integer rectangle intersection/union,
 affine transforms and inverse, 4x4 transforms and inverse, rounded corner
 containment, color source-over blending and paint enums. The checked
-scratch overlay excludes non-9P wire derives only, preserving the numeric
-implementation, `zerocopy` and LibAllocator derives; no transport is
-introduced. This is a headless math prerequisite, not a rendered image.
+scratch overlay originally excluded legacy wire derives; #262 restores
+them against a real data-only codec, preserving the numeric, layout and
+LibAllocator implementations. No transport is introduced. This is a
+headless math prerequisite, not a rendered image.
+
+## Actual LibGfx filter graph / Rust data codec (#262)
+
+The pinned LibIPC Rust scalar, string, sequence, size and enum/struct derive
+algorithms are compiled in a checked `r9-data-only` scratch feature.
+The original macro crate and numeric/geometry modules are byte-identical.
+The upstream byte codec's attachment collection can contain only
+`core::convert::Infallible`, not a file descriptor; File,
+connection/transport and endpoint/reply code are excluded. No LibCore
+transport dependency is compiled. This provides the real native-endian
+filter data representation used as Skia input, not an alternative IPC bus.
+
+The native AArch64 user stack is 64 KiB; the scratch filter overlay
+restricts graph depth to 32 (the same single limit in generated C++
+headers), serialized bytes to 16 KiB, and graph nodes to 1024. Validate a raw graph before invoking upstream recursive bounds
+inspection, so malformed/deep inputs conservatively affect bounds;
+ordinary numeric algorithms and wire tags remain upstream. The guest
+checks independent little-endian goldens, restored numeric derives,
+nested graphs/bounds, invalid/truncated input, oversized counts,
+depth and node/byte bounds. These are headless data/geometry tests; no
+filter is painted, and no actual display-list transport, font or Skia
+renderer is claimed. The future compositor 9P export still needs
+per-client resource/generation budgets and real render/readback validation.

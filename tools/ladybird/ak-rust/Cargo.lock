@@ -569,6 +569,7 @@ dependencies = [
  "ak",
  "ladybird_build_support",
  "liballocator",
+ "libipc_rust",
  "png",
  "zerocopy",
 ]
@@ -871,6 +872,7 @@ dependencies = [
  "libgc_rust",
  "libgfx_rust",
  "libhttp_rust",
+ "libipc_rust",
  "libjs_abi",
  "libjs_parser",
  "libunicode_rust",
