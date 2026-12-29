@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -77,7 +77,7 @@ unset LADYBIRD_STATIC_FLY_STRINGS LADYBIRD_LINKS_AK LADYBIRD_BUILDS_AK
 python3 - "$cache/native-rust-build.json" <<'PYTHON'
 import json, sys
 from pathlib import Path
-items = {"libunicode_rust": [], "libhttp_rust": [], "liburl_rust": []}
+items = {"libunicode_rust": [], "libhttp_rust": [], "liburl_rust": [], "libgc_rust": []}
 # CSS lexing uses the genuine infra-only WebCommon dependency, not a
 # transport port or standalone C++ fly-string test implementation.
 css_features = {}
@@ -98,6 +98,7 @@ for name, symbols in {
     "libunicode_rust": ("icu_iso_date_to_calendar_date", "icu_calendar_date_to_iso_date"),
     "libhttp_rust": ("http_is_token", "http_header_list_extract_length"),
     "liburl_rust": ("rust_url_parse_host", "rust_url_basic_parse"),
+    "libgc_rust": ("rust_gc_block_descriptor_table", "rust_gc_block_pool_allocate_block", "rust_gc_card_table"),
 }.items():
     headers = items[name]
     assert len(headers) == 1 and headers[0].is_file(), (name, headers)
@@ -136,21 +137,31 @@ mv "$cache/stdak.tmp" "$cache/stdak"
     -Zbuild-std-features=compiler-builtins-mem build --locked -p r9_ak_textcodec \
     --target "$root/tools/rust-std/aarch64-unknown-r9.json" \
     --message-format=json-render-diagnostics > "$cache/textcodec-build.json"
-header_dir=$(python3 - "$cache/textcodec-build.json" <<'PYTHON'
-import json, sys
+# Retrieve both headers from this exact mixed Cargo build, namespace the
+# GC header as upstream CMake does. No checked-in/generated declarations.
+header_dir="$cache/mixed-generated"
+python3 - "$cache/textcodec-build.json" "$header_dir" <<'PYTHON'
+import json, shutil, sys
 from pathlib import Path
-items = []
+items = {"libtextcodec_rust": [], "libgc_rust": []}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
-    if entry.get("reason") == "build-script-executed" and "libtextcodec_rust" in entry.get("package_id", ""):
-        items.append(Path(entry["out_dir"]))
-assert len(items) == 1 and (items[0] / "RustFFI.h").is_file(), items
-print(items[0])
+    if entry.get("reason") == "build-script-executed":
+        for name in items:
+            if name in entry.get("package_id", ""):
+                items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
+for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h"}.items():
+    headers = items[name]
+    assert len(headers) == 1 and headers[0].is_file(), (name, headers)
+    dest = Path(sys.argv[2]) / relative
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(headers[0], dest)
+    assert dest.read_bytes() == headers[0].read_bytes()
+    assert "cbindgen:0.29.2" in dest.read_text().replace(" ", ""), name
 PYTHON
-)
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p r9_ak_textcodec \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p r9_ak_textcodec \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cxx=
@@ -165,14 +176,14 @@ ladybird="$root/tools/ladybird"
     -I"$ladybird/include" -I"$ladybird/cabi/include" -I"$header_dir" -Wall -Wextra -Werror -O2 \
     -nostdlib -static -fuse-ld=lld -Wl,-m,aarch64elf -Wl,-zmax-page-size=4096 \
     -Wl,--gc-sections -Wl,-u,_start -Wl,--strip-debug -T"$root/user/lib/user.ld" \
-    "$here/textcodec.cpp" "$ladybird/cxx_runtime.cpp" \
+    "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$ladybird/cxx_runtime.cpp" \
     "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/libr9_ak_textcodec.a" -o "$cache/stdcodec.tmp"
 readelf -h -l "$cache/stdcodec.tmp" > "$cache/stdcodec.readelf"
 grep -q "Type:.*EXEC" "$cache/stdcodec.readelf"
 grep -q "Machine:.*AArch64" "$cache/stdcodec.readelf"
 grep -q "LOAD" "$cache/stdcodec.readelf"
 readelf -sW "$cache/stdcodec.tmp" > "$cache/stdcodec.symbols"
-for symbol in _start main strlen malloc free r9_std_allocate textcodec_rust_get_standardized_encoding textcodec_rust_decode_to_utf8 textcodec_rust_decode_to_utf16 textcodec_rust_encode_from_utf8; do
+for symbol in _start main strlen malloc free r9_std_allocate textcodec_rust_get_standardized_encoding textcodec_rust_decode_to_utf8 textcodec_rust_decode_to_utf16 textcodec_rust_encode_from_utf8 rust_gc_address_space_size rust_gc_heap_region_init rust_gc_block_descriptor_table rust_gc_card_table rust_gc_block_pool_create rust_gc_block_pool_allocate_block rust_gc_block_pool_destroy rust_gc_heap_region_committed_end; do
     awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdcodec.symbols"
 done
 mv "$cache/stdcodec.tmp" "$cache/stdcodec"
