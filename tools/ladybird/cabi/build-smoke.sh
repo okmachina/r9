@@ -10,10 +10,10 @@ clang=${R9_CLANG:-clang++}
 "$clang" --target=aarch64-unknown-none -ffreestanding -std=c++23 \
     -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin -O2 \
     -Wall -Wextra -Werror -nostdinc -isystem "$("$clang" -print-resource-dir)/include" \
-    -I "$here/include" -nostdlib \
+    -I "$here/include" -I "$here/../include" -nostdlib \
     -static -fuse-ld=lld -Wl,-m,aarch64elf -Wl,-zmax-page-size=4096 \
     -Wl,--gc-sections -Wl,--strip-debug -T "$root/user/lib/user.ld" \
-    "$here/smoke.cpp" "$archive" -o "$out"
+    "$here/smoke.cpp" "$here/../cxx_runtime.cpp" "$archive" -o "$out"
 readelf -h -l "$out" > "$out.readelf"
 grep -q 'Type:.*EXEC' "$out.readelf"
 grep -q 'Machine:.*AArch64' "$out.readelf"

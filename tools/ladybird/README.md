@@ -1,4 +1,4 @@
-# Ladybird toolchain seed (epic #88, issues #119, #124, #125)
+# Ladybird toolchain seed (epic #88, issues #119, #124, #125, #146)
 
 C++23 on r9 aarch64, growing toward real Ladybird:
 
@@ -18,21 +18,30 @@ and only this works:
 - Headers: `<cstddef>`, `<cstdint>`, `<utility>` (move/forward/swap),
   `<new>`, `<string_view>` (basic_string_view<char>), `<vector>`
   (contiguous, geometric growth, move semantics; no allocator param).
-- Runtime: `.init_array` global constructors, `__cxa_atexit` (64
-  entries), `__cxa_pure_virtual`, single-threaded `__cxa_guard_*`,
-  memcpy/memmove/memset/memcmp.
-- Heap: first-fit free list with splitting/coalescing over Plan 9
-  `brk` growth; operator new/delete incl. array, sized, aligned and
-  nothrow forms. Size/alignment arithmetic is overflow-checked before
-  any `brk`: impossible requests return nullptr (nothrow) or abort
-  (throwing) with the heap untouched. `vector` storage uses the
-  aligned new/delete pair (over-aligned `T` works), its size/growth
-  arithmetic is checked against `max_size()`, and aliased
-  `push_back(v[0])`/`emplace_back` across growth is preserved.
+- Runtime: `.init_array` global constructors and `__cxa_atexit`
+  destructors (64 entries) composed into r9-libc's one `_start` via
+  weak `r9_cxx_init`/`r9_cxx_fini` hooks — no second C++ startup.
+  `__cxa_pure_virtual`, single-threaded `__cxa_guard_*`;
+  memcpy/memmove/memset/memcmp from the archive's compiler builtins.
+- Heap (#146): operator new/delete incl. array, sized, aligned and
+  nothrow forms route into the one shared native heap
+  (`docs/user-heap.md`) through the C ABI archive's
+  malloc/aligned_alloc/free — the same heap as Rust's GlobalAlloc
+  and the C malloc family, so blocks cross-release exactly
+  (guest-proven in cxxhello and cabismoke at exact addresses).
+  Invalid alignment and impossible sizes return nullptr (nothrow)
+  or abort (throwing) with the heap untouched. `vector` storage uses
+  the aligned new/delete pair (over-aligned `T` works), its
+  size/growth arithmetic is checked against `max_size()`, and
+  aliased `push_back(v[0])`/`emplace_back` across growth is
+  preserved.
 
 Honest limits: no exceptions (failed throwing `operator new` aborts
-with a message, no `std::bad_alloc`), no RTTI, no threads or
-thread-safe statics, no `<string>`, no iostreams, no locale, no
-filesystem. The audit of everything between this and Lagom is
+with a message, no `std::bad_alloc`; nothrow returns nullptr), no
+RTTI, no threads or thread-safe statics, no `<string>`, no
+iostreams, no locale, no filesystem. A C++ main's int return value
+is not propagated yet (returning main exits success after
+destructors; `exit`/`_Exit` composition is #140, and calling them
+bypasses destructors). The audit of everything between this and Lagom is
 `docs/ladybird-prerequisites.md`; vendoring real libc++/libc++abi
 against this runtime surface is the next phase-2 step.

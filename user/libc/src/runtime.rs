@@ -75,15 +75,43 @@ fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
 
 unsafe extern "C" {
     fn main(argc: usize, argv: *const *const u8);
+
+    /// C++ runtime composition (#146): present only when the program
+    /// links cxx_runtime.cpp, which runs .preinit_array/.init_array
+    /// global constructors before main and the __cxa_atexit
+    /// destructors after it. Weak so Rust and C programs, which have
+    /// neither, keep the plain Plan 9 entry below. This _start is the
+    /// one startup for every user program, C++ included; there is no
+    /// second C++ _start or heap.
+    #[linkage = "extern_weak"]
+    static r9_cxx_init: Option<unsafe extern "C" fn()>;
+    #[linkage = "extern_weak"]
+    static r9_cxx_fini: Option<unsafe extern "C" fn()>;
 }
 
 /// The program's entry. The kernel passes argc and argv using the target's
 /// C calling convention, with the expected stack alignment and nothing to
-/// return to. If main returns, exit with "main", as Plan 9's _main does.
+/// return to. If main returns, exit with "main", as Plan 9's _main does —
+/// except a C++ program, whose returning main is success: its fini hook
+/// runs the destructors and the program exits "". (A C++ main's int
+/// return value is not propagated yet; exit/_Exit composition is #140.
+/// A main that calls exits/_Exit/abort itself bypasses the destructors,
+/// as _Exit does everywhere.)
 #[unsafe(no_mangle)]
 extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
-    // SAFETY: the program defines main, and argv is what the kernel pushed.
-    unsafe { main(argc, argv) };
+    // SAFETY: the weak hooks are either absent or the C++ runtime's
+    // init/fini; the program defines main, and argv is what the kernel
+    // pushed.
+    unsafe {
+        if let Some(init) = r9_cxx_init {
+            init();
+        }
+        main(argc, argv);
+        if let Some(fini) = r9_cxx_fini {
+            fini();
+            exits("");
+        }
+    }
     exits("main")
 }
 
