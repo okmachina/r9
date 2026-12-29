@@ -28,9 +28,10 @@
 //! bookmark for that URL, writing `-url` removes it.  Both are
 //! in-memory only: nothing persists across a reboot yet.  Cookies
 //! are sent on fetch and stored from `Set-Cookie` response headers,
-//! scoped by exact host match only — no domain, path, expiry or
-//! secure semantics yet.  Those are the honest limits of the
-//! minimal semantics.
+//! scoped by exact host match only — no domain, path or expiry
+//! semantics yet.  This engine is HTTP-only, so a `Secure` cookie
+//! is refused rather than stripped and sent over plaintext.  Those
+//! are the honest limits of the minimal semantics.
 //!
 //! Fetching goes through a [`Transport`]: in the guest that is Plan 9
 //! networking — dial through `/net` clone/ctl/data files, names
@@ -45,6 +46,9 @@
 //! change when the guest services land.  The engine behind it is minimal for the MVP — HTTP fetch and
 //! text extraction — until the Ladybird/Lagom phases of #88 catch up;
 //! `about:` pages are served locally, as a browser serves them.
+//! Chunked bodies are decoded and redirects followed (bounded,
+//! cookies stored per hop); decoded and per-chain bodies count
+//! against one response cap.
 //!
 //! This is the logic apart from its system calls, so it can be
 //! tested on the host; main.rs is the service and the `/net`
@@ -67,12 +71,21 @@ use jetstream_wireformat::{Data, WireFormat};
 pub const MAXRPC: usize = 24 + 8192;
 const IOHDRSZ: u32 = 24;
 
+/// Redirect hops followed before a navigation fails: enough for
+/// real chains, bounded so a loop is an error, not a hang.
+pub const MAX_REDIRECTS: usize = 5;
+
 /// A fetched page: the status line's code and the body bytes.
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The `Location` header, for redirects; the browser follows
+    /// it (bounded), resolving it against the request URL.
+    pub location: Option<String>,
     /// `Set-Cookie` header values, as `name=value` pairs with any
     /// attributes stripped; the browser stores them host-scoped.
+    /// A `Secure` cookie is dropped here, not stripped: this
+    /// engine is HTTP-only and must not send it over plaintext.
     pub set_cookies: Vec<String>,
 }
 
@@ -112,24 +125,39 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
     if text.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return Err("bad url: control or whitespace".into());
     }
-    if let Some(rest) = text.strip_prefix("about:") {
+    // A scheme prefix (RFC 3986: ALPHA *( ALPHA / DIGIT / "+" /
+    // "-" / "." ) ":") before any '/', '?' or '#' makes this an
+    // absolute URI, however it is spelled: about:tabs and
+    // mailto:someone@example.test are schemes, not relative
+    // paths, and are judged here rather than merged against a
+    // base.  Schemes are case-insensitive and stored lowercase.
+    let Some(scheme) = scheme_prefix(text) else {
+        return Err("bad url".into());
+    };
+    let after_scheme = &text[scheme.len() + 1..];
+    if scheme.eq_ignore_ascii_case("about") {
         return Ok(Url {
             scheme: "about".into(),
             host: String::new(),
             port: 0,
-            path: rest.to_string(),
+            path: after_scheme.to_string(),
         });
     }
-    let (scheme, rest) = text.split_once("://").ok_or("bad url")?;
-    if scheme == "https" {
+    if scheme.eq_ignore_ascii_case("https") {
         return Err("https: no TLS yet".into());
     }
-    if scheme != "http" {
+    if !scheme.eq_ignore_ascii_case("http") {
         return Err(format!("unsupported scheme: {scheme}"));
     }
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    let rest = after_scheme.strip_prefix("//").ok_or("bad url: http needs //authority")?;
+    // The authority ends at the first '/' or '?': a query-only
+    // URL (http://host?x=1, as a redirect Location may supply)
+    // has no path segment, so the request path is "/" with the
+    // query attached, not a hostname containing "?x=1".
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => (rest[..i].to_string(), rest[i..].to_string()),
+        Some(i) => (rest[..i].to_string(), format!("/{}", &rest[i..])),
+        None => (rest.to_string(), "/".to_string()),
     };
     if authority.is_empty() {
         return Err("bad url: no host".into());
@@ -138,9 +166,31 @@ pub fn parse_url(text: &str) -> Result<Url, String> {
         Some((h, p)) if !h.is_empty() => {
             (h.to_string(), p.parse::<u16>().map_err(|_| "bad url: bad port")?)
         }
-        _ => (authority.to_string(), 80),
+        _ => (authority, 80),
     };
-    Ok(Url { scheme: scheme.into(), host, port, path: path.to_string() })
+    Ok(Url { scheme: scheme.to_ascii_lowercase(), host, port, path })
+}
+
+/// The scheme of an absolute URI or scheme-prefixed reference:
+/// the text before the first ':', when it is a valid RFC 3986
+/// scheme and the ':' comes before any '/', '?' or '#'.  A
+/// relative reference has none: its first segment may not
+/// contain a ':', so `a:b` is scheme `a`, while `./a:b`,
+/// `a/b:c` and `?next=a:b` are relative.
+fn scheme_prefix(text: &str) -> Option<&str> {
+    let colon = text.find(':')?;
+    if text[..colon].find(['/', '?', '#']).is_some() {
+        return None;
+    }
+    let scheme = &text[..colon];
+    if !scheme.is_empty()
+        && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(scheme)
+    } else {
+        None
+    }
 }
 
 /// The HTTP request for `url`, as HTTP/1.0 with the host named, so a
@@ -151,10 +201,12 @@ pub fn http_request(url: &Url) -> String {
 
 /// As [`http_request`], with a Cookie header when `cookie_header`
 /// is not empty.  The header value comes from the browser's jar,
-/// whose writes reject embedded newlines, so it cannot inject
+/// whose writes share the validation below; it is checked again
+/// here, at the boundary, and an invalid value is omitted whole
+/// rather than copied into the request, so it cannot inject
 /// further headers.
 pub fn http_request_with_cookies(url: &Url, cookie_header: &str) -> String {
-    let cookie = if cookie_header.is_empty() {
+    let cookie = if cookie_header.is_empty() || !valid_cookie_header(cookie_header) {
         String::new()
     } else {
         format!("Cookie: {cookie_header}\r\n")
@@ -183,14 +235,15 @@ pub fn write_all_with(
     Ok(())
 }
 
-/// The largest HTTP response read into memory, headers included.
-/// The peer controls how much it sends before closing, and the
-/// guest heap is small (and never freed), so an uncapped read
-/// would let any server exhaust it; the copies parse_response
-/// and page_text make of the body are bounded by this too.
-/// 256 KiB is far over the MVP fixture page and any page the
-/// minimal engine renders usefully, and a larger reply fails
-/// the navigation with an error instead of truncating silently.
+/// The one response budget: the largest HTTP response read into
+/// memory, headers included.  The peer controls how much it sends
+/// before closing, and the guest heap is small (and never freed),
+/// so an uncapped read would let any server exhaust it.  The same
+/// cap bounds a chunked body's decoded bytes and the sum of
+/// bodies across a redirect chain, so neither chunks nor hops
+/// grow memory past what a plain body obeys.  256 KiB is far over
+/// the MVP fixture page; a larger reply fails the navigation
+/// with an error instead of truncating silently.
 pub const MAX_RESPONSE: usize = 256 * 1024;
 
 /// Read through `read` until it reports EOF (zero), as an HTTP/1.0
@@ -227,32 +280,222 @@ pub const FIXTURE_RESPONSE: &[u8] = b"HTTP/1.0 200 OK\r\nContent-Type: text/html
     <body><h1>r9 fixture</h1><p>Fetched through /net.</p></body></html>";
 pub const FIXTURE_TEXT: &str = "r9 fixture\nFetched through /net.\n";
 
-/// A response's status and body from the raw bytes, headers skipped.
-/// A chunked body is not decoded — HTTP/1.0 asks for none — and a
-/// reply with no header end is an error, not a page.
+/// A response's status, body, Set-Cookie pairs and Location from
+/// the raw bytes.  A `Transfer-Encoding: chunked` body is decoded
+/// (chunk extensions and trailers ignored, but the trailer section
+/// must terminate); a malformed chunk, a reply with no header end,
+/// or a decoded body past [`MAX_RESPONSE`] is an error, not a page.
 pub fn parse_response(raw: &[u8]) -> Result<Response, String> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body) = text.split_once("\r\n\r\n").ok_or("bad http response")?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad http response")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let raw_body = &raw[split + 4..];
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or("bad http status")?;
-    let set_cookies = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("set-cookie").then(|| {
-                // name=value only; attributes (Path, Expires, ...)
-                // are not honoured yet, as the module docs say.
-                value.trim().split(';').next().unwrap_or("").trim().to_string()
-            })
-        })
-        .filter(|pair| pair.contains('='))
-        .collect();
-    Ok(Response { status, body: body.as_bytes().to_vec(), set_cookies })
+    let mut set_cookies = Vec::new();
+    let mut location = None;
+    let mut chunked = false;
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("set-cookie") {
+            // name=value only; attributes (Path, Expires, ...)
+            // are not honoured yet, as the module docs say —
+            // except Secure, which is honoured by refusal: this
+            // engine is HTTP-only, so the cookie is dropped whole
+            // rather than stripped and later sent over plaintext.
+            if has_secure_attribute(value) {
+                continue;
+            }
+            let pair = value.split(';').next().unwrap_or("").trim();
+            if pair.contains('=') {
+                set_cookies.push(pair.to_string());
+            }
+        } else if name.eq_ignore_ascii_case("location") {
+            location = Some(value.to_string());
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+        {
+            chunked = true;
+        }
+    }
+    let body = if chunked { decode_chunked(raw_body)? } else { raw_body.to_vec() };
+    if body.len() > MAX_RESPONSE {
+        return Err("http response too large".into());
+    }
+    Ok(Response { status, body, location, set_cookies })
+}
+
+/// Decode a chunked body: hex size lines (extensions after `;`
+/// ignored), each chunk followed by CRLF, a zero chunk then
+/// trailers to the end.  Anything malformed, or a decoded total
+/// past [`MAX_RESPONSE`], is an error — the cap is checked as
+/// chunks accumulate, before copying a chunk that breaks it.
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        let eol = rest.windows(2).position(|w| w == b"\r\n").ok_or("bad chunked body")?;
+        let size_text = String::from_utf8_lossy(&rest[..eol]);
+        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
+            .map_err(|_| "bad chunk size")?;
+        rest = &rest[eol + 2..];
+        if size == 0 {
+            // The trailer section must terminate: an immediate
+            // CRLF (no trailers) or trailer lines ending in an
+            // empty line.  A body cut off at `0\r\n` is
+            // malformed, not a complete page.
+            if rest.starts_with(b"\r\n") || rest.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err("bad chunked body".into());
+        }
+        if size > MAX_RESPONSE - out.len() {
+            return Err("http response too large".into());
+        }
+        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+            return Err("bad chunked body".into());
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = &rest[size + 2..];
+    }
+}
+
+/// RFC 3986 section 5.2.4 dot-segment removal.  Only `.` and
+/// `..` segments are folded; empty segments (consecutive
+/// slashes) are meaningful path segments and are preserved, as
+/// is a trailing slash left by a terminal `.` or `..`.
+fn remove_dot_segments(path: &str) -> String {
+    fn pop_last_segment(out: &mut String) {
+        if let Some(i) = out.rfind('/') {
+            out.truncate(i);
+        }
+    }
+    let mut input = path;
+    let mut out = String::new();
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix("../").or_else(|| input.strip_prefix("./")) {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop_last_segment(&mut out);
+        } else if input == "/.." {
+            input = "/";
+            pop_last_segment(&mut out);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // Move the first segment, including a leading slash,
+            // up to but not including the next slash.  An empty
+            // segment moves as a bare slash, so `//` survives.
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| start + i);
+            out.push_str(&input[..end]);
+            input = &input[end..];
+        }
+    }
+    out
+}
+
+/// Dot-segment removal on a `path[?query]` string: the query is
+/// split off first and reattached verbatim, so dot segments and
+/// empty segments inside query values are never rewritten.
+fn normalize_path_query(path_query: &str) -> String {
+    match path_query.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", remove_dot_segments(path)),
+        None => remove_dot_segments(path_query),
+    }
+}
+
+/// Dot-segment removal on the path of an authority URL given as
+/// `prefix` (through `://`) plus `rest` (authority and beyond).
+/// A URL with no path, or only a query, has nothing to fold and
+/// is returned with its query untouched.
+fn normalize_authority_url(prefix: &str, rest: &str) -> String {
+    match rest.find(['/', '?']) {
+        Some(i) if rest.as_bytes()[i] == b'/' => {
+            format!("{prefix}{}{}", &rest[..i], normalize_path_query(&rest[i..]))
+        }
+        _ => format!("{prefix}{rest}"),
+    }
+}
+
+/// Resolve a redirect `Location` against the URL that produced
+/// it: absolute, scheme-relative (`//host/path`), absolute-path
+/// (`/path`) and relative-path (`page`, `../page`) forms, with
+/// any fragment dropped, as a fragment is never sent.  Every
+/// form gets the same RFC 3986 dot-segment removal on its path
+/// (empty segments preserved, query values untouched).  The
+/// result is a URL string for the next fetch; parse_url judges it.
+pub fn resolve_location(base: &Url, location: &str) -> String {
+    let location = location.trim().split('#').next().unwrap_or("");
+    // A scheme prefix at the very start makes the reference
+    // absolute, with or without "//": about:tabs, mailto:...
+    // and data:... are never merged as relative paths against
+    // the base (which would fetch them from the base host and
+    // bypass parse_url's about/unsupported-scheme refusal).
+    // Authority forms get dot-segment removal; opaque forms
+    // are returned as spelled for parse_url to judge.  A
+    // relative reference may still contain "://" or a ':'
+    // later, e.g. in a query value (/login?next=http://x/).
+    if let Some(scheme) = scheme_prefix(location) {
+        let after_scheme = &location[scheme.len() + 1..];
+        if let Some(rest) = after_scheme.strip_prefix("//") {
+            return normalize_authority_url(&location[..scheme.len() + 3], rest);
+        }
+        return location.to_string();
+    }
+    let authority =
+        if base.port == 80 { base.host.clone() } else { format!("{}:{}", base.host, base.port) };
+    if location.is_empty() {
+        // An empty or fragment-only reference keeps the base
+        // path and query exactly (RFC 3986 section 5.2.2).
+        return format!("{}://{authority}{}", base.scheme, base.path);
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        return normalize_authority_url(&format!("{}://", base.scheme), rest);
+    }
+    if location.starts_with('/') {
+        return format!("{}://{authority}{}", base.scheme, normalize_path_query(location));
+    }
+    // Relative to the base path's directory, merged then folded
+    // so ../ cannot walk above the root and empty segments in
+    // either the base directory or the reference survive.
+    let base_path = base.path.split(['?', '#']).next().unwrap_or("/");
+    let (rel_path, query) = match location.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (location, None),
+    };
+    if rel_path.is_empty() {
+        // A bare ?query keeps the base path.
+        let mut out = format!("{}://{authority}{base_path}", base.scheme);
+        if let Some(q) = query {
+            out.push('?');
+            out.push_str(q);
+        }
+        return out;
+    }
+    let dir = match base_path.rfind('/') {
+        Some(i) => &base_path[..i + 1],
+        None => "/",
+    };
+    let mut out = format!(
+        "{}://{authority}{}",
+        base.scheme,
+        remove_dot_segments(&format!("{dir}{rel_path}"))
+    );
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
 }
 
 /// The page title: the `<title>` element's text, or empty.
@@ -345,6 +588,70 @@ impl Tab {
     }
 }
 
+/// A cookie name is an RFC 6265 token: ASCII alphanumerics and
+/// `!#$%&'*+-.^_`|~`, nothing else — no separators, controls,
+/// DEL, whitespace or non-ASCII bytes.
+fn valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// A cookie value is RFC 6265 cookie-octets: printable ASCII
+/// except space, `"`, `,`, `;` and `\\` — so no controls (NUL,
+/// BEL, CR, LF included), DEL or non-ASCII bytes.  The empty
+/// value is valid: it deletes, on both the local and the peer
+/// path.
+fn valid_cookie_value(value: &str) -> bool {
+    value.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+}
+
+/// The one validation both cookie ingress paths share — a local
+/// jar write and a received `Set-Cookie` — so neither can store
+/// what the other refuses, and nothing invalid reaches the
+/// outgoing Cookie header.
+fn valid_cookie(name: &str, value: &str) -> bool {
+    valid_cookie_name(name) && valid_cookie_value(value)
+}
+
+/// A whole Cookie header value, `name=value; name=value`, each
+/// pair valid as above.  Checked again where the request is
+/// built, at the boundary.
+fn valid_cookie_header(header: &str) -> bool {
+    header.split("; ").all(|pair| match pair.split_once('=') {
+        Some((name, value)) => valid_cookie(name, value) && !value.is_empty(),
+        None => false,
+    })
+}
+
+/// Whether a `Set-Cookie` header value carries a `Secure`
+/// attribute, in any case, with or without a value.  The first
+/// `;`-separated part is the pair itself (a cookie value cannot
+/// contain `;`), the rest are attributes.
+fn has_secure_attribute(set_cookie: &str) -> bool {
+    set_cookie.split(';').skip(1).any(|attr| {
+        attr.trim().split('=').next().unwrap_or("").trim().eq_ignore_ascii_case("secure")
+    })
+}
+
 /// The browser: its tabs and the transport pages are fetched
 /// through.  One connection is served at a time, as r9's exportfs
 /// serves one, so the state needs no lock.
@@ -391,7 +698,7 @@ impl Browser {
     fn cookie_header(&self, host: &str) -> String {
         self.cookies
             .iter()
-            .filter(|(h, _, _)| h == host)
+            .filter(|(h, name, value)| h == host && valid_cookie(name, value))
             .map(|(_, name, value)| format!("{name}={value}"))
             .collect::<Vec<_>>()
             .join("; ")
@@ -403,18 +710,26 @@ impl Browser {
     /// a bad header must not fail the page load.
     fn store_cookies(&mut self, host: &str, pairs: &[String]) {
         for pair in pairs {
+            // A Secure cookie is skipped whole, leaving any
+            // existing cookie in place: this engine is HTTP-only
+            // and must not strip the attribute and send the
+            // cookie over plaintext.  parse_response drops these
+            // too; this is the same refusal for pairs that reach
+            // the jar by any other route.
+            if has_secure_attribute(pair) {
+                continue;
+            }
             let pair = pair.split(';').next().unwrap_or("");
             let Some((name, value)) = pair.split_once('=') else { continue };
             let (name, value) = (name.trim(), value.trim());
-            // A control in either would be copied verbatim into
-            // the next request's Cookie header (an embedded CR
-            // survives line splitting), so a malformed pair is
-            // dropped whole, leaving any existing cookie in place.
-            if name.is_empty()
-                || name.contains(char::is_whitespace)
-                || name.bytes().any(|b| b.is_ascii_control())
-                || value.bytes().any(|b| b.is_ascii_control())
-            {
+            // The shared validation, as a local jar write gets: a
+            // name that is not a token or a value with a control,
+            // DEL, space, `;` or non-ASCII byte would otherwise be
+            // copied verbatim into the next request's Cookie
+            // header (an embedded CR survives line splitting), so
+            // a malformed pair is dropped whole, leaving any
+            // existing cookie in place.
+            if !valid_cookie(name, value) {
                 continue;
             }
             self.cookies.retain(|(h, n, _)| !(h == host && n == name));
@@ -425,17 +740,50 @@ impl Browser {
     }
 
     /// Fetch `url` through the transport with the jar's cookies
-    /// for its host, storing any Set-Cookie pairs back — even on
-    /// a non-2xx reply, as a browser does — and return the page.
-    fn fetch_page(&mut self, parsed: &Url, url: &str) -> Result<(String, String, String), String> {
-        let header = self.cookie_header(&parsed.host);
-        let response = self.transport.fetch(url, &header)?;
-        self.store_cookies(&parsed.host, &response.set_cookies);
-        if !(200..300).contains(&response.status) {
-            return Err(format!("http {}", response.status));
+    /// for each hop's host, storing any Set-Cookie pairs back per
+    /// hop — even on a redirect or non-2xx reply, as a browser
+    /// does.  Redirects (301/302/303/307/308 with a Location) are
+    /// followed up to [`MAX_REDIRECTS`] hops, resolving relative
+    /// Locations; bodies across the chain count against
+    /// [`MAX_RESPONSE`] together.  Returns the page and the final
+    /// URL, which is where the tab stands.
+    fn fetch_page(
+        &mut self,
+        parsed: &Url,
+        url: &str,
+    ) -> Result<(String, String, String, String), String> {
+        let mut parsed = parsed.clone();
+        let mut url = url.to_string();
+        let mut total = 0usize;
+        for hop in 0..=MAX_REDIRECTS {
+            let header = self.cookie_header(&parsed.host);
+            let response = self.transport.fetch(&url, &header)?;
+            self.store_cookies(&parsed.host, &response.set_cookies);
+            total += response.body.len();
+            if total > MAX_RESPONSE {
+                return Err("http response too large".into());
+            }
+            if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+                let Some(location) = &response.location else {
+                    return Err(format!("http {} without location", response.status));
+                };
+                if hop == MAX_REDIRECTS {
+                    return Err("too many redirects".into());
+                }
+                url = resolve_location(&parsed, location);
+                parsed = parse_url(&url)?;
+                if parsed.scheme == "about" {
+                    return Err("redirect to about: refused".into());
+                }
+                continue;
+            }
+            if !(200..300).contains(&response.status) {
+                return Err(format!("http {}", response.status));
+            }
+            let html = String::from_utf8_lossy(&response.body).into_owned();
+            return Ok((page_title(&html), page_text(&html), html, url));
         }
-        let html = String::from_utf8_lossy(&response.body).into_owned();
-        Ok((page_title(&html), page_text(&html), html))
+        Err("too many redirects".into())
     }
 
     /// Navigate tab `id` to `url`, fetching the page.  A failed
@@ -443,20 +791,20 @@ impl Browser {
     /// write's, as a browser keeps the old page on a failed load.
     fn navigate(&mut self, id: u64, url: &str) -> Result<(), String> {
         let parsed = parse_url(url)?;
-        let (title, body, html) = if parsed.scheme == "about" {
+        let (title, body, html, final_url) = if parsed.scheme == "about" {
             let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-            (format!("about:{}", parsed.path), page_text(&html), html)
+            (format!("about:{}", parsed.path), page_text(&html), html, url.trim().to_string())
         } else {
             self.fetch_page(&parsed, url.trim())?
         };
         let tab = self.tab_mut(id).ok_or("no such tab")?;
         tab.history.truncate(tab.at + usize::from(!tab.history.is_empty()));
-        tab.history.push(url.trim().to_string());
+        tab.history.push(final_url.clone());
         tab.at = tab.history.len() - 1;
         tab.title = title;
         tab.body = body;
         tab.html = html;
-        tab.events.push_str(&format!("{id} load {}\n", url.trim()));
+        tab.events.push_str(&format!("{id} load {final_url}\n"));
         Ok(())
     }
 
@@ -470,10 +818,16 @@ impl Browser {
         let (host, rest) = text.trim().split_once(' ').ok_or("bad cookie: want host name=value")?;
         let (name, value) =
             rest.trim().split_once('=').ok_or("bad cookie: want host name=value")?;
+        // The shared validation, as a received Set-Cookie gets:
+        // the name must be a token and the value cookie-octets,
+        // so a local write cannot store a control, DEL, `;` or
+        // non-ASCII byte the peer path would refuse and then have
+        // it copied into the outgoing Cookie header.  The host is
+        // held to the same printable, separator-free shape, so it
+        // cannot corrupt the jar's one-cookie-per-line reading.
         if host.is_empty()
-            || name.is_empty()
-            || name.contains(char::is_whitespace)
-            || value.contains([';', '\r', '\n'])
+            || !host.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b';' | b'='))
+            || !valid_cookie(name, value)
         {
             return Err("bad cookie: want host name=value".into());
         }
@@ -546,18 +900,19 @@ impl Browser {
                 let url = tab.history[to].clone();
                 // Fetch first, move only on success, as navigate does.
                 let parsed = parse_url(&url)?;
-                let (title, body, html) = if parsed.scheme == "about" {
+                let (title, body, html, final_url) = if parsed.scheme == "about" {
                     let html = about_page(&parsed.path, &self.tabs, url.trim(), id);
-                    (format!("about:{}", parsed.path), page_text(&html), html)
+                    (format!("about:{}", parsed.path), page_text(&html), html, url.clone())
                 } else {
                     self.fetch_page(&parsed, &url)?
                 };
                 let tab = self.tab_mut(id).ok_or("no such tab")?;
                 tab.at = to;
+                tab.history[to] = final_url.clone();
                 tab.title = title;
                 tab.body = body;
                 tab.html = html;
-                tab.events.push_str(&format!("{id} load {url}\n"));
+                tab.events.push_str(&format!("{id} load {final_url}\n"));
                 Ok(())
             }
             other => Err(format!("bad ctl verb: {other}")),
@@ -640,10 +995,17 @@ impl Node {
 /// One served connection: the browser, the negotiated message size,
 /// and the fids, as exportfs's Fid table is.  A fid opened on `new`
 /// remembers the tab it created, so reading it gives that id.
+/// One fid: its number, where it stands, its open access and the
+/// tab its open created, if it stands on `new`.  The access is
+/// the Topen mode's OREAD/OWRITE/ORDWR, retained so a Tread on a
+/// write-only fid and a Twrite on a read-only one are refused
+/// rather than served; `None` is a fid not yet opened.
+type Fid = (u32, Node, Option<u8>, Option<u64>);
+
 pub struct Server {
     browser: Browser,
     msize: u32,
-    fids: Vec<(u32, Node, bool, Option<u64>)>,
+    fids: Vec<Fid>,
 }
 
 impl Server {
@@ -651,7 +1013,7 @@ impl Server {
         Server { browser, msize: MAXRPC as u32, fids: Vec::new() }
     }
 
-    fn fid(&self, fid: u32) -> Result<&(u32, Node, bool, Option<u64>), String> {
+    fn fid(&self, fid: u32) -> Result<&Fid, String> {
         self.fids.iter().find(|(f, ..)| *f == fid).ok_or_else(|| "Bad fid".into())
     }
 
@@ -792,7 +1154,7 @@ impl Server {
                 if self.fid(fid).is_ok() {
                     return err("Fid already in use");
                 }
-                self.fids.push((fid, Node::Root, false, None));
+                self.fids.push((fid, Node::Root, None, None));
                 p9::Rmessage::Attach { qid: Node::Root.qid() }
             }
             p9::Tmessage::Walk { fid, newfid, wname } => self.walk(fid, newfid, &wname),
@@ -847,48 +1209,56 @@ impl Server {
             if newfid == fid {
                 if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
                     slot.1 = node;
-                    slot.2 = false;
+                    slot.2 = None;
                     slot.3 = None;
                 }
             } else {
-                self.fids.push((newfid, node, false, None));
+                self.fids.push((newfid, node, None, None));
             }
         }
         p9::Rmessage::Walk { qid: qids }
     }
 
     fn open(&mut self, fid: u32, mode: u8) -> p9::Rmessage {
-        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, _)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if opened {
+        if access.is_some() {
             return err("Fid already opened");
         }
         let access = mode & 3;
-        let writable =
-            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
-        if access != 0 && !writable {
+        // OEXEC is not an access this tree serves, as ndbdns's
+        // server refuses it too; the fid keeps the access it was
+        // opened with, below.
+        if access == p9::P9_OEXEC {
             return err("permission denied");
         }
-        if node.qid().ty & p9::P9_QTDIR != 0 && access != 0 {
+        let writable =
+            matches!(node, Node::File(_, "url" | "ctl") | Node::Cookies | Node::Bookmarks);
+        if access != p9::P9_OREAD && !writable {
+            return err("permission denied");
+        }
+        if node.qid().ty & p9::P9_QTDIR != 0 && access != p9::P9_OREAD {
             return err("is a directory");
         }
         // Opening new creates the tab, as acme's does; the fid
         // remembers it so a read gives its id.
         let created = if node == Node::New { Some(self.browser.new_tab()) } else { None };
         if let Some(slot) = self.fids.iter_mut().find(|(f, ..)| *f == fid) {
-            slot.2 = true;
+            slot.2 = Some(access);
             slot.3 = created;
         }
         p9::Rmessage::Open { qid: node.qid(), iounit: self.msize - IOHDRSZ }
     }
 
     fn read(&mut self, fid: u32, offset: u64, count: u32) -> p9::Rmessage {
-        let Ok((_, node, opened, created)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, created)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if !opened {
-            return err("fid not open");
+        // OREAD or ORDWR only: a write-only fid is not readable,
+        // however the client got it opened.
+        if !matches!(access, Some(p9::P9_OREAD | p9::P9_ORDWR)) {
+            return err(if access.is_none() { "fid not open" } else { "fid not readable" });
         }
         let Some(content) = self.content(node, created) else {
             return err("file does not exist");
@@ -899,11 +1269,13 @@ impl Server {
     }
 
     fn write(&mut self, fid: u32, data: &Data) -> p9::Rmessage {
-        let Ok((_, node, opened, _)) = self.fid(fid).copied() else {
+        let Ok((_, node, access, _)) = self.fid(fid).copied() else {
             return err("Bad fid");
         };
-        if !opened {
-            return err("fid not open");
+        // OWRITE or ORDWR only: a read-only fid is not writable,
+        // however the client got it opened.
+        if !matches!(access, Some(p9::P9_OWRITE | p9::P9_ORDWR)) {
+            return err(if access.is_none() { "fid not open" } else { "fid not writable" });
         }
         let text = String::from_utf8_lossy(&data.0).into_owned();
         let result = match node {
@@ -964,11 +1336,13 @@ mod tests {
                             <p>First page.</p><script>var x=1;</script></body></html>"
                         .to_vec(),
                     set_cookies: Vec::new(),
+                    location: None,
                 }),
                 "http://example.test/two" => Ok(Response {
                     status: 200,
                     body: b"<title>Two</title><p>Second page.</p>".to_vec(),
                     set_cookies: Vec::new(),
+                    location: None,
                 }),
                 _ => Err("dial: no such host".into()),
             }
@@ -991,7 +1365,12 @@ mod tests {
                 "http://other.test/" => alloc::vec!["session=zzz".into()],
                 _ => Vec::new(),
             };
-            Ok(Response { status: 200, body: b"<title>P</title><p>page</p>".to_vec(), set_cookies })
+            Ok(Response {
+                status: 200,
+                body: b"<title>P</title><p>page</p>".to_vec(),
+                location: None,
+                set_cookies,
+            })
         }
     }
 
@@ -1233,6 +1612,45 @@ mod tests {
         assert!(parse_url("example.test").is_err(), "no scheme");
         assert_eq!(page_title("<TITLE>x</TITLE>"), "x");
     }
+
+    #[test]
+    fn query_only_authority_url() {
+        // '?' terminates the authority: http://host?x=1 has host
+        // "host" and request path "/?x=1", with or without a
+        // port — not a hostname containing the query, and not a
+        // bad-port error when a port is present.
+        for (text, host, port) in [
+            ("http://other.test?x=1", "other.test", 80),
+            ("http://other.test:8080?x=1", "other.test", 8080),
+        ] {
+            let url = parse_url(text).expect("query-only authority");
+            assert_eq!(url.host, host, "{text}");
+            assert_eq!(url.port, port, "{text}");
+            assert_eq!(url.path, "/?x=1", "{text}");
+            assert!(
+                http_request(&url).starts_with("GET /?x=1 HTTP/1.0\r\nHost: other.test\r\n"),
+                "{text}"
+            );
+        }
+        assert!(parse_url("http://?x=1").is_err(), "still no host");
+        // Both Location forms that can carry a query-only
+        // authority — absolute and scheme-relative, each with
+        // and without a port — resolve to a URL parse_url reads
+        // the same way.
+        let base = parse_url("http://example.test/a/b/page").expect("base");
+        for (location, port) in [
+            ("http://other.test?x=1", 80),
+            ("http://other.test:8080?x=1", 8080),
+            ("//other.test?x=1", 80),
+            ("//other.test:8080?x=1", 8080),
+        ] {
+            let resolved = resolve_location(&base, location);
+            let url = parse_url(&resolved).expect("resolved query-only authority");
+            assert_eq!(url.host, "other.test", "{location} -> {resolved}");
+            assert_eq!(url.port, port, "{location} -> {resolved}");
+            assert_eq!(url.path, "/?x=1", "{location} -> {resolved}");
+        }
+    }
     #[test]
     fn url_rejects_controls_and_whitespace() {
         // The authority lands in the Host header and the path in
@@ -1358,10 +1776,429 @@ mod tests {
     }
 
     #[test]
+    fn chunked_decoding() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n                    5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n";
+        let response = parse_response(raw).expect("chunked");
+        assert_eq!(response.body, b"hello world");
+        // Malformed chunks and oversize decoded bodies error.
+        assert!(
+            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhi\r\n")
+                .is_err()
+        );
+        assert!(
+            parse_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi\r\n")
+                .is_err()
+        );
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            MAX_RESPONSE + 1
+        );
+        assert_eq!(
+            parse_response(big.as_bytes()).err().as_deref(),
+            Some("http response too large")
+        );
+        // Malformed termination: a zero chunk with no final
+        // CRLF/trailer terminator is not a complete body.
+        assert!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+            )
+            .is_err()
+        );
+        assert!(parse_response(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-T: t\r\n"
+        )
+        .is_err());
+        // Many tiny chunks still hit the one decoded cap: the
+        // budget is cumulative, not per chunk.
+        let mut tiny = String::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        for _ in 0..=MAX_RESPONSE / 16 {
+            tiny.push_str("10\r\n0123456789abcdef\r\n");
+        }
+        tiny.push_str("0\r\n\r\n");
+        assert_eq!(
+            parse_response(tiny.as_bytes()).err().as_deref(),
+            Some("http response too large")
+        );
+        // Location is captured case-insensitively.
+        let r = parse_response(b"HTTP/1.0 302 Found\r\nlocation: /two\r\n\r\n").expect("redir");
+        assert_eq!(r.location.as_deref(), Some("/two"));
+    }
+
+    #[test]
+    fn location_resolution() {
+        let base = parse_url("http://example.test/a/b/page?x=1").expect("base");
+        assert_eq!(resolve_location(&base, "http://other.test/z"), "http://other.test/z");
+        assert_eq!(resolve_location(&base, "//other.test/z"), "http://other.test/z");
+        assert_eq!(resolve_location(&base, "/top"), "http://example.test/top");
+        assert_eq!(resolve_location(&base, "next"), "http://example.test/a/b/next");
+        assert_eq!(resolve_location(&base, "../up"), "http://example.test/a/up");
+        assert_eq!(resolve_location(&base, "../../root"), "http://example.test/root");
+        assert_eq!(resolve_location(&base, "?y=2"), "http://example.test/a/b/page?y=2");
+        assert_eq!(resolve_location(&base, "next#frag"), "http://example.test/a/b/next");
+        // Empty and fragment-only references keep the base
+        // query; an explicit ?query replaces it (above).
+        assert_eq!(resolve_location(&base, "#section"), "http://example.test/a/b/page?x=1");
+        assert_eq!(resolve_location(&base, ""), "http://example.test/a/b/page?x=1");
+        // A URL in a query value does not make the reference
+        // absolute.
+        assert_eq!(
+            resolve_location(&base, "/login?next=http://other.test/"),
+            "http://example.test/login?next=http://other.test/"
+        );
+        // Terminal dot segments keep the directory slash.
+        assert_eq!(resolve_location(&base, ".."), "http://example.test/a/");
+        assert_eq!(resolve_location(&base, "."), "http://example.test/a/b/");
+        assert_eq!(resolve_location(&base, "../"), "http://example.test/a/");
+        let port = parse_url("http://example.test:8080/a/").expect("port");
+        assert_eq!(resolve_location(&port, "b"), "http://example.test:8080/a/b");
+        // Dot-segment removal applies to every form, not just
+        // relative references: absolute, scheme-relative and
+        // absolute-path Locations fold the same way.
+        assert_eq!(
+            resolve_location(&base, "http://other.test/x/../target"),
+            "http://other.test/target"
+        );
+        assert_eq!(
+            resolve_location(&base, "http://other.test/a/./b/../c"),
+            "http://other.test/a/c"
+        );
+        assert_eq!(
+            resolve_location(&base, "http://other.test/../target"),
+            "http://other.test/target"
+        );
+        assert_eq!(resolve_location(&base, "//other.test/x/../target"), "http://other.test/target");
+        assert_eq!(resolve_location(&base, "//other.test/a/./b"), "http://other.test/a/b");
+        assert_eq!(resolve_location(&base, "/x/../target"), "http://example.test/target");
+        assert_eq!(resolve_location(&base, "/a/./b/../c"), "http://example.test/a/c");
+        assert_eq!(resolve_location(&base, "/x/.."), "http://example.test/");
+        assert_eq!(resolve_location(&base, "/x/."), "http://example.test/x/");
+        // Empty segments are meaningful and survive in every
+        // form, in the base directory and in the reference.
+        let gaps = parse_url("http://example.test/a//b/page").expect("gaps");
+        assert_eq!(resolve_location(&gaps, "next"), "http://example.test/a//b/next");
+        assert_eq!(resolve_location(&gaps, "../up"), "http://example.test/a//up");
+        assert_eq!(resolve_location(&base, "next//file"), "http://example.test/a/b/next//file");
+        assert_eq!(resolve_location(&base, "next//"), "http://example.test/a/b/next//");
+        assert_eq!(resolve_location(&base, "/a//b"), "http://example.test/a//b");
+        assert_eq!(resolve_location(&base, "/a//b/../c"), "http://example.test/a//c");
+        assert_eq!(resolve_location(&base, "http://other.test/a//b"), "http://other.test/a//b");
+        assert_eq!(resolve_location(&base, "//other.test/a//b"), "http://other.test/a//b");
+        // Query values are never normalized, whichever form
+        // carries them: dot and empty segments there stay put.
+        assert_eq!(
+            resolve_location(&base, "http://other.test/x/../y?next=/a//../b"),
+            "http://other.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "//other.test/x/../y?next=/a//../b"),
+            "http://other.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "/x/../y?next=/a//../b"),
+            "http://example.test/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "../y?next=/a//../b"),
+            "http://example.test/a/y?next=/a//../b"
+        );
+        assert_eq!(
+            resolve_location(&base, "?next=/a//../b"),
+            "http://example.test/a/b/page?next=/a//../b"
+        );
+        // A scheme prefix without "//" is absolute, never a
+        // relative path merged against the base host: it is
+        // returned as spelled for parse_url to judge (about
+        // refused on redirect, the rest unsupported).
+        assert_eq!(resolve_location(&base, "about:tabs"), "about:tabs");
+        assert_eq!(resolve_location(&base, "About:tabs"), "About:tabs");
+        assert_eq!(
+            resolve_location(&base, "mailto:someone@example.test"),
+            "mailto:someone@example.test"
+        );
+        assert_eq!(resolve_location(&base, "data:text/plain,hi"), "data:text/plain,hi");
+        assert_eq!(resolve_location(&base, "a+b-c.d:thing"), "a+b-c.d:thing");
+        assert_eq!(resolve_location(&base, "http:other.test/z"), "http:other.test/z");
+        // A ':' later in the reference is not a scheme: after
+        // '/', '?' or a leading "./" it stays relative.
+        assert_eq!(resolve_location(&base, "./a:b"), "http://example.test/a/b/a:b");
+        assert_eq!(resolve_location(&base, "a/b:c"), "http://example.test/a/b/a/b:c");
+        assert_eq!(resolve_location(&base, "?next=a:b"), "http://example.test/a/b/page?next=a:b");
+        // parse_url judges the scheme-prefixed forms directly.
+        assert_eq!(parse_url("about:tabs").expect("about").scheme, "about");
+        assert_eq!(parse_url("About:tabs").expect("about, any case").scheme, "about");
+        assert_eq!(
+            parse_url("mailto:someone@example.test").err().as_deref(),
+            Some("unsupported scheme: mailto")
+        );
+        assert_eq!(
+            parse_url("data:text/plain,hi").err().as_deref(),
+            Some("unsupported scheme: data")
+        );
+        assert!(parse_url("http:other.test/z").is_err(), "http needs an authority");
+    }
+
+    /// Redirecting fixture: /old -> relative two (setting a
+    /// cookie), /loop -> itself, /gone -> 404.
+    struct RedirectFixture {
+        seen: alloc::rc::Rc<core::cell::RefCell<Vec<(String, String)>>>,
+    }
+
+    impl Transport for RedirectFixture {
+        fn fetch(&mut self, url: &str, cookie_header: &str) -> Result<Response, String> {
+            self.seen.borrow_mut().push((url.into(), cookie_header.into()));
+            let resp = |status, location: Option<&str>, set_cookies: Vec<String>, body: &[u8]| {
+                Ok(Response {
+                    status,
+                    body: body.to_vec(),
+                    location: location.map(|l| l.to_string()),
+                    set_cookies,
+                })
+            };
+            match url {
+                "http://example.test/old" => {
+                    resp(302, Some("two"), alloc::vec!["hop=1".into()], b"")
+                }
+                "http://example.test/two" => {
+                    resp(200, None, Vec::new(), b"<title>Two</title><p>landed</p>")
+                }
+                "http://example.test/loop" => resp(301, Some("/loop"), Vec::new(), b""),
+                "http://example.test/gone" => resp(404, None, Vec::new(), b"nope"),
+                // Scheme-prefixed Locations without "//": about
+                // and mailto must be refused, not fetched from
+                // example.test as relative paths.
+                "http://example.test/to-about" => resp(302, Some("about:tabs"), Vec::new(), b""),
+                "http://example.test/to-mailto" => {
+                    resp(302, Some("mailto:someone@example.test"), Vec::new(), b"")
+                }
+                "http://example.test/to-data" => {
+                    resp(302, Some("data:text/plain,hi"), Vec::new(), b"")
+                }
+                // Query-only authority Locations, absolute and
+                // scheme-relative: the next fetch is the raw
+                // resolved URL, which parse_url must read as
+                // other.test with path /?x=1 (checked there).
+                "http://example.test/query-abs" => {
+                    resp(302, Some("http://other.test?x=1"), Vec::new(), b"")
+                }
+                "http://example.test/query-rel" => {
+                    resp(302, Some("//other.test:8080?x=1"), Vec::new(), b"")
+                }
+                "http://other.test?x=1" | "http://other.test:8080?x=1" => {
+                    resp(200, None, Vec::new(), b"<title>Query</title><p>landed</p>")
+                }
+                _ => Err("dial: no such host".into()),
+            }
+        }
+    }
+
+    #[test]
+    fn redirects_followed_with_cookies_per_hop() {
+        let seen = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut b = Browser::new(Box::new(RedirectFixture { seen: seen.clone() }));
+        let id = b.new_tab();
+        b.navigate(id, "http://example.test/old").expect("redirect lands");
+        // The cookie set on the redirect hop is sent on the next.
+        assert_eq!(seen.borrow()[1], ("http://example.test/two".into(), "hop=1".into()));
+        // The tab stands at the final URL, in history and event.
+        let tab = &b.tabs[0];
+        assert_eq!(tab.history[tab.at], "http://example.test/two");
+        assert!(tab.events.contains("load http://example.test/two"));
+        assert_eq!(tab.title, "Two");
+        // A loop is bounded and leaves the tab where it was.
+        assert_eq!(
+            b.navigate(id, "http://example.test/loop").err().as_deref(),
+            Some("too many redirects")
+        );
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://example.test/two");
+        assert_eq!(b.navigate(id, "http://example.test/gone").err().as_deref(), Some("http 404"));
+        // Query-only authority redirects land, both Location
+        // forms, and the tab stands at the resolved URL.
+        b.navigate(id, "http://example.test/query-abs").expect("absolute query-only");
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://other.test?x=1");
+        assert_eq!(b.tabs[0].title, "Query");
+        b.navigate(id, "http://example.test/query-rel").expect("scheme-relative query-only");
+        assert_eq!(b.tabs[0].history[b.tabs[0].at], "http://other.test:8080?x=1");
+        assert_eq!(b.tabs[0].title, "Query");
+        // Scheme-prefixed redirect Locations (about:, mailto:,
+        // data:) are refused by scheme, with no second fetch:
+        // the only request each navigation makes is its own.
+        // Merging them as relative paths would fetch
+        // http://example.test/about:tabs and friends instead.
+        for (from, err) in [
+            ("http://example.test/to-about", "redirect to about: refused"),
+            ("http://example.test/to-mailto", "unsupported scheme: mailto"),
+            ("http://example.test/to-data", "unsupported scheme: data"),
+        ] {
+            let before = seen.borrow().len();
+            assert_eq!(b.navigate(id, from).err().as_deref(), Some(err), "{from}");
+            {
+                let seen_now = seen.borrow();
+                assert_eq!(seen_now.len(), before + 1, "no unexpected fetch for {from}");
+                assert_eq!(seen_now[before].0, from);
+            }
+            assert_eq!(
+                b.tabs[0].history[b.tabs[0].at], "http://other.test:8080?x=1",
+                "tab unmoved by {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn fid_access_is_enforced() {
+        // The Topen access is retained per fid: a Twrite on an
+        // OREAD fid and a Tread on an OWRITE fid are refused, on
+        // cookies and on a tab's url/ctl alike, and the refused
+        // write changes nothing.  ORDWR does both, as before.
+        let mut s = server();
+        walk(&mut s, 1, &["new"]);
+        open(&mut s, 1, p9::P9_OREAD);
+        assert_eq!(read(&mut s, 1), "1\n");
+        // cookies, read-only: readable, not writable.
+        walk(&mut s, 2, &["cookies"]);
+        open(&mut s, 2, p9::P9_OREAD);
+        assert_eq!(read(&mut s, 2), "");
+        assert_eq!(
+            write(&mut s, 2, "example.test session=abc"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        assert_eq!(read(&mut s, 2), "", "the refused write stored nothing");
+        // cookies, write-only: writable, not readable.
+        walk(&mut s, 3, &["cookies"]);
+        open(&mut s, 3, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 3, "example.test session=abc"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 3, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        assert_eq!(read(&mut s, 2), "example.test session=abc\n", "the write landed");
+        // url, read-only: a navigate write is refused.
+        walk(&mut s, 4, &["tabs", "1", "url"]);
+        open(&mut s, 4, p9::P9_OREAD);
+        assert_eq!(
+            write(&mut s, 4, "http://example.test/"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        assert_eq!(read(&mut s, 4), "\n", "no navigation happened");
+        // url, write-only: navigates, not readable.
+        walk(&mut s, 5, &["tabs", "1", "url"]);
+        open(&mut s, 5, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 5, "http://example.test/"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 5, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        assert_eq!(read(&mut s, 4), "http://example.test/\n");
+        // ctl, read-only then write-only, the same way.
+        walk(&mut s, 6, &["tabs", "1", "ctl"]);
+        open(&mut s, 6, p9::P9_OREAD);
+        assert_eq!(
+            write(&mut s, 6, "stop"),
+            p9::Rmessage::Error { ename: "fid not writable".into() }
+        );
+        walk(&mut s, 7, &["tabs", "1", "ctl"]);
+        open(&mut s, 7, p9::P9_OWRITE);
+        assert!(matches!(write(&mut s, 7, "stop"), p9::Rmessage::Write { .. }));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 7, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not readable".into() }
+        );
+        // OEXEC is not an access this tree serves, and an unopened
+        // fid still reads and writes as "fid not open".
+        walk(&mut s, 8, &["cookies"]);
+        assert!(matches!(
+            s.dispatch(p9::Tmessage::Open { fid: 8, mode: p9::P9_OEXEC }),
+            p9::Rmessage::Error { .. }
+        ));
+        assert_eq!(
+            s.dispatch(p9::Tmessage::Read { fid: 8, offset: 0, count: 8192 }),
+            p9::Rmessage::Error { ename: "fid not open".into() }
+        );
+        assert_eq!(
+            write(&mut s, 8, "example.test a=1"),
+            p9::Rmessage::Error { ename: "fid not open".into() }
+        );
+    }
+
+    #[test]
+    fn cookie_validation_is_shared_local_and_peer() {
+        // One validation for both ingress paths: what a local jar
+        // write refuses, a received Set-Cookie is dropped for,
+        // and vice versa — a name that is not a token, a value
+        // that is not cookie-octets.
+        let seen = alloc::rc::Rc::new(core::cell::RefCell::new(Vec::new()));
+        let mut b = Browser::new(Box::new(CookieFixture { seen }));
+        b.write_cookie("example.test session=abc").expect("a good cookie");
+        for bad_name in ["a;b", "a\x07b", "a\x7fb", "a b", "a(b", "a/b", "caf\u{e9}", ""] {
+            assert!(
+                b.write_cookie(&format!("example.test {bad_name}=x")).is_err(),
+                "local name refused: {bad_name:?}"
+            );
+            b.store_cookies("example.test", &[format!("{bad_name}=x")]);
+        }
+        for bad_value in
+            ["a\x07b", "a\x7fb", "a\0b", "a\rb", "a\nb", "a b", "a\"b", "a,b", "a\\b", "caf\u{e9}"]
+        {
+            assert!(
+                b.write_cookie(&format!("example.test session={bad_value}")).is_err(),
+                "local value refused: {bad_value:?}"
+            );
+            b.store_cookies("example.test", &[format!("session={bad_value}")]);
+            assert_eq!(
+                b.cookie_header("example.test"),
+                "session=abc",
+                "peer value dropped, good cookie kept: {bad_value:?}"
+            );
+        }
+        // A `;` in a local value is refused (it would split the
+        // outgoing header into a second cookie); on the peer path
+        // `;` starts the attributes, so it never reaches the
+        // value validation at all.
+        assert!(b.write_cookie("example.test session=a; b=c").is_err());
+        // A control in the local host is refused too, so the jar
+        // file's lines cannot be corrupted.
+        assert!(b.write_cookie("exam\x07ple.test a=1").is_err());
+        assert!(b.write_cookie("example.test;a=1").is_err());
+        // Token punctuation in a name and cookie-octets (base64
+        // padding included) in a value are fine on both paths.
+        b.write_cookie("example.test a-b_c.d=e+f/g==").expect("token and octets");
+        b.store_cookies("example.test", &["x!y=z~w".into()]);
+        assert_eq!(b.cookie_header("example.test"), "session=abc; a-b_c.d=e+f/g==; x!y=z~w");
+        // Secure, in any case or shape, is skipped whole on this
+        // HTTP-only engine — never stripped and sent over
+        // plaintext — and does not replace or delete the cookie
+        // already in the jar.  Other attributes still strip.
+        for secure in [
+            "session=evil; Secure",
+            "session=evil; secure=1",
+            "session=evil; Path=/; SECURE",
+            "session=; Secure",
+            "fresh=1; Secure; HttpOnly",
+        ] {
+            b.store_cookies("example.test", &[secure.into()]);
+        }
+        assert_eq!(b.cookie_header("example.test"), "session=abc; a-b_c.d=e+f/g==; x!y=z~w");
+        b.store_cookies("example.test", &["theme=dark; Path=/; HttpOnly".into()]);
+        assert!(b.cookie_header("example.test").ends_with("theme=dark"));
+        // And at the boundary: an invalid Cookie header value is
+        // omitted whole from the request, never copied in.
+        let url = parse_url("http://example.test/").expect("a url");
+        for bad in ["a=b\r\nX-Test: injected", "a=\x07b", "a;b=c", "a b=c", "=c", "a="] {
+            assert!(
+                !http_request_with_cookies(&url, bad).contains("Cookie:"),
+                "invalid header omitted: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn set_cookie_parsing_and_request_header() {
         let raw = b"HTTP/1.0 200 OK\r\nSet-Cookie: a=1; Path=/\r\nset-cookie: b=2\r\n\
+                    Set-Cookie: c=3; Secure\r\nSet-Cookie: d=4; Path=/; secure\r\n\
                     X-Other: nope\r\n\r\nbody";
         let response = parse_response(raw).expect("a response");
+        // Secure cookies are dropped at parse, not stripped: this
+        // engine is HTTP-only.
         assert_eq!(response.set_cookies, ["a=1", "b=2"]);
         let url = parse_url("http://example.test/").expect("a url");
         assert!(http_request_with_cookies(&url, "a=1; b=2").contains("\r\nCookie: a=1; b=2\r\n"));
