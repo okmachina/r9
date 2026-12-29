@@ -725,3 +725,48 @@ is proven only on AArch64, not x86-64 or RISC-V guests.
 Connection/Transport integration awaits the file contract, real
 readiness via LibCore EventLoop (#184), and native thread support
 (#143). No sockets façade or fake shared memory.
+## LibGfx Bitmap closure (#239)
+
+Vendored and linked as described in `README.md` here. Honest
+limits, nothing stubbed silently:
+
+- **No IPC codecs for Point/Rect/Size.** Their headers
+  unconditionally include generated `LibGfx/{Point,Rect,Size}
+  Codecs.h` (`compile_ipc` in upstream `LibGfx/CMakeLists.txt`).
+  `tools/ladybird/libgfx_shim/` carries labelled absence headers
+  declaring **no** `IPC::encode`/`decode` — any codec use fails to
+  compile. No wire format was hand-faked; the real generated
+  headers land with Dot's LibIPC #216 then #235, at which point
+  the shim directory is deleted. Geometry arithmetic and
+  `to_byte_string` (the vendored TUs) run in the guest meanwhile.
+- **No shareable bitmaps.** `ShareableBitmap.cpp` is not vendored
+  (it includes `<LibIPC/Encoder.h>`/`<LibIPC/Decoder.h>`/
+  `<LibIPC/File.h>`), so `Bitmap::to_shareable_bitmap` and the
+  ShareableBitmap IPC codec are declared, not linkable.
+  `Bitmap::create_shareable` links (AnonymousBuffer.cpp is
+  vendored) but fails closed ENOSYS in the guest, asserted:
+  `Core::System::anon_create` and `mmap`/`munmap` are labelled
+  ENOSYS shims in `libcore_shim` because r9 has no anonymous
+  shared-memory object or mapping yet. A heap buffer dressed as
+  shareable memory would silently break the cross-process
+  contract, so none is offered. `create_with_anonymous_buffer`
+  likewise cannot be fed a valid buffer until anon/mmap exists.
+  `pread`/`pwrite` (AnonymousBuffer snapshot) are ENOSYS shims,
+  asserted in the guest: r9's native syspread unconditionally
+  advances the channel offset even at an explicit offset and
+  syspwrite ignores the offset on OAPPEND channels, so wrapping
+  them would impersonate POSIX positional I/O while silently
+  moving a shared/duped fd's sequential position. Snapshot fails
+  closed until a real positional primitive exists. Per #242,
+  future shared-bitmap resources are native 9P file interfaces,
+  not a second IPC mechanism; upstream ShareableBitmap IPC is
+  compatibility surface only.
+- **No Painter/fill/blit API, no Font/ImageFormats/HarfBuzz/
+  `libgfx_rust`, no rendering.** Bitmap itself has no fill or
+  blit; the guest proof fills via `set_pixel`/scanline and uses
+  upstream `clone`/`cropped`/`diff` as the copy-shaped ops.
+  Painter is Dot's #240, after LibIPC.
+- Next honest steps, in order: Dot's #216 LibIPC unblocks #235
+  (Color.cpp + real compile_ipc codecs, deleting libgfx_shim)
+  and #240 Painter over this Bitmap; anon_create/mmap over a real
+  r9 shared-memory segment unblocks shareable bitmaps.

@@ -336,3 +336,46 @@ destroy through the real TU's
 `RasterizerDataSlot<T>` via `AK::call_once` with destruction at
 scope exit (derived-destructor counts asserted). No Bitmap,
 Font, image decoding or rendering runs — see GAPS.md (#233).
+
+## LibGfx Bitmap closure (#239)
+
+11 more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`; verified by `cmp`
+against the pin, git blob SHAs below), BSD-2-Clause with their
+upstream copyright headers intact:
+
+    LibGfx/Bitmap.h            (blob 5899332e28fd6aacf843fe7aa08e80f152e5ab53)
+    LibGfx/Bitmap.cpp          (blob 06d2d5ec2df54fb68526acaa7ea8f49d24da4c20)
+    LibGfx/Point.h             (blob c57ae0819e74e49324065377dfcbfcc5c4c9a547)
+    LibGfx/Point.cpp           (blob 71352ece1fd151420c16ce97b9cff106d845dca8)
+    LibGfx/Rect.h              (blob d47ff9d00a6b66b687b2f8dae62b1addd1af9d7d)
+    LibGfx/Rect.cpp            (blob 1a767731c2920af6f02c98e5cccec13a85562cac)
+    LibGfx/Size.h              (blob 0843ab3933f098ea0970906f576aa834ed92af85)
+    LibGfx/Size.cpp            (blob d7e7313a897c4be7fed8ec14edcd01e014a97df0)
+    LibGfx/ShareableBitmap.h   (blob e71a5f381dace95de2882b5478c2186b991a7ac9)
+    LibCore/AnonymousBuffer.h  (blob 4b9febf7bf37bb36718a376e2d941538eee3957d)
+    LibCore/AnonymousBuffer.cpp (blob cefd12410bab9b2b15e70438f681543fee5d8a92)
+
+`Bitmap.cpp`, `Point.cpp`, `Rect.cpp`, `Size.cpp` and
+`AnonymousBuffer.cpp` are linked into `akhello`. The guest proof
+creates a BGRA8888 bitmap, fills it via `set_pixel` and a raw
+scanline write, reads back via `get_pixel`, clones and crops it
+(the blit-shaped upstream ops; Bitmap has no fill/blit API — that
+is Painter), checks `diff`, `create_with_raw_data` (RGBA order),
+size-overflow guards, and Point/Rect/Size arithmetic and
+`to_byte_string`.
+
+What is NOT upstream here, labelled: `tools/ladybird/libgfx_shim/`
+carries absence headers for the generated
+`LibGfx/{Point,Rect,Size}Codecs.h` (compile_ipc output) declaring
+no IPC encode/decode at all until Dot's LibIPC #216/#235 lands the
+real generated codecs; `ShareableBitmap.cpp` is not vendored (it
+needs LibIPC Encoder/Decoder/File), so
+`Bitmap::to_shareable_bitmap` is not linkable; and
+`Core::System::anon_create`/`mmap`/`munmap` are ENOSYS shims in
+`libcore_shim`, so `Bitmap::create_shareable` fails closed
+(asserted in the guest) instead of heap-faking shared memory.
+`pread`/`pwrite` are ENOSYS shims (r9's native syspread moves
+the channel offset, so it is not POSIX positional I/O and is not
+dressed as such), so AnonymousBuffer snapshot fails closed. See
+GAPS.md (#239).

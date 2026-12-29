@@ -16,6 +16,10 @@ void* aligned_alloc(size_t, size_t);
  * tools/ladybird/ak_shim.cpp over aligned_alloc, not in the archive. */
 int posix_memalign(void**, size_t, size_t);
 void free(void*);
+/* #239, for LibGfx/Bitmap.cpp diff(): C abs family. */
+int abs(int);
+long labs(long);
+long long llabs(long long);
 __attribute__((noreturn)) void abort(void);
 char* getenv(const char*);
 int setenv(const char*, const char*, int);

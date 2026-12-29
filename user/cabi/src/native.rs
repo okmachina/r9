@@ -234,6 +234,23 @@ extern "C" fn sysconf(name: c_int) -> c_long {
     }
 }
 
+// C abs family (#239, LibGfx/Bitmap.cpp diff). INT_MIN/LONG_MIN
+// wrap, as C leaves that case undefined; no panic path.
+#[unsafe(no_mangle)]
+extern "C" fn abs(x: c_int) -> c_int {
+    x.wrapping_abs()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn labs(x: c_long) -> c_long {
+    x.wrapping_abs()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn llabs(x: i64) -> i64 {
+    x.wrapping_abs()
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn sqrt(x: f64) -> f64 {
     libc::sqrt(x)

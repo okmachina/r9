@@ -45,9 +45,15 @@
 // (AK/Math.h + LibIPC/Forward.h declarations only) and the first
 // LibGfx TU in the guest, RasterizerData.cpp. No Color.cpp (its
 // IPC codec/to_string surface is declared, not linkable, until
-// Dot's LibIPC #216), no Point/Rect/Size (generated IPC codecs),
-// no Bitmap/Font/rendering — upstream/GAPS.md.
+// Dot's LibIPC #216), no Font/rendering — upstream/GAPS.md.
+// LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
+// LibCore/AnonymousBuffer TUs, byte-identical at the pin. IPC
+// codecs for the geometry types are absent (libgfx_shim absence
+// headers, no encode/decode declared) until #216/#235, and
+// shareable bitmaps fail closed ENOSYS (no anon_create/mmap).
 #include <LibGfx/AffineTransform.h>
+#include <LibGfx/Bitmap.h>
+#include <LibGfx/Rect.h>
 #include <LibGfx/Color.h>
 #include <LibGfx/ColorFilterType.h>
 #include <LibGfx/CompositingAndBlendingOperator.h>
@@ -1178,6 +1184,111 @@ extern "C" void main(int, char const* const*)
             "LibGfx RasterizerDataSlot did not destroy at scope exit");
     }
     print_line("akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)");
+
+    // LibGfx Bitmap closure (#239): pinned upstream Bitmap +
+    // Point/Rect/Size + AnonymousBuffer TUs in the guest. Bitmap
+    // has no fill/blit API (that is Painter, #240), so fill is
+    // set_pixel/scanline writes here and the blit-shaped upstream
+    // ops are clone()/cropped(); readback is get_pixel/diff.
+    // Shareable bitmaps fail closed: anon_create/mmap are ENOSYS
+    // shims, no heap-faked shared memory. IPC codecs for
+    // Point/Rect/Size are absent (libgfx_shim absence headers)
+    // until Dot's LibIPC #216/#235 — upstream/GAPS.md.
+    {
+        volatile int bmp_w = 4;
+        volatile int bmp_h = 3;
+        auto bitmap_or_error = Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888,
+            Gfx::AlphaType::Premultiplied, { bmp_w, bmp_h });
+        expect(!bitmap_or_error.is_error(), "Bitmap::create failed");
+        auto bitmap = bitmap_or_error.release_value();
+        expect(bitmap->width() == 4 && bitmap->height() == 3
+                && bitmap->pitch() == 16 && bitmap->size_in_bytes() == 48
+                && bitmap->rect() == Gfx::IntRect(0, 0, 4, 3),
+            "Bitmap geometry wrong");
+        expect(Gfx::bitmap_format_name(Gfx::BitmapFormat::BGRA8888) == "BGRA8888"sv,
+            "bitmap_format_name wrong");
+        // Fresh backing store is zero-filled (kcalloc upstream).
+        expect(bitmap->get_pixel(0, 0) == Gfx::Color(0, 0, 0, 0),
+            "Bitmap not zero-filled");
+        // Fill: per-pixel set_pixel gradient + one raw scanline write.
+        for (int y = 0; y < bitmap->height(); ++y)
+            for (int x = 0; x < bitmap->width(); ++x)
+                bitmap->set_pixel(x, y, Gfx::Color(
+                    static_cast<u8>(10 + x * 40), static_cast<u8>(20 + y * 60),
+                    static_cast<u8>(30 + x + y), 255));
+        bitmap->scanline(1)[2] = Gfx::Color(200, 100, 50, 255).value();
+        auto readback = bitmap->get_pixel(2, 1);
+        expect(readback.red() == 200 && readback.green() == 100
+                && readback.blue() == 50 && readback.alpha() == 255,
+            "Bitmap scanline/get_pixel readback wrong");
+        expect(bitmap->get_pixel(3, 2) == Gfx::Color(130, 140, 35, 255),
+            "Bitmap fill readback wrong");
+        // Blit-shaped upstream ops: clone is pixel-identical (diff),
+        // cropped copies the sub-rect and fills outside with the
+        // given colour.
+        auto clone_or_error = bitmap->clone();
+        expect(!clone_or_error.is_error(), "Bitmap::clone failed");
+        auto clone = clone_or_error.release_value();
+        auto diff = bitmap->diff(*clone);
+        expect(diff.identical && diff.pixel_error_count == 0 && diff.total_error == 0,
+            "Bitmap clone diff not identical");
+        clone->set_pixel(0, 0, Gfx::Color(1, 2, 3, 255));
+        expect(bitmap->diff(*clone).pixel_error_count == 1,
+            "Bitmap diff did not count changed pixel");
+        auto cropped_or_error = bitmap->cropped({ -1, 1, 3, 2 }, Gfx::Color(9, 9, 9, 255));
+        expect(!cropped_or_error.is_error(), "Bitmap::cropped failed");
+        auto cropped = cropped_or_error.release_value();
+        expect(cropped->width() == 3 && cropped->height() == 2
+                && cropped->get_pixel(0, 0) == Gfx::Color(9, 9, 9, 255)
+                && cropped->get_pixel(1, 0) == bitmap->get_pixel(0, 1)
+                && cropped->get_pixel(2, 1) == bitmap->get_pixel(1, 2),
+            "Bitmap cropped blit wrong");
+        // create_with_raw_data copies caller bytes (RGBA order).
+        u8 raw[8] = { 255, 0, 0, 255, 0, 255, 0, 255 };
+        auto raw_or_error = Gfx::Bitmap::create_with_raw_data(
+            Gfx::BitmapFormat::RGBA8888, Gfx::AlphaType::Premultiplied,
+            ReadonlyBytes { raw, sizeof(raw) }, { 2, 1 });
+        expect(!raw_or_error.is_error(), "Bitmap::create_with_raw_data failed");
+        auto raw_bitmap = raw_or_error.release_value();
+        expect(raw_bitmap->get_pixel(0, 0) == Gfx::Color(255, 0, 0, 255)
+                && raw_bitmap->get_pixel(1, 0) == Gfx::Color(0, 255, 0, 255),
+            "Bitmap raw-data readback wrong");
+        // Overflow/empty sizes are Errors, not allocations.
+        expect(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, { 0, 4 }).is_error()
+                && Gfx::Bitmap::size_would_overflow(Gfx::BitmapFormat::BGRA8888, { 70000, 4 }),
+            "Bitmap size guards wrong");
+        // Shareable path fails closed ENOSYS (no anon/mmap on r9).
+        auto shareable = Gfx::Bitmap::create_shareable(Gfx::BitmapFormat::BGRA8888,
+            Gfx::AlphaType::Premultiplied, { 4, 4 });
+        expect(shareable.is_error() && shareable.error().code() == ENOSYS,
+            "Bitmap::create_shareable not ENOSYS");
+        expect(!bitmap->anonymous_buffer().is_valid(),
+            "plain Bitmap unexpectedly anonymous-buffer backed");
+        // No POSIX pread/pwrite impersonation (#239 review): the
+        // native syspread moves the channel offset, so the C
+        // exports fail closed ENOSYS rather than silently moving a
+        // shared fd's position. Asserted on a real fd.
+        {
+            char pread_buf[2] = {};
+            errno = 0;
+            expect(::pread(0, pread_buf, sizeof(pread_buf), 0) == -1 && errno == ENOSYS,
+                "pread not ENOSYS");
+            errno = 0;
+            expect(::pwrite(1, pread_buf, sizeof(pread_buf), 0) == -1 && errno == ENOSYS,
+                "pwrite not ENOSYS");
+        }
+        // Geometry TUs: Point/Rect/Size arithmetic + to_byte_string.
+        Gfx::IntRect rect { 1, 2, 4, 3 };
+        expect(rect.contains(Gfx::IntPoint { 4, 4 }) && !rect.contains(Gfx::IntPoint { 5, 4 })
+                && rect.translated(1, 1) == Gfx::IntRect(2, 3, 4, 3)
+                && rect.size() == Gfx::IntSize(4, 3),
+            "LibGfx geometry arithmetic wrong");
+        expect(rect.to_byte_string() == "[1,2 4x3]"sv
+                && Gfx::IntPoint(3, 4).to_byte_string() == "[3,4]"sv
+                && Gfx::IntSize(4, 3).to_byte_string() == "[4x3]"sv,
+            "LibGfx geometry to_byte_string wrong");
+    }
+    print_line("akhello: LibGfx Bitmap create/fill/clone/crop/readback ok (shareable ENOSYS, no Painter/codecs yet)");
 
     // ladybird_math transcendentals (#236): the AK/MathFunctions.h
     // surface, provided by the pinned libm crate through r9-libc

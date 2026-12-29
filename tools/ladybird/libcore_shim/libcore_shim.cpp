@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -208,7 +209,50 @@ ErrorOr<void> sleep_ms(u32 milliseconds)
     return {};
 }
 
+ErrorOr<int> anon_create(size_t, int, AllowSealing)
+{
+    // No anonymous shared-memory object on r9 yet (no memfd/segment
+    // device): AnonymousBuffer::create_with_size, and with it
+    // Bitmap::create_shareable, fails closed ENOSYS rather than
+    // returning a heap buffer dressed as shareable memory (#239).
+    return Error::from_syscall("anon_create"sv, ENOSYS);
+}
+
 } // namespace Core::System
+
+// No mmap on r9 yet (#239): AnonymousBufferImpl::create surfaces
+// this as an Error; a heap allocation here would silently break
+// the sharing contract the mapping exists for.
+extern "C" void* mmap(void*, size_t, int, int, int, off_t)
+{
+    errno = ENOSYS;
+    return MAP_FAILED;
+}
+
+extern "C" int munmap(void*, size_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+// No POSIX pread/pwrite (#239 review): r9's native syspread moves
+// the channel offset even at an explicit offset, and syspwrite
+// ignores the offset on OAPPEND channels, so wrapping them would
+// impersonate positional I/O while silently moving a shared/duped
+// fd's sequential position. AnonymousBuffer::snapshot fails
+// closed ENOSYS until a real positional primitive (or the native
+// 9P file interface #242 requires for shared resources) exists.
+extern "C" ssize_t pread(int, void*, size_t, off_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
+
+extern "C" ssize_t pwrite(int, const void*, size_t, off_t)
+{
+    errno = ENOSYS;
+    return -1;
+}
 
 // No file locking on r9: File::try_lock_until_closed surfaces this
 // as an error, honestly, instead of a lock that locks nothing.
