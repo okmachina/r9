@@ -7,9 +7,9 @@ manifests and the pinned tree listing read at the pin (file counts and
 byte sizes below are from that listing), mapped to r9 state on main.
 No upstream LibJS code is vendored by this slice, and nothing here is
 a hand-written JS engine or a stub pretending to be one. The
-reproducible probe is `tools/ladybird/libjs-probe.sh`; its expected
-first failure is categorised in §4 from the static closure, and the
-script prints the same categories from the real compiler log when run.
+reproducible probe is `tools/ladybird/libjs-probe.sh`; §4 records the
+actual first failure from running it against the checksum-verified
+pin, and the script's categoriser is fixture-tested in CI.
 
 ## 1. The headline: LibJS at this pin is a Rust runtime
 
@@ -62,7 +62,7 @@ Link/dependency facts are upstream's manifests, verbatim in substance:
 | LibCrypto | **Not a LibJS dependency at this pin**: no LibCrypto in LibJS's CMake link lines or Cargo deps | Hash/HMAC closure open PR #192 (#186) on labelled EVP shim | Crypto enters via LibWeb (SubtleCrypto) and via entropy (below), not via LibJS. Do not block LibJS on OpenSSL |
 | LibAllocator / RustAllocator | `liballocator` dep of runtime + LibGC; `allocator` feature wires the global allocator | One shared native heap (#146), mixed std/C++ archive (#187) | Build without `allocator` feature, as #194 did; revisit only if GC block allocation needs allocator hooks |
 | LibCompress | `libcompress_rust` dep of runtime (brotli + flate2/zlib-rs, both `std`) | Nothing | Pure Rust, follows native std; check `std` surface it actually uses |
-| Third-party Rust | `bytemuck`, `foldhash`, `getrandom 0.4`, `hashbrown`, `indexmap`, `num-bigint/integer/traits`, `smallvec`, `wide`, `zmij`, `libc`; aarch64-only `fARM64` (JIT disassembly) | Native restricted std (#180/#187): no threads, no entropy, no filesystem, fail-closed randomness | `getrandom` and randomized hashing hit #174 (entropy device) head-on; `libc` crate has no r9 bindings — each use needs the `prepare.py`-style checked overlay or an upstream cfg |
+| Third-party Rust | `bytemuck`, `foldhash`, `getrandom 0.4`, `hashbrown`, `indexmap`, `num-bigint/integer/traits`, `smallvec`, `wide`, `zmij`, `libc`; aarch64-only `fARM64` (JIT disassembly) | Native restricted std (#180/#187): no threads, no filesystem; entropy landed in #201 (#174) | `getrandom` and randomized hashing must be wired to the #201 native entropy device (seeded path), never a predictable seed; `libc` crate has no r9 bindings — each use needs the `prepare.py`-style checked overlay or an upstream cfg |
 | Build-time | `flapc` (Flap interpreter generator, build-dep), `cc`, `ladybird_build_support`, cbindgen-generated embedding headers (`LibJS/Embedding/ABI.h`, `Layout.h`), generated `LibJS/Export.h`, JS clang plugin (`JSClangPlugin` in `LibJSHeaders`) | cbindgen header generation already proven for LibTextCodec (#194); host tools run on build machine | Flap generation must run as a recorded host step; clang plugin cannot run in r9's freestanding compile — headers must compile without it, which needs checking, not assuming |
 
 ## 3. OS/runtime assumptions vs r9
@@ -88,9 +88,9 @@ Link/dependency facts are upstream's manifests, verbatim in substance:
   `jit` feature. No shared mappings (multi-process GC sharing is out).
 - **Entropy.** `getrandom` is a direct runtime dep; `Math.random`,
   hash seeds and GC/ASLR-ish randomization need real entropy. r9
-  randomness is deliberately fail-closed today; #174 tracks the
-  native entropy device. LibJS cannot honestly run script that calls
-  `Math.random` before #174, and must not be given a predictable seed.
+  randomness was fail-closed until the native entropy device landed
+  in #201 (#174). LibJS `Math.random` must draw from that seeded
+  device, and must not be given a predictable seed.
 - **Clock/time.** Monotonic clock exists (AK adapter, #190); real UTC
   does not (upstream realtime API panics rather than fabricating).
   `Date.now()` needs the wall clock; timers need the LibCore event
@@ -139,20 +139,34 @@ reproducible probe (not wired into CI, not a guest proof):
 4. Prints the Rust dependency closure from the pinned manifests so
    the next slice's target (`libjs_parser` after #199) is explicit.
 
-Expected first failure, from the static closure (the script confirms
-it from the real log when run): **`LibJS/Export.h` is a generated
-header** (CMake `ladybird_generate_export_header`) and does not exist
-in the pinned tree. (`AK/Debug.h` generation is solved since #175.)
-After generated headers, the next categories are LibGC headers (not
-vendored) and std headers beyond r9's subset. None of these is
-stubbed: the probe reports them.
+Actual first failure, from running the probe against the
+checksum-verified pin (2026-12-29, clang++-23; Dot independently
+verified the same with clang++ 22.1.8): exactly one error —
+
+```
+Libraries/LibGC/CAPI.h:9:10: fatal error: 'LibGC/Export.h' file not found
+```
+
+via `Cell.cpp -> LibJS/Heap/Cell.h -> LibGC/Cell.h -> LibGC/CAPI.h`.
+`LibGC/Export.h` is a generated header absent from the pinned tree.
+The earlier static-closure prediction (`LibJS/Export.h` first) was
+wrong; all three manifest paths the probe prints
+(`Libraries/LibJS/ABI/Cargo.toml`, `Libraries/LibJS/Parser/Rust/Cargo.toml`,
+`Libraries/LibJS/Rust/Cargo.toml`) exist at the pin. After generated
+headers, the next categories are LibGC headers (not vendored) and std
+headers beyond r9's subset. None of these is stubbed: the probe
+reports them. The categoriser is regression-tested in CI against
+`tools/ladybird/libjs-probe-fixture.log` (`--self-test`); the full
+download/compile probe remains an explicitly optional
+expected-failure diagnostic.
 
 What would make a guest proof honest, in order:
 
 1. #199 `libunicode_rust` on native r9 (Dot).
 2. `libjs_parser` in the native-std probe graph, guest-exercising a
    real parse (the crate is designed to unit-test standalone).
-3. LibGC Rust API + cell allocation over #182 regions; entropy #174.
+3. LibGC Rust API + cell allocation over #182 regions; `getrandom`
+   wired to the #201 entropy device.
 4. `libjs_rust` without `jit`/`allocator`, single-threaded, running a
    script in the guest — that, not the C++ API, is "LibJS works".
 5. C++ API TUs + generated embedding headers for LibWeb embedding;
@@ -161,7 +175,8 @@ What would make a guest proof honest, in order:
 ## 5. Explicit non-claims
 
 - No LibJS code runs on r9 after this slice. No JS executes.
-- The probe script is documentation-grade until someone runs it and
-  pastes the categorised log into #197; it is not in CI.
+- The probe has been run and its actual categorised result is
+  recorded in §4; only its deterministic categoriser fixture runs in
+  CI, not the download/compile probe itself.
 - ICU is not ported, decided, or stubbed; Intl is unaddressed.
 - JIT is out of scope until executable VM regions exist.

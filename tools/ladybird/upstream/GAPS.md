@@ -159,7 +159,7 @@ gaps from this layer:
 ## LibJS at the pin (#197 audit)
 
 Full audit: `docs/ladybird-libjs-audit.md`; probe:
-`tools/ladybird/libjs-probe.sh` (documented, not in CI, vendors
+`tools/ladybird/libjs-probe.sh` (categoriser fixture in CI, vendors
 nothing). Headlines, so this file stays the one gap list:
 
 - LibJS at `0c23a87c` is a Rust runtime (`libjs_rust`, 481 files)
@@ -169,9 +169,11 @@ nothing). Headlines, so this file stays the one gap list:
   `libjs_parser` (`ak` + `libunicode_rust`). `libunicode_rust` is
   Dot/@codex's #199; LibRegex's Rust crates follow it.
 - The smallest C++ TU (`Heap/Cell.cpp`, 200 bytes) does not compile:
-  first blocker is generated `LibJS/Export.h` (absent from the tree;
-  `AK/Debug.h` generation is solved by #170 above), then unvendored
-  LibGC headers. The probe categorises these from the
+  first blocker, from actually running the probe at the verified pin,
+  is generated `LibGC/Export.h` (`Libraries/LibGC/CAPI.h:9:10: fatal
+  error: 'LibGC/Export.h' file not found`, via LibGC/Cell.h; absent
+  from the tree, `AK/Debug.h` generation is solved by #170 above),
+  then unvendored LibGC headers. The probe categorises these from the
   real compiler log; nothing is stubbed to pass it.
 - LibGC (18 C++ TUs + Rust) is on the critical path and unstarted;
   its Rust side pulls `crossbeam-deque` (threads, #143) and the C++
@@ -181,8 +183,9 @@ nothing). Headlines, so this file stays the one gap list:
   private and non-executable: **no JIT** until executable mappings
   exist; build `libjs_rust` without `jit` and without `allocator`
   (one shared heap, as #194).
-- `getrandom` is a direct runtime dep and r9 entropy is fail-closed
-  (#174): no honest `Math.random` before the entropy device.
+- `getrandom` is a direct runtime dep; the native entropy device
+  landed in #201 (#174), so `Math.random` must draw from its seeded
+  path, never a predictable seed.
 - LibCrypto is **not** a LibJS dependency at this pin (no CMake or
   Cargo edge); crypto arrives via LibWeb/entropy, not LibJS.
 - C++ LibUnicode links ICU (`i18n/uc/data`) and `LibJSHeaders`

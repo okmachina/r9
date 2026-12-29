@@ -1,0 +1,5 @@
+Libraries/LibGC/CAPI.h:9:10: fatal error: 'LibGC/Export.h' file not found
+Libraries/LibJS/Heap/Cell.h:12:10: fatal error: 'LibJS/Export.h' file not found
+AK/Vector.h:20:10: fatal error: 'concepts' file not found
+AK/String.h:15:10: fatal error: 'LibGC/Cell.h' file not found
+Libraries/LibJS/Heap/Cell.cpp:8:5: error: use of undeclared identifier 'Cell'

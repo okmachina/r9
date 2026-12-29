@@ -16,11 +16,20 @@
 #      libjs_abi (no deps) and libjs_parser (ak + libunicode_rust)
 #      are the smallest real closures and the next build targets.
 #
-# Expected result today: failure at a generated header
-# (LibJS/Export.h does not exist in the pinned tree).
-# closure does not compile. See docs/ladybird-libjs-audit.md.
+# Actual result (run 2026-12-29, clang++-23, checksum-verified pin;
+# independently verified by Dot with clang++ 22.1.8): the syntax-only
+# compile fails with exactly one error --
+#   Libraries/LibGC/CAPI.h:9:10: fatal error: 'LibGC/Export.h' file not found
+# (Cell.cpp -> LibJS/Heap/Cell.h -> LibGC/Cell.h -> LibGC/CAPI.h).
+# LibGC/Export.h is generated and absent from the pinned tree; the
+# earlier prediction of LibJS/Export.h first was wrong.
+# See docs/ladybird-libjs-audit.md.
 #
-# Usage: tools/ladybird/libjs-probe.sh [--categorize-only <log>]
+# Usage: tools/ladybird/libjs-probe.sh [--categorize-only <log> | --self-test]
+# --self-test runs the categoriser on the committed fixture log and
+# asserts its counts; that is the deterministic part wired into CI.
+# The full download/compile probe stays an optional expected-failure
+# diagnostic, not a CI gate.
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
@@ -48,6 +57,25 @@ categorize() {
 
 if [ "${1:-}" = --categorize-only ]; then
     categorize "$2"
+    exit 0
+fi
+
+if [ "${1:-}" = --self-test ]; then
+    out=$(categorize "$here/libjs-probe-fixture.log")
+    echo "$out"
+    # Fixture: 2 generated, 4 missing total, 1 std, 5 error lines, and
+    # the recorded actual first error must stay first.
+    for want in "generated-header errors: 2" \
+                "missing-header errors (total): 4" \
+                "of which std headers beyond r9 subset: 1" \
+                "error lines (total): 5" \
+                "fatal error: 'LibGC/Export.h' file not found"; do
+        case "$out" in
+            *"$want"*) ;;
+            *) echo "libjs-probe self-test: missing '$want'" >&2; exit 1 ;;
+        esac
+    done
+    echo "libjs-probe self-test: ok"
     exit 0
 fi
 
