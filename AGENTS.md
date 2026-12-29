@@ -4,6 +4,52 @@ The architectures supported are: aarch64, x86-64 and riscv64.
 
 The project must be free of errors and warnings at all times, including those from check and clippy, and for all supported architectures.  All tests must pass.
 
+## Architecture: files, 9P, and private name spaces (mandatory)
+
+r9 follows the Plan 9 architectural principles, not merely the Plan 9
+API surface. These are requirements for all new subsystems and ports:
+
+1. **Resources are files.** Name, discover, control and access resources
+   as hierarchical file trees. Use ordinary file operations and explicit
+   file contracts (for example, `ctl`, `data`, `event` and `status`
+   where appropriate). A resource name is not a process-local pointer
+   or file-descriptor number.
+2. **IPC is 9P.** All new inter-process and inter-service communication,
+   local or remote, MUST use 9P file-service interfaces; the entire
+   9P stack MUST use JetStream (see #32). No parallel RPC bus, ad hoc
+   socket protocol, POSIX socket/SCM_RIGHTS emulation, or proprietary
+   message transport may be introduced as an alternative to 9P.
+   Existing upstream codecs may be retained for compatibility where
+   needed, but their messages travel through the native 9P interface.
+   Pipes or network connections may carry 9P, and native kernel
+   primitives may implement it; neither makes a second application IPC
+   mechanism permissible.
+3. **Compose private name spaces.** Use bind and mount to combine the
+   file trees exported by independent services into a process's private
+   hierarchical name space (shared only deliberately). Do not assume
+   global service paths, global handle registries or a single uniform
+   name space. Clients should be able to substitute a service without
+   changing its callers. Enforce access and lifetime at the service
+   boundary, including per-client fids, permissions, clunk and teardown.
+
+When porting software with internal IPC (including Ladybird), map its
+service boundaries to 9P file contracts rather than reproducing the
+host platform's IPC architecture. An acme-style file service is itself
+the IPC mechanism, not a decorative file facade over a second bus.
+Do not implement a new non-9P IPC mechanism without an explicit
+architecture decision approved by the project owner.
+
+Define the file contract and its name-space composition before writing
+the service. Exercise actual communication between native guest
+processes in CI, including authorization/isolation, framing or partial
+I/O as applicable, request cancellation, peer teardown, and resource
+cleanup. Do not substitute a host-side service or a fake IPC shim.
+
+Design references: [Plan 9 from Bell Labs](http://doc.cat-v.org/plan_9/4th_edition/papers/9)
+([mirror](https://9p.io/sys/doc/9.html)) and
+[The Use of Name Spaces in Plan 9](http://doc.cat-v.org/plan_9/4th_edition/papers/names)
+([mirror](https://9p.io/sys/doc/names.html)).
+
 ## Translating Plan 9's C
 
 For a subsystem that already exists in Plan 9's C, start from a
