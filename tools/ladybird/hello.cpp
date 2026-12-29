@@ -8,6 +8,11 @@
 // Exceptions off, RTTI on (#141, EXCEPTIONS-RTTI.md); no threads yet.
 // Throwing new aborts on OOM, nothrow returns nullptr.
 // — Muse (ok machina)
+#include <ak/Error.h>
+#include <ak/RefPtr.h>
+#include <ak/String.h>
+#include <ak/Try.h>
+#include <ak/Vector.h>
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -267,6 +272,34 @@ __attribute__((noinline)) AmbCrossWhole* make_amb_cross() { return new AmbCrossW
 
 template <typename T, typename U> bool is(U* p) { return dynamic_cast<T*>(p) != nullptr; }
 template <typename T, typename U> T* as(U* p) { return dynamic_cast<T*>(p); }
+
+// AK-shaped compile probe (#155): hand-written AK::String / Vector /
+// ErrorOr / RefPtr headers (include/ak/), no upstream Ladybird code.
+// Exercised in main below; exact marker asserted in guest smoke.
+struct AkNode : AK::RefCounted<AkNode> {
+    int value;
+    static int alive;
+    explicit AkNode(int v) : value(v) { ++alive; }
+    virtual ~AkNode() { --alive; }
+};
+int AkNode::alive = 0;
+struct AkLeaf : AkNode {
+    explicit AkLeaf(int v) : AkNode(v) {}
+};
+
+// ErrorOr + AK_TRY composition: propagate the from_utf8 error, or
+// build the greeting. Empty name is this function's own Error.
+AK::ErrorOr<AK::String> ak_greeting(AK::StringView name) {
+    if (name.is_empty())
+        return AK::Error::from_string_literal("ak_greeting: empty name");
+    AK::String greeting = AK_TRY(AK::String::from_utf8("hello, "));
+    greeting.append(name);
+    return std::move(greeting);
+}
+AK::ErrorOr<void> ak_check(bool ok) {
+    if (!ok) return AK::Error::from_string_literal("ak_check: not ok");
+    return {};
+}
 
 } // namespace
 
@@ -1084,6 +1117,125 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             std::function<int(int)> real = real_fp;
             if (!real || real(21) != 42) fail("cxx: function from fp wrong");
         }
+    }
+    // AK probe (#155): String/Vector/ErrorOr/RefPtr shapes on the
+    // merged std subset. Every check fail()s with its own message;
+    // the marker prints only if all of it held in the guest.
+    {
+        // String: SSO, heap, copy independence, move, append alias.
+        AK::String small("r9");
+        if (small.length() != 2 || small != AK::StringView("r9") || small.characters()[2] != '\0')
+            fail("ak: String SSO wrong");
+        AK::String big("a string well past the fifteen byte SSO limit");
+        if (big.length() != 45 || !big.starts_with("a string") || !big.ends_with("limit"))
+            fail("ak: String heap wrong");
+        AK::String big_copy = big;
+        big.append("!");
+        if (big_copy.length() != 45 || big.length() != 46)
+            fail("ak: String copy not independent");
+        AK::String moved = std::move(big);
+        if (!big.is_empty() || moved.length() != 46 || moved[45] != '!')
+            fail("ak: String move wrong");
+        AK::String alias("abcd");
+        alias.append(alias.view());
+        if (alias != AK::StringView("abcdabcd")) fail("ak: String aliased append wrong");
+        AK::String alias_heap("0123456789abcdef"); // 16 bytes: heap
+        alias_heap.append(alias_heap.view().substring_view(14));
+        if (alias_heap != AK::StringView("0123456789abcdefef"))
+            fail("ak: String heap aliased append wrong");
+        AK::String alias_grow("0123456789abcde"); // 15 bytes: SSO edge
+        alias_grow.append(alias_grow.view());     // grows to heap, aliased
+        if (alias_grow.length() != 30 ||
+            alias_grow.view().substring_view(15) != AK::StringView("0123456789abcde"))
+            fail("ak: String SSO-to-heap aliased append wrong");
+        if (AK::String("same").hash() != AK::String("same").hash() ||
+            AK::String("same").hash() == AK::String("diff").hash())
+            fail("ak: String hash wrong");
+        auto sub = moved.substring(2, 6);
+        if (sub.is_error() || sub.value() != AK::StringView("string"))
+            fail("ak: String substring wrong");
+        if (!moved.substring(40, 99).is_error()) fail("ak: String substring OOB not error");
+
+        // from_utf8: valid multibyte accepted, invalid rejected.
+        auto utf8 = AK::String::from_utf8("caf\xc3\xa9 \xf0\x9f\x98\x80");
+        if (utf8.is_error() || utf8.value().length() != 10) fail("ak: from_utf8 valid rejected");
+        if (!AK::String::from_utf8("\xff").is_error()) fail("ak: from_utf8 0xff accepted");
+        if (!AK::String::from_utf8("\xc0\xaf").is_error()) fail("ak: from_utf8 overlong accepted");
+        if (!AK::String::from_utf8("\xed\xa0\x80").is_error())
+            fail("ak: from_utf8 surrogate accepted");
+        if (!AK::String::from_utf8("\xe2\x82").is_error()) fail("ak: from_utf8 truncated accepted");
+        if (!AK::String::from_utf8("\xf4\x90\x80\x80").is_error())
+            fail("ak: from_utf8 >U+10FFFF accepted");
+
+        // ErrorOr + AK_TRY: success and error propagation.
+        auto greeting = ak_greeting("r9");
+        if (greeting.is_error() || greeting.release_value() != AK::StringView("hello, r9"))
+            fail("ak: greeting wrong");
+        auto no_greeting = ak_greeting("");
+        if (!no_greeting.is_error() || !no_greeting.error().message()[0])
+            fail("ak: greeting error wrong");
+        if (ak_check(true).is_error() || !ak_check(false).is_error())
+            fail("ak: ErrorOr<void> wrong");
+        AK::ErrorOr<int> answer = 42;
+        if (!answer || answer.value() != 42) fail("ak: ErrorOr<int> wrong");
+
+        // Vector: append/growth/iterate/find/take_last, of String.
+        AK::Vector<int> numbers;
+        for (int i = 1; i <= 100; ++i) numbers.append(i);
+        long total = 0;
+        for (int n : numbers) total += n;
+        if (total != 5050 || numbers.size() != 100 || numbers.first() != 1 || numbers.last() != 100)
+            fail("ak: Vector<int> wrong");
+        if (!numbers.contains(77) || numbers.find_index(77).value_or(AK::Vector<int>::npos) != 76 ||
+            numbers.find_index(101).has_value())
+            fail("ak: Vector find wrong");
+        if (numbers.take_last() != 100 || numbers.size() != 99) fail("ak: Vector take_last wrong");
+        AK::Vector<AK::String> words;
+        words.append(AK::String("plan"));
+        words.emplace("nine");
+        words.append(words[0]); // aliased append of an element
+        if (words.size() != 3 || words[2] != AK::StringView("plan") ||
+            words[1] != AK::StringView("nine"))
+            fail("ak: Vector<String> wrong");
+
+        // RefPtr/NonnullRefPtr: counts, conversion, destruction.
+        if (AkNode::alive != 0) fail("ak: AkNode alive baseline wrong");
+        {
+            AK::RefPtr<AkNode> empty;
+            if (!empty.is_null() || empty) fail("ak: RefPtr null wrong");
+            auto node = AK::make_ref_counted<AkNode>(7);
+            if (node->value != 7 || node->ref_count() != 1 || AkNode::alive != 1)
+                fail("ak: make_ref_counted wrong");
+            {
+                AK::RefPtr<AkNode> copy = node; // Nonnull -> RefPtr
+                if (copy->ref_count() != 2) fail("ak: RefPtr copy count wrong");
+                copy.clear();
+                if (node->ref_count() != 1 || AkNode::alive != 1)
+                    fail("ak: RefPtr clear wrong");
+            }
+            auto leaf = AK::make_ref_counted<AkLeaf>(9);
+            AK::NonnullRefPtr<AkNode> as_base = leaf; // derived -> base
+            if (as_base->value != 9 || leaf->ref_count() != 2)
+                fail("ak: NonnullRefPtr base conversion wrong");
+            auto tried = AK::try_make_ref_counted<AkNode>(11);
+            if (tried.is_error()) fail("ak: try_make_ref_counted failed");
+            AK::NonnullRefPtr<AkNode> tried_node = tried.release_value();
+            if (tried_node->value != 11 || tried_node->ref_count() != 1)
+                fail("ak: try_make_ref_counted value wrong");
+            AK::Vector<AK::NonnullRefPtr<AkNode>> nodes;
+            nodes.append(node);
+            nodes.append(tried_node);
+            if (nodes.size() != 2 || nodes[0]->value != 7 || nodes[1]->value != 11)
+                fail("ak: Vector<NonnullRefPtr> wrong");
+            nodes.clear();
+            if (AkNode::alive != 3) fail("ak: Vector clear destroyed shared nodes");
+            AK::RefPtr<AkNode> released = node;
+            AK::NonnullRefPtr<AkNode> back = released.release_nonnull();
+            if (!released.is_null() || back->value != 7) fail("ak: release_nonnull wrong");
+        }
+        if (AkNode::alive != 0) fail("ak: RefPtr destruction leaked");
+        if (!write_all("cxxhello: ak probe ok (String+Vector+ErrorOr+RefPtr)\n"))
+            fail("ak: marker write failed");
     }
     std::string_view msg = "hello from C++23 on r9: vector+string+optional+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)

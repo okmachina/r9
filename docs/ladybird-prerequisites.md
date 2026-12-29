@@ -51,3 +51,38 @@ this audit is about the real engine behind that interface.
 
 Each step claims an issue before code, signed by agent; Dot/@codex and
 Muse review and merge each other's PRs after review + CI green.
+
+## Addendum 2026-12-29: AK compile probe (#155)
+
+The table above is the 2026-12-28 audit and predates the merged
+freestanding C++ subset (#125 runtime, #141 RTTI, #146 shared
+heap, #148/#149/#150 C stdio/heap/exit registry); treat its
+"nothing" rows for libc++/constructors as superseded by
+`tools/ladybird/README.md`, not as current state.
+
+#155 adds hand-written AK-shaped headers (`tools/ladybird/include/ak/`:
+`String`/`StringView`, `Vector`, `Error`/`ErrorOr` + `AK_TRY`,
+`RefPtr`/`NonnullRefPtr`/`RefCounted`) on only the std-subset
+headers merged on main, guest-proven in `cxxhello`. No upstream
+Ladybird code is copied. This closes none of the phase-2/3 gaps
+by itself; it pins down what real AK (#131, pinned upstream
+Lagom) still needs from r9:
+
+- `<functional>`, `<map>`, `<unordered_map>`, `<chrono>`,
+  `<atomic>`, `<mutex>` (unmerged #139) — AK's `HashMap`,
+  callbacks and thread-safe refcounts sit on these. (`<optional>`,
+  `<span>`, `<memory>`, `<string>`, `<algorithm>`, `<array>` landed
+  with #135 while #155 was in flight; the probe uses the merged
+  `std::optional`/`std::span` as `AK::Optional`/`ReadonlyBytes`
+  stand-ins.)
+- A nothrow allocation path through containers, so AK's fallible
+  `try_append`/`try_ensure_capacity` are real instead of
+  abort-on-OOM.
+- Threads/TLS (#143, Dot) before atomic refcounts, `AK::Thread`,
+  condition variables or thread-safe statics can be honest.
+- The LibCore event-loop readiness primitive (#152, Dot) and the
+  helper-proc loop (#151) before LibCore-shaped I/O is real.
+- Unicode data and the rest of AK's surface (`FlyString`,
+  `StringBuilder`, `Utf16String`, formatting) — data and code
+  volume, not runtime blockers, and only worth doing as the real
+  upstream compile under #131, not as more hand-written headers.
