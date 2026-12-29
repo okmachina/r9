@@ -1,29 +1,94 @@
 // Freestanding C++ subset for r9 (#170): C header in std::, hand-written wrapper, not libc++.
+// Float overloads (#236 review): std::sin(float) etc. must return float
+// and route to the native f32 provider (sinf), never widen to double and
+// cast back -- that reproduced the nextafterf adjacency bug through
+// std::nextafter(float, float). Long-double and mixed-type overloads
+// are deliberately absent: this subset is float + double only.
 #pragma once
 #include <math.h>
 namespace std {
-using ::acos; using ::acosf; using ::asin; using ::asinf;
-using ::atan; using ::atanf; using ::atan2; using ::atan2f;
-using ::cos; using ::cosf; using ::sin; using ::sinf;
-using ::tan; using ::tanf; using ::cosh; using ::coshf;
-using ::sinh; using ::sinhf; using ::tanh; using ::tanhf;
-using ::acosh; using ::acoshf; using ::asinh; using ::asinhf;
-using ::atanh; using ::atanhf; using ::exp; using ::expf;
-using ::exp2; using ::exp2f; using ::expm1; using ::expm1f;
-using ::log; using ::logf; using ::log10; using ::log10f;
-using ::log2; using ::log2f; using ::log1p; using ::log1pf;
-using ::pow; using ::powf; using ::sqrt; using ::sqrtf;
-using ::cbrt; using ::cbrtf; using ::hypot; using ::hypotf;
-using ::ceil; using ::ceilf; using ::floor; using ::floorf;
-using ::trunc; using ::truncf; using ::round; using ::roundf;
-using ::rint; using ::rintf; using ::nearbyint;
-using ::fabs; using ::fabsf; using ::fmod; using ::fmodf;
+using ::acos; using ::acosf;
+using ::asin; using ::asinf;
+using ::atan; using ::atanf;
+using ::cbrt; using ::cbrtf;
+using ::cos; using ::cosf;
+using ::cosh; using ::coshf;
+using ::exp; using ::expf;
+using ::exp2; using ::exp2f;
+using ::expm1; using ::expm1f;
+using ::log; using ::logf;
+using ::log10; using ::log10f;
+using ::log1p; using ::log1pf;
+using ::log2; using ::log2f;
+using ::sin; using ::sinf;
+using ::sinh; using ::sinhf;
+using ::tan; using ::tanf;
+using ::tanh; using ::tanhf;
+using ::acosh; using ::acoshf;
+using ::asinh; using ::asinhf;
+using ::atanh; using ::atanhf;
+using ::sqrt; using ::sqrtf;
+using ::ceil; using ::ceilf;
+using ::floor; using ::floorf;
+using ::trunc; using ::truncf;
+using ::round; using ::roundf;
+using ::rint; using ::rintf;
+using ::nearbyint; using ::nearbyintf;
+using ::fabs; using ::fabsf;
+using ::atan2; using ::atan2f;
+using ::pow; using ::powf;
+using ::hypot; using ::hypotf;
+using ::fmod; using ::fmodf;
 using ::remainder; using ::remainderf;
 using ::copysign; using ::copysignf;
-using ::fmax; using ::fmaxf; using ::fmin; using ::fminf;
-using ::fdim; using ::fdimf; using ::nextafter; using ::nextafterf;
-using ::scalbn; using ::scalbnf; using ::ldexp; using ::frexp;
-using ::modf; using ::modff;
+using ::fmax; using ::fmaxf;
+using ::fmin; using ::fminf;
+using ::fdim; using ::fdimf;
+using ::nextafter; using ::nextafterf;
+using ::scalbn; using ::scalbnf; using ::ldexp; using ::ldexpf;
+using ::frexp; using ::frexpf; using ::modf; using ::modff;
+inline float acos(float x) { return ::acosf(x); }
+inline float asin(float x) { return ::asinf(x); }
+inline float atan(float x) { return ::atanf(x); }
+inline float cbrt(float x) { return ::cbrtf(x); }
+inline float cos(float x) { return ::cosf(x); }
+inline float cosh(float x) { return ::coshf(x); }
+inline float exp(float x) { return ::expf(x); }
+inline float exp2(float x) { return ::exp2f(x); }
+inline float expm1(float x) { return ::expm1f(x); }
+inline float log(float x) { return ::logf(x); }
+inline float log10(float x) { return ::log10f(x); }
+inline float log1p(float x) { return ::log1pf(x); }
+inline float log2(float x) { return ::log2f(x); }
+inline float sin(float x) { return ::sinf(x); }
+inline float sinh(float x) { return ::sinhf(x); }
+inline float tan(float x) { return ::tanf(x); }
+inline float tanh(float x) { return ::tanhf(x); }
+inline float acosh(float x) { return ::acoshf(x); }
+inline float asinh(float x) { return ::asinhf(x); }
+inline float atanh(float x) { return ::atanhf(x); }
+inline float sqrt(float x) { return ::sqrtf(x); }
+inline float ceil(float x) { return ::ceilf(x); }
+inline float floor(float x) { return ::floorf(x); }
+inline float trunc(float x) { return ::truncf(x); }
+inline float round(float x) { return ::roundf(x); }
+inline float rint(float x) { return ::rintf(x); }
+inline float nearbyint(float x) { return ::nearbyintf(x); }
+inline float fabs(float x) { return ::fabsf(x); }
+inline float atan2(float x, float y) { return ::atan2f(x, y); }
+inline float pow(float x, float y) { return ::powf(x, y); }
+inline float hypot(float x, float y) { return ::hypotf(x, y); }
+inline float fmod(float x, float y) { return ::fmodf(x, y); }
+inline float remainder(float x, float y) { return ::remainderf(x, y); }
+inline float copysign(float x, float y) { return ::copysignf(x, y); }
+inline float fmax(float x, float y) { return ::fmaxf(x, y); }
+inline float fmin(float x, float y) { return ::fminf(x, y); }
+inline float fdim(float x, float y) { return ::fdimf(x, y); }
+inline float nextafter(float x, float y) { return ::nextafterf(x, y); }
+inline float scalbn(float x, int n) { return ::scalbnf(x, n); }
+inline float ldexp(float x, int n) { return ::ldexpf(x, n); }
+inline float frexp(float x, int* e) { return ::frexpf(x, e); }
+inline float modf(float x, float* i) { return ::modff(x, i); }
 inline double abs(double x) { return ::fabs(x); }
 inline float abs(float x) { return ::fabsf(x); }
 } // namespace std

@@ -356,6 +356,12 @@ unsafe extern "C" fn sincos(x: f64, sin_value: *mut f64, cos_value: *mut f64) {
     unsafe { ladybird_math_sincos(x, sin_value, cos_value) }
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn sincosf(x: f32, sin_value: *mut f32, cos_value: *mut f32) {
+    // SAFETY: same contract as ladybird_math_sincosf.
+    unsafe { ladybird_math_sincosf(x, sin_value, cos_value) }
+}
+
 // The rest of the plain C99 surface AK and LibGfx reach for
 // through <cmath>/<math.h>: rounding, classification helpers and
 // the remaining transcendentals r9-libc implements. No
@@ -419,6 +425,11 @@ extern "C" fn nearbyint(x: f64) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn nearbyintf(x: f32) -> f32 {
+    libc::rintf(x)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn sqrtf(x: f32) -> f32 {
     libc::sqrtf(x)
 }
@@ -439,8 +450,21 @@ extern "C" fn ldexp(x: f64, n: c_int) -> f64 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn ldexpf(x: f32, n: c_int) -> f32 {
+    libc::ldexpf(x, n)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn frexp(x: f64, exponent: *mut c_int) -> f64 {
     let (fraction, e) = libc::frexp(x);
+    // SAFETY: caller supplies room for one int.
+    unsafe { exponent.write(e) };
+    fraction
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn frexpf(x: f32, exponent: *mut c_int) -> f32 {
+    let (fraction, e) = libc::frexpf(x);
     // SAFETY: caller supplies room for one int.
     unsafe { exponent.write(e) };
     fraction

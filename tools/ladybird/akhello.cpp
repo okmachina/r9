@@ -70,7 +70,9 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 #include <errno.h>
 #include <limits>
 #include <AK/Math.h>
+#include <cmath>
 #include <math.h>
+#include <type_traits>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1257,6 +1259,44 @@ extern "C" void main(int, char const* const*)
         expect(near(aks, 0.8414709848078965) && near(akc, 0.5403023058681398),
             "AK::sincos wrong");
     }
+        // <cmath> float overloads (#236 review): std::nextafter(float,
+        // float) must return float and step one float ulp through the
+        // native f32 provider, not widen to double and cast back
+        // (which returned its input). Compile-time return types plus
+        // runtime-fed values so nothing const-folds.
+        static_assert(std::is_same_v<decltype(std::nextafter(1.0f, 2.0f)), float>);
+        static_assert(std::is_same_v<decltype(std::sin(1.0f)), float>);
+        static_assert(std::is_same_v<decltype(std::pow(2.0f, 0.5f)), float>);
+        static_assert(std::is_same_v<decltype(std::floor(-1.5f)), float>);
+        static_assert(std::is_same_v<decltype(std::scalbn(1.5f, 3)), float>);
+        static_assert(std::is_same_v<decltype(std::sin(1.0)), double>);
+        {
+            volatile float one_f = 1.0f;
+            volatile float two_f = 2.0f;
+            volatile float zero_f = 0.0f;
+            float stepped = std::nextafter(one_f, two_f);
+            u32 stepped_bits = 0;
+            __builtin_memcpy(&stepped_bits, &stepped, sizeof(stepped_bits));
+            expect(stepped_bits == 0x3f800001u, "std::nextafter(float) not one float ulp");
+            float stepped_down = std::nextafter(one_f, zero_f);
+            __builtin_memcpy(&stepped_bits, &stepped_down, sizeof(stepped_bits));
+            expect(stepped_bits == 0x3f7fffffu, "std::nextafter(float) down not adjacent");
+            expect(fabsf(std::sin(one_f) - 0.84147096f) < 1e-6f, "std::sin(float) wrong");
+            expect(std::floor(-1.5f) == -2.0f && std::ceil(-1.5f) == -1.0f
+                    && std::nearbyint(2.5f) == 2.0f && std::rint(2.5f) == 2.0f,
+                "std:: rounding float overloads wrong");
+            expect(std::pow(two_f, 10.0f) == 1024.0f && std::fmod(5.0f, 3.0f) == 2.0f
+                    && std::hypot(3.0f, 4.0f) == 5.0f,
+                "std:: binary float overloads wrong");
+            expect(std::scalbn(1.5f, 3) == 12.0f && std::ldexp(1.5f, 3) == 12.0f,
+                "std::scalbn/ldexp float overloads wrong");
+            int frexp_e = 0;
+            expect(std::frexp(12.0f, &frexp_e) == 0.75f && frexp_e == 4,
+                "std::frexp(float) wrong");
+            float modf_i = 0.0f;
+            expect(std::modf(-1.25f, &modf_i) == -0.25f && modf_i == -1.0f,
+                "std::modf(float) wrong");
+        }
     print_line("akhello: ladybird_math transcendentals + libm surface ok (pinned libm provider, float variants)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");

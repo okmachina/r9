@@ -680,7 +680,12 @@ Honest limits:
   ln1p identity and a known value instead.
 - Float variants are the provider's native f32 functions, not
   double-computed-and-cast: no double rounding, and
-  nextafterf steps exactly one float ulp.
+  nextafterf steps exactly one float ulp. The freestanding
+  `<cmath>` subset carries matching float overloads
+  (`std::nextafter(float, float)` returns float and steps one
+  float ulp, asserted in akhello with compile-time return-type
+  checks and runtime-fed values); long-double and mixed-type
+  overloads are deliberately absent.
 - Domain errors return NaN, overflow infinity, underflow zero
   or subnormal, but errno is not set and no fenv flags exist;
   code that checks errno after a math call (AK does not, at the
