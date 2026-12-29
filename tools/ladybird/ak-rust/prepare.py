@@ -48,10 +48,11 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
+(probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
 (probe / "Cargo.toml").write_text(f'''[package]
 name = "r9_ak_probe"
 version = "0.1.0"
@@ -61,6 +62,8 @@ ak = {{ path = "../AK/Rust" }}
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
 libjs_abi = {{ path = "../Libraries/LibJS/ABI" }}
+liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
+getrandom = "=0.4.2"
 # ICU provider's debug fallback pulls std::eprintln on non-none targets.
 # Select its real no_std log facade instead, retaining debug assertions.
 icu_provider = {{ version = "=2.4.0", default-features = false, features = ["logging"] }}
@@ -78,6 +81,36 @@ replace(source / "Libraries/LibHTTP/Rust/src/lib.rs", '// The unit tests link th
 # Optional LibURL is resolved (not built) by Cargo; inherit workspace lints
 # as the other pinned members do instead of leaving a manifest warning.
 replace(source / "Libraries/LibURL/Rust/Cargo.toml", 'ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }', 'ladybird_build_support = { path = "../../../Meta/RustBuildSupport" }\n\n[lints]\nworkspace = true')
+# The actual target crates use only the no_std APIs of these dependencies.
+# Retain alloc for memchr's owned searchers, not host OS detection.
+for name, version in [("arrayvec", "0.7"), ("simdutf8", "0.1.5"), ("wide", "1.8")]:
+    replace(source / "Libraries/LibURL/Rust/Cargo.toml", f'{name} = "{version}"',
+            f'{name} = {{ version = "{version}", default-features = false }}')
+for member in ["LibURL", "LibRegex"]:
+    replace(source / f"Libraries/{member}/Rust/Cargo.toml", 'memchr = "2"',
+            'memchr = { version = "2", default-features = false, features = ["alloc"] }')
+# Mechanical compatibility with r9's newer Clippy; preserve algorithms.
+url_src = source / "Libraries/LibURL/Rust/src"
+replace(url_src / "ffi/origin.rs", "        });\n    })\n}", "        });\n    });\n}")
+for statement in [
+    'modify_url(url, ctx, on_complete, |url| url.set_username(username.borrow()));',
+    'modify_url(url, ctx, on_complete, |url| url.set_password(password.borrow()));',
+    'modify_url(url, ctx, on_complete, |url| url.set_port(has_port.then_some(port)));',
+    'modify_url(url, ctx, on_complete, |url| url.set_query(query.borrow()));',
+    'modify_url(url, ctx, on_complete, |url| url.set_fragment(fragment.borrow()));',
+]:
+    replace(url_src / "ffi/url.rs", statement + "\n    })", statement + "\n    });")
+for statement in [
+    'url.set_scheme(scheme.borrow().unwrap_or(""))',
+    'url.set_host(kind, host.borrow().unwrap_or(""))',
+    'url.set_path(segments.iter().map(|segment| segment.borrow().unwrap_or("")))',
+    'url.set_opaque_path(path.borrow().unwrap_or(""))',
+]:
+    replace(url_src / "ffi/url.rs", statement + "\n        });\n    })", statement + ";\n        });\n    });")
+replace(url_src / "url/parser/network.rs", "std::ptr::eq(host, &authority[..host_len])", "std::ptr::eq(host, &raw const authority[..host_len])")
+replace(url_src / "url/parser/path.rs", "segments & segments.wrapping_neg()", "segments.isolate_lowest_one()")
+replace(source / "Libraries/LibURL/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
+replace(source / "Libraries/LibRegex/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
 replace(source / "Libraries/LibCrypto/Rust/src/lib.rs", 'use core::ffi::{CStr, c_int, c_uint};', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\nuse core::ffi::{CStr, c_int, c_uint};')
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
@@ -89,6 +122,7 @@ replace(source / "Libraries/LibTextCodec/Rust/src/lib.rs", '#[cfg(feature = "all
 panic = source / "Libraries/RustPanic.rs"
 replace(panic, '    fn ladybird_rust_panic_will_abort();', '    #[cfg(not(all(target_os = "r9", panic = "abort")))]\n    fn ladybird_rust_panic_will_abort();')
 replace(panic, '#[allow(dead_code)]\npub fn abort_on_panic', '''#[cfg(all(target_os = "r9", panic = "abort"))]
+#[allow(dead_code)]
 pub fn abort_on_panic<F: FnOnce() -> R, R>(f: F) -> R { f() }
 
 #[cfg(not(all(target_os = "r9", panic = "abort")))]

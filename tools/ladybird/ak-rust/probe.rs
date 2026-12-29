@@ -6,6 +6,9 @@ use ak::{
 };
 use r9_native as _;
 
+#[path = "getrandom-r9.rs"]
+mod getrandom_backend;
+
 fn main() {
     assert_eq!(address_space_size(), 1usize << 47);
     let mut zone = Zone::new(16 << 20, c"r9-ak-zone");
@@ -134,6 +137,7 @@ fn main() {
     println!(
         "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok"
     );
+    url_probe();
     http_probe();
     println!("r9 actual LibHTTP Rust: header callbacks, framing and range FFI ok");
     println!(
@@ -354,4 +358,66 @@ fn http_probe() {
             (b"x-r9".to_vec(), b"a, b".to_vec()),
         ]
     );
+}
+
+// The host parser and browser origins are actual pinned upstream Rust code.
+// No C++ BlobURL, public suffix, or file-origin policy hooks are implemented.
+fn url_probe() {
+    use liburl_rust::{
+        origin::{OpaqueOriginKind, Origin},
+        url::{HostKind, parse_host},
+    };
+    for (input, kind, expected) in [
+        ("EXAMPLE.COM", HostKind::Domain, "example.com"),
+        ("bücher.example", HostKind::Domain, "xn--bcher-kva.example"),
+        ("127.1", HostKind::Ipv4, "127.0.0.1"),
+        ("[2001:0db8::1]", HostKind::Ipv6, "[2001:db8::1]"),
+    ] {
+        let host = parse_host(std::hint::black_box(input)).expect("actual upstream host parser");
+        assert_eq!(host.kind, kind);
+        assert_eq!(host.serialization, expected);
+    }
+    assert!(parse_host("exa mple.com").is_none());
+    assert!(parse_host("[::g]").is_none());
+    assert!(parse_host("256.0.0.1").is_none());
+    println!("r9 actual LibURL Rust: IDNA, IPv4, IPv6 and invalid hosts ok");
+
+    let mut probe = [0u8; 16];
+    if getrandom::fill(&mut probe).is_ok() {
+        let first = Origin::new_opaque(OpaqueOriginKind::Standard);
+        let second = Origin::new_opaque(OpaqueOriginKind::Standard);
+        assert!(first.is_opaque() && second.is_opaque());
+        assert!(!first.is_same_origin(&second));
+        assert!(first.is_same_origin(&first.clone()));
+        assert_eq!(first.serialize(), "null");
+        println!("r9 actual LibURL Rust: seeded unique opaque origins ok");
+    } else {
+        // The real upstream constructor must reject a missing CSPRNG.
+        let pid = r9_native::fork();
+        assert!(pid >= 0);
+        if pid == 0 {
+            println!("r9 actual LibURL Rust: requesting unseeded opaque origin");
+            // The upstream constructor intentionally panics on missing entropy.
+            // Recognize only that panic at its pinned source, keeping the default
+            // hook for every unexpected panic (the smoke runner rejects those).
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if info.location().is_some_and(|l| l.file().ends_with("LibURL/Rust/src/origin.rs"))
+                    && info
+                        .payload_as_str()
+                        .is_some_and(|s| s.starts_with("the platform CSPRNG fills buffers:"))
+                {
+                    println!("r9 actual LibURL Rust: CSPRNG failure confirmed");
+                } else {
+                    default_hook(info);
+                }
+            }));
+            std::hint::black_box(Origin::new_opaque(OpaqueOriginKind::Standard));
+            r9_native::exits("opaque origin incorrectly succeeded");
+        }
+        let waited = r9_native::wait().expect("unseeded origin child wait");
+        assert_eq!(waited.pid, pid);
+        assert_eq!(waited.msg(), format!("stdak {pid}: std program error").as_bytes());
+        println!("r9 actual LibURL Rust: unseeded opaque origin rejected");
+    }
 }

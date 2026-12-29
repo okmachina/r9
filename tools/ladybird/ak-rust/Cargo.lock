@@ -627,10 +627,12 @@ name = "r9_ak_probe"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "getrandom",
  "icu_provider",
  "libhttp_rust",
  "libjs_abi",
  "libunicode_rust",
+ "liburl_rust",
  "r9-libc",
 ]
 

@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -57,7 +57,7 @@ unset LADYBIRD_STATIC_FLY_STRINGS LADYBIRD_LINKS_AK LADYBIRD_BUILDS_AK
 python3 - "$cache/native-rust-build.json" <<'PYTHON'
 import json, sys
 from pathlib import Path
-items = {"libunicode_rust": [], "libhttp_rust": []}
+items = {"libunicode_rust": [], "libhttp_rust": [], "liburl_rust": []}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
     if entry.get("reason") == "build-script-executed":
@@ -67,6 +67,7 @@ for line in Path(sys.argv[1]).read_text().splitlines():
 for name, symbols in {
     "libunicode_rust": ("icu_iso_date_to_calendar_date", "icu_calendar_date_to_iso_date"),
     "libhttp_rust": ("http_is_token", "http_header_list_extract_length"),
+    "liburl_rust": ("rust_url_parse_host", "rust_url_basic_parse"),
 }.items():
     headers = items[name]
     assert len(headers) == 1 and headers[0].is_file(), (name, headers)
@@ -75,7 +76,7 @@ for name, symbols in {
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p libjs_abi -p r9_ak_probe \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p ak -p libunicode_rust -p libcrypto_rust -p libhttp_rust -p liburl_rust -p libregex_compiler -p libregex_rust -p libjs_abi -p r9_ak_probe \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cp "$CARGO_TARGET_DIR/aarch64-unknown-r9/debug/r9_ak_probe" "$cache/stdak.tmp"
@@ -84,9 +85,14 @@ grep -q "Type:.*EXEC" "$cache/stdak.readelf"
 grep -q "Machine:.*AArch64" "$cache/stdak.readelf"
 grep -q "LOAD" "$cache/stdak.readelf"
 readelf -sW "$cache/stdak.tmp" > "$cache/stdak.symbols"
-for symbol in _start main icu_iso_date_to_calendar_date icu_calendar_date_to_iso_date http_is_token http_extract_header_values http_header_list_extract_length http_parse_single_range_header_value http_header_list_sort_and_combine; do
+for symbol in _start main __getrandom_v03_custom icu_iso_date_to_calendar_date icu_calendar_date_to_iso_date http_is_token http_extract_header_values http_header_list_extract_length http_parse_single_range_header_value http_header_list_sort_and_combine; do
     awk -v symbol="$symbol" '$8 == symbol && $7 != "UND" { n++ } END { exit n != 1 }' "$cache/stdak.symbols"
 done
+# A pure Rust host/origin probe must not invent the C++ URL policy/BlobURL hooks.
+if grep -Eq ' (url_rust_file_scheme_urls_have_tuple_origins|url_rust_registrable_domain|url_rust_blob_url_entry_[a-z_]+)$' "$cache/stdak.symbols"; then
+    echo "unexpected C++ URL policy or BlobURL hook symbols in native probe" >&2
+    exit 1
+fi
 # This is deliberately the header closure, not a crypto or SQLite port.
 if grep -Eq ' (EVP_|OPENSSL_|RAND_|CRYPTO_|sqlite3_)' "$cache/stdak.symbols"; then
     echo "unexpected crypto/SQLite symbols in HTTP header fixture" >&2

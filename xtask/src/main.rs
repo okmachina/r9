@@ -1664,6 +1664,35 @@ impl SmokeStep {
         {
             Some("actual LibUnicode Rust guest smoke did not complete".to_string())
         } else if self.std_smoke
+            && (!before(
+                "r9 actual LibURL Rust: IDNA, IPv4, IPv6 and invalid hosts ok",
+                "stdak: exited",
+            ) || if self.entropy_smoke {
+                !before(
+                    "r9 actual LibURL Rust: IDNA, IPv4, IPv6 and invalid hosts ok",
+                    "r9 actual LibURL Rust: seeded unique opaque origins ok",
+                ) || !before(
+                    "r9 actual LibURL Rust: seeded unique opaque origins ok",
+                    "stdak: exited",
+                ) || has("r9 actual LibURL Rust: unseeded opaque origin rejected")
+            } else {
+                !before(
+                    "r9 actual LibURL Rust: IDNA, IPv4, IPv6 and invalid hosts ok",
+                    "r9 actual LibURL Rust: requesting unseeded opaque origin",
+                ) || !before(
+                    "r9 actual LibURL Rust: requesting unseeded opaque origin",
+                    "r9 actual LibURL Rust: CSPRNG failure confirmed",
+                ) || !before(
+                    "r9 actual LibURL Rust: CSPRNG failure confirmed",
+                    "r9 actual LibURL Rust: unseeded opaque origin rejected",
+                ) || !before(
+                    "r9 actual LibURL Rust: unseeded opaque origin rejected",
+                    "stdak: exited",
+                ) || has("r9 actual LibURL Rust: seeded unique opaque origins ok")
+            })
+        {
+            Some("actual LibURL Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
             && !before(
                 "r9 actual LibHTTP Rust: header callbacks, framing and range FFI ok",
                 "stdak: exited",
@@ -1756,6 +1785,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibHTTP Rust guest smoke: ok (header callbacks, framing and ranges)"
+                    );
+                    println!(
+                        "actual LibURL Rust guest smoke: ok (IDNA, IP hosts, opaque origin entropy)"
                     );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     if self.entropy_smoke {
