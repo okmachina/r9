@@ -141,3 +141,48 @@ gaps from this layer:
 - printf subset has no float conversions (AK::Format/zmij is the
   float path); `pthread_getname_np` returns ENOSYS.
 - Next layer unchanged: LibURL against AK::String, then LibCore.
+
+## Update (#176): LibTextCodec core closed, legacy encodings open
+
+Pinned upstream LibTextCodec C++ (`Decoder`/`Encoder`) builds and
+runs in the aarch64 guest against the AK::String closure. Its core
+upstream is Rust over `encoding_rs`, not ICU — and that crate
+cannot build for r9 today, precisely because:
+
+- It is a std crate: `std::panic::catch_unwind`, `Vec`,
+  `sync::Once`, `thread::panicking`, `process::abort`
+  (`Libraries/RustPanic.rs`, not vendored). r9 targets are
+  `aarch64-unknown-none` etc. with no std (#75); a second Rust
+  staticlib would also collide with r9-cabi's core/alloc/compiler
+  builtins and global allocator.
+- Its path dependencies are not vendored: `AK/Rust` (the `ak`
+  crate), `Libraries/RustAllocator` (`ladybird_allocator`, the
+  `allocator` feature upstream's CMake enables),
+  `Meta/RustBuildSupport` (cbindgen header generation in
+  `build.rs`), `Libraries/RustDemangle.rs`, and the `encoding_rs`
+  0.8.44 / `rustc-demangle` crates themselves.
+
+So `tools/ladybird/textcodec_shim/` implements the four FFI
+functions for UTF-8, UTF-16LE, UTF-16BE and windows-1252 only.
+Exact gaps from that scoping:
+
+- All other WHATWG encodings return failure (no decoder, encode
+  `false`): Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, GBK, GB18030,
+  Big5, IBM866, ISO-8859-2..16, KOI8-R/U, macintosh,
+  windows-1250/1251/1253..1258, x-mac-cyrillic, and the
+  `replacement` encoding. LibWeb document decoding of legacy
+  pages, and LibURL host parsing for non-UTF-8 hosts, stay blocked
+  on this until the real `encoding_rs` crate builds.
+- Streaming decode (`Rust/src/streaming_decoder.rs`,
+  `StreamingDecoder`) is vendored but not exposed: the C++ API at
+  this pin is one-shot only, and TextDecoderStream will need it.
+- Label table is the WHATWG table restricted to the four
+  implemented encodings; a valid label for an unsupported encoding
+  is indistinguishable from an unknown label to callers.
+- No `ladybird_rust_panic` / demangler registration: there is no
+  Rust crate in the binary to panic.
+
+Next honest step for this layer: a Rust std target (or a no_std
+`encoding_rs` build with the AK/Rust surface it actually uses —
+`Utf16StringUnits`, `slice_from_raw_parts`, `warnln`) replacing
+`textcodec_shim.cpp` wholesale; the FFI symbol names already match.

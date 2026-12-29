@@ -55,9 +55,20 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp)
+    upstream/simdutf/simdutf.cpp
+    # Pinned upstream LibTextCodec C++ layer (#176), byte-identical;
+    # its Rust/encoding_rs core cannot build without a Rust std
+    # target, so textcodec_shim/ implements the same four FFI
+    # functions honestly for UTF-8/UTF-16LE/BE/windows-1252 and
+    # fails other encodings (upstream/GAPS.md). RustFFI.h and
+    # LibTextCodec/Export.h there are labelled r9 headers standing
+    # in for upstream's cbindgen/CMake-generated ones.
+    upstream/LibTextCodec/Decoder.cpp
+    upstream/LibTextCodec/Encoder.cpp
+    textcodec_shim/textcodec_shim.cpp)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/textcodec_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij

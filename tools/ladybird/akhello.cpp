@@ -19,6 +19,8 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibTextCodec/Decoder.h>
+#include <LibTextCodec/Encoder.h>
 
 #include <compare>
 #include <errno.h>
@@ -316,6 +318,130 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    // LibTextCodec closure (#176): pinned upstream Decoder/Encoder
+    // C++ over the labelled r9 FFI shim (core encodings only; the
+    // upstream Rust/encoding_rs core needs a Rust std target).
+    {
+        auto standardized = TextCodec::get_standardized_encoding(" UTF8 "sv);
+        expect(standardized.has_value() && *standardized == "UTF-8"sv, "TextCodec standardized utf8 label");
+        standardized = TextCodec::get_standardized_encoding("utf-16"sv);
+        expect(standardized.has_value() && *standardized == "UTF-16LE"sv, "TextCodec standardized utf-16 label");
+        standardized = TextCodec::get_standardized_encoding("latin1"sv);
+        expect(standardized.has_value() && *standardized == "windows-1252"sv, "TextCodec standardized latin1 label");
+        expect(!TextCodec::decoder_for("nonsense"sv).has_value(), "TextCodec unknown label accepted");
+
+        auto utf8_decoder = TextCodec::decoder_for("utf-8"sv);
+        expect(utf8_decoder.has_value(), "TextCodec utf-8 decoder missing");
+        // Ill-formed UTF-8: 0xFF is one U+FFFD; a truncated
+        // three-byte sequence (E2 82 at end) is one U+FFFD for the
+        // maximal subpart, not two.
+        u8 const ill_formed[] = { 'a', 0xFF, 'b', 0xE2, 0x82 };
+        auto replaced = utf8_decoder->to_utf8({ ill_formed, sizeof(ill_formed) });
+        expect(!replaced.is_error(), "TextCodec utf-8 replacement decode errored");
+        expect(replaced.value() == "a\xEF\xBF\xBD" "b\xEF\xBF\xBD"sv, "TextCodec utf-8 replacement contents");
+        auto fatal = utf8_decoder->to_utf8({ ill_formed, sizeof(ill_formed) }, TextCodec::ErrorMode::Fatal);
+        expect(fatal.is_error(), "TextCodec utf-8 fatal decode accepted ill-formed input");
+        // Surrogate encoded in UTF-8 (ED A0 80): three U+FFFD.
+        u8 const surrogate[] = { 0xED, 0xA0, 0x80 };
+        auto surrogate_decoded = utf8_decoder->to_utf8({ surrogate, sizeof(surrogate) });
+        expect(!surrogate_decoded.is_error()
+                && surrogate_decoded.value() == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD"sv,
+            "TextCodec utf-8 surrogate replacement");
+        print_line("akhello: LibTextCodec UTF-8 decode ok");
+
+        // UTF-16LE -> UTF-8: 'a', U+1F600 surrogate pair, then a
+        // lone high surrogate plus a trailing odd byte at EOF:
+        // WHATWG treats that as ONE error (single U+FFFD).
+        auto utf16le_decoder = TextCodec::decoder_for("utf-16le"sv);
+        expect(utf16le_decoder.has_value(), "TextCodec utf-16le decoder missing");
+        u8 const utf16le[] = { 0x61, 0x00, 0x3D, 0xD8, 0x00, 0xDE, 0x00, 0xD8, 0x62 };
+        auto from_utf16le = utf16le_decoder->to_utf8({ utf16le, sizeof(utf16le) });
+        expect(!from_utf16le.is_error(), "TextCodec utf-16le decode errored");
+        expect(from_utf16le.value() == "a\xF0\x9F\x98\x80\xEF\xBF\xBD"sv,
+            "TextCodec utf-16le decode contents");
+        // UTF-16BE -> UTF-16: 'a', U+00E9.
+        auto utf16be_decoder = TextCodec::decoder_for("utf-16be"sv);
+        expect(utf16be_decoder.has_value(), "TextCodec utf-16be decoder missing");
+        u8 const utf16be[] = { 0x00, 0x61, 0x00, 0xE9 };
+        auto from_utf16be = utf16be_decoder->to_utf16({ utf16be, sizeof(utf16be) });
+        expect(!from_utf16be.is_error(), "TextCodec utf-16be decode errored");
+        expect(from_utf16be.value().length_in_code_units() == 2
+                && from_utf16be.value().code_unit_at(0) == u'a'
+                && from_utf16be.value().code_unit_at(1) == 0xE9,
+            "TextCodec utf-16be decode contents");
+        // UTF-8 -> UTF-16 through the upstream simdutf fast path:
+        // U+1F600 becomes a surrogate pair.
+        u8 const emoji[] = { 0xF0, 0x9F, 0x98, 0x80 };
+        auto emoji_utf16 = utf8_decoder->to_utf16({ emoji, sizeof(emoji) });
+        expect(!emoji_utf16.is_error()
+                && emoji_utf16.value().length_in_code_units() == 2
+                && emoji_utf16.value().code_unit_at(0) == 0xD83D
+                && emoji_utf16.value().code_unit_at(1) == 0xDE00,
+            "TextCodec utf-8 to utf-16 surrogate pair");
+        // BOM sniffing in the upstream C++ decode_to_utf8: a
+        // UTF-16LE BOM overrides the UTF-8 fallback and is removed.
+        u8 const bom_input[] = { 0xFF, 0xFE, 0x61, 0x00 };
+        auto bom_decoded = TextCodec::decode_to_utf8({ bom_input, sizeof(bom_input) }, *utf8_decoder);
+        expect(!bom_decoded.is_error() && bom_decoded.value() == "a"sv, "TextCodec BOM sniff decode");
+        print_line("akhello: LibTextCodec UTF-16 decode ok");
+
+        // windows-1252 decode: 0x93/0x94 are curly quotes, 0xE9 is
+        // U+00E9; encode reverses it, and U+1F600 is unmappable.
+        auto windows_decoder = TextCodec::decoder_for("windows-1252"sv);
+        expect(windows_decoder.has_value(), "TextCodec windows-1252 decoder missing");
+        u8 const windows_bytes[] = { 0x93, 'a', 0x94, 0xE9 };
+        auto windows_decoded = windows_decoder->to_utf8({ windows_bytes, sizeof(windows_bytes) });
+        expect(!windows_decoded.is_error()
+                && windows_decoded.value() == "\xE2\x80\x9C" "a\xE2\x80\x9D\xC3\xA9"sv,
+            "TextCodec windows-1252 decode contents");
+        auto windows_encoder = TextCodec::encoder_for("latin1"sv);
+        expect(windows_encoder.has_value(), "TextCodec windows-1252 encoder missing");
+        AK::Vector<u8> encoded_bytes;
+        u32 unmappable = 0;
+        auto encode_result = windows_encoder->process(
+            AK::Utf8View { "\xE2\x80\x9C" "a\xF0\x9F\x98\x80\xC3\xA9"sv },
+            [&](AK::ReadonlyBytes bytes) -> AK::ErrorOr<void> {
+                // Chunks arrive per run (flush before the
+                // unmappable code point, then the tail): append,
+                // never replace.
+                for (auto byte : bytes)
+                    TRY(encoded_bytes.try_append(byte));
+                return {};
+            },
+            [&](u32 code_point) -> AK::ErrorOr<void> {
+                unmappable = code_point;
+                return {};
+            });
+        expect(!encode_result.is_error(), "TextCodec windows-1252 encode errored");
+        AK::ByteString encoded { encoded_bytes.span() };
+        expect(encoded.length() == 3
+                && static_cast<u8>(encoded[0]) == 0x93
+                && encoded[1] == 'a'
+                && static_cast<u8>(encoded[2]) == 0xE9,
+            "TextCodec windows-1252 encode contents");
+        expect(unmappable == 0x1F600, "TextCodec windows-1252 unmappable code point");
+        // UTF-16's output encoding is UTF-8 (upstream
+        // get_output_encoding), so its encoder passes UTF-8 through.
+        auto utf16_encoder = TextCodec::encoder_for("utf-16le"sv);
+        expect(utf16_encoder.has_value(), "TextCodec utf-16 encoder missing");
+        AK::ByteString passthrough;
+        auto passthrough_result = utf16_encoder->process(
+            AK::Utf8View { "caf\xC3\xA9"sv },
+            [&](AK::ReadonlyBytes bytes) -> AK::ErrorOr<void> {
+                passthrough = AK::ByteString { bytes };
+                return {};
+            },
+            [&](u32) -> AK::ErrorOr<void> { return AK::Error::from_errno(EINVAL); });
+        expect(!passthrough_result.is_error() && passthrough == "caf\xC3\xA9"sv,
+            "TextCodec utf-16 output-encoding passthrough");
+        // Isomorphic decode/encode round-trip (upstream C++).
+        auto isomorphic = TextCodec::isomorphic_decode("\xE9"sv);
+        expect(isomorphic == "\xC3\xA9"sv, "TextCodec isomorphic decode");
+        expect(TextCodec::isomorphic_encode(isomorphic.bytes_as_string_view()) == "\xE9"sv,
+            "TextCodec isomorphic encode");
+        print_line("akhello: LibTextCodec encode ok");
+    }
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }
