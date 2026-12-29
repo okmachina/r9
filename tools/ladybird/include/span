@@ -1,0 +1,35 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+namespace std {
+inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+template <typename T, size_t Extent = dynamic_extent> class span {
+public:
+    constexpr span() noexcept : ptr_(nullptr), size_(0) {}
+    constexpr span(T* p, size_t n) noexcept : ptr_(p), size_(n) {}
+    template <size_t N> constexpr span(T (&arr)[N]) noexcept : ptr_(arr), size_(N) {}
+    constexpr T* data() const noexcept { return ptr_; }
+    constexpr size_t size() const noexcept { return size_; }
+    constexpr size_t size_bytes() const noexcept { return size_ * sizeof(T); }
+    constexpr bool empty() const noexcept { return size_ == 0; }
+    constexpr T& operator[](size_t i) const noexcept { return ptr_[i]; }
+    constexpr T* begin() const noexcept { return ptr_; }
+    constexpr T* end() const noexcept { return ptr_ + size_; }
+    constexpr T& front() const noexcept { return ptr_[0]; }
+    constexpr T& back() const noexcept { return ptr_[size_ - 1]; }
+    // Checked: out-of-range subspan yields empty span, never wraps.
+    constexpr span subspan(size_t offset, size_t count = dynamic_extent) const noexcept {
+        if (offset > size_) return span();
+        size_t avail = size_ - offset;
+        size_t n = count == dynamic_extent ? avail : (count < avail ? count : avail);
+        return span(ptr_ + offset, n);
+    }
+    constexpr span first(size_t n) const noexcept { return subspan(0, n); }
+    constexpr span last(size_t n) const noexcept { return n >= size_ ? *this : subspan(size_ - n, n); }
+private:
+    T* ptr_;
+    size_t size_;
+};
+} // namespace std

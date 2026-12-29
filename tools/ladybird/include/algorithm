@@ -1,0 +1,44 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+#include <utility>
+namespace std {
+template <typename T> constexpr const T& min(const T& a, const T& b) { return b < a ? b : a; }
+template <typename T> constexpr const T& max(const T& a, const T& b) { return a < b ? b : a; }
+template <typename T> constexpr const T& clamp(const T& v, const T& lo, const T& hi) { return v < lo ? lo : (hi < v ? hi : v); }
+template <typename It, typename T> constexpr It find(It first, It last, const T& v) {
+    for (; first != last; ++first) if (*first == v) return first;
+    return last;
+}
+template <typename It, typename Pred> constexpr It find_if(It first, It last, Pred pred) {
+    for (; first != last; ++first) if (pred(*first)) return first;
+    return last;
+}
+template <typename It, typename T> constexpr size_t count(It first, It last, const T& v) {
+    size_t n = 0;
+    for (; first != last; ++first) if (*first == v) ++n;
+    return n;
+}
+template <typename It, typename T> constexpr void fill(It first, It last, const T& v) {
+    for (; first != last; ++first) *first = v;
+}
+template <typename In, typename Out> constexpr Out copy(In first, In last, Out out) {
+    for (; first != last; ++first, ++out) *out = *first;
+    return out;
+}
+template <typename It> constexpr void reverse(It first, It last) {
+    while (first != last) { --last; if (first == last) break; swap(*first, *last); ++first; }
+}
+// Insertion sort: honest O(n^2), no introsort yet; AK-sized inputs only.
+template <typename It> constexpr void sort(It first, It last) {
+    if (first == last) return;
+    for (It i = first + 1; i != last; ++i) {
+        auto v = move(*i);
+        It j = i;
+        while (j != first && v < *(j - 1)) { *j = move(*(j - 1)); --j; }
+        *j = move(v);
+    }
+}
+} // namespace std

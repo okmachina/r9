@@ -1,0 +1,36 @@
+// Freestanding C++ subset for r9 (Ladybird phase 2/3, #131).
+// Hand-written for r9, not libc++: only what tools/ladybird/README.md
+// lists works. No exceptions, no RTTI, no threads.
+#pragma once
+#include <cstddef>
+#include <utility>
+namespace std {
+template <typename T> struct default_delete {
+    constexpr default_delete() noexcept = default;
+    void operator()(T* p) const noexcept { delete p; }
+};
+template <typename T, typename Deleter = default_delete<T>> class unique_ptr {
+public:
+    constexpr unique_ptr() noexcept : ptr_(nullptr) {}
+    constexpr unique_ptr(decltype(nullptr)) noexcept : ptr_(nullptr) {}
+    explicit unique_ptr(T* p) noexcept : ptr_(p) {}
+    unique_ptr(unique_ptr&& o) noexcept : ptr_(o.release()) {}
+    unique_ptr(const unique_ptr&) = delete;
+    unique_ptr& operator=(const unique_ptr&) = delete;
+    unique_ptr& operator=(unique_ptr&& o) noexcept { reset(o.release()); return *this; }
+    unique_ptr& operator=(decltype(nullptr)) noexcept { reset(); return *this; }
+    ~unique_ptr() { reset(); }
+    T* release() noexcept { T* p = ptr_; ptr_ = nullptr; return p; }
+    void reset(T* p = nullptr) noexcept { T* old = ptr_; ptr_ = p; if (old) Deleter{}(old); }
+    void swap(unique_ptr& o) noexcept { T* t = ptr_; ptr_ = o.ptr_; o.ptr_ = t; }
+    T* get() const noexcept { return ptr_; }
+    T& operator*() const noexcept { return *ptr_; }
+    T* operator->() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+private:
+    T* ptr_;
+};
+template <typename T, typename... Args> unique_ptr<T> make_unique(Args&&... args) {
+    return unique_ptr<T>(new T(forward<Args>(args)...));
+}
+} // namespace std
