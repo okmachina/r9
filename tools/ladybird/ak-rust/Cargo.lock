@@ -452,6 +452,14 @@ name = "libjs_abi"
 version = "0.1.0"
 
 [[package]]
+name = "libjs_parser"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libunicode_rust",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,6 +620,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9_icu_id_parity"
+version = "0.1.0"
+dependencies = [
+ "icu_properties",
+]
+
+[[package]]
 name = "r9-libc"
 version = "0.1.0"
 dependencies = [
@@ -628,9 +643,11 @@ version = "0.1.0"
 dependencies = [
  "ak",
  "getrandom",
+ "icu_properties",
  "icu_provider",
  "libhttp_rust",
  "libjs_abi",
+ "libjs_parser",
  "libunicode_rust",
  "liburl_rust",
  "r9-libc",
