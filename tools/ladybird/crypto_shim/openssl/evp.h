@@ -18,6 +18,16 @@
 #ifndef R9_CRYPTO_SHIM_OPENSSL_EVP_H
 #define R9_CRYPTO_SHIM_OPENSSL_EVP_H
 
+/* EXPERIMENT GATE (#198): these are production OpenSSL EVP
+ * symbol names backed by hand-written unaudited code. Including
+ * this header outside the explicit
+ * R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO experiment is a hard
+ * error; the default build does not put crypto_shim/ on the
+ * include path at all and contains no EVP symbols. */
+#ifndef R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
+#error "crypto_shim openssl/evp.h is an unaudited EVP impersonation; include only with R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=ON (experiment, vectors only). Default builds fail closed (#198)."
+#endif
+
 #include <stddef.h>
 
 #ifdef __cplusplus

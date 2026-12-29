@@ -157,7 +157,7 @@ what is and is not implemented; `LibCore/Export.h` there stands
 in for CMake's `generate_export_header` on a static target.
 Exact gaps: `GAPS.md`, #179 update.
 
-## LibCrypto hash closure (#186)
+## LibCrypto hash closure (#186, gated by #198): hashes unavailable
 
 7 files under `LibCrypto/`, byte-identical to the pinned commit
 (verified by git blob hash against the pin): `Hash/Hash.h/.cpp`,
@@ -169,29 +169,26 @@ At this pin LibCrypto has no hash implementation of its own and
 no MD5: `HashKind` is SHA1, SHA256, SHA384, SHA512, SHA3-256,
 SHA3-384, SHA3-512, and `Hash.cpp`/`HMAC.cpp` delegate to OpenSSL
 EVP (`EVP_Q_digest`, `EVP_MD_CTX_*`, `EVP_Q_mac`); upstream
-CMakeLists links `OpenSSL::Crypto`. r9 has no OpenSSL, and
-vendoring it means its platform layer (POSIX files/sockets/
-threads, providers, config) in shapes r9 deliberately does not
-have yet.
+CMakeLists links `OpenSSL::Crypto` (Ladybird `vcpkg.json`
+override `openssl 3.6.5#1`). r9 has no vetted crypto, and
+OpenSSL 3.x EVP is a provider architecture (generated headers,
+perlasm, threads/RAND/config) that cannot be subset-vendored
+byte-identical in a slice — see `GAPS.md`, #186/#198 update.
 
-What runs instead, hand-written and labelled in
-`tools/ladybird/crypto_shim/`: `openssl/evp.h` declaring exactly
-the EVP surface the two vendored TUs link against, with OpenSSL's
-signatures, and `crypto_shim.cpp` implementing digests for every
-`HashKind` (FIPS 180-4 SHA-1/SHA-2, FIPS 202 SHA3) and HMAC
-(RFC 2104) over them, plus `ERR_print_errors_cb` and an
-`X509_free` that only accepts NULL (no X509 surface exists here).
-Unknown algorithms, providers/property queries, ENGINEs and
-non-HMAC MACs fail cleanly. This is a stopgap in the
-`textcodec_shim` spirit, not audited crypto: it must not be used
-for TLS or real secrets, and it should be deleted wholesale when
-real OpenSSL (or an audited equivalent) lands on Plan 9 files.
-
-The upstream C++ `Crypto::Hash::digest`/`Hasher` and
-`Crypto::Authentication::hmac` run in the `akhello` aarch64 guest
-proof with FIPS/RFC 4231 known-answer vectors, asserted in
-xtask. Not vendored: `OpenSSLRandom.cpp` (OpenSSL provider seed
-source over `AK::fill_with_random`; needs the secure random
-device, #174) and the `LibCrypto/Rust` crate (RSA, EC, Ed25519/
-X25519, ML-KEM/ML-DSA, hybrid KEM, DER/X509, ciphers — all over
-OpenSSL FFI). Exact gaps: `GAPS.md`, #186 update.
+So the default build **fails closed**: `Hash.cpp`, `HMAC.cpp`
+and the hand-written `tools/ladybird/crypto_shim/` are not
+compiled, `crypto_shim/` is not on the include path, `akhello`
+contains no EVP symbols (`build-hello.sh` asserts this), and
+the guest proof prints that hashes are unavailable (asserted
+in xtask). The shim — `openssl/evp.h` plus 708 lines of
+unaudited digest/HMAC code behind production EVP names — is
+reachable only via the explicit experiment flag
+`R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=ON`, for FIPS/RFC 4231
+known-answer vectors only; including it without the flag is a
+compile-time `#error`. It is not production crypto, must not
+be used for TLS or real secrets, and is deleted wholesale when
+real OpenSSL lands on Plan 9 files. Not vendored:
+`OpenSSLRandom.cpp` (needs the secure random device, #174) and
+the `LibCrypto/Rust` crate (RSA, EC, Ed25519/X25519, ML-KEM/
+ML-DSA, hybrid KEM, DER/X509, ciphers — all over OpenSSL FFI).
+Exact gaps: `GAPS.md`, #186/#198 update.

@@ -23,8 +23,10 @@
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
+#ifdef R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
 #include <LibCrypto/Authentication/HMAC.h>
 #include <LibCrypto/Hash/Hash.h>
+#endif
 
 #include <compare>
 #include <errno.h>
@@ -81,6 +83,7 @@ AK::ErrorOr<int> always_fails()
     return AK::Error::from_errno(ENOMEM);
 }
 
+#ifdef R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
 // Known-answer check for LibCrypto digests (#186): compare a
 // Digest against its expected lowercase hex.
 bool digest_is_hex(Crypto::Hash::Digest const& digest, char const* expected_hex)
@@ -106,6 +109,7 @@ bool digest_is_hex(Crypto::Hash::Digest const& digest, char const* expected_hex)
     }
     return true;
 }
+#endif // R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
 
 } // namespace
 
@@ -537,12 +541,20 @@ extern "C" void main(int, char const* const*)
     }
 
 
-    // LibCrypto closure (#186): pinned upstream Crypto::Hash /
-    // Crypto::Authentication::hmac over the labelled EVP shim in
-    // crypto_shim/ (upstream delegates to OpenSSL; r9 has none).
-    // Known-answer vectors: FIPS 180-4 / FIPS 202 examples for
-    // "abc", RFC 4231 for HMAC-SHA-256.
+    // LibCrypto hashes/HMAC (#186, gated by #198): upstream
+    // delegates to OpenSSL EVP; r9 has no vetted crypto, so the
+    // default build fails closed -- LibCrypto Hash/HMAC and the
+    // hand-written crypto_shim are not compiled at all and no
+    // EVP symbols exist in this binary. The known-answer vectors
+    // below run only under the explicit
+    // R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO experiment flag.
+#ifndef R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
+    print_line("akhello: LibCrypto hashes unavailable (fail closed, no vetted crypto)");
+#else
+    print_line("akhello: WARNING experimental hand-written crypto enabled (unaudited, vectors only)");
     {
+        // Known-answer vectors: FIPS 180-4 / FIPS 202 examples
+        // for "abc", RFC 4231 for HMAC-SHA-256.
         using Crypto::Hash::digest;
         using Crypto::Hash::HashKind;
         expect(digest_is_hex(digest(HashKind::SHA1, "abc"sv.bytes()),
@@ -625,6 +637,7 @@ extern "C" void main(int, char const* const*)
             "LibCrypto HMAC Unknown kind errors");
         print_line("akhello: LibCrypto HMAC ok");
     }
+#endif // R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

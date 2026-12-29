@@ -73,25 +73,10 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/LibCore/FilePosix.cpp
     upstream/LibCore/Handle.cpp
     upstream/LibCore/ElapsedTimer.cpp
-    libcore_shim/libcore_shim.cpp
-    # Pinned upstream LibCrypto hash closure (#186), byte-identical:
-    # Hash (SHA1/SHA256/SHA384/SHA512/SHA3-*) and HMAC. At the pin
-    # LibCrypto has no hash implementation of its own; it wraps
-    # OpenSSL EVP and links OpenSSL::Crypto, which r9 does not
-    # have. crypto_shim/ is the labelled r9 implementation of
-    # exactly the EVP surface those two TUs link against (its
-    # openssl/evp.h says what is and is not implemented); it is a
-    # stopgap until real OpenSSL can sit on Plan 9 files, not a
-    # general OpenSSL. OpenSSLRandom.cpp and the LibCrypto Rust
-    # crate (RSA/EC/ML-KEM/X509 over OpenSSL FFI) are not vendored;
-    # see upstream/GAPS.md.
-    upstream/LibCrypto/Hash/Hash.cpp
-    upstream/LibCrypto/Authentication/HMAC.cpp
-    crypto_shim/crypto_shim.cpp)
+    libcore_shim/libcore_shim.cpp)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
-    ${CMAKE_CURRENT_SOURCE_DIR}/crypto_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
@@ -111,5 +96,36 @@ set_source_files_properties(upstream/zmij/zmij.cc PROPERTIES
 set_source_files_properties(upstream/simdutf/simdutf.cpp PROPERTIES
     COMPILE_OPTIONS "-w;-DSIMDUTF_NO_THREADS=1;-DSIMDUTF_NO_PORTABILITY_WARNING=1")
 target_compile_definitions(akhello PRIVATE SIMDUTF_NO_THREADS=1)
+
+# LibCrypto hashes/HMAC (#186, gated by #198): FAIL CLOSED by
+# default. At the Ladybird pin, upstream Hash/HMAC are wrappers
+# over OpenSSL EVP (vcpkg override openssl 3.6.5#1) and r9 has no
+# vetted crypto. The only implementation in tree is crypto_shim/,
+# 708 lines of hand-written, unaudited digest/HMAC code exposing
+# production EVP symbol names. That must never be the default:
+# comments are not a security boundary. So by default none of
+# Hash.cpp/HMAC.cpp/crypto_shim.cpp is compiled, crypto_shim/ is
+# not on the include path, no EVP symbols exist in akhello
+# (build-hello.sh asserts this), and the guest proof prints that
+# hashes are unavailable. Hashes stay unavailable until genuine
+# pinned vetted crypto (real OpenSSL on Plan 9 files) lands.
+# Turning this ON is an explicit experiment for known-answer
+# vectors only; it is not production crypto and must not be used
+# for TLS, secrets, or signature verification.
+option(R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
+    "EXPERIMENT ONLY: build unaudited hand-written EVP digest/HMAC shim for LibCrypto vectors" OFF)
+if(R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO)
+    message(WARNING "R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=ON: linking "
+        "UNAUDITED hand-written crypto behind EVP symbols. "
+        "Known-answer experiment only; not for TLS/secrets.")
+    target_sources(akhello PRIVATE
+        upstream/LibCrypto/Hash/Hash.cpp
+        upstream/LibCrypto/Authentication/HMAC.cpp
+        crypto_shim/crypto_shim.cpp)
+    target_include_directories(akhello PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/crypto_shim)
+    target_compile_definitions(akhello PRIVATE
+        R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=1)
+endif()
 target_link_options(akhello PRIVATE -Wl,--gc-sections)
 target_link_libraries(akhello PRIVATE ${R9_CABI_ARCHIVE})

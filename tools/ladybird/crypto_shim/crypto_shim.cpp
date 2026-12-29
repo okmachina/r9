@@ -25,6 +25,15 @@
 //
 // Single-threaded like the rest of the r9 C ABI today: the error
 // string below is one static slot, not a per-thread queue.
+//
+// EXPERIMENT GATE (#198): this file must never compile into a
+// default/production build. CMake only adds it under
+// R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=ON, which also defines the
+// macro below; compiling it any other way is a hard error, so
+// the gate does not rely on comments or on CMake alone.
+#ifndef R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO
+#error "crypto_shim.cpp is unaudited hand-written crypto behind EVP symbols; build only with R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=ON (experiment, vectors only). Default builds fail closed: hashes unavailable until vetted crypto lands (#198)."
+#endif
 #include <stddef.h> // LibCrypto/OpenSSLForward.h assumes size_t
 #include <LibCrypto/OpenSSLForward.h>
 #include <openssl/evp.h>

@@ -232,55 +232,85 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   AnonymousBuffer, Resource, FileWatcher, TimeZone, CrashHandler,
   and the Rust crate under LibCore/Rust.
 
-## Update (#186): LibCrypto hashes closed, OpenSSL proper open
+## Update (#186, gated by #198): LibCrypto hashes UNAVAILABLE, fail closed
 
 Pinned upstream `Crypto::Hash` (SHA1, SHA256, SHA384, SHA512,
-SHA3-256/384/512) and `Crypto::Authentication::hmac` build and
-run in the aarch64 guest. At the pin they are wrappers over
-OpenSSL EVP; the EVP surface they link against is implemented by
-the labelled `tools/ladybird/crypto_shim/`. Exact gaps from that
-scoping, categorized:
+SHA3-256/384/512) and `Crypto::Authentication::hmac` are
+vendored byte-identical, but at the pin they are wrappers over
+OpenSSL EVP (Ladybird `vcpkg.json` override: `openssl 3.6.5#1`)
+and r9 has no vetted crypto. **Hashes/HMAC are therefore
+unavailable in the default build, deliberately.** The 708-line
+hand-written `tools/ladybird/crypto_shim/` that previously
+backed production EVP symbol names is now an explicitly gated
+experiment (`R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO`, OFF by
+default): by default `Hash.cpp`/`HMAC.cpp`/`crypto_shim.cpp`
+are not compiled, `crypto_shim/` is not on the include path,
+`akhello` contains no EVP symbols (`build-hello.sh` asserts
+this), the guest proof prints `LibCrypto hashes unavailable
+(fail closed, no vetted crypto)` (asserted in xtask
+`SERVE_OUTPUT`), and including the shim header/source without
+the flag is a compile-time `#error`. Comments are not a
+security boundary; the gate is. Known-answer vectors run only
+under the experiment flag and prove nothing about production
+readiness. This PR is a draft until vetted crypto lands or a
+reviewer accepts the gated-experiment shape as the mergeable
+state.
 
-- **No real OpenSSL.** `crypto_shim` implements only
+Why not vendor genuine vetted crypto in this slice (assessed,
+#198): OpenSSL 3.x EVP is a provider architecture, not a
+self-contained digest file. `EVP_Q_digest`/`EVP_Q_mac` resolve
+through `OSSL_LIB_CTX`, property strings, provider loading and
+core dispatch, with perl-`Configure`-generated headers,
+perlasm assembly, atomics/threads, RAND seeding and config
+file I/O. Extracting a "subset" byte-identical is not
+possible: the closure drags in the provider/platform layer,
+and any cut-down version needs hand-written glue/config that
+destroys the byte-identical-provenance property that made
+vendoring attractive. BoringSSL's amalgamation is a different
+project from Ladybird's pin, with its own platform demands
+(threads, `getrandom`, …). The honest path is a dedicated
+slice porting real OpenSSL (pinned, licence/provenance
+recorded) onto Plan 9 files (`/net`, `rfork`, the random
+device #174), then deleting `crypto_shim/` wholesale. Until
+then: no hashes, no HMAC, no TLS, no WebCrypto digests.
+
+Exact gaps, categorized:
+
+- **No real OpenSSL, no hashes by default.** Under the
+  experiment flag only, `crypto_shim` implements
   `EVP_Q_digest`, `EVP_MD_fetch/free`, `EVP_MD_CTX_new/free`,
   `EVP_DigestInit_ex/Update/Final_ex` and `EVP_Q_mac` with
   `name="HMAC"`, for the seven `HashKind` digests. It is
   hand-written, unaudited, single-threaded (one static error
-  slot for `ERR_print_errors_cb`), and must not be used for TLS,
-  key derivation for real secrets, or signature verification.
-  The honest end state is vendoring OpenSSL itself once its
-  platform layer can sit on Plan 9 files (`/net`, `rfork`, the
-  random device) instead of POSIX sockets/threads/config paths,
-  then deleting the shim; its signatures already match.
-- **No MD5** — not a gap against the pin: `HashKind` has no MD5
-  and nothing in LibCrypto implements it. The shim rejects
-  `EVP_Q_digest("MD5", …)` rather than inventing a kind upstream
-  does not have. (WebCrypto/legacy callers that need MD5 get it
-  from OpenSSL when it lands, or a deliberate new slice.)
+  slot for `ERR_print_errors_cb`), and must not be used for
+  TLS, key derivation for real secrets, or signature
+  verification — the flag exists so vectors can be checked,
+  not so anything can depend on the answers.
+- **No MD5** — not a gap against the pin: `HashKind` has no
+  MD5 and nothing in LibCrypto implements it. (WebCrypto/
+  legacy callers that need MD5 get it from OpenSSL when it
+  lands, or a deliberate new slice.)
 - **Ciphers, PKEY, X509, DER:** not in LibCrypto's C++ at the
   pin. They live in `Libraries/LibCrypto/Rust` (`rsa.rs`,
   `ec.rs`, `ml.rs`, `hybrid.rs`, `der.rs`, `key*.rs`,
   `openssl.rs`, `sys.rs` — RSA, P-256/384/521, Ed25519/448,
-  X25519/448, ML-KEM, ML-DSA, hybrid KEM, ciphers, XPI signature
-  verification), all FFI into OpenSSL, none vendored. That crate
-  also needs a Rust std target (#75/#183) and `AK/Rust`, like
-  LibTextCodec's crate (#176). `OpenSSL.h`'s `OpenSSL_X509`
-  wrapper compiles, but `X509_free` in the shim aborts on a
-  non-NULL pointer because no X509 object can exist here.
+  X25519/448, ML-KEM, ML-DSA, hybrid KEM, ciphers, XPI
+  signature verification), all FFI into OpenSSL, none
+  vendored. That crate also needs a Rust std target
+  (#75/#183) and `AK/Rust`, like LibTextCodec's crate (#176).
 - **Random:** `OpenSSLRandom.cpp` (the OpenSSL provider seed
-  source over `AK::fill_with_random`) is not vendored; there is
-  no provider/RAND surface in the shim and no secure random
-  device yet (#174). `AK::fill_with_random` remains the
+  source over `AK::fill_with_random`) is not vendored; there
+  is no provider/RAND surface and no secure random device yet
+  (#174). `AK::fill_with_random` remains the
   non-cryptographic libcore_shim version (#179).
-- **EVP semantics not modelled:** providers, property queries,
-  ENGINEs, `OSSL_PARAM`s, fetched-algorithm caching/refcounting
-  beyond malloc/free, digest contexts reused after
-  `EVP_DigestFinal_ex` without re-init (fails), and OpenSSL's
-  error queue (one static message slot). Each fails cleanly
-  (0/NULL plus an error message) instead of returning wrong
-  bytes; upstream `digest()`/`Hasher` turn that into
-  `VERIFY_NOT_REACHED`, `hmac()` into an `AK::Error`.
-- **Consumers not yet built:** LibWeb WebCrypto, LibFetch/
-  LibHTTP/LibWebSocket TLS and certificate handling, and
-  LibWebCommon's renderer seed all sit above this layer and
-  remain blocked on the Rust crate / real OpenSSL, not on hashes.
+- **EVP semantics not modelled** (experiment only):
+  providers, property queries, ENGINEs, `OSSL_PARAM`s,
+  fetched-algorithm caching/refcounting beyond malloc/free,
+  digest contexts reused after `EVP_DigestFinal_ex` without
+  re-init (fails), and OpenSSL's error queue (one static
+  message slot).
+- **Consumers blocked:** LibWeb WebCrypto, LibFetch/LibHTTP/
+  LibWebSocket TLS and certificate handling, and LibWebCommon's
+  renderer seed all sit above this layer and remain blocked on
+  real OpenSSL / the Rust crate. Nothing may paper over that
+  by enabling the experiment flag in a shipped build.

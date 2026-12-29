@@ -3,6 +3,10 @@
 # r9 loader expects: static ET_EXEC, entry _start, PT_LOAD segments.
 # Issue #119, #146 (one startup/heap via the native C ABI archive).
 # Usage: tools/ladybird/build-hello.sh [output-dir] [libr9_cabi.a]
+# R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO=1 additionally builds the
+# unaudited hand-written EVP shim experiment (#198, vectors
+# only). Default is OFF/fail-closed and this script asserts the
+# resulting akhello contains no EVP symbols.
 # Without an archive argument the production archive (no guest-test
 # feature) is built with cargo first; xtask passes its own copy.
 set -eu
@@ -25,9 +29,15 @@ esac
 
 gen=Ninja
 command -v ninja >/dev/null 2>&1 || gen="Unix Makefiles"
+experimental_crypto=${R9_EXPERIMENTAL_HANDWRITTEN_CRYPTO:-0}
+case "$experimental_crypto" in
+    1|ON|on|true) experimental_crypto=ON ;;
+    *) experimental_crypto=OFF ;;
+esac
 cmake -S "$here" -B "$out" -G "$gen" \
     -DCMAKE_TOOLCHAIN_FILE="$here/toolchain-r9-aarch64.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DR9_EXPERIMENTAL_HANDWRITTEN_CRYPTO="$experimental_crypto" \
     -DR9_CABI_ARCHIVE="$archive" >/dev/null
 cmake --build "$out" >/dev/null
 
@@ -39,3 +49,21 @@ for bin in hello akhello; do
     echo "$bin: ET_EXEC aarch64, PT_LOAD present -> $out/$bin"
     grep -E "Entry point|LOAD" "$out/$bin.readelf"
 done
+
+# Fail-closed assertion (#198): the default akhello must contain
+# no production EVP symbols (no hand-written crypto linked); the
+# explicit experiment must actually contain them, so a silently
+# ignored flag cannot masquerade as a vectors run.
+if readelf -sW "$out/akhello" | grep -qE ' EVP_(Q_digest|Q_mac|MD_fetch|DigestInit_ex)'; then
+    if [ "$experimental_crypto" != ON ]; then
+        echo "akhello: EVP symbols present in DEFAULT build -- hand-written crypto leaked" >&2
+        exit 1
+    fi
+    echo "akhello: WARNING experimental hand-written EVP shim linked (unaudited, vectors only)"
+else
+    if [ "$experimental_crypto" = ON ]; then
+        echo "akhello: experiment flag ON but no EVP symbols linked" >&2
+        exit 1
+    fi
+    echo "akhello: no EVP symbols (fail closed, hashes unavailable)"
+fi
