@@ -68,13 +68,23 @@ if [ "${1:-}" = --self-test ]; then
     for want in "generated-header errors: 2" \
                 "missing-header errors (total): 4" \
                 "of which std headers beyond r9 subset: 1" \
-                "error lines (total): 5" \
-                "fatal error: 'LibGC/Export.h' file not found"; do
+                "error lines (total): 5"; do
         case "$out" in
             *"$want"*) ;;
             *) echo "libjs-probe self-test: missing '$want'" >&2; exit 1 ;;
         esac
     done
+    # Assert the exact line immediately following "-- first error:".
+    # A substring check would also match the sorted missing-headers
+    # list above it, so swapping the fixture's generated-header lines
+    # (making LibJS/Export.h the first error) would still pass.
+    first_error=$(printf '%s\n' "$out" | awk '
+        /^-- first error:$/ { getline; print; exit }')
+    want_first="Libraries/LibGC/CAPI.h:9:10: fatal error: 'LibGC/Export.h' file not found"
+    if [ "$first_error" != "$want_first" ]; then
+        echo "libjs-probe self-test: first error is '$first_error', want '$want_first'" >&2
+        exit 1
+    fi
     echo "libjs-probe self-test: ok"
     exit 0
 fi
