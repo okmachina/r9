@@ -5,8 +5,8 @@
 // allocates from it, and the cross-reuse proofs below exchange blocks
 // with the C malloc family at exact addresses. Exact output is
 // asserted in aarch64 guest smoke (xtask).
-// No exceptions/RTTI/threads: throwing new aborts on OOM, nothrow
-// returns nullptr (both proven/documented in cxx_runtime.cpp).
+// Exceptions off, RTTI on (#141, EXCEPTIONS-RTTI.md); no threads yet.
+// Throwing new aborts on OOM, nothrow returns nullptr.
 // — Muse (ok machina)
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string_view>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -112,6 +113,33 @@ bool heap_usable() {
     for (int i = 0; i < 50; ++i) w.push_back(i);
     return ok && w.size() == 50 && w[49] == 49;
 }
+
+
+// RTTI (#141): AK-shaped is<>/as<> over dynamic_cast, like
+// AK/TypeCasts.h's fallback for types without fast_is<>.
+struct Node {
+    virtual ~Node() = default;
+    virtual int kind() const { return 0; }
+};
+struct Element : Node { int kind() const override { return 1; } };
+struct Text : Node { int kind() const override { return 2; } };
+struct Clickable {
+    virtual ~Clickable() = default;
+    virtual int click() const { return 7; }
+};
+struct Button : Element, Clickable {};
+struct AmbA { virtual ~AmbA() = default; };
+struct AmbB : AmbA {};
+struct AmbC : AmbA {};
+struct AmbD : AmbB, AmbC, Clickable {}; // two AmbA subobjects
+
+// Factories are noinline so the compiler cannot see the most-derived
+// type at the cast sites and fold dynamic_cast away.
+__attribute__((noinline)) Node* make_button() { return new Button; }
+__attribute__((noinline)) Clickable* make_ambiguous() { return new AmbD; }
+
+template <typename T, typename U> bool is(U* p) { return dynamic_cast<T*>(p) != nullptr; }
+template <typename T, typename U> T* as(U* p) { return dynamic_cast<T*>(p); }
 
 } // namespace
 
@@ -246,7 +274,33 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
         if (sv.find("abc", 4) != npos) fail("cxx: find past last match wrong");
         if (sv.find("abcd", kMax) != npos) fail("cxx: find long needle huge pos wrong");
     }
-    std::string_view msg = "hello from C++23 on r9: vector+string_view+ctor ok\n";
+
+    // RTTI: downcast, failed cast, cross-cast, ambiguous, typeid.
+    {
+        Node* node = make_button();
+        if (!is<Element>(node) || is<Text>(node)) fail("cxx: rtti is<> wrong");
+        Element* el = as<Element>(node);
+        if (!el || el->kind() != 1) fail("cxx: rtti downcast wrong");
+        Clickable* click = as<Clickable>(node); // cross-cast via most-derived
+        if (!click || click->click() != 7) fail("cxx: rtti cross-cast wrong");
+        if (as<Text>(node)) fail("cxx: rtti failed cast not null");
+        if (static_cast<void*>(click) == static_cast<void*>(node) ||
+            dynamic_cast<void*>(click) != static_cast<void*>(node))
+            fail("cxx: rtti most-derived wrong");
+        Clickable* amb_click = make_ambiguous();
+        // AmbA appears twice in the most-derived type: ambiguous.
+        if (dynamic_cast<AmbA*>(amb_click)) fail("cxx: rtti ambiguous cast not null");
+        if (!(typeid(*node) == typeid(Button))) fail("cxx: typeid equality wrong");
+        if (typeid(*node) == typeid(Element)) fail("cxx: typeid inequality wrong");
+        if (!typeid(Button).name() || !typeid(Button).name()[0])
+            fail("cxx: typeid name empty");
+        if (typeid(Button).hash_code() != typeid(Button).hash_code())
+            fail("cxx: typeid hash unstable");
+        if (typeid(Button).before(typeid(Button))) fail("cxx: typeid before reflexive");
+        delete node; // virtual destructor through base
+        delete amb_click;
+    }
+    std::string_view msg = "hello from C++23 on r9: vector+string_view+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)
         fail("cxx: string_view wrong");
     if (!write_all(msg)) fail("cxx: write failed");
