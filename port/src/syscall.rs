@@ -740,6 +740,47 @@ fn exits_status<A: ProcArch>(ptr: usize) -> Vec<u8> {
     buf[..n].to_vec()
 }
 
+/// Collect the ready subset and whether any watched native /net fd is
+/// backed by the polled external NIC. Validate every channel even if
+/// an earlier channel is ready.
+fn scan_readiness(chans: &[Option<Arc<Chan>>; NOPEN]) -> Result<(u64, bool), Error> {
+    let mut ready = 0;
+    let mut polled = false;
+    for (fd, chan) in chans.iter().enumerate() {
+        if let Some(chan) = chan {
+            let state = chan.dev().read_ready(chan)?;
+            if state.ready {
+                ready |= 1 << fd;
+            }
+            polled |= state.polled;
+        }
+    }
+    Ok((ready, polled))
+}
+
+/// A real polled device may already have packets waiting in its receive
+/// ring. Process a bounded batch once per scan without consuming the
+/// owner's stream/datagrams or sleeping for absent packets.
+fn scan_readiness_with_progress(
+    chans: &[Option<Arc<Chan>>; NOPEN],
+    watch: Option<&crate::readiness::Watch>,
+) -> Result<(u64, bool), Error> {
+    let state = scan_readiness(chans)?;
+    if state.1 {
+        crate::devip::progress_readiness();
+        // The progress hook itself may publish unrelated packets. Clear
+        // that notification *before* re-scanning every watched state;
+        // new changes latch again. Otherwise continuous irrelevant input
+        // could make a waiting syscall spin instead of sleeping a tick.
+        if let Some(watch) = watch {
+            watch.begin_scan();
+        }
+        scan_readiness(chans)
+    } else {
+        Ok(state)
+    }
+}
+
 /// waitread(mask, timeout_ms): bit n names descriptor n, including a
 /// caller-owned cancellation pipe if desired. Return the ready subset,
 /// zero on timeout, -1 on error. A negative timeout means indefinite
@@ -771,28 +812,53 @@ fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     } else {
         None
     };
+    // Snapshots and already-ready waits do not need a registration
+    // (and must not fail just because all sleep registrations are in use).
+    let (ready, _) = scan_readiness_with_progress(&chans, None)?;
+    if ready != 0 || timeout == 0 {
+        return Ok(ready);
+    }
+    if let Some(end) = deadline
+        && crate::clock::now().ok_or(crate::error::ENOTSUP)? >= end
+    {
+        return Ok(0);
+    }
+
     let watch = crate::readiness::Watch::new()?;
     loop {
+        // Register before re-scanning: changes between the initial
+        // snapshot, registration and sleep are either observed in
+        // this scan or latched by Watch.
         watch.begin_scan();
-        let mut ready = 0;
-        for (fd, chan) in chans.iter().enumerate() {
-            if let Some(chan) = chan
-                && chan.dev().read_ready(chan)?
-            {
-                ready |= 1 << fd;
-            }
-        }
-        if ready != 0 || timeout == 0 {
+        let (ready, polled) = scan_readiness_with_progress(&chans, Some(&watch))?;
+        if ready != 0 {
             return Ok(ready);
         }
-        if let Some(deadline) = deadline {
+        let wake_at = if deadline.is_some() || polled {
             let now = crate::clock::now().ok_or(crate::error::ENOTSUP)?;
-            if now >= deadline {
+            if deadline.is_some_and(|end| now >= end) {
                 return Ok(0);
             }
-            // Arm the original counter deadline, not a relative
-            // duration rounded and added to a later clock reading.
-            tsleep_until::<A>(watch.rendez(), || watch.changed(), deadline)?;
+            if polled {
+                // The current GENET driver exposes a polled receive ring;
+                // only a wait watching that medium needs a periodic wake.
+                // Use the original absolute user deadline as an upper bound.
+                let hz = crate::clock::frequency().ok_or(crate::error::ENOTSUP)?;
+                let poll_at = crate::clock::checked_deadline(now, Duration::from_millis(1), hz);
+                Some(match (poll_at, deadline) {
+                    (Some(poll), Some(end)) => poll.min(end),
+                    (Some(poll), None) => poll,
+                    (None, Some(end)) => end,
+                    (None, None) => return Err(EBADARG.into()),
+                })
+            } else {
+                deadline
+            }
+        } else {
+            None
+        };
+        if let Some(wake_at) = wake_at {
+            tsleep_until::<A>(watch.rendez(), || watch.changed(), wake_at)?;
         } else {
             crate::proc::sleep::<A>(watch.rendez(), || watch.changed());
         }
@@ -1825,6 +1891,31 @@ mod tests {
             assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 1, u64::MAX, 0, 0]), u64::MAX);
             assert_eq!(current_errstr(), EHUNGUP.as_bytes());
             assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 0, "EOF");
+        });
+    }
+
+    #[test]
+    fn waitread_ready_and_snapshot_do_not_require_registration_slots() {
+        as_proc(|| {
+            let mut watchers = Vec::new();
+            while let Ok(watch) = crate::readiness::Watch::new() {
+                watchers.push(watch);
+            }
+            assert!(!watchers.is_empty());
+            let mut mem = user_mem();
+            let base = mem.base();
+            assert_eq!(syscall::<Fake>(PIPE, [base as u64, 0, 0, 0, 0, 0]), 0);
+            let a = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as u64;
+            let b = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as u64;
+            assert_eq!(syscall::<Fake>(WAITREAD, [1 << b, 0, 0, 0, 0, 0]), 0);
+            // A real indefinite wait needs a slot and fails before switching.
+            assert_eq!(syscall::<Fake>(WAITREAD, [1 << b, u64::MAX, 0, 0, 0, 0]), u64::MAX);
+            mem.0[4096] = b'x';
+            assert_eq!(syscall::<Fake>(PWRITE, [a, (base + 4096) as u64, 1, u64::MAX, 0, 0]), 1);
+            assert_eq!(syscall::<Fake>(WAITREAD, [1 << b, 0, 0, 0, 0, 0]), 1 << b);
+            assert_eq!(syscall::<Fake>(WAITREAD, [1 << b, u64::MAX, 0, 0, 0, 0]), 1 << b);
+            assert_eq!(syscall::<Fake>(PREAD, [b, (base + 16) as u64, 1, u64::MAX, 0, 0]), 1);
+            assert_eq!(mem.0[16], b'x');
         });
     }
 

@@ -387,6 +387,7 @@ pub fn qbread(q: &Queue, len: usize) -> Result<Option<Block>, Error> {
     guard.len -= b.alloc_len();
     guard.dlen -= b.len();
     // Split the block if it's too big and this is not a message queue.
+    let put_back = b.len() > len && guard.state & QMSG == 0;
     if b.len() > len {
         if guard.state & QMSG == 0 {
             let rest = b.len() - len;
@@ -398,6 +399,9 @@ pub fn qbread(q: &Queue, len: usize) -> Result<Option<Block>, Error> {
     }
     qwakeup_iunlock(q, guard);
     q.rlock.qunlock();
+    if put_back {
+        crate::readiness::notify();
+    }
     Ok(Some(b))
 }
 
@@ -887,6 +891,19 @@ mod tests {
         let mut b = allocb(data.len());
         b.write(data);
         b
+    }
+
+    #[test]
+    fn qbread_split_publishes_remaining_bytes_to_readiness() {
+        let q = qopen(1024, 0);
+        assert_eq!(qwrite(&q, b"abc").unwrap(), 3);
+        let watch = crate::readiness::Watch::new().unwrap();
+        watch.begin_scan();
+        assert_eq!(qbread(&q, 1).unwrap().unwrap().data(), b"a");
+        assert!(watch.changed());
+        assert!(read_ready(&q));
+        assert_eq!(qbread(&q, 8).unwrap().unwrap().data(), b"bc");
+        assert!(!read_ready(&q));
     }
 
     #[test]

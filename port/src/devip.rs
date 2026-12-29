@@ -17,8 +17,8 @@
 //! Underneath is a minimal IPv4 stack: real IP datagrams with
 //! correct checksums, UDP, and a TCP state machine (SYN/SYN-ACK/ACK,
 //! sequenced data with ACKs, FIN both ways, RST on refused/hangup).
-//! Packets leave through a Medium; the only medium today is
-//! loopback (127.0.0.0/8, interface ipifc/0 at 127.0.0.1), which
+//! Packets leave through a Medium; loopback (127.0.0.0/8,
+//! interface ipifc/0 at 127.0.0.1) is the default, which
 //! delivers synchronously to ip_input.  Dot's GENET driver (#94)
 //! plugs in as another medium without changing /net: it transmits
 //! the same datagrams (with ethernet framing of its own) and feeds
@@ -26,7 +26,10 @@
 //! GENET, #122/#126) supports connected IPv4 UDP and TCP clients
 //! to a statically configured peer through the same datagram
 //! layer; headers-mode UDP is loopback only, and its header
-//! source must be the conversation's own bound endpoint.
+//! source must be the conversation's own bound endpoint. Native
+//! WAITREAD integration (#167) is new r9 glue on the existing port,
+//! not a translation of a Plan 9 readiness syscall. It publishes
+//! queued data and terminal state without consuming either.
 //!
 //! Provenance (AGENTS.md/C2RUST.md): the Plan 9 originals are
 //! sys/src/9/ip/{devip,ip,udp,tcp,loopbackmedium,ptclbsum}.c with
@@ -250,6 +253,13 @@ struct Conv {
 }
 
 impl Conv {
+    /// Publish conversation changes to both ordinary blocking readers
+    /// and native readiness waiters. Call after dropping the state lock.
+    fn wake_readers(&self) {
+        self.rendez.wakeup();
+        crate::readiness::notify();
+    }
+
     fn new(id: u32, proto: u64) -> Arc<Conv> {
         Arc::new(Conv {
             id,
@@ -649,7 +659,7 @@ fn udp_input(p: &Packet) {
             inner.dgrams.push_back((src, dst, seg[8..len].to_vec()));
         }
     }
-    conv.rendez.wakeup();
+    conv.wake_readers();
 }
 
 fn tcp_input(p: &Packet) {
@@ -805,7 +815,7 @@ fn tcp_input(p: &Packet) {
             }
         });
         if queued {
-            listener.expect("queued on a listener").rendez.wakeup();
+            listener.expect("queued on a listener").wake_readers();
         } else {
             // The listener hung up or closed while the call was
             // completing: refuse the accepted call rather than
@@ -821,7 +831,7 @@ fn tcp_input(p: &Packet) {
     if let Some(pkt) = reply {
         MEDIUM.transmit(&pkt);
     }
-    conv.rendez.wakeup();
+    conv.wake_readers();
 }
 
 // External client TCP is a deliberately bounded stop-and-wait stack. It
@@ -845,7 +855,9 @@ fn send_ip(packet: &[u8]) -> crate::Result<()> {
     }
 }
 
-fn poll_external(m: ExternalMedium) {
+/// Handle at most one NIC packet without sleeping, including protocol
+/// processing and ACKs. Application data stays in the conversation queue.
+fn poll_external_once(m: ExternalMedium) -> bool {
     let mut packet = [0u8; crate::netwire::MTU];
     if let Some(n) = (m.receive)(&mut packet) {
         if let Some(packet) = packet.get(..n)
@@ -855,8 +867,29 @@ fn poll_external(m: ExternalMedium) {
         {
             ip_input(packet);
         }
+        true
     } else {
+        false
+    }
+}
+
+fn poll_external(m: ExternalMedium) {
+    if !poll_external_once(m) {
         (m.pause)();
+    }
+}
+
+/// A WAITREAD scan pumps a bounded batch from the genuinely polled
+/// medium (no pause or application read); the syscall waits again on
+/// the original deadline or its next poll tick. Other devices never
+/// need this hook, and no permanent helper keeps the guest alive.
+pub(crate) fn progress_readiness() {
+    if let Some(m) = external() {
+        for _ in 0..8 {
+            if !poll_external_once(m) {
+                break;
+            }
+        }
     }
 }
 
@@ -970,7 +1003,7 @@ fn external_tcp_input(
     if let Some(pkt) = reply {
         let _ = send_ip(&pkt);
     }
-    conv.rendez.wakeup();
+    conv.wake_readers();
 }
 
 fn external_tcp_write(conv: &Arc<Conv>, data: &[u8], medium: ExternalMedium) -> crate::Result<u64> {
@@ -1094,7 +1127,7 @@ fn send_close(conv: &Arc<Conv>, reset: bool) {
     if let Some(pkt) = pkt {
         let _ = send_ip(&pkt);
     }
-    conv.rendez.wakeup();
+    conv.wake_readers();
     for id in pending {
         if let Some(accepted) = conv_by_id(conv.proto, id)
             && accepted.inner.ilock(&LockNode::new()).refs == 0
@@ -1180,7 +1213,7 @@ fn ctl_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
                 inner.state = State::Closed;
                 inner.eof = true;
                 drop(inner);
-                conv.rendez.wakeup();
+                conv.wake_readers();
             }
         }
         Control::Announce(ep) => announce(conv, endpoint(&ep, true)?)?,
@@ -1238,6 +1271,8 @@ fn announce(conv: &Arc<Conv>, ep: Ep) -> crate::Result<()> {
     // address, a 127/8 alias takes only its own packets.
     inner.local = Some(Ep { ip: ep.ip, port });
     inner.state = if conv.proto == P_TCP { State::Listen } else { State::Announced };
+    drop(inner);
+    conv.wake_readers();
     Ok(())
 }
 
@@ -1279,6 +1314,9 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         }
         inner.eof = false;
         inner.err = None;
+        // A previously idle watched fd may now need polled NIC progress.
+        drop(inner);
+        conv.wake_readers();
         return Ok(());
     }
     let source = route_source(remote.ip)?;
@@ -1302,6 +1340,7 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         inner.snd_nxt = isn.wrapping_add(1);
         local
     };
+    conv.wake_readers();
     let syn = tcp_packet(local, remote, isn, 0, SYN, &[]);
     let c = conv.clone();
     let done = || c.inner.ilock(&LockNode::new()).state != State::SynSent;
@@ -1315,7 +1354,7 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
     };
     let node = LockNode::new();
     let mut inner = conv.inner.ilock(&node);
-    if inner.state == State::Established {
+    let result = if inner.state == State::Established {
         Ok(())
     } else {
         let err = result.err().or(inner.err).unwrap_or(ECONNREFUSED);
@@ -1323,7 +1362,10 @@ fn connect(conv: &Arc<Conv>, remote: Ep) -> crate::Result<()> {
         inner.local = None;
         inner.remote = None;
         Err(err)
-    }
+    };
+    drop(inner);
+    conv.wake_readers();
+    result
 }
 
 /// Read a conversation's data file, blocking as Plan 9's does.
@@ -1863,6 +1905,39 @@ impl Dev for IpDev {
         }
     }
 
+    fn read_ready(&self, c: &Arc<Chan>) -> crate::Result<dev::ReadReady> {
+        let path = c.qid().path;
+        let (proto, id, file) = (proto_of(path), id_of(path), file_of(path));
+        if !matches!(proto, P_TCP | P_UDP)
+            || (file != QDATA && !(proto == P_TCP && file == QLISTEN))
+        {
+            return Err(ENOTSUP);
+        }
+        let conv = conv_by_id(proto, id).ok_or(ENONEXIST)?;
+        let (ready, remote, closed) = {
+            let node = LockNode::new();
+            let inner = conv.inner.ilock(&node);
+            if file == QLISTEN {
+                // listen_read reports a non-listening conversation as
+                // an immediate error rather than sleeping.
+                return Ok(dev::ReadReady::notification(
+                    !inner.pending.is_empty() || inner.state != State::Listen,
+                ));
+            }
+            (
+                !inner.rcv.is_empty()
+                    || !inner.dgrams.is_empty()
+                    || inner.eof
+                    || inner.err.is_some()
+                    || inner.state == State::Closed,
+                inner.remote,
+                inner.state == State::Closed || inner.eof,
+            )
+        };
+        let polled = !closed && external().is_some_and(|m| remote.is_some_and(|r| r.ip == m.peer));
+        Ok(dev::ReadReady { ready, polled })
+    }
+
     fn write_unit(&self, c: &Arc<Chan>) -> Option<usize> {
         // One guest write to a udp data file is one datagram: the
         // syscall layer must hand it over whole, never split it,
@@ -1937,7 +2012,7 @@ impl Dev for IpDev {
                 inner.state = State::Closed;
                 inner.eof = true;
                 drop(inner);
-                conv.rendez.wakeup();
+                conv.wake_readers();
             }
         }
         if refs == 0 {
@@ -1980,6 +2055,79 @@ mod tests {
 
     fn data(proto: &str, id: u32) -> Arc<Chan> {
         open(&format!("#I/{proto}/{id}/data"))
+    }
+
+    #[test]
+    fn readiness_udp_data_and_hangup_without_consuming() {
+        let (server_ctl, sid) = clone("udp");
+        write(&server_ctl, b"announce 127.0.0.1!41901").unwrap();
+        let server = data("udp", sid);
+        let (client_ctl, cid) = clone("udp");
+        write(&client_ctl, b"connect 127.0.0.1!41901").unwrap();
+        let client = data("udp", cid);
+        assert_eq!(server.dev().read_ready(&server), Ok(dev::ReadReady::notification(false)));
+        assert_eq!(server_ctl.dev().read_ready(&server_ctl), Err(ENOTSUP));
+        let watch = crate::readiness::Watch::new().unwrap();
+        watch.begin_scan();
+        write(&client, b"one").unwrap();
+        assert!(watch.changed());
+        write(&client, b"two").unwrap();
+        for _ in 0..2 {
+            assert_eq!(server.dev().read_ready(&server), Ok(dev::ReadReady::notification(true)));
+        }
+        let mut buf = [0; 8];
+        assert_eq!(read(&server, &mut buf), Ok(3));
+        assert_eq!(&buf[..3], b"one");
+        assert_eq!(server.dev().read_ready(&server), Ok(dev::ReadReady::notification(true)));
+        assert_eq!(read(&server, &mut buf), Ok(3));
+        assert_eq!(&buf[..3], b"two");
+        assert_eq!(server.dev().read_ready(&server), Ok(dev::ReadReady::notification(false)));
+        watch.begin_scan();
+        write(&server_ctl, b"hangup").unwrap();
+        assert!(watch.changed());
+        assert_eq!(server.dev().read_ready(&server), Ok(dev::ReadReady::notification(true)));
+        assert_eq!(read(&server, &mut buf), Ok(0));
+    }
+
+    #[test]
+    fn readiness_tcp_listener_stream_and_reset() {
+        let (listener_ctl, lid) = clone("tcp");
+        write(&listener_ctl, b"announce 127.0.0.1!41902").unwrap();
+        let listen = open(&format!("#I/tcp/{lid}/listen"));
+        assert_eq!(listen.dev().read_ready(&listen), Ok(dev::ReadReady::notification(false)));
+        let watch = crate::readiness::Watch::new().unwrap();
+        let (client_ctl, cid) = clone("tcp");
+        watch.begin_scan();
+        write(&client_ctl, b"connect 127.0.0.1!41902").unwrap();
+        assert!(watch.changed());
+        for _ in 0..2 {
+            assert_eq!(listen.dev().read_ready(&listen), Ok(dev::ReadReady::notification(true)));
+        }
+        let mut buf = [0; 32];
+        let n = read(&listen, &mut buf).unwrap() as usize;
+        let aid = core::str::from_utf8(&buf[..n]).unwrap().trim().parse::<u32>().unwrap();
+        assert_eq!(listen.dev().read_ready(&listen), Ok(dev::ReadReady::notification(false)));
+        let accepted_ctl = open(&format!("#I/tcp/{aid}/ctl"));
+        let accepted = data("tcp", aid);
+        let client = data("tcp", cid);
+        assert_eq!(client.dev().read_ready(&client), Ok(dev::ReadReady::notification(false)));
+        watch.begin_scan();
+        write(&accepted, b"abc").unwrap();
+        assert!(watch.changed());
+        assert_eq!(client.dev().read_ready(&client), Ok(dev::ReadReady::notification(true)));
+        assert_eq!(read(&client, &mut buf[..1]), Ok(1));
+        assert_eq!(buf[0], b'a');
+        assert_eq!(client.dev().read_ready(&client), Ok(dev::ReadReady::notification(true)));
+        watch.begin_scan();
+        write(&accepted_ctl, b"hangup").unwrap();
+        assert!(watch.changed());
+        assert_eq!(read(&client, &mut buf), Ok(2));
+        assert_eq!(&buf[..2], b"bc");
+        assert_eq!(client.dev().read_ready(&client), Ok(dev::ReadReady::notification(true)));
+        assert_eq!(read(&client, &mut buf), Err(ECONNRESET));
+        write(&listener_ctl, b"hangup").unwrap();
+        assert_eq!(listen.dev().read_ready(&listen), Ok(dev::ReadReady::notification(true)));
+        assert_eq!(read(&listen, &mut buf), Err(EBADCTL));
     }
 
     #[test]
@@ -2157,10 +2305,50 @@ mod tests {
             ));
             q.push_back(udp_packet(peer, client, b"reply"));
         });
+        assert_eq!(
+            channel.dev().read_ready(&channel),
+            Ok(dev::ReadReady { ready: false, polled: true })
+        );
+        let watch = crate::readiness::Watch::new().unwrap();
+        watch.begin_scan();
+        // Progress consumes wire packets, not the application's datagram.
+        // The fake pause panics, proving this also returns on an empty NIC.
+        progress_readiness();
+        assert!(watch.changed());
+        for _ in 0..2 {
+            assert_eq!(
+                channel.dev().read_ready(&channel),
+                Ok(dev::ReadReady { ready: true, polled: true })
+            );
+        }
         let mut buf = [0; 64];
         let n = read(&channel, &mut buf).unwrap() as usize;
         assert_eq!(&buf[..n], b"reply");
+        progress_readiness();
+        assert_eq!(
+            channel.dev().read_ready(&channel),
+            Ok(dev::ReadReady { ready: false, polled: true })
+        );
         assert!(RX.with(|q| q.borrow().is_empty()));
+        // Even a perpetually readable NIC cannot monopolize a scan.
+        RX.with(|q| {
+            for seq in 0..9u8 {
+                q.borrow_mut().push_back(udp_packet(peer, client, &[seq]));
+            }
+        });
+        progress_readiness();
+        assert_eq!(RX.with(|q| q.borrow().len()), 1);
+        for seq in 0..8u8 {
+            assert_eq!(read(&channel, &mut buf), Ok(1));
+            assert_eq!(buf[0], seq);
+        }
+        assert_eq!(
+            channel.dev().read_ready(&channel),
+            Ok(dev::ReadReady { ready: false, polled: true })
+        );
+        progress_readiness();
+        assert_eq!(read(&channel, &mut buf), Ok(1));
+        assert_eq!(buf[0], 8);
         write(&ctl, b"hangup").unwrap();
         assert_eq!(write(&channel, b"after hangup"), Err(EBADCTL));
         // The static peer route must not enable arbitrary off-link TCP.

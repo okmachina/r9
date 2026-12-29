@@ -91,6 +91,11 @@ impl Peer {
                 match sock.recv_from(&mut buf) {
                     Ok((3, addr)) if expected(&buf[..3], count.load(Ordering::Relaxed)) => {
                         let seq = buf[2];
+                        // First native userspace reply arrives only after
+                        // the guest has entered a timed readiness wait.
+                        if &buf[..2] == b"n9" && seq == 0 {
+                            thread::sleep(Duration::from_millis(500));
+                        }
                         if sock.send_to(&[b'o', b'k', seq], addr).is_ok_and(|n| n == 3) {
                             count.fetch_add(1, Ordering::Release);
                         }
@@ -117,6 +122,11 @@ impl Peer {
                         let result = (|| -> io::Result<()> {
                             conn.set_read_timeout(Some(Duration::from_secs(4)))?;
                             conn.set_write_timeout(Some(Duration::from_secs(4)))?;
+                            // A delayed server greeting is independent of
+                            // ACK handling for guest writes. The guest must
+                            // wait for real TCP receive progress first.
+                            thread::sleep(Duration::from_millis(500));
+                            conn.write_all(b"!")?;
                             let mut request = [0u8; 1600];
                             conn.read_exact(&mut request)?;
                             if !request.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8) {

@@ -1007,7 +1007,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 116] = [
+const SERVE_OUTPUT: [&str; 117] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1015,6 +1015,7 @@ const SERVE_OUTPUT: [&str; 116] = [
     "% cat /net/ipifc/0/local",
     "127.0.0.1 255.0.0.0",
     "% fixture net-regression",
+    "native /net readiness: ok",
     "native /net regression: ok",
     "% fixture dns &",
     "% fixture http &",
@@ -1456,8 +1457,10 @@ impl SmokeStep {
         } else if self.network_smoke
             && (!has("genet udp peer smoke: ok")
                 || !has("native /net/udp peer smoke: ok")
+                || !has("native /net/udp readiness delayed: ok")
                 || !has("fixture external-udp: exited")
                 || !has("native /net/tcp peer smoke: ok")
+                || !has("native /net/tcp readiness delayed: ok")
                 || !has("fixture external-tcp: exited")
                 || fixture.as_ref().is_none_or(|p| !p.complete()))
         {
@@ -1566,12 +1569,18 @@ impl SmokeStep {
                     );
                     println!("native /net/tcp peer smoke: ok (1600-byte request/response and EOF)");
                     println!(
+                        "external /net readiness guest smoke: ok (delayed UDP/TCP, cancellation, EOF)"
+                    );
+                    println!(
                         "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
                     );
                 }
                 println!("user thread pointer context guest smoke: ok (fork/yield/exec)");
                 println!("pipe readiness guest smoke: ok (data/cancel/timeout/EOF)");
                 println!("sleep deadline guest smoke: ok (overflow rejection and normal wake)");
+                println!(
+                    "loopback /net readiness guest smoke: ok (UDP wake, TCP accept/data/reset)"
+                );
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
                 println!("native environment and shared C/C++ exit registry guest smoke: ok");

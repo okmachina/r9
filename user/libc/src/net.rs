@@ -347,6 +347,12 @@ mod guest {
     pub struct TcpConnection(files::Connection<Fd>);
 
     impl TcpConnection {
+        /// Borrow the owned data fd for native WAITREAD. It is valid only
+        /// while this connection lives; do not close or retain it afterwards.
+        pub fn data_fd(&self) -> i32 {
+            self.0.data.0
+        }
+
         /// Read the byte stream, returning zero on EOF.
         pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
             self.0.read(buf)
@@ -363,6 +369,12 @@ mod guest {
     pub struct UdpConnection(files::Connection<Fd>);
 
     impl UdpConnection {
+        /// Borrow the owned data fd for native WAITREAD. It is valid only
+        /// while this connection lives; do not close or retain it afterwards.
+        pub fn data_fd(&self) -> i32 {
+            self.0.data.0
+        }
+
         /// Receive one datagram (a read on the data file).
         pub fn recv(&mut self, buf: &mut [u8]) -> Result<usize, NetError> {
             self.0.read(buf)
@@ -401,6 +413,12 @@ mod guest {
     pub struct UdpServer(files::UdpServer<Fd>);
 
     impl UdpServer {
+        /// Borrow the owned data fd for native WAITREAD. It is valid only
+        /// while this connection lives; do not close or retain it afterwards.
+        pub fn data_fd(&self) -> i32 {
+            self.0.data.0
+        }
+
         pub fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, Ipv4Addr, u16), NetError> {
             self.0.recv_from(buf)
         }
