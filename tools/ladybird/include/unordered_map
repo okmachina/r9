@@ -1,5 +1,7 @@
 // Freestanding C++ subset for r9 (#138). Open addressing, linear
 // probing, power-of-two table, tombstones, rehash at 70% load.
+// Growth is driven by live load only: tombstone-heavy churn
+// rehashes at the existing capacity instead of doubling forever.
 // Iterators invalidated by insert/rehash/erase. No allocator.
 #pragma once
 #include <cstddef>
@@ -34,6 +36,27 @@ constexpr size_t unordered_map_capacity_for(size_t n, size_t slot_size) noexcept
     size_t cap = 8;
     while (unordered_map_usable(cap) < n) cap *= 2;
     return cap;
+}
+// What an insert of a new key must do about the table, given the
+// occupied-slot count (live + tombstones), the live count and the
+// capacity. Tombstones alone never grow the table: when used slots
+// reach the 70% bound but the live load still fits, rehashing at
+// the existing capacity drops the tombstones and the insert
+// proceeds -- including at the maximum capacity, where doubling is
+// impossible but a same-capacity rehash is not. The table doubles
+// only when the live load itself reaches the bound, and overflow
+// is reported only when even that is impossible. constexpr so the
+// maximum-capacity cases are testable without allocating them.
+enum class unordered_map_insert_action { none, rehash_same, grow, overflow };
+constexpr unordered_map_insert_action unordered_map_insert_plan(
+    size_t used, size_t live, size_t cap, size_t slot_size) noexcept {
+    if (used < unordered_map_usable(cap))
+        return unordered_map_insert_action::none;
+    if (live < unordered_map_usable(cap))
+        return unordered_map_insert_action::rehash_same;
+    if (cap > unordered_map_max_capacity(slot_size) / 2)
+        return unordered_map_insert_action::overflow;
+    return unordered_map_insert_action::grow;
 }
 } // namespace detail
 template <typename K, typename V, typename Hash = hash<K>, typename Eq = equal_to<K>>
@@ -119,9 +142,26 @@ public:
         if (Slot* s = find_slot(v.first)) return {iterator{s, slots_.data() + slots_.size()}, false};
         if (slots_.empty()) rehash(8);
         else if (used_ >= detail::unordered_map_usable(slots_.size())) {
-            if (slots_.size() > detail::unordered_map_max_capacity(sizeof(Slot)) / 2)
-                { ::fputs("cxx: unordered_map size overflow""\n", stderr); ::abort(); }
-            rehash(slots_.size() * 2);
+            // used_ counts tombstones: churn must not double the
+            // table when the live load still fits (see
+            // detail::unordered_map_insert_plan). Rehashing at the
+            // same capacity clears the tombstones; doubling is for
+            // live load only.
+            using detail::unordered_map_insert_action;
+            switch (detail::unordered_map_insert_plan(
+                        used_, size_, slots_.size(), sizeof(Slot))) {
+            case unordered_map_insert_action::rehash_same:
+                rehash(slots_.size());
+                break;
+            case unordered_map_insert_action::grow:
+                rehash(slots_.size() * 2);
+                break;
+            case unordered_map_insert_action::overflow:
+                ::fputs("cxx: unordered_map size overflow""\n", stderr);
+                ::abort();
+            case unordered_map_insert_action::none:
+                break;
+            }
         }
         size_t i = hash_(v.first) & mask();
         while (slots_[i].node) i = (i + 1) & mask();

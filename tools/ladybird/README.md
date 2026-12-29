@@ -30,9 +30,11 @@ and only this works:
   (std::function 32-byte SBO + heap path, hash/less/equal_to),
   `<map>` (sorted-vector, O(log n) find, O(n) insert; comparator
   state travels on copy/assignment), `<unordered_map>` (open
-  addressing, tombstones, rehash at 70%), `<chrono>` (steady_clock
+  addressing, tombstones, rehash at 70% live load; tombstone churn
+  rehashes at the existing capacity), `<chrono>` (steady_clock
   over the native C ABI `clock_gettime(CLOCK_MONOTONIC)`, duration/
-  time_point; no system_clock — no verified UTC to fake), `<atomic>`
+  time_point with common-precision mixed-period arithmetic and
+  comparisons; no system_clock — no verified UTC to fake), `<atomic>`
   (real builtin atomics, lock-free integral/bool/pointer; signed
   prefix ++/-- wrap at the limits), `<mutex>` (single-thread
   honest: relocking aborts, no threads in the C ABI yet), `<ratio>`

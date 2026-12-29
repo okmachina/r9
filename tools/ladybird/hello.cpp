@@ -775,6 +775,116 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             if (!a.contains(20) || a[20] != 2 || !b.contains(10) || b[10] != 1)
                 fail("cxx: unordered_map swap lost hash state");
         }
+        // PR #139 review: unordered_map growth is driven by live
+        // load, not tombstones. Sustained insert/erase churn with
+        // at most one live element must keep bucket_count bounded
+        // (rehash at the existing capacity), and lookup must keep
+        // working through collision clusters and tombstones.
+        {
+            using std::detail::unordered_map_insert_action;
+            using std::detail::unordered_map_insert_plan;
+            using std::detail::unordered_map_max_capacity;
+            using std::detail::unordered_map_usable;
+            // The insert plan itself, including the maximum-
+            // capacity tombstone case (cannot be allocated here):
+            // tombstone-heavy at max capacity rehashes in place,
+            // only a full live load there is overflow.
+            constexpr std::size_t kCap8 = 8;
+            static_assert(unordered_map_insert_plan(4, 4, kCap8, 16) ==
+                          unordered_map_insert_action::none);
+            static_assert(unordered_map_insert_plan(5, 1, kCap8, 16) ==
+                          unordered_map_insert_action::rehash_same);
+            static_assert(unordered_map_insert_plan(5, 5, kCap8, 16) ==
+                          unordered_map_insert_action::grow);
+            constexpr std::size_t kMaxCap = unordered_map_max_capacity(16);
+            static_assert(unordered_map_insert_plan(
+                              unordered_map_usable(kMaxCap), 1, kMaxCap, 16) ==
+                          unordered_map_insert_action::rehash_same);
+            static_assert(unordered_map_insert_plan(
+                              unordered_map_usable(kMaxCap),
+                              unordered_map_usable(kMaxCap), kMaxCap, 16) ==
+                          unordered_map_insert_action::overflow);
+            static_assert(unordered_map_insert_plan(
+                              unordered_map_usable(kMaxCap / 2),
+                              unordered_map_usable(kMaxCap / 2),
+                              kMaxCap / 2, 16) ==
+                          unordered_map_insert_action::grow);
+            // One live element at a time, distinct keys: the old
+            // used_-driven growth doubled the table every few
+            // iterations (8192 buckets after 10000 rounds).
+            std::unordered_map<int, int> churn;
+            for (int i = 0; i < 10000; ++i) {
+                churn[i] = i * 2;
+                if (churn.size() != 1 || churn[i] != i * 2 ||
+                    churn.bucket_count() != 8)
+                    fail("cxx: unordered_map churn grew on tombstones");
+                if (churn.erase(i) != 1 || churn.contains(i))
+                    fail("cxx: unordered_map churn erase wrong");
+            }
+            if (!churn.empty() || churn.bucket_count() != 8)
+                fail("cxx: unordered_map churn final state wrong");
+            // Tombstone-heavy with a survivor: fill to the usable
+            // bound, erase all but one, then insert -- same
+            // capacity, survivor and newcomer both findable.
+            std::unordered_map<int, int> tomb;
+            for (int i = 0; i < 5; ++i) tomb[i] = i + 100;
+            for (int i = 0; i < 4; ++i) tomb.erase(i);
+            tomb[100] = 200; // used_ at bound, live load 1
+            if (tomb.bucket_count() != 8 || tomb.size() != 2 ||
+                tomb[4] != 104 || tomb[100] != 200 ||
+                tomb.contains(0) || tomb.contains(3))
+                fail("cxx: unordered_map tombstone rehash wrong");
+            // Live load still grows: the 6th live element in an
+            // 8-bucket table (usable 5) doubles it.
+            std::unordered_map<int, int> live;
+            for (int i = 0; i < 5; ++i) live[i] = i;
+            if (live.bucket_count() != 8)
+                fail("cxx: unordered_map grew before live bound");
+            live[5] = 5;
+            if (live.bucket_count() != 16 || live.size() != 6 ||
+                live[0] != 0 || live[5] != 5)
+                fail("cxx: unordered_map live-load growth wrong");
+            // Collisions: every key in one cluster. Lookup must
+            // probe past tombstones left inside the cluster, and
+            // churn around live anchors must stay bounded.
+            struct CollideHash {
+                std::size_t operator()(int) const noexcept { return 0; }
+            };
+            std::unordered_map<int, int, CollideHash> coll;
+            for (int i = 0; i < 5; ++i) coll[i] = i * 10;
+            coll.erase(1);
+            coll.erase(3);
+            if (coll.size() != 3 || !coll.contains(0) ||
+                !coll.contains(2) || !coll.contains(4) ||
+                coll[2] != 20 || coll[4] != 40 ||
+                coll.contains(1) || coll.contains(99))
+                fail("cxx: unordered_map lookup through tombstones wrong");
+            coll[5] = 50;
+            coll[6] = 60;
+            if (coll.bucket_count() != 8 || coll.size() != 5 ||
+                coll[0] != 0 || coll[5] != 50 || coll[6] != 60)
+                fail("cxx: unordered_map collision insert wrong");
+            std::unordered_map<int, int> anchored;
+            anchored[0] = 0;
+            anchored[8] = 8;   // same home slot as 0 and 16
+            anchored[16] = 16;
+            for (int i = 0; i < 5000; ++i) {
+                int k = 1000 + i;
+                anchored[k] = k;
+                if (anchored.bucket_count() != 8 ||
+                    anchored.size() != 4)
+                    fail("cxx: unordered_map anchored churn grew");
+                if (i % 997 == 0 &&
+                    (anchored[0] != 0 || anchored[8] != 8 ||
+                     anchored[16] != 16 || anchored[k] != k))
+                    fail("cxx: unordered_map anchored lookup wrong");
+                anchored.erase(k);
+            }
+            if (anchored.size() != 3 || anchored[0] != 0 ||
+                anchored[8] != 8 || anchored[16] != 16 ||
+                anchored.bucket_count() != 8)
+                fail("cxx: unordered_map anchored final state wrong");
+        }
         // PR #139 review: atomic<T*> arithmetic scales by sizeof(T).
         {
             int arr[4] = {10, 20, 30, 40};
@@ -854,6 +964,108 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
             if (duration_cast<seconds>(seconds(kMin)).count() != kMin ||
                 duration_cast<seconds>(milliseconds(kMin)).count() != kMin / 1000)
                 fail("cxx: chrono INT64_MIN conversion wrong");
+        }
+        // PR #139 review: mixed-period duration operator+/- return
+        // the common precision type in both operand orders; the
+        // finer operand is never truncated to the left type.
+        {
+            static_assert(std::is_same_v<decltype(seconds(1) +
+                                                  milliseconds(1)),
+                                         milliseconds>);
+            static_assert(std::is_same_v<decltype(milliseconds(1) +
+                                                  seconds(1)),
+                                         milliseconds>);
+            static_assert(std::is_same_v<decltype(seconds(1) -
+                                                  milliseconds(1)),
+                                         milliseconds>);
+            static_assert(std::is_same_v<decltype(hours(1) + minutes(1)),
+                                         minutes>);
+            static_assert(std::is_same_v<decltype(minutes(1) - hours(1)),
+                                         minutes>);
+            static_assert(std::is_same_v<decltype(nanoseconds(1) +
+                                                  microseconds(1)),
+                                         nanoseconds>);
+            static_assert(std::is_same_v<decltype(seconds(1) + seconds(1)),
+                                         seconds>);
+            static_assert((seconds(1) + milliseconds(500)).count() == 1500);
+            static_assert((milliseconds(500) + seconds(1)).count() == 1500);
+            static_assert((seconds(2) - milliseconds(500)).count() == 1500);
+            static_assert((milliseconds(500) - seconds(2)).count() == -1500);
+            if ((seconds(1) + milliseconds(500)).count() != 1500 ||
+                (milliseconds(500) + seconds(1)).count() != 1500 ||
+                (seconds(2) - milliseconds(500)).count() != 1500 ||
+                (milliseconds(500) - seconds(2)).count() != -1500 ||
+                (seconds(-1) + milliseconds(-500)).count() != -1500 ||
+                (milliseconds(-500) + seconds(-1)).count() != -1500 ||
+                (seconds(-1) - milliseconds(-1500)).count() != 500 ||
+                (milliseconds(-1500) - seconds(-1)).count() != -500 ||
+                (hours(1) + minutes(30)).count() != 90 ||
+                (minutes(30) + hours(1)).count() != 90 ||
+                (minutes(30) - hours(1)).count() != -30 ||
+                (hours(1) - minutes(90)).count() != -30 ||
+                (microseconds(1500) + milliseconds(1)).count() != 2500 ||
+                (milliseconds(1) + microseconds(1500)).count() != 2500 ||
+                (milliseconds(1) - microseconds(1500)).count() != -500 ||
+                (nanoseconds(1) + seconds(1)).count() != 1000000001 ||
+                (seconds(1) + nanoseconds(1)).count() != 1000000001)
+                fail("cxx: chrono mixed-period arithmetic wrong");
+            // Compound assignment into a finer duration is exact.
+            milliseconds cm(500);
+            cm += seconds(1);
+            if (cm.count() != 1500) fail("cxx: chrono += mixed wrong");
+            cm -= seconds(2);
+            if (cm.count() != -500) fail("cxx: chrono -= mixed wrong");
+            // Mixed-precision time_point arithmetic: common
+            // precision result, both orders, negative differences,
+            // and exact mixed comparisons.
+            using tp_s = time_point<steady_clock, seconds>;
+            using tp_ms = time_point<steady_clock, milliseconds>;
+            static_assert(std::is_same_v<decltype(tp_s(seconds(1)) +
+                                                  milliseconds(1)),
+                                         tp_ms>);
+            static_assert(std::is_same_v<decltype(milliseconds(1) +
+                                                  tp_s(seconds(1))),
+                                         tp_ms>);
+            static_assert(std::is_same_v<decltype(tp_s(seconds(1)) -
+                                                  tp_ms(milliseconds(1))),
+                                         milliseconds>);
+            if ((tp_s(seconds(1)) + milliseconds(500))
+                        .time_since_epoch().count() != 1500 ||
+                (milliseconds(500) + tp_s(seconds(1)))
+                        .time_since_epoch().count() != 1500 ||
+                (tp_s(seconds(2)) - milliseconds(500))
+                        .time_since_epoch().count() != 1500 ||
+                (tp_s(seconds(-1)) + milliseconds(-500))
+                        .time_since_epoch().count() != -1500 ||
+                (tp_s(seconds(2)) - tp_ms(milliseconds(500))).count() !=
+                    1500 ||
+                (tp_ms(milliseconds(500)) - tp_s(seconds(2))).count() !=
+                    -1500 ||
+                (tp_ms(milliseconds(-1500)) - tp_s(seconds(-1))).count() !=
+                    -500 ||
+                (tp_s(seconds(-1)) - tp_ms(milliseconds(-1500))).count() !=
+                    500)
+                fail("cxx: chrono mixed time_point arithmetic wrong");
+            if (!(tp_s(seconds(1)) < tp_ms(milliseconds(1500))) ||
+                !(tp_ms(milliseconds(1500)) > tp_s(seconds(1))) ||
+                !(tp_s(seconds(1)) == tp_ms(milliseconds(1000))) ||
+                !(tp_ms(milliseconds(1000)) == tp_s(seconds(1))) ||
+                !(tp_s(seconds(-1)) > tp_ms(milliseconds(-1500))))
+                fail("cxx: chrono mixed time_point comparison wrong");
+            tp_ms converted = tp_s(seconds(2)); // exact widening
+            if (converted.time_since_epoch().count() != 2000)
+                fail("cxx: chrono time_point conversion wrong");
+            tp_ms tpm(milliseconds(500));
+            tpm += seconds(1);
+            if (tpm.time_since_epoch().count() != 1500)
+                fail("cxx: chrono time_point += mixed wrong");
+            tpm -= seconds(2);
+            if (tpm.time_since_epoch().count() != -500)
+                fail("cxx: chrono time_point -= mixed wrong");
+            // steady_clock's own precision still round-trips.
+            if ((t0 + seconds(1)) - t0 != seconds(1) ||
+                (t0 + milliseconds(5)) - t0 != milliseconds(5))
+                fail("cxx: steady_clock mixed arithmetic wrong");
         }
         // PR #139 review: a typed null function pointer constructs
         // (and assigns) an empty std::function.

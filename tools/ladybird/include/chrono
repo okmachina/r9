@@ -13,6 +13,7 @@
 #include <type_traits>
 namespace std {
 namespace chrono {
+template <typename Rep, typename Period = ratio<1>> class duration;
 namespace detail {
 // a*b/c truncating toward zero, no __int128 division (no compiler-rt
 // in the freestanding link): bitwise 128/64 long division.
@@ -45,26 +46,116 @@ constexpr int compare_durations(int64_t c1, int64_t n1, int64_t d1,
     __int128 rhs = static_cast<__int128>(c2) * n2 * d1;
     return lhs < rhs ? -1 : (lhs > rhs ? 1 : 0);
 }
+// Common precision for mixed-period arithmetic (the standard's
+// common_type<duration, duration>): period ratio<gcd(num1, num2),
+// lcm(den1, den2)>, so each operand converts to it by an exact
+// integer factor and neither is truncated -- seconds(1) +
+// milliseconds(500) is milliseconds(1500), not seconds(1) with the
+// finer operand converted (and truncated) to the left type first.
+// Magnitudes in unsigned arithmetic, so a period numerator of
+// INTMAX_MIN has a gcd instead of signed-negation overflow.
+constexpr unsigned long long gcd_u(intmax_t a, intmax_t b) noexcept {
+    unsigned long long ua =
+        a < 0 ? 0ULL - static_cast<unsigned long long>(a)
+              : static_cast<unsigned long long>(a);
+    unsigned long long ub =
+        b < 0 ? 0ULL - static_cast<unsigned long long>(b)
+              : static_cast<unsigned long long>(b);
+    while (ub != 0) { unsigned long long t = ua % ub; ua = ub; ub = t; }
+    return ua;
+}
+// By value, not T&&: the ternary below must yield the usual
+// arithmetic common type of the reps, not a reference to one.
+template <typename T> T declval() noexcept;
+template <typename D1, typename D2> struct common_duration;
+template <typename R1, typename P1, typename R2, typename P2>
+struct common_duration<duration<R1, P1>, duration<R2, P2>> {
+    static_assert(P1::den > 0 && P2::den > 0,
+                  "chrono period denominator must be positive");
+    static_assert(gcd_u(P1::num, P2::num) > 0 &&
+                      gcd_u(P1::num, P2::num) <= 9223372036854775807ULL,
+                  "chrono period numerator must be nonzero and the "
+                  "common numerator must fit in intmax_t");
+    static constexpr intmax_t num_gcd =
+        static_cast<intmax_t>(gcd_u(P1::num, P2::num));
+    static constexpr intmax_t den_gcd =
+        static_cast<intmax_t>(gcd_u(P1::den, P2::den));
+    // lcm(den1, den2), checked: a common period that does not fit
+    // in intmax_t is a compile error, not a wrapped period.
+    static_assert(static_cast<__int128>(P1::den / den_gcd) * P2::den <=
+                      9223372036854775807LL,
+                  "chrono common period denominator overflow");
+    using period = ratio<num_gcd,
+                         static_cast<intmax_t>(P1::den / den_gcd * P2::den)>;
+    using rep = decltype(true ? declval<R1>() : declval<R2>());
+    using type = duration<rep, period>;
+    // Exact conversion factors into the common period: num_gcd
+    // divides both numerators and the lcm denominator is a multiple
+    // of both denominators, so both divisions are exact.
+    static constexpr __int128 factor1 =
+        static_cast<__int128>(P1::num / num_gcd) * (period::den / P1::den);
+    static constexpr __int128 factor2 =
+        static_cast<__int128>(P2::num / num_gcd) * (period::den / P2::den);
+};
+template <typename D1, typename D2>
+using common_duration_t = typename common_duration<D1, D2>::type;
 } // namespace detail
-template <typename Rep, typename Period = ratio<1>>
+template <typename Rep, typename Period>
 class duration {
     Rep count_{};
 public:
     using rep = Rep; using period = Period;
     constexpr duration() = default;
     template <typename R2> constexpr explicit duration(R2 c) : count_(static_cast<Rep>(c)) {}
-    // Converting ctor: truncates toward zero (documented).
+    // Converting ctor: truncates toward zero (documented). The
+    // same-period case is exact by construction and skips the
+    // period arithmetic entirely.
     template <typename R2, typename P2>
-    constexpr duration(duration<R2, P2> o)
-        : count_(static_cast<Rep>(detail::mul_div(o.count(),
-              static_cast<int64_t>(P2::num) * Period::den,
-              static_cast<int64_t>(P2::den) * Period::num))) {}
+    constexpr duration(duration<R2, P2> o) : count_() {
+        if constexpr (is_same_v<Period, P2>) {
+            count_ = static_cast<Rep>(o.count());
+        } else {
+            count_ = static_cast<Rep>(detail::mul_div(o.count(),
+                static_cast<int64_t>(P2::num) * Period::den,
+                static_cast<int64_t>(P2::den) * Period::num));
+        }
+    }
     constexpr rep count() const noexcept { return count_; }
-    constexpr duration operator+(duration o) const { return duration(count_ + o.count_); }
-    constexpr duration operator-(duration o) const { return duration(count_ - o.count_); }
+    // Mixed-period +/- return the common precision type (see
+    // detail::common_duration), in either operand order, with the
+    // exact integer factors applied in __int128 so the finer
+    // operand is never truncated to this duration's period.
+    template <typename R2, typename P2>
+    constexpr detail::common_duration_t<duration, duration<R2, P2>>
+    operator+(duration<R2, P2> o) const {
+        using Common = detail::common_duration<duration, duration<R2, P2>>;
+        return typename Common::type(static_cast<typename Common::rep>(
+            static_cast<__int128>(count_) * Common::factor1 +
+            static_cast<__int128>(o.count()) * Common::factor2));
+    }
+    template <typename R2, typename P2>
+    constexpr detail::common_duration_t<duration, duration<R2, P2>>
+    operator-(duration<R2, P2> o) const {
+        using Common = detail::common_duration<duration, duration<R2, P2>>;
+        return typename Common::type(static_cast<typename Common::rep>(
+            static_cast<__int128>(count_) * Common::factor1 -
+            static_cast<__int128>(o.count()) * Common::factor2));
+    }
     constexpr duration operator-() const { return duration(-count_); }
-    constexpr duration& operator+=(duration o) { count_ += o.count_; return *this; }
-    constexpr duration& operator-=(duration o) { count_ -= o.count_; return *this; }
+    // Compound assignment keeps this duration's period (that is its
+    // type), but the sum is formed exactly in the common precision
+    // first and only then converted back, truncating toward zero
+    // like the converting ctor.
+    template <typename R2, typename P2>
+    constexpr duration& operator+=(duration<R2, P2> o) {
+        *this = duration(*this + o);
+        return *this;
+    }
+    template <typename R2, typename P2>
+    constexpr duration& operator-=(duration<R2, P2> o) {
+        *this = duration(*this - o);
+        return *this;
+    }
     template <typename R2> constexpr duration operator*(R2 m) const { return duration(count_ * static_cast<Rep>(m)); }
     template <typename R2> constexpr duration operator/(R2 d) const { return duration(count_ / static_cast<Rep>(d)); }
     // Comparisons accept any period and compare exactly (see
@@ -105,17 +196,81 @@ public:
     using clock = Clock; using duration = Dur;
     constexpr time_point() = default;
     constexpr explicit time_point(duration d) : since_(d) {}
+    // Converting ctor from another precision of the same clock:
+    // truncates toward zero like duration's (documented).
+    template <typename Dur2>
+    constexpr time_point(time_point<Clock, Dur2> o)
+        : since_(o.time_since_epoch()) {}
     constexpr duration time_since_epoch() const noexcept { return since_; }
-    constexpr time_point operator+(duration d) const { return time_point(since_ + d); }
-    constexpr time_point operator-(duration d) const { return time_point(since_ - d); }
-    constexpr duration operator-(time_point o) const { return since_ - o.since_; }
-    constexpr bool operator==(time_point o) const { return since_ == o.since_; }
-    constexpr bool operator!=(time_point o) const { return since_ != o.since_; }
-    constexpr bool operator<(time_point o) const { return since_ < o.since_; }
-    constexpr bool operator<=(time_point o) const { return since_ <= o.since_; }
-    constexpr bool operator>(time_point o) const { return since_ > o.since_; }
-    constexpr bool operator>=(time_point o) const { return since_ >= o.since_; }
+    // Mixed-precision arithmetic returns a time_point (or, for
+    // time_point - time_point, a duration) in the common precision
+    // of the operands, so a finer operand is never truncated to
+    // this time_point's duration first -- in either order.
+    template <typename R2, typename P2>
+    constexpr time_point<Clock,
+                         detail::common_duration_t<Dur, chrono::duration<R2, P2>>>
+    operator+(chrono::duration<R2, P2> d) const {
+        using CommonDur =
+            detail::common_duration_t<Dur, chrono::duration<R2, P2>>;
+        return time_point<Clock, CommonDur>(since_ + d);
+    }
+    template <typename R2, typename P2>
+    constexpr time_point<Clock,
+                         detail::common_duration_t<Dur, chrono::duration<R2, P2>>>
+    operator-(chrono::duration<R2, P2> d) const {
+        using CommonDur =
+            detail::common_duration_t<Dur, chrono::duration<R2, P2>>;
+        return time_point<Clock, CommonDur>(since_ - d);
+    }
+    template <typename Dur2>
+    constexpr detail::common_duration_t<Dur, Dur2>
+    operator-(time_point<Clock, Dur2> o) const {
+        return since_ - o.time_since_epoch();
+    }
+    // Compound assignment keeps this precision; the exact common-
+    // precision result is converted back (truncating, documented).
+    template <typename R2, typename P2>
+    constexpr time_point& operator+=(chrono::duration<R2, P2> d) {
+        since_ += d;
+        return *this;
+    }
+    template <typename R2, typename P2>
+    constexpr time_point& operator-=(chrono::duration<R2, P2> d) {
+        since_ -= d;
+        return *this;
+    }
+    template <typename Dur2>
+    constexpr bool operator==(time_point<Clock, Dur2> o) const {
+        return since_ == o.time_since_epoch();
+    }
+    template <typename Dur2>
+    constexpr bool operator!=(time_point<Clock, Dur2> o) const {
+        return since_ != o.time_since_epoch();
+    }
+    template <typename Dur2>
+    constexpr bool operator<(time_point<Clock, Dur2> o) const {
+        return since_ < o.time_since_epoch();
+    }
+    template <typename Dur2>
+    constexpr bool operator<=(time_point<Clock, Dur2> o) const {
+        return since_ <= o.time_since_epoch();
+    }
+    template <typename Dur2>
+    constexpr bool operator>(time_point<Clock, Dur2> o) const {
+        return since_ > o.time_since_epoch();
+    }
+    template <typename Dur2>
+    constexpr bool operator>=(time_point<Clock, Dur2> o) const {
+        return since_ >= o.time_since_epoch();
+    }
 };
+// duration + time_point, the mirror of time_point + duration, in
+// the common precision of the two.
+template <typename Clock, typename Dur, typename Rep, typename Period>
+constexpr time_point<Clock, detail::common_duration_t<Dur, duration<Rep, Period>>>
+operator+(duration<Rep, Period> d, time_point<Clock, Dur> tp) {
+    return tp + d;
+}
 struct steady_clock {
     using duration = nanoseconds;
     using rep = duration::rep;
