@@ -455,7 +455,8 @@ fn run_user() -> bool {
         && run_program("stdmixed", stdmixed_start)
         && run_mixed_failure()
         && run_program("stdak", stdak_start)
-        && run_program("stdcodec", stdcodec_start);
+        && run_program("stdcodec", stdcodec_start)
+        && run_program("stdipc", stdipc_start);
     ok && run_program("cat", cat_time_start)
         && run_program("echo", echo_start)
         && run_program("cabismoke", cabismoke_start)
@@ -600,6 +601,13 @@ static STDAK: &[u8] = include_bytes!(env!("R9_AK_PROBE"));
 #[cfg(feature = "std-smoke")]
 fn stdak_start() {
     exec(STDAK, &[b"stdak"]);
+}
+
+#[cfg(feature = "std-smoke")]
+static STDIPC: &[u8] = include_bytes!(env!("R9_IPC_PROBE"));
+#[cfg(feature = "std-smoke")]
+fn stdipc_start() {
+    exec(STDIPC, &[b"stdipc"]);
 }
 
 #[cfg(feature = "std-smoke")]

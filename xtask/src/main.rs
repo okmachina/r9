@@ -352,6 +352,34 @@ fn build_std_probe(lint: bool, verbose: bool) -> Result<PathBuf> {
     Ok(workspace().join("target/r9-std-probe/stdprobe"))
 }
 
+fn build_ipc_probe(user_bin: &Option<PathBuf>, std_probe: &Path, verbose: bool) -> Result<PathBuf> {
+    let user_bin = user_bin.as_ref().ok_or("IPC guest requires aarch64 user binaries")?;
+    let output = std_probe.with_file_name("stdipc");
+    let cxx_build = workspace().join("target/cxxhello");
+    // build_user and build_std_probe have just generated these inputs.
+    // Pass them explicitly; a standalone invocation must not guess at a
+    // previous checkout's build cache.
+    let mut cmd = Command::new("python3");
+    cmd.arg(workspace().join("tools/ladybird/ak-rust/build-ipc.py"))
+        .arg("--cabi")
+        .arg(user_bin.join("libr9_cabi.a"))
+        .arg("--native-build-json")
+        .arg(std_probe.with_file_name("native-rust-build.json"))
+        .arg("--cxx-cache")
+        .arg(cxx_build.join("CMakeCache.txt"))
+        .arg("--ak-headers")
+        .arg(cxx_build.join("generated"))
+        .arg("--output")
+        .arg(&output);
+    if verbose {
+        println!("Executing {cmd:?}");
+    }
+    if !annotated_status(&mut cmd)?.success() {
+        return Err("build actual LibIPC data-wire guest failed".into());
+    }
+    Ok(output)
+}
+
 struct BuildStep {
     arch: Arch,
     config: Configuration,
@@ -386,6 +414,7 @@ impl BuildStep {
             cmd.env("R9_MIXED_PROBE", probe.with_file_name("stdmixed"));
             cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
+            cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -703,8 +732,15 @@ impl QemuStep {
     }
 }
 
-/// How long the smoke test waits for the user programs to exit.
+/// Keep the ordinary boot/shell deadline. The native std suite runs
+/// multiple full upstream Rust and C++ guests; CI has intermittently
+/// exhausted 60s in previously passing stdak stages, even before stdipc.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
+const STD_SMOKE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn smoke_timeout(std_smoke: bool) -> Duration {
+    if std_smoke { STD_SMOKE_TIMEOUT } else { SMOKE_TIMEOUT }
+}
 
 /// What the smoke test types at the shell, each at its next prompt, with a
 /// return ending a line, as a terminal sends it: factor 21; cat, a line for
@@ -1458,7 +1494,10 @@ impl SmokeStep {
             }
         });
 
-        let deadline = Instant::now() + SMOKE_TIMEOUT;
+        let started = Instant::now();
+        let timeout = smoke_timeout(self.std_smoke);
+        let deadline = started + timeout;
+        let mut last_serial = started;
         let mut lines: Vec<String> = Vec::new();
         // What's come since the last newline.
         let mut partial: Vec<u8> = Vec::new();
@@ -1469,6 +1508,7 @@ impl SmokeStep {
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
+                    last_serial = Instant::now();
                     partial.extend_from_slice(&bytes);
                     let mut done = false;
                     while let Some(i) = partial.iter().position(|&b| b == b'\n') {
@@ -1482,6 +1522,15 @@ impl SmokeStep {
                             && (line.contains("sh: exited")
                                 || line.contains(": exited with status")
                                 || line.contains("panicked"));
+                        if self.std_smoke
+                            && self.qemu.verbose
+                            && (line.starts_with("r9 actual ") || line.starts_with("std"))
+                        {
+                            eprintln!(
+                                "std smoke progress at {:.3}s: {line}",
+                                started.elapsed().as_secs_f64()
+                            );
+                        }
                         lines.push(line);
                     }
                     // Type at each prompt the shell prints, once it's printed,
@@ -1570,7 +1619,11 @@ impl SmokeStep {
         } else if lines.iter().any(|l| l.contains("panicked")) {
             Some("the kernel panicked".to_string())
         } else if self.qemu.semihosting && timed_out {
-            Some("timed out before QEMU exited".to_string())
+            Some(format!(
+                "timed out after {}s before QEMU exited (last serial input at {:.3}s)",
+                timeout.as_secs(),
+                last_serial.duration_since(started).as_secs_f64()
+            ))
         } else if self.qemu.semihosting && !matches!(&status, Ok(s) if s.success()) {
             Some(qemu_exited(&status))
         } else if self.network_smoke
@@ -1704,6 +1757,13 @@ impl SmokeStep {
             )
         {
             Some("actual LibGC Rust region guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual LibIPC C++: data wire round-trip and malformed input ok",
+                "stdipc: exited",
+            )
+        {
+            Some("actual LibIPC data-wire guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual LibCompress Rust: Brotli, zlib, deflate and gzip streaming, bounded output, independent fixtures and malformed input ok",
@@ -1884,7 +1944,12 @@ impl SmokeStep {
                     println!(
                         "actual LibWeb HTML tokenizer guest smoke: ok (standalone names, no DOM)"
                     );
-                    println!("actual LibWeb CSS lexer guest smoke: ok (tokens, preprocessing, real Infra helpers; no style computation)");
+                    println!(
+                        "actual LibWeb CSS lexer guest smoke: ok (tokens, preprocessing, real Infra helpers; no style computation)"
+                    );
+                    println!(
+                        "actual LibIPC C++ data-wire guest smoke: ok (round-trip and malformed input)"
+                    );
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     println!("actual LibGC generated FFI guest smoke: ok");
                     if self.entropy_smoke {
@@ -2228,6 +2293,7 @@ impl ClippyStep {
             cmd.env("R9_MIXED_PROBE", probe.with_file_name("stdmixed"));
             cmd.env("R9_AK_PROBE", probe.with_file_name("stdak"));
             cmd.env("R9_TEXTCODEC_PROBE", probe.with_file_name("stdcodec"));
+            cmd.env("R9_IPC_PROBE", build_ipc_probe(&user_bin, &probe, self.verbose)?);
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -2568,6 +2634,12 @@ mod external_smoke_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn smoke_deadline_is_bounded_by_suite() {
+        assert_eq!(smoke_timeout(false), Duration::from_secs(60));
+        assert_eq!(smoke_timeout(true), Duration::from_secs(120));
+    }
 
     #[test]
     fn prompts_are_counted_after_output_without_a_newline() {
