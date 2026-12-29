@@ -356,3 +356,34 @@ requires the real pool and metadata functions.
 This prepares the actual C++ BlockAllocator/HeapRegion publication and
 Member barrier work (#210); it is not that publication, a full allocator
 of C++ cells, collector, or threading.
+
+## Actual upstream LibIPC C++ data-wire closure (#216)
+
+The separate aarch64 `stdipc` fixture uses the pinned, checksum-verified
+Ladybird archive and the actual generated LibURL Rust cbindgen header
+from the same native build. Original Encoder.cpp, Decoder.cpp, Attachment
+and AK FixedMemoryStream/Stream are compiled from that archive. The
+fixture does not introduce a second URL representation. The URL
+specialisations are not called or linked: the complete C++ URL
+serialization/parser/BlobURL boundary is a separate dependency.
+
+The checked scratch overlay removes Message.h's otherwise unnecessary
+Transport include (the header already forward declares Transport) and
+includes actual AK/Time.h explicitly. Message.cpp's retained pure
+MessageHeader and MessageBuffer methods are byte-identical; only its
+transport/poster tail is excluded, so those methods are not linkable.
+The fixture links the real native C ABI archive and LibCore close
+adapter, not a handwritten file descriptor or socket substitute.
+Executable symbol checks require the actual encoder, decoder, buffer,
+header and close methods and prohibit transport/Connection and URL
+parser linkage.
+
+The native fixture round-trips the 16-byte message header and request ID,
+integer, UTF-8 String, Vector, Optional, Variant and an application
+structure through the original C++ encode/decode specialisations.
+It verifies independent little-endian header bytes, rejects short
+headers, truncated scalars, invalid bools, and an oversized vector
+using upstream's bounded decoder. The buffer has no attachments.
+Both native std lanes require the actual data-wire marker before
+the guest exits. This is a memory-wire proof, not a transport, live
+Connection, attachment transfer, or integrated browser.

@@ -696,3 +696,32 @@ Honest limits:
   here). AK/Math.h (vendored by #234) templates forward to
   this surface and are asserted in akhello
   (AK::sin/pow/exp/sincos).
+
+
+## LibIPC data-wire groundwork (#216)
+
+The separate native `stdipc` fixture in `ak-rust/` builds the actual
+pinned C++ Encoder/Decoder and pure MessageBuffer from the verified
+archive, over a real AK memory stream and native C ABI. It uses the
+generated upstream Rust URL ABI header to compile the real LibURL
+types, but URL serialization, full parsing and BlobURL IPC are not
+linked or exercised. No substitute URL type exists.
+
+The scratch build omits only MessageBuffer's transport/poster closure
+and avoids importing the unused platform SocketAddress header. The
+data algorithms and observed wire layout are unchanged. There is no
+socket, live Connection, channel transfer, shared memory or FD passing
+implementation here. Actual LibIPC Rust transports currently assume
+Unix domain socket/SCM_RIGHTS, Mach or Windows handles and IO workers.
+Sevki's #242 architectural rule resolves the transport: the native
+JetStream-backed 9P file interface is IPC itself. Do not introduce a
+parallel message bus or transfer process-local descriptor numbers.
+Expose named resources in private bind/mount namespaces, grant access
+through file permissions and per-client fids, and define clunk, flush,
+cancellation, bounded reads/writes and peer teardown in the contract.
+Retain the pinned message codec only for existing Ladybird semantics
+that actually require it; the current fixture's little-endian layout
+is proven only on AArch64, not x86-64 or RISC-V guests.
+Connection/Transport integration awaits the file contract, real
+readiness via LibCore EventLoop (#184), and native thread support
+(#143). No sockets façade or fake shared memory.
