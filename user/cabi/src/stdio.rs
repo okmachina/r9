@@ -27,9 +27,30 @@ impl Mode {
     }
 }
 
+/// Native create may replace/truncate an existing file on some
+/// mounted trees. Only a positive "not found" probe can authorize
+/// create fallback after a failed open, not a permission or I/O error.
+fn open_or_create(
+    mode: Mode,
+    open: impl FnOnce() -> i32,
+    definitely_missing: impl FnOnce() -> bool,
+    create: impl FnOnce() -> i32,
+) -> i32 {
+    let fd = open();
+    if fd < 0 && (mode.truncate || mode.append) && definitely_missing() { create() } else { fd }
+}
+
+fn missing_error(error: &[u8]) -> bool {
+    // r9 name errors quote the offending name before the device error.
+    error == b"file does not exist"
+        || error
+            .strip_suffix(b" file does not exist")
+            .is_some_and(|name| name.starts_with(b"'") && name.ends_with(b"'"))
+}
+
 #[cfg(target_os = "none")]
 mod native {
-    use super::Mode;
+    use super::{Mode, missing_error, open_or_create};
     use crate::native::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_void};
     use core::ptr;
@@ -112,11 +133,23 @@ mod native {
             _ => libc::OREAD,
         };
         let flags = access | if mode.truncate { libc::OTRUNC } else { 0 };
-        let mut fd = libc::open(path, flags);
-        if fd < 0 && (mode.truncate || mode.append) {
-            fd = libc::create(path, flags, 0o666);
-        }
-        fd
+        open_or_create(
+            mode,
+            || libc::open(path, flags),
+            || {
+                let mut stat = [0; 8192];
+                if libc::stat(path, &mut stat) >= 0 {
+                    return false;
+                }
+                // Distinguish confirmed absence from permission/I/O
+                // failure. Never fall back merely because open failed.
+                let mut error = [0; libc::ERRMAX];
+                libc::rerrstr(&mut error);
+                let n = error.iter().position(|&b| b == 0).unwrap_or(error.len());
+                missing_error(&error[..n])
+            },
+            || libc::create(path, access, 0o666),
+        )
     }
 
     // Native SEEK_END currently uses the channel's open-time length;
@@ -414,33 +447,34 @@ mod native {
 
 #[cfg(test)]
 mod tests {
-    use super::Mode;
+    use super::{Mode, missing_error, open_or_create};
+    use std::cell::Cell;
 
     #[test]
     fn standard_binary_and_update_modes() {
         for (modes, expected) in [
             (
-                [b"r".as_slice(), b"rb", b"r"],
+                &[b"r".as_slice(), b"rb"][..],
                 Mode { read: true, write: false, append: false, truncate: false },
             ),
             (
-                [b"r+".as_slice(), b"r+b", b"rb+"],
+                &[b"r+".as_slice(), b"r+b", b"rb+"][..],
                 Mode { read: true, write: true, append: false, truncate: false },
             ),
             (
-                [b"w".as_slice(), b"wb", b"w"],
+                &[b"w".as_slice(), b"wb"][..],
                 Mode { read: false, write: true, append: false, truncate: true },
             ),
             (
-                [b"w+".as_slice(), b"wb+", b"w+b"],
+                &[b"w+".as_slice(), b"wb+", b"w+b"][..],
                 Mode { read: true, write: true, append: false, truncate: true },
             ),
             (
-                [b"a".as_slice(), b"ab", b"a"],
+                &[b"a".as_slice(), b"ab"][..],
                 Mode { read: false, write: true, append: true, truncate: false },
             ),
             (
-                [b"a+".as_slice(), b"a+b", b"ab+"],
+                &[b"a+".as_slice(), b"a+b", b"ab+"][..],
                 Mode { read: true, write: true, append: true, truncate: false },
             ),
         ] {
@@ -450,6 +484,53 @@ mod tests {
         }
         for invalid in [b"".as_slice(), b"x", b"rr", b"r++", b"rbb", b"wb+x", b"r\0"] {
             assert_eq!(Mode::parse(invalid), None);
+        }
+    }
+    #[test]
+    fn failed_open_does_not_create_over_an_existing_or_unknown_file() {
+        let created = Cell::new(false);
+        let create = || {
+            created.set(true);
+            5
+        };
+        for spelling in [b"a".as_slice(), b"a+", b"w", b"w+"] {
+            let mode = Mode::parse(spelling).unwrap();
+            assert_eq!(open_or_create(mode, || -1, || false, create), -1);
+            assert!(!created.get());
+        }
+        assert_eq!(open_or_create(Mode::parse(b"a+").unwrap(), || -1, || true, create), 5);
+        assert!(created.get());
+        assert_eq!(
+            open_or_create(
+                Mode::parse(b"r").unwrap(),
+                || -1,
+                || panic!("probe"),
+                || panic!("create")
+            ),
+            -1
+        );
+        assert_eq!(
+            open_or_create(
+                Mode::parse(b"w").unwrap(),
+                || 8,
+                || panic!("probe"),
+                || panic!("create")
+            ),
+            8
+        );
+    }
+
+    #[test]
+    fn only_native_absence_error_authorizes_create() {
+        assert!(missing_error(b"file does not exist"));
+        assert!(missing_error(b"'/env/new' file does not exist"));
+        for err in [
+            b"permission denied".as_slice(),
+            b"'/env/x' permission denied",
+            b"I/O error",
+            b"bad file does not exist",
+        ] {
+            assert!(!missing_error(err));
         }
     }
 }

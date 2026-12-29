@@ -106,8 +106,29 @@ void heap_test() {
     check(puts("cabi: shared Rust/C/C++ heap ok") >= 0, "heap smoke marker");
 }
 
-
 void file_stdio_test() {
+    // An existing read-only boot file must never be replaced on a
+    // failed update open. Host decision tests assert no create call.
+    const char readonly_path[] = "/bin/echo";
+    unsigned char before[4], after[4];
+    FILE* ro = fopen(readonly_path, "r");
+    check(ro && fread(before, 1, sizeof before, ro) == sizeof before && fclose(ro) == 0,
+          "read boot file before refused append");
+    // The root device intentionally permits opening boot files for
+    // write but refuses the actual write (and never truncates them).
+    // Directories instead refuse the update open itself.
+    check(fopen("/bin", "a+") == nullptr && fopen("/bin", "w+") == nullptr,
+          "refuse update open on existing boot directory");
+    const char* update_modes[] = {"a+", "w+"};
+    for (const char* mode : update_modes) {
+        ro = fopen(readonly_path, mode);
+        check(ro && fputc('X', ro) == EOF && ferror(ro) && fclose(ro) == 0,
+              "refuse write on existing boot file");
+    }
+    ro = fopen(readonly_path, "r");
+    check(ro && fread(after, 1, sizeof after, ro) == sizeof after &&
+          memcmp(before, after, sizeof before) == 0 && fclose(ro) == 0,
+          "failed update leaves original boot bytes");
     const char path[] = "#e/r9-cabi-file-test";
     remove(path);
     check(fopen(path, "r") == nullptr, "fopen missing file");

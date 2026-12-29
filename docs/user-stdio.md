@@ -51,5 +51,9 @@ before each write; it is not atomic across processes. Only the usual
 r/w/a, optional b and optional + mode spellings are supported; exclusive
 open, fdopen/freopen and ISO buffering are not claimed. Read-only fflush
 fails, output fflush is a no-op, and fclose always releases its slot.
+After failed open, create fallback is permitted only for positively
+confirmed missing native stat, never permission/I/O failure or an existing
+file; this prevents an append/update from truncating a pre-existing file.
+Check-then-create is not atomic across arbitrary remote 9P servers.
 Native syscall failures map coarsely to EIO. C thread/TLS, signal-handler
 reentrancy, getenv/setenv and common C/C++ atexit remain follow-ups.
