@@ -417,9 +417,8 @@ extern "C" struct tm* gmtime_r(time_t const* timep, struct tm* result)
     result->tm_isdst = 0;
     return result;
 }
-#include <pthread.h>
-extern "C" pthread_t pthread_self(void) { return 1; }
-extern "C" int pthread_getname_np(pthread_t, char*, size_t) { return ENOSYS; }
+// pthread_self/pthread_getname_np moved to libthreading_shim.cpp
+// with the rest of the single-thread pthread surface (#214).
 #include <unistd.h>
 extern "C" int getpid(void)
 {

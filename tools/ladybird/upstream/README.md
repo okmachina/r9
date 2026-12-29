@@ -213,3 +213,45 @@ tree; the generated header is never checked in or hand-edited.
 GAPS.md (#222) for why `libweb_css_syntax` is blocked on
 `libwebcommon_rust` → `libipc_rust`/`libc` and what remains
 ungenerated.
+
+## LibThreading closure (#214)
+
+Byte-identical at the same pin (verified by `cmp` against
+`0c23a87c218d70221dbcd3380a990470c8609e74`), BSD-2-Clause as above:
+
+- `LibThreading/{Forward,Thread,ThreadPool}.h`, `Thread.cpp`,
+  `ThreadPOSIX.cpp`, `ThreadPool.cpp`, `CMakeLists.txt` (provenance:
+  links LibCore). At this pin LibThreading is Thread + ThreadPool
+  only; Mutex/ConditionVariable live in AK.
+- The exact LibCore surface `Thread.h`/`ThreadPOSIX.cpp` name:
+  `LibCore/{Forward,EventReceiver}.h` (header-only here; no
+  EventLoop yet, #191/#184) and `LibCore/Platform/ThreadQoS.{h,cpp}`.
+- AK closure they pull: `AK/{Mutex,ConditionVariable,Queue,
+  DistinctNumeric,IntrusiveList,IntrusiveDetails,OwnPtr,
+  NonnullOwnPtr,RefCounted,Weakable,MutexProtected}.h` plus
+  `AK/MutexPOSIX.cpp` and `AK/ConditionVariablePOSIX.cpp`.
+
+Linked into `akhello`: upstream `Thread.cpp`, `ThreadPOSIX.cpp`,
+`ThreadQoS.cpp`, `AK/MutexPOSIX.cpp`, `AK/ConditionVariablePOSIX.cpp`.
+`ThreadPool.cpp` is vendored but **not linked**: its ctor `MUST`s
+starting 4 worker threads, and r9 has no user threads yet (#143).
+
+r9-side surface, hand-written and labelled
+(`tools/ladybird/libthreading_shim/` + `cabi/include/pthread.h`):
+single-thread pthread mutex/cond/attr covering the one-thread
+subset for the one thread that exists (errorcheck/recursive,
+EBUSY/EDEADLK/EPERM, cond signal/broadcast, timedwait honouring
+its monotonic deadline; a default CLOCK_REALTIME cond's
+timedwait returns ENOSYS, mutex reacquired, since r9 cannot read
+that clock yet), `pthread_create`/`join`/`detach`/`setname_np`
+failing closed ENOSYS so upstream `Thread::try_start()` returns a
+real `AK::Error` and stays Startable, `LibCore/Export.h` standing
+in for CMake `generate_export_header` output (static LibCore;
+#191 has the same shim under `libcore_shim/` — deduplicate when it
+lands), and `core_set_current_thread_qos` returning ENOSYS (no QoS
+classes on r9). Guest proof in `akhello` covers Mutex/
+RecursiveMutex/MutexLocker/MutexProtected, ConditionVariable
+signal/broadcast/`wait_for` timeout, Queue, and Thread
+construct/name/state/formatter + `try_start` ENOSYS with the action
+never run — asserted in aarch64 smoke. **No thread was started**;
+limits in `GAPS.md`.
