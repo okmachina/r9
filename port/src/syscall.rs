@@ -10,8 +10,8 @@ use core::time::Duration;
 use crate::chan::{Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode};
 use crate::dat::{Access, ProcArch};
 use crate::dev::{
-    Dev, append_dc, create_name, open_name, open_name_nomount, remove_name, walk_name, wstat_chan,
-    wstat_name,
+    Dev, append_dc, create_name, nonblocking_dc, open_name, open_name_nomount, remove_name,
+    walk_name, wstat_chan, wstat_name,
 };
 use crate::devpipe;
 use crate::error::{
@@ -33,8 +33,8 @@ use crate::vmregion;
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
-    FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT,
-    SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
+    SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -390,10 +390,17 @@ fn syswstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 
 /// fwstat(fd, edir, nedir): the descriptor's channel, and its
 /// file changed to the record's properties, as Plan 9's sysfwstat.
+/// A path-only channel refuses EBADFD before any change: it
+/// names the file but is not open on it, and a metadata change
+/// through it (a proc ctl's mode, a mounted tree's length) is
+/// exactly what OPATH withholds.
 fn sysfwstat<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, edir, nedir) = (args[0], args[1] as usize, args[2]);
     let stat = user_stat::<A>(edir, nedir)?;
     let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
+    if c.path_only() {
+        return Err(EBADFD.into());
+    }
     wstat_chan(&c, &stat, &pgrp::<A>())?;
     Ok(nedir)
 }
@@ -751,7 +758,8 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     Ok(total as u64)
 }
 
-/// seek(fd, off, whence): the channel of any mode, the base 0, the current
+/// seek(fd, off, whence): the channel of any mode but path-only
+/// (EBADFD: it has no I/O position to move or report), the base 0, the current
 /// offset, or the file's length, for whence 0, 1 or 2, plus the offset, as
 /// Plan 9's sseek, and the result stored on the channel and returned.
 /// Offsets are signed, as Plan 9's vlong, so a result below 0 or past
@@ -762,6 +770,9 @@ fn syspwrite<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 fn sysseek<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, off, whence) = (args[0], args[1], args[2]);
     let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
+    if c.path_only() {
+        return Err(EBADFD.into());
+    }
     let dir = c.qid().kind == QTDIR;
     let base = match whence {
         0 if dir && off != 0 => return Err(EISDIR.into()),
@@ -777,26 +788,48 @@ fn sysseek<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 }
 
 /// fdctl(fd, cmd, arg): set or clear a flag on the descriptor's
-/// channel (r9 extension). The one command is FDCTL_APPEND, arg
-/// 1 to set OAPPEND and 0 to clear it, as fcntl F_SETFL toggles
-/// O_APPEND on a POSIX descriptor: the flag is the channel's, so
+/// channel (r9 extension). The commands are FDCTL_APPEND and
+/// FDCTL_NONBLOCK, arg 1 to set OAPPEND or ONONBLOCK and 0 to
+/// clear it, as fcntl F_SETFL toggles O_APPEND and O_NONBLOCK
+/// on a POSIX descriptor: the flags are the channel's, so
 /// every descriptor naming it — dup aliases, a forked child's
-/// copy — sees the change, and no spare descriptor is needed to
-/// make it. Setting append on a device that cannot append
-/// atomically is Enotsup, as an OAPPEND open there is, and
-/// touches nothing; clearing it always succeeds. A bad
+/// copy, a descriptor reopened through another language's
+/// boundary — sees the one state, and no spare descriptor is
+/// needed to change it. Setting append on a device that
+/// cannot append atomically, or nonblock on a device whose
+/// I/O may block, is Enotsup, as an OAPPEND or ONONBLOCK open
+/// there is, and touches nothing; clearing either always
+/// succeeds. A path-only channel refuses Ebadfd before any
+/// change, as seek and fwstat do: it names the file but is
+/// not open on it, so its status flags are the ones its
+/// open chose and no boundary may mutate them afterwards
+/// (OPATH|OAPPEND was already refused at open; letting
+/// fdctl set append later would reopen that hole). A bad
 /// descriptor is Ebadfd, an unknown command or argument
 /// Ebadarg.
 fn sysfdctl<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, cmd, arg) = (args[0], args[1], args[2]);
-    if cmd != FDCTL_APPEND || arg > 1 {
+    if !matches!(cmd, FDCTL_APPEND | FDCTL_NONBLOCK) || arg > 1 {
         return Err(EBADARG.into());
     }
     let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
-    if arg == 1 && !append_dc(c.dev().dc()) {
-        return Err(ENOTSUP.into());
+    if c.path_only() {
+        return Err(EBADFD.into());
     }
-    c.set_append(arg == 1);
+    match cmd {
+        FDCTL_APPEND => {
+            if arg == 1 && !append_dc(c.dev().dc()) {
+                return Err(ENOTSUP.into());
+            }
+            c.set_append(arg == 1);
+        }
+        _ => {
+            if arg == 1 && !nonblocking_dc(c.dev().dc()) {
+                return Err(ENOTSUP.into());
+            }
+            c.set_nonblock(arg == 1);
+        }
+    }
     Ok(0)
 }
 

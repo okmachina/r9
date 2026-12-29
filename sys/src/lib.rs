@@ -40,16 +40,21 @@ pub const VMCOMMIT: u64 = 55;
 pub const VMDECOMMIT: u64 = 56;
 pub const VMRELEASE: u64 = 57;
 /// Set or clear a channel flag on a descriptor (r9 extension, not
-/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND on
-/// the descriptor's channel, as fcntl F_SETFL does for a POSIX
-/// descriptor. It exists because the flag lives on the channel,
-/// shared by every descriptor naming it, and toggling it must
+/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND and
+/// fdctl(fd, FDCTL_NONBLOCK, 0|1) toggles ONONBLOCK on the
+/// descriptor's channel, as fcntl F_SETFL does for a POSIX
+/// descriptor. It exists because the flags live on the channel,
+/// shared by every descriptor naming it, and toggling them must
 /// not need a spare descriptor to open a ctl file with.
 pub const FDCTL: u64 = 58;
 /// The fdctl command that sets (arg 1) or clears (arg 0) the
 /// channel's OAPPEND flag. Setting it on a device that cannot
 /// append atomically is refused, as an OAPPEND open there is.
 pub const FDCTL_APPEND: u64 = 1;
+/// The fdctl command that sets (arg 1) or clears (arg 0) the
+/// channel's ONONBLOCK flag. Setting it on a device whose I/O
+/// may block is refused, as an ONONBLOCK open there is.
+pub const FDCTL_NONBLOCK: u64 = 2;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;
@@ -69,7 +74,12 @@ pub const ORCLOSE: u32 = 64;
 /// truncation and before crossing into a mounted tree, everywhere
 /// else: a 9P server's stat record cannot prove readiness, and
 /// devices that may block have no nonblocking mode yet. Refusing
-/// is the honest answer; pretending would hang the caller.
+/// is the honest answer; pretending would hang the caller. The
+/// flag is recorded on the channel, shared by every descriptor
+/// naming it, toggled by fdctl and reported in #d metadata, so
+/// no user-space mirror of it can go stale when a descriptor is
+/// closed and its number reused through another language's
+/// boundary (#254).
 pub const ONONBLOCK: u32 = 256;
 /// Append mode (r9 extension; Plan 9 has no O_APPEND, and its
 /// DMAPPEND is a property of a file, not of an open): every
@@ -90,6 +100,24 @@ pub const ONONBLOCK: u32 = 256;
 /// with a user-space seek to the end first is the race this
 /// flag exists to remove. Refusing is the honest answer.
 pub const OAPPEND: u32 = 512;
+/// Path-only mode (r9 extension, as Linux's O_PATH): the
+/// descriptor names the file but is not open for I/O, so
+/// pread, pwrite, seek, fwstat and fdctl on its channel refuse
+/// EBADFD, while fstat, dup and close remain. The flag
+/// lives on the channel, as OAPPEND and ONONBLOCK do, shared
+/// by dup aliases and reported in #d metadata: a descriptor
+/// closed and reopened through any boundary (native Rust,
+/// the C ABI adapter) is a new channel with no flag to inherit,
+/// which a per-number user-space table cannot promise (#254).
+/// OPATH with OTRUNC, OAPPEND or ORCLOSE, and a create with
+/// OPATH, are refused before anything is touched: a path-only
+/// descriptor truncates, appends, removes and creates nothing,
+/// and fdctl cannot mutate its status flags after open either.
+/// An open whose device returns a channel other descriptors
+/// already hold —
+/// #d/<fd>, a posted #s service — is refused rather than
+/// marking their channel path-only under them.
+pub const OPATH: u32 = 1024;
 
 /// The rfork flags, as Plan 9's libc.h.
 pub const RFNAMEG: u32 = 1 << 0;

@@ -5,7 +5,9 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::chan::{self, Chan, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, OREAD, QTDIR};
+use crate::chan::{
+    self, Chan, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, OPATH, ORCLOSE, OREAD, OTRUNC, QTDIR,
+};
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
@@ -198,7 +200,7 @@ pub(crate) fn root() -> Arc<Chan> {
 /// is opened, created in or truncated, and a walk that would
 /// cross into a mounted tree is refused before the crossing
 /// RPC: the guarantee is the kernel's, not a stat record's.
-fn nonblocking_dc(dc: char) -> bool {
+pub(crate) fn nonblocking_dc(dc: char) -> bool {
     matches!(dc, '/' | 'e')
 }
 
@@ -336,11 +338,23 @@ fn open_name_cross(
     cross: bool,
 ) -> Result<Arc<Chan>, Error> {
     chan::openmode(omode)?;
+    if omode & OPATH != 0 && omode & (OTRUNC | OAPPEND | ORCLOSE) != 0 {
+        // A path-only descriptor truncates, appends and
+        // removes nothing; a combination asking it to is
+        // refused before the name is even resolved, as the
+        // mode itself is checked first. ORCLOSE is the
+        // quiet one: devenv removes an env file when its
+        // rclose channel closes, so OPATH|ORCLOSE would let
+        // merely opening and closing a path-only descriptor
+        // delete the file it only names.
+        return Err(EBADARG.into());
+    }
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
     let nonblock = omode & ONONBLOCK != 0;
     let append = omode & OAPPEND != 0;
+    let path_only = omode & OPATH != 0;
     let Start { c, elems, mustbedir, walked } = resolve(name, dot)?;
     // Neither guarantee can be proved across a mount, so the
     // walk refuses the crossing itself, before its RPC.
@@ -370,8 +384,22 @@ fn open_name_cross(
     }
     let dev = c.dev();
     let c = dev
-        .open(&c, omode & !(OCEXEC | ONONBLOCK | OAPPEND))
+        .open(&c, omode & !(OCEXEC | ONONBLOCK | OAPPEND | OPATH))
         .map_err(|err| nameerror(name, whole, err))?;
+    if path_only && Arc::strong_count(&c) > 1 {
+        // The device returned a channel other descriptors
+        // already hold — #d/<fd> gives the descriptor's own
+        // channel, #s a posted service's — and marking it
+        // path-only would take I/O away from those
+        // descriptors, irreversibly. A path-only open must
+        // own its channel; refuse this one whole (dropping
+        // it closes only the reference just taken), as
+        // ONONBLOCK and OAPPEND refuse the trees they cannot
+        // honour. A fresh channel is solely held here, before
+        // it is installed on a descriptor, so the count is
+        // the proof and no device list has to be kept.
+        return Err(nameerror(name, whole, ENOTSUP));
+    }
     if omode & OCEXEC != 0 {
         c.set_cexec();
     }
@@ -380,6 +408,12 @@ fn open_name_cross(
     }
     if append {
         c.set_append(true);
+    }
+    if nonblock {
+        c.set_nonblock(true);
+    }
+    if path_only {
+        c.set_path_only();
     }
     Ok(c)
 }
@@ -482,6 +516,12 @@ pub(crate) fn create_name(
     pgrp: &Pgrp,
     dot: &Arc<Chan>,
 ) -> Result<Arc<Chan>, Error> {
+    if mode & OPATH != 0 {
+        // Creating is opening for I/O on a file just made; a
+        // path-only create would create (and truncate) what
+        // it then refuses to touch. Refuse before resolving.
+        return Err(EBADARG.into());
+    }
     if name.is_empty() {
         return Err(EEMPTYNAME.into());
     }
@@ -528,6 +568,9 @@ pub(crate) fn create_name(
     }
     if append {
         c.set_append(true);
+    }
+    if nonblock {
+        c.set_nonblock(true);
     }
     Ok(c)
 }
@@ -825,10 +868,10 @@ mod tests {
         // An empty name, after the mode, as sysopen's openmode comes
         // before namec's first check.
         assert_eq!(err("", OREAD), "empty file name", "an empty name");
-        assert_eq!(err("", OWRITE | 0x400), "bad arg in system call", "the mode first");
+        assert_eq!(err("", OWRITE | 0x800), "bad arg in system call", "the mode first");
 
         // A mode openmode can't reduce, before the name is resolved.
-        assert_eq!(err("#c/cons", OWRITE | 0x400), "bad arg in system call", "above OEXEC");
+        assert_eq!(err("#c/cons", OWRITE | 0x800), "bad arg in system call", "above OEXEC");
     }
 
     #[test]
@@ -837,7 +880,10 @@ mod tests {
         // regular trees, and refused before the device open
         // everywhere else: the console may block, and a mounted
         // tree's server cannot prove readiness.
-        assert_eq!(open("/", OREAD | ONONBLOCK).expect("/").dev().dc(), '/');
+        let c = open("/", OREAD | ONONBLOCK).expect("/");
+        assert_eq!(c.dev().dc(), '/');
+        assert!(c.nonblock(), "ONONBLOCK recorded on the channel");
+        assert!(!open("/", OREAD).expect("/").nonblock(), "no ONONBLOCK");
         assert_eq!(open("/env", OREAD | ONONBLOCK).expect("/env").dev().dc(), 'e');
         assert_eq!(
             err("#c/cons", OREAD | ONONBLOCK),
@@ -900,6 +946,55 @@ mod tests {
         let n = first.dev().read(&first, &mut buf, 0).expect("read back");
         assert_eq!(&buf[..n as usize], b"abcde", "both appends survive whole");
         assert_eq!(second.offset(), 5, "append leaves the offset at the new end");
+        remove_name(name, &Pgrp::new(), &root()).expect("cleanup");
+    }
+
+    #[test]
+    fn path_only_opens() {
+        // OPATH is recorded on the channel, with the access
+        // it was opened with, and a plain open of the same
+        // name is a different channel with no flag: the flag
+        // belongs to the description, not the name or a
+        // descriptor number (#254).
+        let c = open("/env", OREAD | OPATH).expect("/env path-only");
+        assert!(c.path_only(), "OPATH recorded on the channel");
+        assert_eq!(c.mode(), OREAD);
+        assert!(!open("/env", OREAD).expect("/env").path_only(), "no OPATH");
+        let c = open("#c/cons", OWRITE | OPATH).expect("cons path-only");
+        assert!(c.path_only() && c.mode() == OWRITE, "write access behind OPATH");
+        // Destructive combinations refuse before anything is
+        // touched, as a create with OPATH does.
+        assert_eq!(err("/env", ORDWR | OPATH | OTRUNC), "bad arg in system call", "OPATH|OTRUNC");
+        assert_eq!(
+            err("/env", OWRITE | OPATH | OAPPEND),
+            "bad arg in system call",
+            "OPATH|OAPPEND"
+        );
+        let create_err =
+            create_name("/env/r9-path-only-create", ORDWR | OPATH, 0o666, &Pgrp::new(), &root())
+                .err()
+                .expect("create to fail");
+        assert_eq!(text(&create_err), "bad arg in system call", "create OPATH refused");
+        assert_eq!(
+            err("/env/r9-path-only-create", OREAD),
+            "'/env/r9-path-only-create' file does not exist",
+            "path-only create created nothing"
+        );
+        // OPATH|ORCLOSE refuses too, before resolution, and
+        // the existing env file it names survives whole:
+        // devenv removes a variable when its rclose channel
+        // closes, so honouring the combination would let a
+        // path-only open/close delete what it only names.
+        let name = "#ec/r9-path-only-rclose";
+        let _ = remove_name(name, &Pgrp::new(), &root());
+        let made = create_name(name, ORDWR, 0o666, &Pgrp::new(), &root()).expect("create env");
+        assert_eq!(made.dev().write(&made, b"keep", 0).expect("write env"), 4);
+        drop(made);
+        assert_eq!(err(name, ORDWR | OPATH | ORCLOSE), "bad arg in system call", "OPATH|ORCLOSE");
+        let kept = open(name, OREAD).expect("env file preserved");
+        let mut buf = [0u8; 16];
+        let n = kept.dev().read(&kept, &mut buf, 0).expect("read back");
+        assert_eq!(&buf[..n as usize], b"keep", "refused OPATH|ORCLOSE preserved the file");
         remove_name(name, &Pgrp::new(), &root()).expect("cleanup");
     }
 

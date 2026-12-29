@@ -19,7 +19,7 @@ use crate::mcslock::{Lock, LockNode};
 /// programs need is all that's needed.
 pub const NOPEN: usize = 16;
 
-pub use sys::{OAPPEND, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
+pub use sys::{OAPPEND, OCEXEC, OEXEC, ONONBLOCK, OPATH, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE};
 
 /// The kinds of file a qid may name, as the type bits of Plan 9's lib.h.
 pub const QTDIR: u8 = 0x80;
@@ -88,6 +88,22 @@ pub struct Chan {
     /// from it, as cexec is — append is a property of the open
     /// description, not of one descriptor naming it.
     append: AtomicBool,
+    /// Whether this channel is path-only, as OPATH asks: set
+    /// when it's opened with OPATH, and so shared by the
+    /// descriptors dup'd from it, as append is — being not
+    /// open for I/O is a property of the open description,
+    /// not of one descriptor naming it, and it dies with the
+    /// channel, so a reused descriptor number can never
+    /// inherit it from a previous occupant (#254).
+    path_only: AtomicBool,
+    /// Whether this channel is nonblocking, as ONONBLOCK
+    /// asks: set when it's opened or created with ONONBLOCK,
+    /// or later by fdctl, and so shared by the descriptors
+    /// dup'd from it, as append is. It is honoured only where
+    /// I/O cannot block (see sys::ONONBLOCK), so recording it
+    /// changes no transfer; it exists so F_GETFL and every
+    /// alias agree on the one channel state.
+    nonblock: AtomicBool,
 }
 
 impl Chan {
@@ -111,6 +127,8 @@ impl Chan {
             egrp: None,
             rclose: AtomicBool::new(false),
             append: AtomicBool::new(false),
+            path_only: AtomicBool::new(false),
+            nonblock: AtomicBool::new(false),
         })
     }
 
@@ -134,6 +152,8 @@ impl Chan {
             egrp: None,
             rclose: AtomicBool::new(false),
             append: AtomicBool::new(false),
+            path_only: AtomicBool::new(false),
+            nonblock: AtomicBool::new(false),
         })
     }
 
@@ -158,6 +178,8 @@ impl Chan {
             egrp: None,
             rclose: AtomicBool::new(false),
             append: AtomicBool::new(false),
+            path_only: AtomicBool::new(false),
+            nonblock: AtomicBool::new(false),
         })
     }
 
@@ -188,6 +210,8 @@ impl Chan {
             egrp: None,
             rclose: AtomicBool::new(false),
             append: AtomicBool::new(false),
+            path_only: AtomicBool::new(false),
+            nonblock: AtomicBool::new(false),
         })
     }
 
@@ -274,6 +298,24 @@ impl Chan {
         self.append.store(append, Ordering::Relaxed)
     }
 
+    /// Whether this channel is path-only, as OPATH asks.
+    pub(crate) fn path_only(&self) -> bool {
+        self.path_only.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_path_only(&self) {
+        self.path_only.store(true, Ordering::Relaxed)
+    }
+
+    /// Whether this channel is nonblocking, as ONONBLOCK asks.
+    pub(crate) fn nonblock(&self) -> bool {
+        self.nonblock.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_nonblock(&self, nonblock: bool) {
+        self.nonblock.store(nonblock, Ordering::Relaxed)
+    }
+
     /// The environment group this channel names, as Plan 9's
     /// Chan.aux for devenv: Some for a #ec attach, None for a
     /// plain #e and every other device.
@@ -350,7 +392,7 @@ impl Fds {
 /// the flags, refuse anything that isn't an access, and fold OEXEC into
 /// OREAD.
 pub(crate) fn openmode(o: u32) -> crate::Result<u32> {
-    let o = o & !(OTRUNC | OCEXEC | ORCLOSE | ONONBLOCK | OAPPEND);
+    let o = o & !(OTRUNC | OCEXEC | ORCLOSE | ONONBLOCK | OAPPEND | OPATH);
     if o > OEXEC {
         return Err(EBADARG);
     }
@@ -363,13 +405,22 @@ pub(crate) fn openmode(o: u32) -> crate::Result<u32> {
 /// so `want` is an Option, None for the -1 that dup, close and seek pass.
 /// An out-of-range fd or an empty slot is EBADFD; otherwise the channel must
 /// be open ORDWR or exactly `want`, and OTRUNC asked of a read-only channel
-/// is EBADUSEFD, as Plan 9's check is.
+/// is EBADUSEFD, as Plan 9's check is. A path-only channel asked for any
+/// access is EBADFD, as a descriptor not open for I/O is: pread, pwrite,
+/// mount, serve and waitread all reach their channel through here, and
+/// opening #d/<fd> for a path-only descriptor refuses here too, so no
+/// boundary can launder it into an I/O descriptor. The None callers —
+/// dup, close, seek, fstat, fwstat, fdctl — decide for themselves: seek,
+/// fwstat and fdctl refuse path-only in the syscall layer, the rest allow it.
 pub(crate) fn fdtochan(
     fds: &[Option<Arc<Chan>>],
     fd: u64,
     want: Option<u32>,
 ) -> crate::Result<Arc<Chan>> {
     let c = fds.get(fd as usize).and_then(Option::as_ref).ok_or(EBADFD)?;
+    if want.is_some() && c.path_only() {
+        return Err(EBADFD);
+    }
     let want = match want {
         Some(want) if c.mode() != ORDWR => want,
         _ => return Ok(c.clone()),
@@ -447,6 +498,7 @@ mod tests {
         assert_eq!(openmode(OWRITE | OTRUNC | OCEXEC | ORCLOSE), Ok(OWRITE), "the flags strip");
         assert_eq!(openmode(OREAD | ONONBLOCK), Ok(OREAD), "ONONBLOCK strips");
         assert_eq!(openmode(OWRITE | OAPPEND), Ok(OWRITE), "OAPPEND strips");
+        assert_eq!(openmode(ORDWR | OPATH), Ok(ORDWR), "OPATH strips");
         assert_eq!(openmode(4), Err(EBADARG));
         assert_eq!(openmode(u32::MAX), Err(EBADARG), "above OEXEC");
     }
@@ -515,6 +567,22 @@ mod tests {
             Err(EBADFD),
             "the -1 of an unsigned fd"
         );
+
+        // A path-only channel is not open for I/O, whatever
+        // access it was opened with: any access asked of it is
+        // EBADFD, while the None callers (dup, close, fstat)
+        // still reach it.
+        let path = chan(ORDWR);
+        path.set_path_only();
+        let fds = table(&[Some(path.clone())]);
+        assert_eq!(fdtochan(&fds, 0, None).map(|c| c.mode()), Ok(ORDWR), "path-only, None");
+        for want in [OREAD, OWRITE, ORDWR] {
+            assert_eq!(
+                fdtochan(&fds, 0, Some(want)).map(|c| c.mode()),
+                Err(EBADFD),
+                "path-only asked for {want}"
+            );
+        }
     }
 
     #[test]

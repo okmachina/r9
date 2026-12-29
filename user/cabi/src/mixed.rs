@@ -41,6 +41,51 @@ extern "C" fn r9_mixed_probe(stage: c_int) -> c_int {
     }
 }
 
+// Native descriptor boundary (#254): the mixed guest drives
+// r9-libc open/close/dup directly, bypassing the C ABI fd
+// adapter, exactly as native Rust callers in the same process
+// do, and then checks the C surface against the result.
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_mixed_native_open(path: *const c_char, mode: u32) -> c_int {
+    // SAFETY: the guest passes a NUL-terminated path.
+    libc::open(unsafe { core::ffi::CStr::from_ptr(path) }, mode)
+}
+
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_mixed_native_close(fd: c_int) -> c_int {
+    libc::close(fd)
+}
+
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_mixed_native_dup(fd: c_int) -> c_int {
+    libc::dup(fd, -1)
+}
+
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_mixed_native_dup2(old: c_int, new: c_int) -> c_int {
+    libc::dup(old, new)
+}
+
+// Native fdctl boundary (#254): the guest toggles append and
+// nonblock through r9-libc fdctl directly, bypassing the C
+// F_SETFL gate, so the kernel's own refusal on a path-only
+// channel is proven, not just the adapter's.
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_mixed_native_fdctl_append(fd: c_int, append: c_int) -> c_int {
+    libc::fdctl_append(fd, append != 0)
+}
+
+#[cfg(feature = "guest-std-probe")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_mixed_native_fdctl_nonblock(fd: c_int, nonblock: c_int) -> c_int {
+    libc::fdctl_nonblock(fd, nonblock != 0)
+}
+
 // Heap boundary: both languages use the identical underlying allocator.
 #[cfg(feature = "guest-std-probe")]
 #[unsafe(no_mangle)]

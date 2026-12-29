@@ -222,10 +222,12 @@ mod native {
         None
     }
 
-    /// Whether `s`'s descriptor is currently path-only.
-    /// dup2 can replace a live FILE's descriptor with an
-    /// O_PATH one (fd.rs copies the tracked flag), and a
-    /// path-only descriptor is not open for I/O: fread,
+    /// Whether `s`'s descriptor is currently path-only,
+    /// proven fresh from the kernel channel's #d metadata
+    /// (fd.rs). dup2 through either boundary can replace a
+    /// live FILE's descriptor with an O_PATH one, and a
+    /// native close/open can replace it with a plain one;
+    /// a path-only descriptor is not open for I/O, so fread,
     /// fwrite, fseek and ftell refuse EBADF before any
     /// native transfer or seek, exactly as read/write/
     /// lseek do, instead of trusting the stream's
@@ -329,21 +331,11 @@ mod native {
             set_errno(errno);
             return ptr::null_mut();
         }
-        // The descriptor joins the POSIX fd surface's tracking
-        // lifecycle (none target): F_SETFL on fileno(stream)
-        // is recorded, and fclose forgets it, so flags set on
-        // this stream cannot leak into a later file that
-        // reuses the descriptor number. Any tracking a
-        // previous owner of the number left is replaced whole.
-        #[cfg(any(target_os = "none", target_os = "r9"))]
-        crate::fd::track_stdio_fd(
-            fd,
-            match (mode.read, mode.write) {
-                (true, true) => 2,
-                (false, true) => 1,
-                _ => 0,
-            },
-        );
+        // No fd tracking to join: the status flags are the
+        // kernel channel's, so F_SETFL on fileno(stream) is
+        // recorded there and dies with the fclose below,
+        // never leaking into a later file that reuses the
+        // descriptor number (#254).
         // Append-only starts at EOF where the file has one to
         // seek to, so ftell reports it; append-update starts
         // at the beginning for reading. The seek is only the
@@ -366,15 +358,10 @@ mod native {
         // Unbuffered: no pending bytes to flush. Regardless of close
         // outcome the caller's FILE lifetime is over.
         *s = Stream::CLOSED;
-        // Forget tracked fd flags before the number can be
-        // reused: a nonblock flag set through
-        // fcntl(fileno(stream)) must not leak into the next
-        // file on this descriptor. (Append is the kernel
-        // channel's flag and dies with the close.) Closing
-        // the native descriptor directly, without this, was
-        // the leak.
-        #[cfg(any(target_os = "none", target_os = "r9"))]
-        crate::fd::forget_fd(fd);
+        // The channel's flags die with this close, whoever
+        // performs it: a nonblock or append flag set through
+        // fcntl(fileno(stream)) cannot leak into the next
+        // file on this descriptor number (#254).
         if libc::close(fd) < 0 {
             set_errno(EIO);
             EOF

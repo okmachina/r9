@@ -267,8 +267,21 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   it back from #d metadata). Append on a mounted or boot-tree
   file is therefore unsupported, not approximated.
   `File::tell()` after an append write reports File's own
-  offset, not the append position. O_PATH opens OREAD with
-  read/write refused EBADF in cabi. openat/fstatat join paths
+  offset, not the append position. O_PATH becomes the
+  kernel's OPATH channel flag: the channel itself refuses
+  read/write/seek/fwstat/fdctl EBADF whoever asks (native
+  Rust included), so F_SETFL cannot mutate a path-only
+  descriptor's append/nonblock flags after open, and
+  OPATH|ORCLOSE is refused at open so a path-only
+  descriptor never removes the env file it names on close;
+  dup aliases share it, and it dies with the
+  channel, so a descriptor closed and reopened through the
+  native boundary cannot inherit it from a stale per-number
+  table (#254); F_GETFL derives O_PATH/O_NONBLOCK/O_APPEND
+  and access from #d metadata. An O_PATH open of #d/<fd> or
+  a posted #s service is ENOSYS (that open returns a channel
+  other descriptors hold), and opening #d/<fd> for a
+  path-only descriptor is EBADF. openat/fstatat join paths
   remembered by the shim (no fd-relative open, nameless
   channels); openat on an adopted fd is ENOSYS. Truncate is
   fwstat's length field, so it works only on trees that
