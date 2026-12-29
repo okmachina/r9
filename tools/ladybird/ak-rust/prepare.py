@@ -46,7 +46,7 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "r9-mixed", "Libraries/LibUnicode/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -56,6 +56,10 @@ version = "0.1.0"
 edition = "2024"
 [dependencies]
 ak = {{ path = "../AK/Rust" }}
+libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
+# ICU provider's debug fallback pulls std::eprintln on non-none targets.
+# Select its real no_std log facade instead, retaining debug assertions.
+icu_provider = {{ version = "=2.4.0", default-features = false, features = ["logging"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
 [lints]
 workspace = true
@@ -63,6 +67,10 @@ workspace = true
 
 # The real LibTextCodec Rust crate uses an optional allocator feature.
 # Do not enable it: r9's native std and C ABI already share one heap.
+# Native calendar closure uses the actual upstream Rust/ICU4X crate.
+# Non-ASCII character property functions still call upstream C++ ICU
+# and remain unlinked in this isolated Rust executable.
+replace(source / "Libraries/LibUnicode/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
 replace(source / "Libraries/LibTextCodec/Rust/src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
 # The native target is panic=abort. Its actual std runtime aborts, so
 # there is no unwind to mark in the unlinked C++ panic hook.

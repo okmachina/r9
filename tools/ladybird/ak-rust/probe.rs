@@ -76,6 +76,64 @@ fn main() {
     let first = MonotonicTime::now();
     assert_eq!(r9_native::sleep(20), 0);
     assert!(MonotonicTime::now_coarse() > first);
+    // Genuine LibUnicode Rust/ICU4X calendar functions from the pinned
+    // upstream crate. No C++ property helpers are fabricated. The
+    // ASCII paths are inlined directly from upstream character_types.
+    use libunicode_rust::{calendar, character_types};
+    assert!(character_types::code_point_has_identifier_start_property(u32::from(
+        std::hint::black_box(b'A') & 0x7f
+    )));
+    assert!(!character_types::code_point_has_identifier_start_property(u32::from(
+        std::hint::black_box(b'1') & 0x7f
+    )));
+    assert!(character_types::code_point_has_identifier_continue_property(u32::from(
+        std::hint::black_box(b'1') & 0x7f
+    )));
+    assert!(character_types::code_point_has_identifier_continue_property(u32::from(
+        std::hint::black_box(b'_') & 0x7f
+    )));
+    let leap = calendar::iso_date_to_calendar_date("gregory", 2024, 2, 29);
+    assert_eq!((leap.year, leap.month, leap.day), (2024, 2, 29));
+    assert_eq!(leap.days_in_month, 29);
+    assert!(leap.in_leap_year);
+    assert_eq!(&leap.month_code[..leap.month_code_length as usize], b"M02");
+    // The upstream ISO constructor intentionally converts via Rata Die;
+    // an in-range day overflows into the next month.
+    let normalized = calendar::iso_date_to_calendar_date("gregory", 2023, 2, 29);
+    assert_eq!((normalized.year, normalized.month, normalized.day), (2023, 3, 1));
+    assert_eq!(calendar::iso_date_to_calendar_date("gregory", 2023, 13, 1).day, 0);
+    assert_eq!(calendar::iso_date_to_calendar_date("not-a-calendar", 2024, 2, 29).day, 0);
+    // Nowruz 1403: a real non-Gregorian calculation, with round trip.
+    let persian = b"persian";
+    let new_year = unsafe {
+        calendar::icu_iso_date_to_calendar_date(persian.as_ptr(), persian.len(), 2024, 3, 20)
+    };
+    assert_eq!((new_year.year, new_year.month, new_year.day), (1403, 1, 1));
+    let back = unsafe {
+        calendar::icu_calendar_date_to_iso_date(
+            persian.as_ptr(),
+            persian.len(),
+            new_year.year,
+            new_year.month,
+            new_year.day,
+        )
+    };
+    assert!(back.has_value);
+    assert_eq!((back.iso_date.year, back.iso_date.month, back.iso_date.day), (2024, 3, 20));
+    let invalid = unsafe {
+        calendar::icu_calendar_date_to_iso_date(persian.as_ptr(), persian.len(), 1403, 13, 1)
+    };
+    assert!(!invalid.has_value);
+    // Chinese New Year and a compiled-data calendar roundtrip.
+    let chinese = calendar::iso_date_to_calendar_date("chinese", 2024, 2, 10);
+    assert_eq!((chinese.year, chinese.month, chinese.day), (2024, 1, 1));
+    let back =
+        calendar::calendar_date_to_iso_date("chinese", chinese.year, chinese.month, chinese.day)
+            .unwrap();
+    assert_eq!((back.year, back.month, back.day), (2024, 2, 10));
+    println!(
+        "r9 actual LibUnicode Rust: ICU4X calendar conversions and ASCII identifier properties ok"
+    );
     println!(
         "r9 actual AK Rust: native zone decommit/recommit, zeroed memory, secondary stack, Unicode decode, monotonic clock ok"
     );
