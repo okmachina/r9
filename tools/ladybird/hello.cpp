@@ -97,6 +97,48 @@ void check_url_parser() {
         fail("cxx: url percent-decode wrong");
     if (std::string_view(base.url->serialized_origin()) != "https://example.com")
         fail("cxx: url origin wrong");
+    // Dot/Codex review on #161: file authority/base handling,
+    // numeric-host rejection, empty segments before terminal dot
+    // segments, canonical IPv6, opaque-host escapes, strict
+    // embedded IPv4 quad, authority-free "//" disambiguation.
+    expect_err("file://user@host/a", URL::ParseError::InvalidHost);
+    expect_err("file://host:80/a", URL::ParseError::InvalidPort);
+    auto file_base = Url::parse("file:///a/b");
+    if (!file_base) fail("cxx: url file base parse wrong");
+    expect("///etc/hosts", "file:///etc/hosts", &*file_base.url);
+    expect("file:rel", "file:///a/rel", &*file_base.url);
+    auto file_host_base = Url::parse("file://host/a/b");
+    if (!file_host_base) fail("cxx: url file host base parse wrong");
+    expect("file:rel", "file://host/a/rel", &*file_host_base.url);
+    expect("file:/abs", "file://host/abs", &*file_host_base.url);
+    expect_err("http://0x7f000001/", URL::ParseError::InvalidIPv4);
+    expect_err("http://0177.0.0.1/", URL::ParseError::InvalidIPv4);
+    expect_err("http://example.0x7f/", URL::ParseError::InvalidIPv4);
+    expect("https://x/a//.", "https://x/a//");
+    expect("http://h/a//b/..", "http://h/a//");
+    expect("http://h/a//", "http://h/a//");
+    expect("http://[0:0:0:0:0:0:0:1]/", "http://[::1]/");
+    expect("http://[::ffff:127.0.0.1]/", "http://[::ffff:7f00:1]/");
+    expect("http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/",
+           "http://[2001:db8::ff00:42:8329]/");
+    auto origin_a = Url::parse("http://[0:0:0:0:0:0:0:1]:8080/");
+    auto origin_b = Url::parse("http://[::1]:8080/");
+    if (!origin_a || !origin_b ||
+        origin_a.url->serialized_origin() != origin_b.url->serialized_origin())
+        fail("cxx: url ipv6 origin not canonical");
+    expect("foo://h%41/x", "foo://h%41/x");
+    expect("foo://h%2Fx/x", "foo://h%2Fx/x");
+    expect_err("http://[::1.2.3.]/", URL::ParseError::InvalidIPv6);
+    expect_err("http://[::1.2.65535.]/", URL::ParseError::InvalidIPv6);
+    expect("foo:/a/..//host/x", "foo:/.//host/x");
+    // Long trailing-dot host: ends-in-a-number is a single bounded
+    // scan, not recursion (no quadratic work / stack exhaustion).
+    {
+        std::string long_host("http://127.0.0.1");
+        for (int i = 0; i < 10000; ++i) long_host.push_back('.');
+        long_host.append("/");
+        if (!Url::parse(long_host)) fail("cxx: url long trailing-dot host wrong");
+    }
     if (!write_all("cxxhello: url parser ok (LibURL-shaped subset)\n"))
         fail("cxx: url marker write failed");
 }

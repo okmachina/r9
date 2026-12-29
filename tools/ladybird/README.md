@@ -118,15 +118,18 @@ relative resolution against a base (empty, `?query`, `#fragment`,
 `https:rel.html`), dot-segment removal incl. `%2e` spellings,
 percent-encode sets per component, strict percent-decode (`+`
 stays literal), decimal IPv4 in 1–4 part forms (`127.1` →
-`127.0.0.1`), bracketed IPv6 validation (incl. embedded IPv4 tail),
+`127.0.0.1`; hex/octal forms rejected explicitly), bracketed IPv6
+with canonical serialization (incl. strict embedded IPv4 quad),
 serialization, serialized origin, typed `ParseError` values.
+Scaffold only: not an origin/security implementation — real LibURL
+is #131.
 Guest-proven in `cxxhello` (exact marker
 `cxxhello: url parser ok (LibURL-shaped subset)`, asserted in the
 xtask aarch64 smoke transcript).
 
 Honest limits: no IDNA/punycode (non-ASCII host is `InvalidHost`,
-not a conversion), no hex/octal IPv4 parts, IPv6 is validated and
-lowercased but not canonically recompressed, no Windows
+not a conversion), hex/octal IPv4 forms are rejected rather than
+parsed, no Windows
 drive-letter handling, no WHATWG validation-error taxonomy (a
 stray `%` in a path stays literal, as in browsers; the strict
 decoder reports it), no setters (`set_host` etc.) yet, input is

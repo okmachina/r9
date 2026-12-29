@@ -21,9 +21,9 @@
 // serialization and serialized origin.
 //
 // Honest limits (also in tools/ladybird/README.md): no IDNA /
-// punycode (a non-ASCII host is an error, not a conversion), no
-// hex/octal IPv4 parts, IPv6 is validated and lowercased but not
-// canonically recompressed, no Windows drive-letter handling, no
+// punycode (a non-ASCII host is an error, not a conversion),
+// hex/octal IPv4 forms are rejected explicitly rather than parsed
+// (decimal only), no Windows drive-letter handling, no
 // WHATWG validation-error taxonomy (invalid percent sequences in a
 // path stay literal, as in browsers; the strict decoder reports
 // them), setters (set_host etc.) not implemented yet, input bytes
@@ -77,7 +77,7 @@ inline std::string_view to_string(ParseError e) {
 // a C0 control, >= 0x7F, or listed for the set. '%' itself is never
 // encoded, so existing %XX sequences survive a parse/serialize
 // round trip (and a stray '%' stays literal, as in browsers).
-enum class PercentEncodeSet { Fragment, Query, SpecialQuery, Path, Userinfo, Component };
+enum class PercentEncodeSet { C0Control, Fragment, Query, SpecialQuery, Path, Userinfo, Component };
 
 namespace detail {
 inline bool is_alpha(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
@@ -93,6 +93,8 @@ inline int hex_value(char c) {
 inline bool in_set(PercentEncodeSet set, unsigned char c) {
     if (c <= 0x1F || c >= 0x7F) return true; // C0 controls + DEL/non-ASCII bytes
     switch (set) {
+    case PercentEncodeSet::C0Control:
+        return false; // only the C0/DEL/non-ASCII rule above
     case PercentEncodeSet::Fragment:
         return c == ' ' || c == '"' || c == '<' || c == '>' || c == '`';
     case PercentEncodeSet::Query:
@@ -215,6 +217,10 @@ public:
                 append_number(out, *port_);
             }
         }
+        // An authority-free path beginning "//" would reparse as an
+        // authority; WHATWG serializes it with a "/." prefix.
+        if (!has_authority_ && path_.size() >= 2 && path_[0] == '/' && path_[1] == '/')
+            out.append("/.");
         out.append(path_);
         if (query_) {
             out.push_back('?');
@@ -367,8 +373,12 @@ inline std::string normalize_path(std::string_view path) {
         } else if (is_dot_segment(seg)) {
             trailing_slash = true;
         } else {
+            // An empty last segment is represented in `segments`
+            // itself; only a terminal dot segment needs a slash
+            // appended beyond the join ("/a//." -> "/a//", where
+            // the join alone gives "/a/").
             segments.push_back(percent_encode(seg, PercentEncodeSet::Path));
-            trailing_slash = seg.empty() && last;
+            trailing_slash = false;
         }
         if (last) break;
         i = slash + 1;
@@ -379,7 +389,7 @@ inline std::string normalize_path(std::string_view path) {
         if (k) out.push_back('/');
         out.append(segments[k]);
     }
-    if (trailing_slash && (out.empty() || out[out.size() - 1] != '/')) out.push_back('/');
+    if (trailing_slash && !(segments.empty() && std::string_view(out) == "/")) out.push_back('/');
     return out;
 }
 
@@ -408,22 +418,28 @@ struct Parser {
         if (!raw.empty() && raw[0] == '[') {
             // Bracketed IPv6 (the ']' was located by the caller).
             std::string_view inner = raw.substr(1, raw.size() - 2);
-            if (!valid_ipv6(inner)) return ParseError::InvalidIPv6;
+            std::uint16_t groups[8];
+            if (!parse_ipv6(inner, groups)) return ParseError::InvalidIPv6;
+            // Canonical serialization (lowercase, longest zero run
+            // compressed), so equivalent spellings compare equal
+            // as hosts and in serialized origins.
             out = "[";
-            out.append(lowercased(inner));
+            out.append(serialize_ipv6(groups));
             out.push_back(']');
             return ParseError::None;
         }
-        std::string decoded = percent_decode_lenient(raw);
-        if (decoded.empty()) {
+        if (raw.empty()) {
             if (special && !is_file) return ParseError::MissingHost;
             out.clear();
             return ParseError::None;
         }
         if (!special) {
-            // Opaque host: forbidden code points are an error, C0 /
-            // non-ASCII bytes percent-encode.
-            for (char ch : decoded) {
+            // Opaque host: percent escapes are preserved as-is
+            // ("h%41" is not "hA", "h%2Fx" is a valid host), so
+            // validate and encode the raw input, never a decoded
+            // form. Forbidden code points are an error; C0 /
+            // non-ASCII bytes percent-encode (C0 control set).
+            for (char ch : raw) {
                 auto c = static_cast<unsigned char>(ch);
                 if (c == 0 || ch == '\t' || ch == '\n' || ch == '\r' || ch == ' ' ||
                     ch == '#' || ch == '/' || ch == ':' || ch == '<' || ch == '>' ||
@@ -431,9 +447,10 @@ struct Parser {
                     ch == '^' || ch == '|')
                     return ParseError::InvalidHost;
             }
-            out = percent_encode(decoded, PercentEncodeSet::Fragment);
+            out = percent_encode(raw, PercentEncodeSet::C0Control);
             return ParseError::None;
         }
+        std::string decoded = percent_decode_lenient(raw);
         // Domain: no IDNA in this subset — non-ASCII is an error.
         for (char ch : decoded) {
             auto c = static_cast<unsigned char>(ch);
@@ -449,27 +466,48 @@ struct Parser {
             out.clear();
             return ParseError::None;
         }
-        // IPv4 if the last label is numeric-ish (digits only here;
-        // hex/octal forms are a documented gap and land in the
-        // reg-name path only if they contain a non-digit... a
-        // trailing "0x7f" label is rejected below as numeric-ish).
-        if (ends_in_number(host)) {
+        // IPv4 if the last label is numeric. This subset is
+        // decimal-only: hex ("0x7f000001") and octal-looking
+        // ("0177.0.0.1") forms are rejected explicitly by
+        // parse_ipv4 instead of slipping through as reg-names or
+        // being read as decimal, either of which would mint a
+        // misleading origin.
+        if (ends_in_number(host) || last_label_is_hex_number(host)) {
             return parse_ipv4(host, out);
         }
         out = host;
         return ParseError::None;
     }
 
+    // The last label, ignoring one trailing dot (WHATWG
+    // ends-in-a-number). A single backward scan of that label
+    // only: no recursion, so a long run of trailing dots is O(1)
+    // here and a long label is O(label), never quadratic.
+    static std::string_view last_label(std::string_view host) {
+        std::size_t end = host.size();
+        if (end > 0 && host[end - 1] == '.') --end;
+        std::size_t start = end;
+        while (start > 0 && host[start - 1] != '.') --start;
+        return host.substr(start, end - start);
+    }
+
     static bool ends_in_number(std::string_view host) {
         using namespace detail;
-        std::size_t dot = detail::rfind_char(host, '.');
-        std::string_view last = (dot == std::string_view::npos) ? host : host.substr(dot + 1);
-        if (last.empty()) { // trailing dot: look at the previous label
-            if (dot == 0 || dot == std::string_view::npos) return false;
-            return ends_in_number(host.substr(0, dot));
-        }
+        std::string_view last = last_label(host);
+        if (last.empty()) return false;
         for (char c : last)
             if (!is_digit(c)) return false;
+        return true;
+    }
+
+    // "0x" followed by hex digits (possibly none, as WHATWG's IPv4
+    // number parser accepts): a numeric form this subset rejects.
+    static bool last_label_is_hex_number(std::string_view host) {
+        using namespace detail;
+        std::string_view last = last_label(host);
+        if (last.size() < 2 || last[0] != '0' || last[1] != 'x') return false;
+        for (std::size_t i = 2; i < last.size(); ++i)
+            if (hex_value(last[i]) < 0) return false;
         return true;
     }
 
@@ -489,6 +527,10 @@ struct Parser {
                 return ParseError::InvalidIPv4;
             }
             if (count >= 4) return ParseError::InvalidIPv4;
+            // Decimal only: a leading zero makes the part an
+            // octal form in browsers ("0177" is 127 there, not
+            // 177), so reject it rather than misread it.
+            if (part.size() > 1 && part[0] == '0') return ParseError::InvalidIPv4;
             std::uint64_t value = 0;
             for (char c : part) {
                 if (!is_digit(c)) return ParseError::InvalidIPv4;
@@ -515,43 +557,74 @@ struct Parser {
         return ParseError::None;
     }
 
-    static bool valid_ipv6(std::string_view s) {
+    // Strict dotted quad for an embedded IPv6 tail: exactly four
+    // nonempty decimal octets, each at most 255. The general IPv4
+    // parser's shortened forms and trailing dot ("::1.2.3.",
+    // "::1.2.65535.") are not valid here.
+    static bool parse_ipv4_quad(std::string_view s, std::uint16_t& hi, std::uint16_t& lo) {
         using namespace detail;
+        std::uint32_t octet[4];
+        std::size_t i = 0;
+        for (int part = 0; part < 4; ++part) {
+            std::size_t start = i;
+            std::uint32_t value = 0;
+            while (i < s.size() && is_digit(s[i])) {
+                value = value * 10 + static_cast<std::uint32_t>(s[i] - '0');
+                if (value > 255) return false;
+                ++i;
+            }
+            if (i == start) return false; // empty octet
+            octet[part] = value;
+            if (part < 3) {
+                if (i >= s.size() || s[i] != '.') return false;
+                ++i;
+            }
+        }
+        if (i != s.size()) return false;
+        hi = static_cast<std::uint16_t>((octet[0] << 8) | octet[1]);
+        lo = static_cast<std::uint16_t>((octet[2] << 8) | octet[3]);
+        return true;
+    }
+
+    static bool parse_ipv6(std::string_view s, std::uint16_t groups[8]) {
+        using namespace detail;
+        for (int k = 0; k < 8; ++k) groups[k] = 0;
         if (s.empty()) return false;
         std::size_t i = 0;
-        int groups = 0;
-        bool compressed = false;
+        int count = 0;       // groups stored so far
+        int compress_at = -1; // index where "::" expands, if any
         if (s.substr(0, 2) == "::") {
-            compressed = true;
+            compress_at = 0;
             i = 2;
             if (i == s.size()) return true; // "::"
         } else if (s[0] == ':') {
             return false;
         }
         while (i < s.size()) {
-            // One group: 1-4 hex digits, or an embedded IPv4 tail.
+            if (count >= 8) return false;
             std::size_t start = i;
-            while (i < s.size() && hex_value(s[i]) >= 0) ++i;
+            std::uint32_t value = 0;
+            while (i < s.size() && hex_value(s[i]) >= 0) {
+                value = value * 16 + static_cast<std::uint32_t>(hex_value(s[i]));
+                ++i;
+            }
             if (i < s.size() && s[i] == '.') {
-                // Embedded IPv4 must be the tail and counts as 2 groups.
-                std::string quad;
-                if (parse_ipv4(s.substr(start), quad) != ParseError::None) return false;
-                // Strict dotted quad only (4 parts) inside IPv6.
-                int dots = 0;
-                for (char c : s.substr(start))
-                    if (c == '.') ++dots;
-                if (dots != 3) return false;
-                groups += 2;
+                // Embedded IPv4 tail counts as two groups and must
+                // end the address.
+                if (count > 6) return false;
+                if (!parse_ipv4_quad(s.substr(start), groups[count], groups[count + 1]))
+                    return false;
+                count += 2;
                 i = s.size();
                 break;
             }
             if (i - start == 0 || i - start > 4) return false;
-            ++groups;
+            groups[count++] = static_cast<std::uint16_t>(value);
             if (i == s.size()) break;
             if (s[i] != ':') return false;
             if (i + 1 < s.size() && s[i + 1] == ':') {
-                if (compressed) return false;
-                compressed = true;
+                if (compress_at >= 0) return false;
+                compress_at = count;
                 i += 2;
                 if (i == s.size()) break; // trailing "::"
             } else {
@@ -559,7 +632,50 @@ struct Parser {
                 if (i == s.size()) return false; // trailing single ':'
             }
         }
-        return compressed ? groups < 8 : groups == 8;
+        if (compress_at < 0) return count == 8;
+        if (count >= 8) return false; // "::" must compress at least one group
+        // Expand: move the tail groups to the end, zero-fill between.
+        int tail = count - compress_at;
+        for (int k = 0; k < tail; ++k)
+            groups[8 - tail + k] = groups[compress_at + k];
+        for (int k = compress_at; k < 8 - tail; ++k) groups[k] = 0;
+        return true;
+    }
+
+    // WHATWG IPv6 serialization: lowercase hex, no leading zeros,
+    // the longest run of two or more zero groups (first on a tie)
+    // compressed to "::". Equivalent spellings serialize identically.
+    static std::string serialize_ipv6(const std::uint16_t groups[8]) {
+        int best_at = -1, best_len = 0;
+        for (int i = 0; i < 8;) {
+            if (groups[i] != 0) { ++i; continue; }
+            int j = i;
+            while (j < 8 && groups[j] == 0) ++j;
+            if (j - i > best_len) { best_len = j - i; best_at = i; }
+            i = j;
+        }
+        if (best_len < 2) best_at = -1;
+        static constexpr char hex[] = "0123456789abcdef";
+        std::string out;
+        for (int i = 0; i < 8;) {
+            if (i == best_at) {
+                out.append("::");
+                i += best_len;
+                continue;
+            }
+            if (!out.empty() && out[out.size() - 1] != ':') out.push_back(':');
+            std::uint16_t v = groups[i];
+            if (v == 0) {
+                out.push_back('0');
+            } else {
+                char buf[4];
+                int n = 0;
+                while (v) { buf[n++] = hex[v & 0xF]; v >>= 4; }
+                while (n) out.push_back(buf[--n]);
+            }
+            ++i;
+        }
+        return out;
     }
 
     // Authority = [userinfo@]host[:port]. Fills url's fields.
@@ -598,6 +714,13 @@ struct Parser {
                 has_port = true;
                 port_str = hostport.substr(colon + 1);
             }
+        }
+        // A file authority carries neither credentials nor a port
+        // (file://user@host/, file://host:80/ are errors, not
+        // silently-dropped decoration).
+        if (std::string_view(url.scheme_) == "file") {
+            if (at != std::string_view::npos) return ParseError::InvalidHost;
+            if (has_port) return ParseError::InvalidPort;
         }
         ParseError err = parse_host(host, url.is_special(), std::string_view(url.scheme_) == "file", url.host_);
         if (err != ParseError::None) return err;
@@ -654,7 +777,7 @@ struct Parser {
         return ok(std::move(url));
     }
 
-    static Result parse_file(std::string_view rest) {
+    static Result parse_file(std::string_view rest, const URL* base) {
         URL url;
         url.scheme_ = "file";
         // file://host/path, file:///path, file:/path, file:path.
@@ -665,6 +788,12 @@ struct Parser {
             if (r.url->path_.empty()) r.url->path_ = "/";
             return r;
         }
+        // Same-scheme reference against a file base resolves
+        // relatively, preserving the base host: "file:rel" against
+        // file:///a/b is file:///a/rel, and against file://host/a/b
+        // keeps host. (Empty and "?query" forms likewise.)
+        if (base && std::string_view(base->scheme_) == "file")
+            return parse_relative(std::string(rest), *base);
         url.has_authority_ = true; // empty host, serialized file:///
         std::string_view path = rest;
         split_query(url, path);
@@ -684,7 +813,7 @@ struct Parser {
     static Result parse_absolute(std::string scheme, std::string_view rest, const URL* base) {
         URL url;
         url.scheme_ = scheme;
-        if (std::string_view(scheme) == "file") return parse_file(rest);
+        if (std::string_view(scheme) == "file") return parse_file(rest, base);
         if (url.is_special()) {
             // "http:foo" against an http base is a relative
             // reference in WHATWG; without a matching base the
@@ -734,7 +863,10 @@ struct Parser {
         if (slash_pair) {
             URL fresh;
             fresh.scheme_ = base.scheme_;
-            return parse_authority_url(std::move(fresh), rest);
+            // File bases keep exact-two-slash parsing: "///path"
+            // is an empty host plus "/path", not host "path".
+            return parse_authority_url(std::move(fresh), rest,
+                                       std::string_view(base.scheme_) == "file");
         }
         if (rest[0] == '/' || (base.is_special() && rest[0] == '\\')) {
             url.query_ = std::nullopt;
