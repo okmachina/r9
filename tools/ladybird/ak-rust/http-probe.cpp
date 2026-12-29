@@ -130,7 +130,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
     expect(HTTP::normalize_header_value("a b"sv) == "a b"sv, "normalize_header_value inner space kept");
     {
         auto split = HTTP::get_decode_and_split_header_value("\"1,2\", 3"sv);
-        expect(split.size() == 2 && split[0] == "1,2"sv && split[1] == "3"sv, "get_decode_and_split quoted");
+        expect(split.size() == 2 && split[0] == "\"1,2\""sv && split[1] == "3"sv, "get_decode_and_split quoted");
         auto latin1 = HTTP::get_decode_and_split_header_value("\xe9, b"sv);
         expect(latin1.size() == 2 && latin1[0].bytes_as_string_view() == "\xc3\xa9"sv, "get_decode_and_split isomorphic decode");
     }
