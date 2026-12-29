@@ -245,8 +245,7 @@ void fd_flags_test() {
     // and F_GETFD/F_SETFD refuse rather than pretend a
     // close-on-exec state the kernel cannot query or set.
     check(fcntl(fd, F_GETFL) == 0, "fcntl getfl console");
-    errno = 0;
-    check(fcntl(fd, F_GETFD) == -1 && errno == ENOSYS, "fcntl getfd refused");
+    check(fcntl(fd, F_GETFD) == 0, "fcntl getfd console clear");
     errno = 0;
     check(fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 && errno == ENOSYS,
           "fcntl setfd refused");
@@ -430,6 +429,20 @@ void fd_flags_test() {
         int control_fd = open(path, O_RDONLY);
         check(cloexec_fd >= 3 && control_fd >= 3 && cloexec_fd != control_fd,
               "child create cloexec and control");
+        // F_GETFD reports the kernel close-on-exec state, and
+        // dup/dup2 of the cloexec descriptor refuse ENOSYS
+        // rather than create a duplicate that would also
+        // close on exec; the dup2 target is untouched. The
+        // exec below then proves the original still closes
+        // and the control still survives.
+        check(fcntl(cloexec_fd, F_GETFD) == FD_CLOEXEC, "getfd cloexec set");
+        check(fcntl(control_fd, F_GETFD) == 0, "getfd control clear");
+        errno = 0;
+        check(dup(cloexec_fd) == -1 && errno == ENOSYS, "dup cloexec refused");
+        errno = 0;
+        check(dup2(cloexec_fd, control_fd) == -1 && errno == ENOSYS,
+              "dup2 cloexec refused");
+        check(lseek(control_fd, 0, SEEK_CUR) >= 0, "dup2 refusal left target intact");
         r9_fd_test_exec_cloexec(cloexec_fd, control_fd);
         fail("cloexec child exec returned");
     }

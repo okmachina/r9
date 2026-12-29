@@ -222,6 +222,12 @@ pub(super) fn access_from_dup_mode(mode: u32) -> Option<i32> {
     }
 }
 
+/// Whether a #d/<fd> stat record's mode carries the
+/// close-on-exec bit devdup sets from the channel's CCEXEC.
+pub(super) fn cloexec_from_dup_mode(mode: u32) -> bool {
+    mode & 0o1000 != 0
+}
+
 /// Map a Plan 9 error string onto the errno LibCore checks for.
 /// r9 name errors quote the offending name before the device error,
 /// so match on the suffix, as stdio's missing check does.
@@ -514,7 +520,7 @@ mod native {
     /// with the lookup's own, and the letter is the channel's
     /// own (a mounted file is 'M'), never a server's claim
     /// and never a cached stat. None if `fd` is not open.
-    fn dup_info(fd: c_int) -> Option<(i32, u16)> {
+    fn dup_info(fd: c_int) -> Option<(i32, u16, bool)> {
         if fd < 0 {
             return None;
         }
@@ -548,7 +554,11 @@ mod native {
             return None;
         }
         let fields = libc::stat_fields(&record[..n as usize])?;
-        Some((access_from_dup_mode(fields.mode)?, fields.dev))
+        Some((
+            access_from_dup_mode(fields.mode)?,
+            fields.dev,
+            super::cloexec_from_dup_mode(fields.mode),
+        ))
     }
 
     /// "#p/<pid>/fd" as a C string in `buf`, without alloc.
@@ -788,6 +798,15 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn dup(fd: c_int) -> c_int {
+        if dup_info(fd).is_some_and(|(_, _, cloexec)| cloexec) {
+            // The kernel dup shares the channel, close-on-exec
+            // included, so the duplicate would close on exec
+            // where POSIX dup must clear FD_CLOEXEC. There is
+            // no per-descriptor flag state to clear it in yet,
+            // so refuse honestly rather than report a success
+            // with the wrong exec semantics.
+            return fail(ENOSYS, -1);
+        }
         let result = libc::dup(fd, -1);
         if result < 0 {
             return fail_from_errstr(-1);
@@ -820,6 +839,14 @@ mod native {
             // no fstat, which a valid console descriptor has
             // none of, and no spare descriptor.
             return if libc::dup(old, old) == old { new } else { fail(EBADF, -1) };
+        }
+        if dup_info(old).is_some_and(|(_, _, cloexec)| cloexec) {
+            // As dup: the duplicate would inherit close-on-exec
+            // through the shared channel. Refuse before
+            // replacing `new`, which stays exactly as it was.
+            // (dup2 to itself above is a no-op and keeps the
+            // flag, as POSIX requires.)
+            return fail(ENOSYS, -1);
         }
         if !in_table(new) && has_tracked_flags(old) {
             // As dup: refuse before touching `new`, rather than
@@ -942,7 +969,7 @@ mod native {
     /// spare descriptor needed. A mounted or blocking device
     /// refuses — ENOSYS, never a guess.
     fn nonblock_proven(fd: c_int) -> bool {
-        dup_info(fd).is_some_and(|(_, dev)| nonblocking_supported(dev))
+        dup_info(fd).is_some_and(|(_, dev, _)| nonblocking_supported(dev))
     }
 
     /// fcntl subset: F_GETFL reports the access mode plus the
@@ -952,11 +979,12 @@ mod native {
     /// device letter in #d metadata proves I/O cannot block,
     /// else ENOSYS; a descriptor beyond the
     /// tracking table refuses ENOSYS rather than report a
-    /// success it cannot record). F_GETFD/F_SETFD are ENOSYS:
-    /// OCEXEC is chosen at open/create and the kernel offers
-    /// no per-descriptor query or change, so reporting or
-    /// accepting a value would pretend a protection that may
-    /// not exist. Descriptor validity and access come from
+    /// success it cannot record). F_GETFD reports the
+    /// kernel-proven close-on-exec bit from #d metadata;
+    /// F_SETFD is ENOSYS: OCEXEC is chosen at open/create
+    /// and cannot be changed per descriptor, so accepting a
+    /// value would pretend a protection that may not exist.
+    /// Descriptor validity and access come from
     /// statting #d/<fd>, which allocates nothing: a closed
     /// low descriptor is EBADF even though an opened listing
     /// would reuse its number, a valid descriptor answers
@@ -968,7 +996,7 @@ mod native {
         const F_SETFD: c_int = 2;
         const F_GETFL: c_int = 3;
         const F_SETFL: c_int = 4;
-        let Some((access, _dev)) = dup_info(fd) else {
+        let Some((access, _dev, cloexec)) = dup_info(fd) else {
             return fail(EBADF, -1);
         };
         match command {
@@ -988,7 +1016,11 @@ mod native {
                 }
                 flags
             }
-            F_GETFD | F_SETFD => fail(ENOSYS, -1),
+            // F_GETFD answers from the kernel's #d metadata;
+            // F_SETFD still refuses: the flag is chosen at
+            // open/create and cannot be changed per descriptor.
+            F_GETFD => c_int::from(cloexec),
+            F_SETFD => fail(ENOSYS, -1),
             F_SETFL => {
                 // SAFETY: F_SETFL caller passes the flags argument.
                 let flags: c_int = unsafe { args.next_arg() };
@@ -1120,6 +1152,10 @@ mod tests {
         assert_eq!(access_from_dup_mode(0o600), Some(2));
         assert_eq!(access_from_dup_mode(0o777), None);
         assert_eq!(access_from_dup_mode(0), None);
+        // The close-on-exec bit rides above the access perm.
+        assert!(cloexec_from_dup_mode(0o1400));
+        assert!(!cloexec_from_dup_mode(0o400));
+        assert_eq!(access_from_dup_mode(0o1600), Some(2));
     }
 
     #[test]

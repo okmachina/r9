@@ -240,9 +240,13 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   fallback is non-atomic against a concurrent creator (a file
   created and written in the window would be truncated by
   create); exclusion is only ever the ENOSYS above, never
-  approximated. fcntl F_GETFD/F_SETFD are ENOSYS (OCEXEC is
-  chosen at open/create; no per-descriptor query/change exists
-  to report honestly); F_SETFL status flags are shared across
+  approximated. fcntl F_GETFD reports the kernel-proven
+  close-on-exec bit from #d metadata; F_SETFD is ENOSYS
+  (OCEXEC is chosen at open/create and cannot be changed per
+  descriptor), and dup/dup2 of a close-on-exec descriptor
+  refuse ENOSYS rather than create a duplicate that would
+  inherit close-on-exec through the shared channel, until
+  per-descriptor flag state exists. F_SETFL status flags are shared across
   dup aliases of one open description. flock is
   ENOSYS, so `File::try_lock_until_closed` errors. O_NOFOLLOW is
   a no-op (no symlinks in a namespace; lstat is stat). O_APPEND

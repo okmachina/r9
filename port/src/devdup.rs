@@ -89,16 +89,25 @@ fn stat_root() -> Stat {
 /// 'd' — so statting #d/<fd> is a kernel-proven, spare-free
 /// query of what the descriptor is on (a mounted file is 'M'
 /// whatever its server claimed), which the POSIX fd surface
-/// rests its O_NONBLOCK proof on.  The ctl and the root keep
-/// 'd', as dupgen gives them.
+/// rests its O_NONBLOCK proof on.  The file's mode also
+/// carries 01000 when the channel is close-on-exec, so the
+/// same stat answers F_GETFD honestly and lets a POSIX dup
+/// refuse a source whose duplicate would wrongly inherit
+/// close-on-exec through the shared channel.  The ctl and
+/// the root keep 'd', as dupgen gives them.
 fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
     let (dc, mode) = fds.with(|table| {
         let chan = table.get(fd)?.as_ref()?;
         Some(if ctl {
             ('d', 0o400)
         } else {
-            // dupgen's perm table, by the channel's mode.
-            (chan.dev().dc(), [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3])
+            // dupgen's perm table, by the channel's mode, plus
+            // the close-on-exec bit above.
+            (
+                chan.dev().dc(),
+                [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3]
+                    | if chan.cexec() { 0o1000 } else { 0 },
+            )
         })
     })?;
     let name: String = if ctl { format!("{fd}ctl") } else { format!("{fd}") };
