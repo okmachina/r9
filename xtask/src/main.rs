@@ -1012,7 +1012,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 124] = [
+const SERVE_OUTPUT: [&str; 126] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1109,6 +1109,8 @@ const SERVE_OUTPUT: [&str; 124] = [
     "cxxloop: deferred+timer order ok",
     "cxxloop: repeating timer ok",
     "cxxloop: fd watcher ok",
+    "cxxloop: fd fairness ok",
+    "cxxloop: overflow+reclaim ok",
     "cxxloop: event loop ok",
     "% exportfs boot /bin &",
     "% sleep 1",

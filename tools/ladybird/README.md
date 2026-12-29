@@ -146,6 +146,14 @@ needs are the native `r9_pipe`/`r9_read`/`r9_write`/`r9_close`/
 over r9-libc; `r9_fork` is rfork with RFNOWAIT, so helpers need no
 reaping) — native names, not POSIX impersonation.
 
+Dispatch is bounded per iteration (deferred calls and due timers,
+timers snapshotted by id) and a busy iteration services one
+wake-pipe frame (sentinel-bounded) before the next batch, so
+self-posting callbacks and zero-delay/overrunning timers cannot
+starve fd delivery; unrepresentable timer deadlines (`LONG_MAX`)
+are refused and inactive timer/watcher records are reclaimed at
+callback-safe boundaries.
+
 Limits: watchers deliver **data**, not readiness (the helper consumes
 and forwards ≤256-byte chunks, backpressured by the wake pipe) — true
 LibCore Notifier semantics need a kernel readiness primitive (#152,

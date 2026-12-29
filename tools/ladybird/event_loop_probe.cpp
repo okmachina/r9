@@ -1,9 +1,12 @@
 // Guest proof for the LibCore-shaped event loop (#151): runs in the
 // aarch64 smoke as /bin/cxxloop, exact output asserted in xtask.
-// Three phases, each a fresh loop: deferred + timer ordering/cancel,
-// repeating + zero-delay timers, and fd data/EOF delivery through a
-// pipe written by a timer callback. Assertions are on causal order
-// (which the loop guarantees), not wall-clock durations.
+// Phases, each a fresh loop: deferred + timer ordering/cancel,
+// repeating + zero-delay timers, fd data/EOF delivery through a
+// pipe written by a timer callback, fd fairness against
+// self-posting / zero-delay / overrunning work (Dot review on
+// #153), and timer overflow + inactive-record reclamation.
+// Assertions are on causal order / bounded counts (which the loop
+// guarantees), not wall-clock durations.
 // — Muse (ok machina)
 #include <cstddef>
 #include <stdio.h>
@@ -178,11 +181,142 @@ void phase_fd_watcher() {
     marker("cxxloop: fd watcher ok\n");
 }
 
+// Fairness (Dot review on #153): work that is always ready must not
+// starve a queued fd frame. Each callback chain is capped at 1000
+// and quits there, so a starving loop fails the assertion instead
+// of hanging the smoke; a fair loop delivers the fd within a small
+// bounded count (one bounded batch + one frame service).
+struct Fair {
+    r9::EventLoop* loop;
+    int write_fd = -1;
+    int count = 0;
+    int fd_at = -1;
+};
+void fair_fd(void* ctx, const char*, std::size_t, bool eof) {
+    auto* f = static_cast<Fair*>(ctx);
+    if (!eof) {
+        f->fd_at = f->count;
+        f->loop->quit();
+    }
+}
+void self_post(void* ctx) {
+    auto* f = static_cast<Fair*>(ctx);
+    if (++f->count < 1000)
+        f->loop->post(self_post, f);
+    else
+        f->loop->quit();
+}
+void zero_chain(void* ctx) {
+    auto* f = static_cast<Fair*>(ctx);
+    if (++f->count < 1000) {
+        if (f->loop->add_timer(0, false, zero_chain, f) < 0)
+            fail("cxxloop: zero-chain add");
+    } else {
+        f->loop->quit();
+    }
+}
+// Repeating timer whose callback overruns its period (30ms sleep,
+// 10ms period): first beat queues fd data, then overruns. The fd
+// must interleave within a bounded number of beats.
+void overrun(void* ctx) {
+    auto* f = static_cast<Fair*>(ctx);
+    if (++f->count == 1 && r9_write(f->write_fd, "ping", 4) != 4)
+        fail("cxxloop: overrun write");
+    r9_sleep(30);
+    if (f->count >= 100) f->loop->quit();
+}
+
+void phase_fairness() {
+    for (int mode = 0; mode < 3; ++mode) {
+        r9::EventLoop loop;
+        if (!loop.valid()) fail("cxxloop: loop invalid");
+        int source[2];
+        if (r9_pipe(source) != 0) fail("cxxloop: pipe");
+        Fair f{&loop, source[1]};
+        if (loop.watch_fd(source[0], fair_fd, &f) < 0) fail("cxxloop: watch fd");
+        if (mode != 2 && r9_write(source[1], "ping", 4) != 4)
+            fail("cxxloop: queue ping"); // fd frame queued before exec
+        if (mode == 0) {
+            loop.post(self_post, &f);
+        } else if (mode == 1) {
+            if (loop.add_timer(0, false, zero_chain, &f) < 0)
+                fail("cxxloop: zero-chain timer");
+        } else {
+            if (loop.add_timer(10, true, overrun, &f) < 0)
+                fail("cxxloop: overrun timer");
+        }
+        if (loop.exec() != 0) fail("cxxloop: exec fairness");
+        if (f.fd_at < 0 || f.fd_at > 32) fail("cxxloop: fd starved by ready work");
+        r9_close(source[0]);
+        r9_close(source[1]);
+    }
+    marker("cxxloop: fd fairness ok\n");
+}
+
+void noop(void*) {}
+
+struct Canceller {
+    r9::EventLoop* loop;
+    int victim_id = -1;
+};
+void cancel_victim(void* ctx) {
+    auto* c = static_cast<Canceller*>(ctx);
+    if (!c->loop->cancel_timer(c->victim_id)) fail("cxxloop: cancel victim");
+}
+
+void phase_overflow_and_reclaim() {
+    r9::EventLoop loop;
+    if (!loop.valid()) fail("cxxloop: loop invalid");
+    if (loop.add_timer(__LONG_MAX__, false, noop, nullptr) >= 0)
+        fail("cxxloop: LONG_MAX timer accepted");
+    if (loop.add_timer(__LONG_MAX__, true, noop, nullptr) >= 0)
+        fail("cxxloop: LONG_MAX repeating timer accepted");
+    if (loop.add_timer(__LONG_MAX__ - 1, false, noop, nullptr) >= 0)
+        fail("cxxloop: near-LONG_MAX timer accepted");
+    if (loop.timer_count() != 0) fail("cxxloop: refused timer recorded");
+    for (int i = 0; i < 200; ++i) {
+        int id = loop.add_timer(10000, false, noop, nullptr);
+        if (id < 0 || !loop.cancel_timer(id)) fail("cxxloop: add/cancel cycle");
+        if (loop.timer_count() != 0) fail("cxxloop: cancelled timer not reclaimed");
+    }
+    for (int i = 0; i < 20; ++i) {
+        if (loop.add_timer(0, false, noop, nullptr) < 0) fail("cxxloop: drain timer");
+        if (loop.exec() != 0) fail("cxxloop: exec drain");
+        if (loop.timer_count() != 0) fail("cxxloop: fired timer not reclaimed");
+    }
+    Canceller c{&loop};
+    c.victim_id = loop.add_timer(10000, false, noop, nullptr);
+    if (c.victim_id < 0) fail("cxxloop: victim timer");
+    if (loop.add_timer(0, false, cancel_victim, &c) < 0) fail("cxxloop: canceller timer");
+    if (loop.exec() != 0) fail("cxxloop: exec canceller");
+    if (loop.timer_count() != 0) fail("cxxloop: callback-cancelled timer not reclaimed");
+    Fair f{&loop};
+    for (int i = 0; i < 10; ++i) {
+        int source[2];
+        if (r9_pipe(source) != 0) fail("cxxloop: pipe");
+        int id = loop.watch_fd(source[0], fair_fd, &f);
+        if (id < 0 || !loop.unwatch_fd(id)) fail("cxxloop: watch/unwatch cycle");
+        if (loop.watcher_count() != 0) fail("cxxloop: unwatched watcher not reclaimed");
+        r9_close(source[0]);
+        r9_close(source[1]);
+    }
+    int source[2];
+    if (r9_pipe(source) != 0) fail("cxxloop: pipe");
+    if (loop.watch_fd(source[0], fair_fd, &f) < 0) fail("cxxloop: watch for EOF");
+    r9_close(source[1]);
+    if (loop.exec() != 0) fail("cxxloop: exec EOF reclaim");
+    if (loop.watcher_count() != 0) fail("cxxloop: EOF watcher not reclaimed");
+    r9_close(source[0]);
+    marker("cxxloop: overflow+reclaim ok\n");
+}
+
 } // namespace
 
 extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
     phase_deferred_and_timers();
     phase_repeating_timer();
     phase_fd_watcher();
+    phase_fairness();
+    phase_overflow_and_reclaim();
     marker("cxxloop: event loop ok\n");
 }

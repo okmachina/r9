@@ -26,6 +26,12 @@
 // - exec() returns on quit(), on wake-pipe error (-1), or when no
 //   timers, watchers or deferred calls remain — it does not block
 //   forever with nothing to wait for.
+// - Dispatch is bounded per iteration (deferred calls and due timers
+//   alike, timers snapshotted by id), and a busy iteration still
+//   services one wake-pipe frame before the next, so self-posting
+//   callbacks and zero-delay/repeating timers cannot starve fd
+//   delivery. Inactive timer/watcher records are reclaimed at
+//   callback-safe boundaries, so scans stay O(active registrations).
 //
 // — Muse (ok machina)
 #pragma once
@@ -53,9 +59,11 @@ class EventLoop {
     bool valid() const { return wake_read_ >= 0; }
 
     // Queue fn(ctx) for the next iteration, before blocking. Calls
-    // posted from a callback run in the following iteration, not
-    // recursively (snapshot semantics), so a self-posting callback
-    // cannot starve timers and fd delivery.
+    // posted from a callback run in a following iteration, not
+    // recursively. At most a bounded batch runs per iteration (FIFO;
+    // the rest stay queued), and fd frames are serviced between
+    // iterations, so a self-posting callback cannot starve timers
+    // or fd delivery.
     void post(Callback fn, void* ctx);
 
     // One-shot (repeat=false) or repeating timer, first firing
@@ -63,8 +71,14 @@ class EventLoop {
     // re-arm from their previous deadline, skipping missed beats.
     // Timers fire in deadline order, registration order breaking ties.
     // Returns an id > 0, or -1. A repeating timer with delay_ms <= 0
-    // is refused (-1): it would spin. Cancel from inside its own
-    // callback works.
+    // is refused (-1): it would spin. A delay whose deadline
+    // (now + delay_ms) is not representable in a long is likewise
+    // refused; a repeating timer whose next deadline stops being
+    // representable fires its current beat and then deactivates.
+    // Cancel from inside its own callback works. Due timers fire in
+    // a bounded snapshot per iteration: timers added by a timer
+    // callback, and a repeating timer still due after overrunning
+    // its period, wait for a following iteration (after fd service).
     int add_timer(long delay_ms, bool repeat, Callback fn, void* ctx);
     bool cancel_timer(int id);
 
@@ -75,8 +89,16 @@ class EventLoop {
     bool unwatch_fd(int id);
 
     // Run until quit(), no work remains, or the wake pipe fails.
-    // Returns 0, or -1 on error / invalid loop.
+    // Returns 0, or -1 on error / invalid loop. Undispatched
+    // deferred calls stay queued if quit() stops an iteration.
     int exec();
+
+    // Stored timer/watcher records, including inactive ones not yet
+    // reclaimed. Diagnostics/tests: outside callbacks and after
+    // exec() returns, inactive records have been reclaimed, so these
+    // equal the active counts then.
+    std::size_t timer_count() const { return timers_.size(); }
+    std::size_t watcher_count() const { return watchers_.size(); }
     void quit() { quit_ = true; }
 
     // Monotonic milliseconds (clock_gettime CLOCK_MONOTONIC), or -1.
@@ -104,7 +126,17 @@ class EventLoop {
     };
 
     bool arm_timer_helper(long deadline_ms);
+    // Fork a zero-sleep helper that frames a sentinel wake, so a
+    // busy iteration can service one queued fd frame without
+    // blocking if none is queued (the sentinel bounds the wait;
+    // pipe FIFO means earlier fd frames are read first).
+    bool arm_sentinel_helper();
     int wait_for_frame(); // 0 ok, -1 wake pipe failed
+    // Erase inactive timer/watcher records. Callback-safe only:
+    // never while a callback is running (no pointers are held
+    // across callbacks, but ids in a dispatch snapshot must keep
+    // resolving to a record that can be seen inactive).
+    void reclaim_inactive();
 
     std::vector<Deferred> deferred_;
     std::vector<Timer> timers_;
@@ -117,6 +149,8 @@ class EventLoop {
     // timers) are ignored when they eventually arrive.
     std::uint32_t timer_generation_ = 0;
     long armed_deadline_ms_ = -1; // deadline the live helper sleeps to
+    bool sentinel_pending_ = false; // a sentinel frame is on its way
+    int callback_depth_ = 0;       // >0 while a callback runs
     bool quit_ = false;
 };
 
