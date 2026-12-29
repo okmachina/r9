@@ -11,3 +11,6 @@ name = "libc"
 
 [dependencies]
 r9-sys = { path = "../../sys" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }

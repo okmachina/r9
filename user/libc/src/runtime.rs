@@ -74,7 +74,10 @@ fn syscall(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64
 }
 
 unsafe extern "C" {
+    #[cfg(target_os = "none")]
     fn main(argc: usize, argv: *const *const u8);
+    #[cfg(target_os = "r9")]
+    fn main(argc: i32, argv: *const *const u8) -> i32;
 
     /// C++ runtime composition (#146): present only when the program
     /// links cxx_runtime.cpp, which runs .preinit_array/.init_array
@@ -83,8 +86,10 @@ unsafe extern "C" {
     /// neither, keep the plain Plan 9 entry below. This _start is the
     /// one startup for every user program, C++ included; there is no
     /// second C++ _start or heap.
+    #[cfg(target_os = "none")]
     #[linkage = "extern_weak"]
     static r9_cxx_init: Option<unsafe extern "C" fn()>;
+    #[cfg(target_os = "none")]
     #[linkage = "extern_weak"]
     static r9_cxx_fini: Option<unsafe extern "C" fn()>;
 }
@@ -97,6 +102,7 @@ unsafe extern "C" {
 /// return value is not propagated yet. The C ABI exit runs the same
 /// registry as the fini hook; exits/_Exit/abort bypass destructors,
 /// as _Exit does everywhere.)
+#[cfg(target_os = "none")]
 #[unsafe(no_mangle)]
 extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: the weak hooks are either absent or the C++ runtime's
@@ -587,7 +593,7 @@ unsafe impl GlobalAlloc for UserHeap {
     }
 }
 
-#[global_allocator]
+#[cfg_attr(target_os = "none", global_allocator)]
 static HEAP: UserHeap = UserHeap {
     locked: AtomicBool::new(false),
     state: UnsafeCell::new(HeapState { pool: Heap::new(), managed_end: 0 }),
@@ -635,8 +641,86 @@ macro_rules! print {
     };
 }
 
+#[cfg(target_os = "none")]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     fprint(2, format_args!("panic: {}\n", info.message()));
     exits("panic")
+}
+
+// Experimental native r9 std PAL linkage; reuse existing heap and syscall ABI.
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    let Ok(argc) = i32::try_from(argc) else {
+        exits("too many arguments");
+    };
+    let status = unsafe { main(argc, argv) };
+    r9_std_exit(status)
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_std_exit(code: i32) -> ! {
+    exits(if code == 0 { "" } else { "std program error" })
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_std_allocate(size: usize, align: usize) -> *mut u8 {
+    Layout::from_size_align(size, align)
+        .ok()
+        .and_then(heap_allocate)
+        .map_or(ptr::null_mut(), NonNull::as_ptr)
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_release(p: *mut u8) {
+    if let Some(p) = NonNull::new(p) {
+        unsafe {
+            heap_release(p);
+        }
+    }
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_reallocate(p: *mut u8, size: usize, align: usize) -> *mut u8 {
+    let (Some(p), Ok(layout)) = (NonNull::new(p), Layout::from_size_align(size, align)) else {
+        return ptr::null_mut();
+    };
+    unsafe { heap_reallocate(p, layout) }.map_or(ptr::null_mut(), NonNull::as_ptr)
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_read(fd: i32, p: *mut u8, len: usize) -> isize {
+    unsafe { pread_raw(fd, p, len, -1) }
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_write(fd: i32, p: *const u8, len: usize) -> isize {
+    unsafe { pwrite_raw(fd, p, len, -1) }
+}
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+extern "C" fn r9_std_errno() -> i32 {
+    let mut buf = [0u8; ERRMAX];
+    rerrstr(&mut buf);
+    match &buf[..buf.iter().position(|&b| b == 0).unwrap_or(buf.len())] {
+        b"" => 0,
+        b"fd out of range or not open" | b"inappropriate use of fd" => 9,
+        b"bad arg in system call" => 22,
+        b if b.ends_with(b"file does not exist") => 2,
+        b if b.ends_with(b"permission denied") => 13,
+        _ => 5,
+    }
+}
+
+// Compiler/libcore C string primitive on r9 std. Volatile load avoids
+// recognizing the loop as a recursive call to libc strlen.
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strlen(s: *const u8) -> usize {
+    let mut len = 0;
+    while unsafe { s.add(len).read_volatile() } != 0 {
+        len += 1;
+    }
+    len
 }

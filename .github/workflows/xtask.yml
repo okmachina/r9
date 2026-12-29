@@ -128,3 +128,15 @@ jobs:
         run: cargo xtask clippy --arch aarch64 --semihosting --network-smoke --verbose
       - name: Network smoke
         run: cargo xtask smoke --arch aarch64 --semihosting --network-smoke --verbose
+
+  smoke-std-aarch64:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install QEMU and clang
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld cmake patch
+      - name: Lint experimental std guest
+        run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
+      - name: Native Rust std guest smoke
+        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --verbose

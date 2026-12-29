@@ -16,13 +16,13 @@
 extern crate alloc;
 
 mod dir;
-#[cfg(any(test, target_os = "none"))]
+#[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod heap;
 mod lines;
 mod math;
 pub mod net;
 mod parse;
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod runtime;
 mod wait;
 
@@ -30,7 +30,7 @@ pub use dir::{Entry, entries, nulldir, stat_length};
 pub use lines::Lines;
 pub use math::{modf, sqrt};
 pub use parse::{atof, strtol};
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 pub use runtime::{
     ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
