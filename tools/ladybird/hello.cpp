@@ -25,11 +25,29 @@ bool write_all(std::string_view s) {
 }
 
 int g_ctor_value = 0;
-struct GlobalCtor {
-    GlobalCtor() { g_ctor_value = 40; }
-    ~GlobalCtor() { g_ctor_value = -1; }
+bool g_second_dtor_ran = false;
+// Destructors run via __cxa_atexit in reverse construction order after
+// main returns. g_first is constructed first, so it is destroyed last:
+// its destructor observes g_second's destructor having run and prints
+// the exact marker the guest smoke asserts, so disabling the atexit
+// loop (or running it in the wrong order) fails the transcript.
+struct GlobalFirst {
+    GlobalFirst() { g_ctor_value = 40; }
+    ~GlobalFirst() {
+        if (!g_second_dtor_ran || g_ctor_value != -1)
+            r9_exits("cxx: atexit destructor order wrong");
+        if (!write_all("cxxhello: atexit destructors ok\n"))
+            r9_exits("cxx: destructor write failed");
+    }
 };
-GlobalCtor g_global; // constructor via .init_array, dtor via __cxa_atexit
+struct GlobalSecond {
+    ~GlobalSecond() {
+        g_second_dtor_ran = true;
+        g_ctor_value = -1;
+    }
+};
+GlobalFirst g_first;   // constructor via .init_array, dtor via __cxa_atexit
+GlobalSecond g_second; // destroyed before g_first
 
 // Destructor poisons the element: if growth destroyed the old storage
 // before copying an aliased argument, the copy reads -999.
