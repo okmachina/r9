@@ -169,9 +169,12 @@ bool ti_equal(const ClassTI* a, const ClassTI* b) {
 //   dst == most-derived only succeeds when the source is a public
 //   base of it; there is no most==dst shortcut.
 // - Otherwise it is a cross-cast: the source must be a public
-//   base subobject of the most-derived object and dst must occur
-//   exactly once as a public base subobject of it. Ambiguous or
-//   non-public source/destination returns nullptr.
+//   base subobject of the most-derived object and dst must be an
+//   unambiguous public base of it -- exactly one dst occurrence
+//   in total, reached publicly. A second, even non-public, dst
+//   occurrence makes the cross-cast ambiguous (unlike the
+//   source-relative downcast above, which can still choose the
+//   containing occurrence among many).
 //
 // A virtual-base edge cannot be followed to an offset from
 // type_info alone. Skipping one is only sound when its subtree
@@ -383,22 +386,18 @@ extern "C" void* __dynamic_cast(const void* sub, const ClassTI* src, const Class
     if (s.virtual_may_contain_dst)
         abort_with("dynamic_cast: through virtual base not supported yet (see EXCEPTIONS-RTTI.md)\n");
     if (containing == 1) return top + containing_offset;
-    // Cross-cast: source public in the most-derived object, and a
-    // unique public dst subobject of it.
+    // Cross-cast: source public in the most-derived object, and
+    // dst an unambiguous public base of it: one dst occurrence
+    // in total, public. Counting only public occurrences would
+    // wrongly succeed when a second, private dst subobject
+    // makes the destination ambiguous.
     if (!s.src_public) {
         if (s.virtual_may_contain_src)
             abort_with(
                 "dynamic_cast: through virtual base not supported yet (see EXCEPTIONS-RTTI.md)\n");
         return nullptr;
     }
-    int public_dsts = 0;
-    long public_offset = 0;
-    for (int i = 0; i < s.dst_count; ++i)
-        if (s.dsts[i].public_in_most) {
-            ++public_dsts;
-            public_offset = s.dsts[i].offset;
-        }
-    if (public_dsts == 1) return top + public_offset;
+    if (s.dst_count == 1 && s.dsts[0].public_in_most) return top + s.dsts[0].offset;
     return nullptr; // absent, ambiguous, or non-public destination
 }
 

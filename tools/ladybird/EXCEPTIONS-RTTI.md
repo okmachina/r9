@@ -60,8 +60,9 @@ Provided in `cxx_runtime.cpp` / `include/typeinfo`:
   the inheritance graph: the unique destination subobject that
   contains the actual source subobject as a public base wins
   (repeated destinations included), otherwise a cross-cast needs
-  a public source and a unique public destination in the
-  most-derived object. Ambiguous or non-public source or
+  a public source and an unambiguous public destination in the
+  most-derived object (one destination occurrence in total; a
+  second, even private, occurrence is ambiguous). Ambiguous or non-public source or
   destination -> nullptr; there is no most-derived shortcut.
 - Deliberate-abort stubs: `__cxa_bad_cast`, `__cxa_bad_typeid`
   (reference `dynamic_cast` failure / `typeid(*null)`),

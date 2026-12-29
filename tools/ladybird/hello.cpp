@@ -184,6 +184,14 @@ __attribute__((noinline)) CrossPrivDst* make_cross_priv_dst() { return new Cross
 struct VirtV { virtual ~VirtV() = default; };
 struct VirtWhole : CrossL, CrossR, virtual VirtV {};
 __attribute__((noinline)) VirtWhole* make_virt_whole() { return new VirtWhole; }
+// Cross-cast ambiguity counts every destination occurrence: one
+// public and one private D still make Src -> D ambiguous.
+struct AmbCrossSrc { virtual ~AmbCrossSrc() = default; };
+struct AmbCrossD { virtual ~AmbCrossD() = default; };
+struct AmbCrossL : public AmbCrossD {};
+struct AmbCrossR : private AmbCrossD {};
+struct AmbCrossWhole : AmbCrossSrc, AmbCrossL, AmbCrossR {};
+__attribute__((noinline)) AmbCrossWhole* make_amb_cross() { return new AmbCrossWhole; }
 
 template <typename T, typename U> bool is(U* p) { return dynamic_cast<T*>(p) != nullptr; }
 template <typename T, typename U> T* as(U* p) { return dynamic_cast<T*>(p); }
@@ -396,6 +404,11 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
         if (dynamic_cast<CrossR*>(virt_l) != static_cast<CrossR*>(virt))
             fail("cxx: rtti unrelated virtual base cross-cast wrong");
         delete virt;
+        AmbCrossWhole* amb_cross = make_amb_cross();
+        AmbCrossSrc* amb_src = amb_cross;
+        if (dynamic_cast<AmbCrossD*>(amb_src))
+            fail("cxx: rtti public+private dst cross-cast not null");
+        delete amb_cross;
     }
     std::string_view msg = "hello from C++23 on r9: vector+string_view+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)
