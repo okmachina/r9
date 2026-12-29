@@ -231,3 +231,56 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   ArgsParser, StandardPaths, Environment, MappedFile,
   AnonymousBuffer, Resource, FileWatcher, TimeZone, CrashHandler,
   and the Rust crate under LibCore/Rust.
+
+## Update (#186): LibCrypto hashes closed, OpenSSL proper open
+
+Pinned upstream `Crypto::Hash` (SHA1, SHA256, SHA384, SHA512,
+SHA3-256/384/512) and `Crypto::Authentication::hmac` build and
+run in the aarch64 guest. At the pin they are wrappers over
+OpenSSL EVP; the EVP surface they link against is implemented by
+the labelled `tools/ladybird/crypto_shim/`. Exact gaps from that
+scoping, categorized:
+
+- **No real OpenSSL.** `crypto_shim` implements only
+  `EVP_Q_digest`, `EVP_MD_fetch/free`, `EVP_MD_CTX_new/free`,
+  `EVP_DigestInit_ex/Update/Final_ex` and `EVP_Q_mac` with
+  `name="HMAC"`, for the seven `HashKind` digests. It is
+  hand-written, unaudited, single-threaded (one static error
+  slot for `ERR_print_errors_cb`), and must not be used for TLS,
+  key derivation for real secrets, or signature verification.
+  The honest end state is vendoring OpenSSL itself once its
+  platform layer can sit on Plan 9 files (`/net`, `rfork`, the
+  random device) instead of POSIX sockets/threads/config paths,
+  then deleting the shim; its signatures already match.
+- **No MD5** — not a gap against the pin: `HashKind` has no MD5
+  and nothing in LibCrypto implements it. The shim rejects
+  `EVP_Q_digest("MD5", …)` rather than inventing a kind upstream
+  does not have. (WebCrypto/legacy callers that need MD5 get it
+  from OpenSSL when it lands, or a deliberate new slice.)
+- **Ciphers, PKEY, X509, DER:** not in LibCrypto's C++ at the
+  pin. They live in `Libraries/LibCrypto/Rust` (`rsa.rs`,
+  `ec.rs`, `ml.rs`, `hybrid.rs`, `der.rs`, `key*.rs`,
+  `openssl.rs`, `sys.rs` — RSA, P-256/384/521, Ed25519/448,
+  X25519/448, ML-KEM, ML-DSA, hybrid KEM, ciphers, XPI signature
+  verification), all FFI into OpenSSL, none vendored. That crate
+  also needs a Rust std target (#75/#183) and `AK/Rust`, like
+  LibTextCodec's crate (#176). `OpenSSL.h`'s `OpenSSL_X509`
+  wrapper compiles, but `X509_free` in the shim aborts on a
+  non-NULL pointer because no X509 object can exist here.
+- **Random:** `OpenSSLRandom.cpp` (the OpenSSL provider seed
+  source over `AK::fill_with_random`) is not vendored; there is
+  no provider/RAND surface in the shim and no secure random
+  device yet (#174). `AK::fill_with_random` remains the
+  non-cryptographic libcore_shim version (#179).
+- **EVP semantics not modelled:** providers, property queries,
+  ENGINEs, `OSSL_PARAM`s, fetched-algorithm caching/refcounting
+  beyond malloc/free, digest contexts reused after
+  `EVP_DigestFinal_ex` without re-init (fails), and OpenSSL's
+  error queue (one static message slot). Each fails cleanly
+  (0/NULL plus an error message) instead of returning wrong
+  bytes; upstream `digest()`/`Hasher` turn that into
+  `VERIFY_NOT_REACHED`, `hmac()` into an `AK::Error`.
+- **Consumers not yet built:** LibWeb WebCrypto, LibFetch/
+  LibHTTP/LibWebSocket TLS and certificate handling, and
+  LibWebCommon's renderer seed all sit above this layer and
+  remain blocked on the Rust crate / real OpenSSL, not on hashes.

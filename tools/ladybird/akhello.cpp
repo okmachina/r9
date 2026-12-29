@@ -23,6 +23,8 @@
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
+#include <LibCrypto/Authentication/HMAC.h>
+#include <LibCrypto/Hash/Hash.h>
 
 #include <compare>
 #include <errno.h>
@@ -31,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <string.h>
 #include <sys/stat.h>
 
 // cabi secure-random entry (user/cabi/src/fd.rs, #c/random).
@@ -76,6 +79,32 @@ AK::ErrorOr<int> vector_sum()
 AK::ErrorOr<int> always_fails()
 {
     return AK::Error::from_errno(ENOMEM);
+}
+
+// Known-answer check for LibCrypto digests (#186): compare a
+// Digest against its expected lowercase hex.
+bool digest_is_hex(Crypto::Hash::Digest const& digest, char const* expected_hex)
+{
+    auto bytes = digest.bytes();
+    size_t expected_len = 0;
+    while (expected_hex[expected_len])
+        ++expected_len;
+    if (bytes.size() * 2 != expected_len)
+        return false;
+    auto nibble = [](char c) -> int {
+        if (c >= '0' && c <= '9')
+            return c - '0';
+        if (c >= 'a' && c <= 'f')
+            return c - 'a' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        int hi = nibble(expected_hex[2 * i]);
+        int lo = nibble(expected_hex[2 * i + 1]);
+        if (hi < 0 || lo < 0 || bytes[i] != static_cast<u8>((hi << 4) | lo))
+            return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -505,6 +534,96 @@ extern "C" void main(int, char const* const*)
         expect(missing.is_error() && missing.error().code() == ENOENT,
             "File open missing is ENOENT");
         print_line("akhello: LibCore open_regular_file_or_directory ok");
+    }
+
+
+    // LibCrypto closure (#186): pinned upstream Crypto::Hash /
+    // Crypto::Authentication::hmac over the labelled EVP shim in
+    // crypto_shim/ (upstream delegates to OpenSSL; r9 has none).
+    // Known-answer vectors: FIPS 180-4 / FIPS 202 examples for
+    // "abc", RFC 4231 for HMAC-SHA-256.
+    {
+        using Crypto::Hash::digest;
+        using Crypto::Hash::HashKind;
+        expect(digest_is_hex(digest(HashKind::SHA1, "abc"sv.bytes()),
+                   "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            "LibCrypto SHA1(abc)");
+        expect(digest_is_hex(digest(HashKind::SHA256, "abc"sv.bytes()),
+                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            "LibCrypto SHA256(abc)");
+        expect(digest_is_hex(digest(HashKind::SHA256, ""sv.bytes()),
+                   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            "LibCrypto SHA256(empty)");
+        expect(digest_is_hex(digest(HashKind::SHA384, "abc"sv.bytes()),
+                   "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"),
+            "LibCrypto SHA384(abc)");
+        expect(digest_is_hex(digest(HashKind::SHA512, "abc"sv.bytes()),
+                   "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"),
+            "LibCrypto SHA512(abc)");
+        expect(Crypto::Hash::digest_size(HashKind::SHA256) == 32
+                && Crypto::Hash::digest_size(HashKind::SHA512) == 64,
+            "LibCrypto digest_size");
+        auto name = Crypto::Hash::openssl_digest_name(HashKind::SHA3_256);
+        expect(!name.is_error() && strcmp(name.value(), "SHA3-256") == 0,
+            "LibCrypto openssl_digest_name");
+        expect(Crypto::Hash::openssl_digest_name(HashKind::Unknown).is_error(),
+            "LibCrypto openssl_digest_name(Unknown) errors");
+        print_line("akhello: LibCrypto SHA-1/SHA-2 digests ok");
+
+        expect(digest_is_hex(digest(HashKind::SHA3_256, "abc"sv.bytes()),
+                   "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"),
+            "LibCrypto SHA3-256(abc)");
+        expect(digest_is_hex(digest(HashKind::SHA3_384, "abc"sv.bytes()),
+                   "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"),
+            "LibCrypto SHA3-384(abc)");
+        expect(digest_is_hex(digest(HashKind::SHA3_512, "abc"sv.bytes()),
+                   "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"),
+            "LibCrypto SHA3-512(abc)");
+        // Streaming Hasher across block boundaries: 200 bytes fed
+        // in uneven pieces must match the one-shot digest.
+        u8 pattern[200];
+        for (size_t i = 0; i < sizeof(pattern); ++i)
+            pattern[i] = static_cast<u8>(i * 31 + 7);
+        Crypto::Hash::Hasher hasher { HashKind::SHA256 };
+        hasher.update(AK::ReadonlyBytes { pattern, 1 });
+        hasher.update(AK::ReadonlyBytes { pattern + 1, 63 });
+        hasher.update(AK::ReadonlyBytes { pattern + 64, 64 });
+        hasher.update(AK::ReadonlyBytes { pattern + 128, 72 });
+        auto streamed = hasher.finish();
+        auto oneshot = digest(HashKind::SHA256, AK::ReadonlyBytes { pattern, sizeof(pattern) });
+        expect(streamed.bytes() == oneshot.bytes(), "LibCrypto streaming Hasher matches one-shot");
+        print_line("akhello: LibCrypto SHA3 + streaming Hasher ok");
+
+        // RFC 4231 HMAC-SHA-256 cases 1, 2 and 6 (case 6's key is
+        // longer than the block size and is hashed first).
+        u8 case1_key[20];
+        for (auto& byte : case1_key)
+            byte = 0x0b;
+        auto case1 = Crypto::Authentication::hmac(
+            HashKind::SHA256, AK::ReadonlyBytes { case1_key, sizeof(case1_key) }, "Hi There"sv.bytes());
+        expect(!case1.is_error()
+                && digest_is_hex(case1.value(),
+                    "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+            "LibCrypto HMAC-SHA256 RFC4231 case 1");
+        auto case2 = Crypto::Authentication::hmac(
+            HashKind::SHA256, "Jefe"sv.bytes(), "what do ya want for nothing?"sv.bytes());
+        expect(!case2.is_error()
+                && digest_is_hex(case2.value(),
+                    "5bdcc146bf60754e6a042426089575c75a003f0896d2739839dec58b964ec3843"),
+            "LibCrypto HMAC-SHA256 RFC4231 case 2");
+        u8 case6_key[131];
+        for (auto& byte : case6_key)
+            byte = 0xaa;
+        auto case6 = Crypto::Authentication::hmac(HashKind::SHA256,
+            AK::ReadonlyBytes { case6_key, sizeof(case6_key) },
+            "Test Using Larger Than Block-Size Key - Hash Key First"sv.bytes());
+        expect(!case6.is_error()
+                && digest_is_hex(case6.value(),
+                    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"),
+            "LibCrypto HMAC-SHA256 RFC4231 case 6");
+        expect(Crypto::Authentication::hmac(HashKind::Unknown, "k"sv.bytes(), "m"sv.bytes()).is_error(),
+            "LibCrypto HMAC Unknown kind errors");
+        print_line("akhello: LibCrypto HMAC ok");
     }
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
