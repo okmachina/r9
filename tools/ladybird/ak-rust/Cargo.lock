@@ -504,6 +504,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "libcore_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "libc",
+ "rustc-demangle",
+ "windows-sys",
+]
+
+[[package]]
 name = "libcrypto_rust"
 version = "0.1.0"
 dependencies = [
@@ -538,6 +549,30 @@ dependencies = [
  "libcrypto_rust",
  "liburl_rust",
  "rustc-demangle",
+]
+
+[[package]]
+name = "libipc_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "cbindgen",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libc",
+ "libcore_rust",
+ "libipc_rust_macros",
+ "rustc-demangle",
+ "windows-sys",
+]
+
+[[package]]
+name = "libipc_rust_macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -625,11 +660,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "libweb_css_syntax"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "libwebcommon_rust",
+ "smallvec",
+]
+
+[[package]]
 name = "libweb_html_tokenizer"
 version = "0.1.0"
 dependencies = [
  "ak",
  "liballocator",
+]
+
+[[package]]
+name = "libwebcommon_rust"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "ladybird_allocator",
+ "ladybird_build_support",
+ "libhttp_rust",
+ "libipc_rust",
+ "liburl_rust",
+ "rustc-demangle",
 ]
 
 [[package]]
@@ -746,6 +803,7 @@ dependencies = [
  "libjs_parser",
  "libunicode_rust",
  "liburl_rust",
+ "libweb_css_syntax",
  "libweb_html_tokenizer",
  "r9-libc",
 ]
