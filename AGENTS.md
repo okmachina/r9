@@ -76,6 +76,29 @@ verbatim.
   before calling it ready. Report any missing, skipped, or failing
   checks explicitly.
 
+## Screenshot evidence (mandatory)
+
+Every PR must include visual evidence of any user-visible change. This
+includes browser UI, web-page rendering, graphics, layout, input and
+interactive shell/boot behaviour where there is observable output.
+
+- Capture screenshots from the actual running r9 guest at the exact PR head.
+  For headless graphics tests, capture/export the real guest framebuffer or
+  rendered image (PNG); a host-side mockup, fabricated screenshot, or image
+  of a passing CI badge is not evidence of a rendered guest.
+- Generate screenshots in the relevant QEMU/guest CI job and upload them as
+  named GitHub Actions artifacts (including the architecture/test scenario).
+  Link the artifacts or embed the screenshots in the PR for reviewers. Use
+  a deterministic test scene; include before/after screenshots for visual
+  changes whenever a baseline exists.
+- Keep the automated assertions and CI checks; screenshots complement,
+  never replace, regression tests. For rendering, assert the expected
+  pixels or other deterministic visual result as applicable.
+- If there is no visual output (for example, a purely internal refactor),
+  explicitly mark screenshot evidence not applicable and explain why in the
+  PR. If a visual change cannot produce a real guest screenshot, report the
+  blocker; do not claim that the visual milestone works or is ready for review.
+
 ## Commands
 - Build:
   - aarch64: `cargo xtask dist --arch aarch64`
