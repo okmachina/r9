@@ -389,6 +389,15 @@ void fd_flags_test() {
     errno = 0;
     check(ftruncate(fd, 0) == -1 && errno == EBADF, "ftruncate path-only refused");
     check(close(fd) == 0, "ftruncate path-only close");
+    // An O_PATH open of a descriptor's own file is ENOSYS,
+    // not a path-only alias: /fd/1's open returns fd 1's
+    // channel itself, and marking it would take I/O away
+    // from stdout under it (#254). The refusal leaves fd 1
+    // exactly as it was, with no O_PATH in its F_GETFL.
+    errno = 0;
+    check(open("/fd/1", O_WRONLY | O_PATH) == -1 && errno == ENOSYS,
+          "path-only descriptor-file open refused");
+    check((fcntl(1, F_GETFL) & O_PATH) == 0, "stdout unmarked by refused path open");
     fd = open(path, O_RDONLY);
     check(fd >= 3 && close(fd) == 0, "ftruncate closed setup");
     errno = 0;
@@ -556,9 +565,16 @@ void fd_flags_test() {
         check(path_fd >= 3, "stdio path-only write open");
         check(dup2(path_fd, stream_fd) == stream_fd, "stdio path-only write dup2");
         check(close(path_fd) == 0, "stdio path-only write close source");
-        // Append set on the path-only descriptor must not
-        // make the write land either.
-        check(fcntl(stream_fd, F_SETFL, O_APPEND) == 0, "stdio path-only write set append");
+        // Append cannot even be set on the path-only
+        // descriptor: its status flags are immutable after
+        // open (O_PATH|O_APPEND was refused there), so
+        // F_SETFL refuses EBADF and the #d-derived flags
+        // F_GETFL reports are unchanged.
+        errno = 0;
+        check(fcntl(stream_fd, F_SETFL, O_APPEND) == -1 && errno == EBADF,
+              "stdio path-only write set append refused");
+        check(fcntl(stream_fd, F_GETFL) == (O_RDWR | O_PATH),
+              "stdio path-only flags unchanged");
         errno = 0;
         check(fwrite("X", 1, 1, stream) == 0 && ferror(stream) && errno == EBADF,
               "stdio fwrite path-only refused");

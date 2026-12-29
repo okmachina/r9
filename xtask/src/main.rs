@@ -1870,6 +1870,8 @@ impl SmokeStep {
                     .filter(|l| l.as_str() == "mixedstd: shared heap cross-reuse ok")
                     .count()
                     != 2
+                || lines.iter().filter(|l| l.as_str() == "mixedstd: mixed fd reuse ok").count()
+                    != 2
                 || lines.iter().filter(|l| l.as_str() == "mixedstd: dtor").count() != 2)
         {
             Some("native mixed Rust/C++ std guest smoke did not complete".to_string())

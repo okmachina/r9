@@ -12,15 +12,15 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
-    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND, FSTAT,
-    FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE, SLEEP, STAT, UNMOUNT,
-    VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
+    FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
+    SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
 
 pub use sys::{
-    DMDIR, ERRMAX, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
+    DMDIR, ERRMAX, OAPPEND, OCEXEC, OEXEC, ONONBLOCK, OPATH, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE,
 };
 pub use sys::{MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL};
 pub use sys::{
@@ -143,8 +143,8 @@ pub fn exits(status: &str) -> ! {
 }
 
 /// Open `file` for `mode`, an access from OREAD to OEXEC with any of OTRUNC,
-/// OCEXEC and ORCLOSE or'ed in, as Plan 9's open.  Return the lowest free
-/// fd, or -1.
+/// OCEXEC, ORCLOSE, ONONBLOCK, OAPPEND and OPATH or'ed in, as Plan 9's open
+/// with r9's channel flags.  Return the lowest free fd, or -1.
 pub fn open(file: &CStr, mode: u32) -> i32 {
     syscall(OPEN, file.as_ptr().addr() as u64, mode.into(), 0, 0, 0, 0) as i32
 }
@@ -321,9 +321,22 @@ pub fn waitread(mask: u64, timeout_ms: i64) -> i64 {
 /// every descriptor naming it. Setting it on a device that
 /// cannot append atomically (a mounted tree, the boot tree,
 /// proc, net) fails with -1 and touches nothing; clearing it
-/// always succeeds. Return 0, or -1.
+/// always succeeds — except on a path-only (OPATH)
+/// descriptor, whose status flags are immutable after open
+/// and which refuses either toggle. Return 0, or -1.
 pub fn fdctl_append(fd: i32, append: bool) -> i32 {
     syscall(FDCTL, fd as u64, FDCTL_APPEND, u64::from(append), 0, 0, 0) as i32
+}
+
+/// Set or clear ONONBLOCK on `fd`'s channel, as fcntl F_SETFL
+/// toggles O_NONBLOCK: the flag is the channel's, shared by
+/// every descriptor naming it. Setting it on a device whose
+/// I/O may block (a mounted tree, the console, a pipe) fails
+/// with -1 and touches nothing; clearing it always succeeds
+/// — except on a path-only (OPATH) descriptor, as
+/// fdctl_append. Return 0, or -1.
+pub fn fdctl_nonblock(fd: i32, nonblock: bool) -> i32 {
+    syscall(FDCTL, fd as u64, FDCTL_NONBLOCK, u64::from(nonblock), 0, 0, 0) as i32
 }
 
 /// Serve the file tree the directory on `rootfd` names on the

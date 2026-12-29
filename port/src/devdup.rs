@@ -93,9 +93,15 @@ fn stat_root() -> Stat {
 /// carries 01000 when the channel is close-on-exec, so the
 /// same stat answers F_GETFD honestly and lets a POSIX dup
 /// refuse a source whose duplicate would wrongly inherit
-/// close-on-exec through the shared channel, and 02000 when
-/// the channel appends, so F_GETFL reports the kernel's
-/// OAPPEND state rather than a user-space mirror of it.
+/// close-on-exec through the shared channel, 02000 when
+/// the channel appends, 04000 when it is path-only and
+/// 010000 when it is nonblocking, so F_GETFL reports the
+/// kernel's OAPPEND, O_PATH and O_NONBLOCK state rather
+/// than a user-space mirror of it — a mirror keyed by
+/// descriptor number goes stale when the descriptor is
+/// closed and reopened through another boundary (#254),
+/// where this record is read from the channel currently
+/// on the number, whoever opened it.
 /// The ctl and the root keep 'd', as dupgen gives them.
 fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
     let (dc, mode) = fds.with(|table| {
@@ -109,23 +115,28 @@ fn stat_for(fds: &Fds, fd: usize, ctl: bool) -> Option<(char, Stat)> {
                 chan.dev().dc(),
                 [0o400, 0o200, 0o600, 0][chan.mode() as usize & 3]
                     | if chan.cexec() { 0o1000 } else { 0 }
-                    | if chan.append() { 0o2000 } else { 0 },
+                    | if chan.append() { 0o2000 } else { 0 }
+                    | if chan.path_only() { 0o4000 } else { 0 }
+                    | if chan.nonblock() { 0o10000 } else { 0 },
             )
         })
     })?;
     let name: String = if ctl { format!("{fd}ctl") } else { format!("{fd}") };
-    Some((dc, Stat {
-        qid: Qid { path: path_of(fd, ctl), kind: QTFILE },
-        vers: 0,
-        mode,
-        atime: 0,
-        mtime: 0,
-        length: 0,
-        name,
-        uid: USER.into(),
-        gid: USER.into(),
-        muid: USER.into(),
-    }))
+    Some((
+        dc,
+        Stat {
+            qid: Qid { path: path_of(fd, ctl), kind: QTFILE },
+            vers: 0,
+            mode,
+            atime: 0,
+            mtime: 0,
+            length: 0,
+            name,
+            uid: USER.into(),
+            gid: USER.into(),
+            muid: USER.into(),
+        },
+    ))
 }
 
 /// Read the root directory as 9P stat records, as devenv's
@@ -390,6 +401,47 @@ mod tests {
         assert_eq!(DUP.remove(&one).err(), Some(ENOTSUP));
         assert_eq!(DUP.wstat(&root, &Stat::unchanged()).err(), Some(ENOTSUP));
 
+        // A path-only open of a descriptor's file refuses
+        // rather than marking the descriptor's own channel
+        // path-only under it (#254): #d/3's open returns
+        // c3 itself, which fd 3 still holds. The refusal
+        // leaves c3 exactly as it was.
+        assert_eq!(
+            open_name("#d/3", ORDWR | crate::chan::OPATH, &Pgrp::new(), &crate::dev::root()).err(),
+            Some(crate::error::Error::Name("#d/3".into(), ENOTSUP)),
+            "path-only open of a descriptor refused"
+        );
+        assert!(!c3.path_only(), "the descriptor's channel unmarked");
+        // And once a channel is path-only, opening its
+        // descriptor file for I/O refuses EBADFD: /fd cannot
+        // launder a path-only descriptor into a readable one.
+        c3.set_path_only();
+        assert_eq!(DUP.open(&three, OREAD).err(), Some(EBADFD), "path-only descriptor open");
+
         proctab::unregister(pid);
+    }
+
+    #[test]
+    fn descriptors_report_channel_flags() {
+        // The #d record carries the channel's append,
+        // path-only and nonblock state above its access
+        // permission, read from the channel on the number
+        // now — the metadata the POSIX fd surface derives
+        // F_GETFL from instead of a per-number table (#254).
+        let chan = Chan::opened(&crate::devcons::CONS, Qid { path: 1, kind: QTFILE }, ORDWR, 0);
+        chan.set_append(true);
+        chan.set_path_only();
+        chan.set_nonblock(true);
+        let mut table = [const { None }; crate::chan::NOPEN];
+        table[5] = Some(chan);
+        let fds = Fds::new(table);
+        let (dc, s) = stat_for(&fds, 5, false).expect("stat #d/5");
+        assert_eq!((dc, s.mode), ('c', 0o600 | 0o2000 | 0o4000 | 0o10000));
+        // A plain channel reports its access alone.
+        let plain = Chan::opened(&crate::devcons::CONS, Qid { path: 1, kind: QTFILE }, OREAD, 0);
+        let mut table = [const { None }; crate::chan::NOPEN];
+        table[5] = Some(plain);
+        let (_, s) = stat_for(&Fds::new(table), 5, false).expect("stat #d/5 plain");
+        assert_eq!(s.mode, 0o400);
     }
 }

@@ -44,7 +44,28 @@
 //! kernel flag through fdctl, so dup aliases share it as
 //! they share the channel, and F_GETFL reads it back from
 //! the kernel's #d metadata — there is no user-space mirror
-//! to diverge.
+//! to diverge. O_PATH and O_NONBLOCK are kernel channel
+//! flags for the same reason, and a sharper one (#254): in
+//! a mixed native Rust/C process a descriptor can be closed
+//! and its number reused through the native boundary, behind
+//! this adapter's back, so any per-number table here would
+//! describe the previous occupant — a reopened readable file
+//! refusing EBADF from a stale O_PATH, a native dup alias
+//! missing the flag its source had, F_SETFL updating one
+//! alias and not another. So O_PATH becomes the kernel's
+//! OPATH (the channel itself refuses
+//! read/write/seek/fwstat/fdctl, whoever asks, so F_SETFL
+//! cannot mutate its status flags after open), O_NONBLOCK
+//! is recorded on the channel and
+//! toggled by fdctl like O_APPEND, and every query — F_GETFL,
+//! the path-only gates — derives access, append, nonblock
+//! and path-only fresh from #d metadata on the channel
+//! currently on the number. The one narrowing: an O_PATH
+//! open whose device returns a channel other descriptors
+//! already hold (#d/<fd>, a posted #s service) is ENOSYS,
+//! because marking that channel would take I/O from those
+//! descriptors; and opening #d/<fd> for a path-only
+//! descriptor is EBADF, so /fd cannot launder it readable.
 
 // Linux O_* numbers, matching tools/ladybird/libcore_shim/fcntl.h.
 pub(super) const O_ACCMODE: i32 = 3;
@@ -62,12 +83,13 @@ pub(super) const EACCES: i32 = 13;
 pub(super) const EISDIR: i32 = 21;
 
 /// What a POSIX open becomes on Plan 9, decided purely so it is
-/// host-testable: the Plan 9 access mode for open (OREAD/OWRITE/
-/// ORDWR with OTRUNC/OCEXEC), the mode for create if the file is
-/// missing (access with OCEXEC; create makes a new empty file,
-/// so OTRUNC has nothing to truncate, but OCEXEC must survive or
-/// the descriptor leaks across exec), whether a missing file may
-/// be created, and the flags cabi tracks per fd.
+/// host-testable: the Plan 9 mode for open (OREAD/OWRITE/ORDWR
+/// with OTRUNC/OCEXEC/ONONBLOCK/OAPPEND/OPATH, the kernel
+/// channel flags), the mode for create if the file is missing
+/// (access with OCEXEC and the channel flags create can carry;
+/// create makes a new empty file, so OTRUNC has nothing to
+/// truncate, but OCEXEC must survive or the descriptor leaks
+/// across exec), and whether a missing file may be created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OpenPlan {
     pub plan9_mode: u32,
@@ -75,11 +97,7 @@ pub(super) struct OpenPlan {
     pub create_if_missing: bool,
     pub want_directory: bool,
     pub append: bool,
-    pub path_only: bool,
     pub nonblocking: bool,
-    /// The POSIX access mode (O_RDONLY/O_WRONLY/O_RDWR), for
-    /// fcntl F_GETFL to report back.
-    pub access: i32,
 }
 
 pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
@@ -92,6 +110,7 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
     const OCEXEC: u32 = 32;
     const ONONBLOCK: u32 = 256;
     const OAPPEND: u32 = 512;
+    const OPATH: u32 = 1024;
     const ENOSYS: i32 = 38;
     const EINVAL: i32 = 22;
 
@@ -120,9 +139,7 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
         // path-only open would truncate before rejecting.
         return Err(EISDIR);
     }
-    if flags & O_PATH != 0
-        && flags & (O_CREAT | O_TRUNC | O_APPEND) != 0
-    {
+    if flags & O_PATH != 0 && flags & (O_CREAT | O_TRUNC | O_APPEND) != 0 {
         // A path-only descriptor creates, truncates and
         // appends nothing; combinations asking it to are
         // refused before touching anything rather than
@@ -156,15 +173,22 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
         // before opening, creating or truncating anything.
         plan9_mode |= OAPPEND;
     }
+    if flags & O_PATH != 0 {
+        // The kernel's OPATH: the channel records path-only
+        // and refuses I/O itself, so the flag survives dup,
+        // fork and exec, and dies with the channel when the
+        // descriptor is closed through any boundary (#254).
+        // It never reaches create_mode: O_CREAT|O_PATH was
+        // refused above.
+        plan9_mode |= OPATH;
+    }
     Ok(OpenPlan {
         plan9_mode,
         create_mode: plan9_mode & (3 | OCEXEC | ONONBLOCK | OAPPEND),
         create_if_missing: flags & O_CREAT != 0,
         want_directory: flags & O_DIRECTORY != 0,
         append: flags & O_APPEND != 0,
-        path_only: flags & O_PATH != 0,
         nonblocking: flags & O_NONBLOCK != 0,
-        access: flags & O_ACCMODE,
     })
 }
 
@@ -258,6 +282,21 @@ pub(super) fn append_from_dup_mode(mode: u32) -> bool {
     mode & 0o2000 != 0
 }
 
+/// Whether a #d/<fd> stat record's mode carries the
+/// path-only bit devdup sets from the channel's OPATH flag,
+/// so the path-only gates and F_GETFL report the kernel's
+/// state for the channel currently on the number (#254).
+pub(super) fn path_only_from_dup_mode(mode: u32) -> bool {
+    mode & 0o4000 != 0
+}
+
+/// Whether a #d/<fd> stat record's mode carries the
+/// nonblock bit devdup sets from the channel's ONONBLOCK
+/// flag, so F_GETFL reports the kernel's nonblock state.
+pub(super) fn nonblock_from_dup_mode(mode: u32) -> bool {
+    mode & 0o10000 != 0
+}
+
 /// Whether ftruncate may issue its fwstat length change:
 /// only a descriptor the kernel proves open for writing
 /// (access 1 or 2 from #d metadata) and that is not
@@ -290,6 +329,20 @@ pub(super) fn fchmod_gate(access: Option<i32>, path_only: bool) -> Result<(), i3
     }
 }
 
+/// Whether F_SETFL may mutate a descriptor's status flags:
+/// never on a path-only descriptor, whose flags are the
+/// ones its open chose — O_PATH|O_APPEND was refused at
+/// open, so letting F_SETFL set append (or toggle nonblock)
+/// afterwards would reopen that hole through the back door.
+/// The kernel's fdctl refuses path-only channels itself;
+/// this gate keeps the errno EBADF and the no-touch
+/// ordering exact before either toggle is attempted, so a
+/// refused F_SETFL leaves the #d flags exactly as they
+/// were. Pure, host-testable.
+pub(super) fn setfl_gate(path_only: bool) -> Result<(), i32> {
+    if path_only { Err(9) } else { Ok(()) } // EBADF
+}
+
 // The Plan 9 error-string to errno mapping is stdio's
 // (stdio::errno_from_errstr), shared so the fd surface and
 // fopen report the same refusal the same way.
@@ -298,9 +351,9 @@ pub(super) use crate::stdio::errno_from_errstr;
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native {
     use super::{
-        EACCES, EISDIR, FdInfo, access_from_dup_mode, append_from_dup_mode,
-        errno_from_errstr, fchmod_gate, fd_listing_info, ftruncate_gate, nonblocking_supported,
-        plan_open,
+        EACCES, EISDIR, FdInfo, access_from_dup_mode, append_from_dup_mode, errno_from_errstr,
+        fchmod_gate, fd_listing_info, ftruncate_gate, nonblock_from_dup_mode,
+        nonblocking_supported, path_only_from_dup_mode, plan_open, setfl_gate,
     };
     use crate::native::{EBADF, EINVAL, EIO, ENOSYS, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_uint, c_void};
@@ -320,130 +373,47 @@ mod native {
     const S_IFREG: u32 = 0o100000;
     const S_IFDIR: u32 = 0o040000;
 
-    // O_PATH and O_NONBLOCK have no Plan 9 fd mode, so cabi
-    // tracks them per fd (single-threaded ABI): path-only fds
-    // refuse read/write, and nonblocking is reported by fcntl
-    // F_GETFL for the regular files and directories it was
-    // accepted on (their I/O never blocks, so no EAGAIN path
-    // is needed). O_APPEND is not tracked: it is the kernel's
-    // OAPPEND channel flag, set at open/create, toggled by
-    // fdctl at F_SETFL, and read back from #d metadata, so it
-    // cannot diverge from what writes actually do. Fds beyond
-    // the table refuse the tracked flags with ENOSYS at open.
-    const FD_TABLE: usize = 256;
-    static mut PATH_ONLY_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
-    static mut NONBLOCK_FDS: [bool; FD_TABLE] = [false; FD_TABLE];
-    static mut ACCESS_FDS: [i8; FD_TABLE] = [-1; FD_TABLE];
-    // Open-description groups: dup aliases share one group, and
-    // F_SETFL updates every fd in it, so mutable status flags
-    // cannot diverge between aliases of one description.
-    static mut GROUP_FDS: [u32; FD_TABLE] = [0; FD_TABLE];
-    static mut NEXT_GROUP: u32 = 1;
+    // There is deliberately no per-descriptor table here.
+    // O_PATH, O_NONBLOCK and O_APPEND are kernel channel
+    // flags (OPATH, ONONBLOCK, OAPPEND), set at open/create,
+    // toggled by fdctl at F_SETFL, shared by dup aliases
+    // because they share the channel, and read back from #d
+    // metadata. A table keyed by descriptor number cannot
+    // stay true in a mixed native Rust/C process, where the
+    // native boundary closes and reopens descriptors behind
+    // this adapter's back and the number's next occupant
+    // would inherit the previous one's flags (#254); the
+    // channel on the number now is the only state there is.
 
-    fn in_table(fd: c_int) -> bool {
-        (0..FD_TABLE as c_int).contains(&fd)
-    }
-
-    // SAFETY (both): table is one of the statics above and the
-    // ABI is single-threaded, so no aliasing reference exists.
-    unsafe fn fd_flag(table: *mut [bool; FD_TABLE], fd: c_int) -> bool {
-        usize::try_from(fd).ok().and_then(|i| unsafe { (*table).get(i) }).copied().unwrap_or(false)
-    }
-    unsafe fn set_fd_flag(table: *mut [bool; FD_TABLE], fd: c_int, value: bool) {
-        if let Ok(i) = usize::try_from(fd)
-            && let Some(slot) = unsafe { (*table).get_mut(i) }
-        {
-            *slot = value;
-        }
-    }
-    // SAFETY (both): as fd_flag above.
-    unsafe fn group_of(fd: c_int) -> u32 {
-        let table: *const [u32; FD_TABLE] = &raw const GROUP_FDS;
-        usize::try_from(fd).ok().and_then(|i| unsafe { (*table).get(i) }).copied().unwrap_or(0)
-    }
-    unsafe fn set_group(fd: c_int, group: u32) {
-        let table: *mut [u32; FD_TABLE] = &raw mut GROUP_FDS;
-        if let Ok(i) = usize::try_from(fd)
-            && let Some(slot) = unsafe { (*table).get_mut(i) }
-        {
-            *slot = group;
-        }
-    }
-    // SAFETY: as fd_flag above.
-    unsafe fn access_of(fd: c_int) -> i8 {
-        let table: *const [i8; FD_TABLE] = &raw const ACCESS_FDS;
-        usize::try_from(fd).ok().and_then(|i| unsafe { (*table).get(i) }).copied().unwrap_or(-1)
-    }
-    unsafe fn set_access(fd: c_int, access: i8) {
-        let table: *mut [i8; FD_TABLE] = &raw mut ACCESS_FDS;
-        if let Ok(i) = usize::try_from(fd)
-            && let Some(slot) = unsafe { (*table).get_mut(i) }
-        {
-            *slot = access;
-        }
+    /// What the kernel proves about the channel currently on
+    /// a descriptor, from its #d metadata: access, device
+    /// letter, close-on-exec, append, nonblock and path-only.
+    #[derive(Clone, Copy)]
+    struct DupInfo {
+        access: i32,
+        dev: u16,
+        cloexec: bool,
+        append: bool,
+        nonblock: bool,
+        path_only: bool,
     }
 
-    /// Forget every tracked flag for `fd`. Called by cabi close
-    /// and by stdio fclose, so a reused descriptor number never
-    /// inherits path/nonblock state from its previous file.
-    /// (Append needs no forgetting: it is the kernel channel's
-    /// flag and dies with the channel.) A descriptor closed
-    /// behind cabi's back (a direct native close) can still
-    /// leave stale status flags; the O_NONBLOCK capability
-    /// proof never rests on them — it is read fresh from the
-    /// kernel's #d metadata.
-    pub fn forget_fd(fd: c_int) {
-        // SAFETY: single-threaded ABI.
-        unsafe {
-            set_fd_flag(&raw mut PATH_ONLY_FDS, fd, false);
-            set_fd_flag(&raw mut NONBLOCK_FDS, fd, false);
-            set_access(fd, -1);
-            set_group(fd, 0);
-        }
-    }
-
-    /// Record a descriptor stdio opened, so its flags live in
-    /// the same lifecycle as an open() descriptor: F_SETFL on
-    /// fileno(stream) is tracked, and fclose forgets it before
-    /// the number can be reused.
-    pub fn track_stdio_fd(fd: c_int, access: i32) {
-        forget_fd(fd);
-        // SAFETY: single-threaded ABI.
-        unsafe {
-            set_access(fd, access as i8);
-            set_group(fd, NEXT_GROUP);
-            NEXT_GROUP = NEXT_GROUP.wrapping_add(1).max(1);
-        }
-    }
-
-    /// The tracked O_PATH state of `fd`: a path-only
-    /// descriptor is not open for I/O, so every transfer or
-    /// position operation on it refuses EBADF — read/write
-    /// and lseek here, fread/fwrite/fseek/ftell in stdio,
-    /// which consults this before any native transfer,
-    /// because dup2 can put a path-only descriptor under a
-    /// live FILE. fstat, fcntl, dup and close remain
-    /// available, as on Linux.
+    /// The path-only state of the channel currently on `fd`,
+    /// proven fresh from #d metadata: a path-only descriptor
+    /// is not open for I/O, so every transfer or position
+    /// operation on it refuses EBADF — read/write and lseek
+    /// here, fread/fwrite/fseek/ftell in stdio, which
+    /// consults this before any native transfer, because
+    /// dup2 (through either boundary) can put a path-only
+    /// descriptor under a live FILE, and a native close/open
+    /// can just as well take one away. The kernel channel
+    /// refuses the transfer itself too; this check keeps the
+    /// errno and the no-touch ordering exact. fstat, fcntl,
+    /// dup and close remain available, as on Linux. A closed
+    /// descriptor is not path-only here: the native call
+    /// after this check refuses it EBADF itself.
     pub fn path_only_flag(fd: c_int) -> bool {
-        // SAFETY: single-threaded ABI.
-        unsafe { fd_flag(&raw mut PATH_ONLY_FDS, fd) }
-    }
-
-    fn track_open(fd: c_int, plan: &super::OpenPlan) -> Result<c_int, c_int> {
-        if (plan.path_only || plan.nonblocking) && !in_table(fd) {
-            libc::close(fd);
-            return Err(ENOSYS);
-        }
-        forget_fd(fd);
-        // SAFETY: single-threaded ABI, statics only touched here.
-        unsafe {
-            set_fd_flag(&raw mut PATH_ONLY_FDS, fd, plan.path_only);
-            set_fd_flag(&raw mut NONBLOCK_FDS, fd, plan.nonblocking);
-            set_access(fd, plan.access as i8);
-            set_group(fd, NEXT_GROUP);
-            NEXT_GROUP = NEXT_GROUP.wrapping_add(1).max(1);
-        }
-        Ok(fd)
+        dup_info(fd).is_some_and(|info| info.path_only)
     }
 
     fn fail<T>(error: c_int, value: T) -> T {
@@ -557,15 +527,16 @@ mod native {
         fd_listing_info(&listing[..done], fd)
     }
 
-    /// The access mode, kernel device letter, close-on-exec
-    /// and append state of the open descriptor `fd`, proven
-    /// by statting #d/<fd>: that allocates no descriptor, so
-    /// it works with a full table, a closed low descriptor
-    /// cannot be confused with the lookup's own, and the
-    /// letter is the channel's own (a mounted file is 'M'),
-    /// never a server's claim and never a cached stat. None
-    /// if `fd` is not open.
-    fn dup_info(fd: c_int) -> Option<(i32, u16, bool, bool)> {
+    /// The access mode, kernel device letter, close-on-exec,
+    /// append, nonblock and path-only state of the channel
+    /// currently on descriptor `fd`, proven by statting
+    /// #d/<fd>: that allocates no descriptor, so it works
+    /// with a full table, a closed low descriptor cannot be
+    /// confused with the lookup's own, and the letter is the
+    /// channel's own (a mounted file is 'M'), never a
+    /// server's claim and never a cached stat. None if `fd`
+    /// is not open.
+    fn dup_info(fd: c_int) -> Option<DupInfo> {
         if fd < 0 {
             return None;
         }
@@ -599,12 +570,14 @@ mod native {
             return None;
         }
         let fields = libc::stat_fields(&record[..n as usize])?;
-        Some((
-            access_from_dup_mode(fields.mode)?,
-            fields.dev,
-            super::cloexec_from_dup_mode(fields.mode),
-            append_from_dup_mode(fields.mode),
-        ))
+        Some(DupInfo {
+            access: access_from_dup_mode(fields.mode)?,
+            dev: fields.dev,
+            cloexec: super::cloexec_from_dup_mode(fields.mode),
+            append: append_from_dup_mode(fields.mode),
+            nonblock: nonblock_from_dup_mode(fields.mode),
+            path_only: path_only_from_dup_mode(fields.mode),
+        })
     }
 
     /// "#p/<pid>/fd" as a C string in `buf`, without alloc.
@@ -636,18 +609,20 @@ mod native {
         CStr::from_bytes_until_nul(&buf[..at]).ok()
     }
 
-    /// The checks every successful open/create passes before
+    /// The check every successful open/create passes before
     /// the fd is the caller's: O_DIRECTORY enforced on the
     /// opened channel itself (its qid kind from the kernel
     /// listing, or its stat mode where it has one — a device
     /// with no stat, like the console tree, is not a
-    /// directory the caller can have), per-fd flags tracked.
-    /// O_NONBLOCK needs no re-check here: the kernel refused
-    /// it during name resolution, before any side effect, or
-    /// the channel is a seekable tree. A failed check closes
-    /// the fd and reports the error; nothing was truncated,
-    /// because a writing O_DIRECTORY open is refused in the
-    /// plan before any open.
+    /// directory the caller can have). The status flags need
+    /// no recording here: they are the kernel channel's,
+    /// set by the open itself. O_NONBLOCK needs no re-check
+    /// either: the kernel refused it during name resolution,
+    /// before any side effect, or the channel is a seekable
+    /// tree. A failed check closes the fd and reports the
+    /// error; nothing was truncated, because a writing
+    /// O_DIRECTORY open is refused in the plan before any
+    /// open.
     fn finish_open(fd: c_int, plan: &super::OpenPlan) -> c_int {
         if plan.want_directory {
             let is_dir = match kernel_fd_info(fd) {
@@ -666,10 +641,7 @@ mod native {
                 return fail(ENOTDIR, -1);
             }
         }
-        match track_open(fd, plan) {
-            Ok(fd) => fd,
-            Err(error) => fail(error, -1),
-        }
+        fd
     }
 
     /// # Safety
@@ -686,13 +658,14 @@ mod native {
             Ok(plan) => plan,
             Err(error) => return fail(error, -1),
         };
-        // O_NONBLOCK and O_APPEND are the kernel's ONONBLOCK
-        // and OAPPEND in plan9_mode: name resolution refuses
-        // a blocking, mounted or non-appending target before
-        // opening, creating or truncating anything.
-        // O_PATH/O_DIRECTORY on a directory: Plan 9 opens a
-        // directory OREAD; finish_open enforces the directory
-        // part honestly.
+        // O_NONBLOCK, O_APPEND and O_PATH are the kernel's
+        // ONONBLOCK, OAPPEND and OPATH in plan9_mode: name
+        // resolution refuses a blocking, mounted or
+        // non-appending target before opening, creating or
+        // truncating anything, and the channel records the
+        // flags itself. O_DIRECTORY on a directory: Plan 9
+        // opens a directory OREAD; finish_open enforces the
+        // directory part honestly.
         let mut fd = libc::open(path, plan.plan9_mode);
         if fd < 0 && (plan.nonblocking || plan.append) {
             // A nonblocking or append open stays kernel-proven
@@ -747,7 +720,9 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn close(fd: c_int) -> c_int {
-        forget_fd(fd);
+        // Nothing to forget: the flags were the channel's
+        // and die with it, so the next occupant of this
+        // number starts clean whoever opens it (#254).
         if libc::close(fd) < 0 { fail_from_errstr(-1) } else { 0 }
     }
 
@@ -819,48 +794,15 @@ mod native {
         if result < 0 { fail_from_errstr(-1) } else { result }
     }
 
-    /// Whether cabi tracks anything for `fd` that a dup beyond
-    /// the table would silently drop.
-    fn has_tracked_flags(fd: c_int) -> bool {
-        // Append is not tracked and needs no carrying: the
-        // duplicate shares the channel, append flag included.
-        // SAFETY: single-threaded ABI.
-        unsafe {
-            fd_flag(&raw mut PATH_ONLY_FDS, fd)
-                || fd_flag(&raw mut NONBLOCK_FDS, fd)
-                || group_of(fd) != 0
-        }
-    }
-
-    /// Carry the per-fd flags cabi tracks from `from` to its dup
-    /// `to`, as dup shares the open file description they belong
-    /// to. The target's previous tracking is replaced whole, so
-    /// a dup2 over a tracked descriptor cannot leave its flags
-    /// behind for the new file.
-    fn copy_fd_flags(from: c_int, to: c_int) {
-        // SAFETY: single-threaded ABI.
-        unsafe {
-            let path_only = fd_flag(&raw mut PATH_ONLY_FDS, from);
-            let nonblocking = fd_flag(&raw mut NONBLOCK_FDS, from);
-            let access = access_of(from);
-            let group = group_of(from);
-            forget_fd(to);
-            set_fd_flag(&raw mut PATH_ONLY_FDS, to, path_only);
-            set_fd_flag(&raw mut NONBLOCK_FDS, to, nonblocking);
-            set_access(to, access);
-            set_group(to, group);
-        }
-    }
-
     #[unsafe(no_mangle)]
     extern "C" fn dup(fd: c_int) -> c_int {
         // Fail closed: a failed metadata lookup is not proof
         // of absent close-on-exec. No #d entry means the
         // descriptor is not open.
-        let Some((_, _, cloexec, _)) = dup_info(fd) else {
+        let Some(info) = dup_info(fd) else {
             return fail(EBADF, -1);
         };
-        if cloexec {
+        if info.cloexec {
             // The kernel dup shares the channel, close-on-exec
             // included, so the duplicate would close on exec
             // where POSIX dup must clear FD_CLOEXEC. There is
@@ -869,21 +811,11 @@ mod native {
             // with the wrong exec semantics.
             return fail(ENOSYS, -1);
         }
+        // The duplicate shares the channel, status flags
+        // included: path-only and nonblock aliases need no
+        // carrying, whichever boundary made the dup (#254).
         let result = libc::dup(fd, -1);
-        if result < 0 {
-            return fail_from_errstr(-1);
-        }
-        if !in_table(result) && has_tracked_flags(fd) {
-            // The duplicate would silently lose its
-            // path-only or nonblock protection. Refuse it
-            // whole rather than hand back a lesser descriptor.
-            // (Unreachable while the kernel's NOPEN is below
-            // FD_TABLE; the guard is for when it grows.)
-            libc::close(result);
-            return fail(ENOSYS, -1);
-        }
-        copy_fd_flags(fd, result);
-        result
+        if result < 0 { fail_from_errstr(-1) } else { result }
     }
 
     #[unsafe(no_mangle)]
@@ -902,10 +834,10 @@ mod native {
             // none of, and no spare descriptor.
             return if libc::dup(old, old) == old { new } else { fail(EBADF, -1) };
         }
-        let Some((_, _, cloexec, _)) = dup_info(old) else {
+        let Some(info) = dup_info(old) else {
             return fail(EBADF, -1);
         };
-        if cloexec {
+        if info.cloexec {
             // As dup: the duplicate would inherit close-on-exec
             // through the shared channel. Refuse before
             // replacing `new`, which stays exactly as it was.
@@ -913,17 +845,12 @@ mod native {
             // flag, as POSIX requires.)
             return fail(ENOSYS, -1);
         }
-        if !in_table(new) && has_tracked_flags(old) {
-            // As dup: refuse before touching `new`, rather than
-            // drop the tracked protection on the floor.
-            return fail(ENOSYS, -1);
-        }
+        // As dup: the target takes the source's channel
+        // whole, and whatever description it held is closed
+        // with its flags — nothing is left behind on the
+        // number for the new file to inherit.
         let result = libc::dup(old, new);
-        if result < 0 {
-            return fail_from_errstr(-1);
-        }
-        copy_fd_flags(old, result);
-        result
+        if result < 0 { fail_from_errstr(-1) } else { result }
     }
 
     /// # Safety
@@ -972,9 +899,10 @@ mod native {
         // mounted length-changing tree must not truncate,
         // and a failed metadata lookup is not proof of
         // write access. Nothing is touched on refusal.
-        let access = dup_info(fd).map(|(access, _, _, _)| access);
-        let path_only = path_only_flag(fd);
-        if let Err(error) = ftruncate_gate(access, path_only) {
+        let info = dup_info(fd);
+        if let Err(error) =
+            ftruncate_gate(info.map(|i| i.access), info.is_some_and(|i| i.path_only))
+        {
             return fail(error, -1);
         }
         // Plan 9 truncates through fwstat's length field; whether a
@@ -989,9 +917,8 @@ mod native {
         // metadata fwstat — but read-only is allowed here;
         // only path-only and unknown/closed descriptors
         // refuse, touching nothing.
-        let access = dup_info(fd).map(|(access, _, _, _)| access);
-        let path_only = path_only_flag(fd);
-        if let Err(error) = fchmod_gate(access, path_only) {
+        let info = dup_info(fd);
+        if let Err(error) = fchmod_gate(info.map(|i| i.access), info.is_some_and(|i| i.path_only)) {
             return fail(error, -1);
         }
         let record = libc::nulldir(mode & 0o777);
@@ -1047,107 +974,96 @@ mod native {
         if libc::secure_random(slice) { 0 } else { fail(ENOSYS, -1) }
     }
 
-    /// Whether setting O_NONBLOCK on `fd` is proven safe, by
-    /// the kernel device letter in its #d metadata, read
-    /// fresh at the call: no cached userspace proof, no
-    /// ordinary fstat a remote server can answer for, and no
-    /// spare descriptor needed. A mounted or blocking device
-    /// refuses — ENOSYS, never a guess.
-    fn nonblock_proven(fd: c_int) -> bool {
-        dup_info(fd).is_some_and(|(_, dev, _, _)| nonblocking_supported(dev))
-    }
-
     /// fcntl subset: F_GETFL reports the access mode plus
-    /// O_APPEND from the kernel's #d metadata and the tracked
-    /// O_NONBLOCK/O_PATH flags; F_SETFL sets or clears append
-    /// on the kernel channel itself, through fdctl, so every
-    /// alias of the open description shares it because they
-    /// share the channel (setting it where the device cannot
-    /// append atomically is ENOSYS and touches nothing), and
-    /// sets or clears nonblock on every tracked alias
-    /// (setting O_NONBLOCK only where the kernel device
-    /// letter in #d metadata proves I/O cannot block, else
-    /// ENOSYS; a descriptor beyond the tracking table refuses
-    /// ENOSYS rather than report a success it cannot record).
-    /// F_GETFD reports the
-    /// kernel-proven close-on-exec bit from #d metadata;
-    /// F_SETFD is ENOSYS: OCEXEC is chosen at open/create
-    /// and cannot be changed per descriptor, so accepting a
-    /// value would pretend a protection that may not exist.
-    /// Descriptor validity and access come from
-    /// statting #d/<fd>, which allocates nothing: a closed
-    /// low descriptor is EBADF even though an opened listing
-    /// would reuse its number, a valid descriptor answers
-    /// even with the table full, and a console descriptor
-    /// with no stat of its own is still told from a bad one.
+    /// O_APPEND, O_NONBLOCK and O_PATH, all from the kernel
+    /// channel's #d metadata, so it describes the description
+    /// currently on the number whoever opened it (#254);
+    /// F_SETFL sets or clears append and nonblock on the
+    /// kernel channel itself, through fdctl, so every alias
+    /// of the open description shares them because they share
+    /// the channel — except on a path-only descriptor, where
+    /// it refuses EBADF before touching anything: its flags
+    /// are the ones its open chose, and O_PATH|O_APPEND was
+    /// refused there. (Setting either where the device cannot
+    /// honour it is ENOSYS and touches nothing: nonblock is
+    /// proven by the kernel device letter in the same #d
+    /// metadata before append is touched, and append is
+    /// toggled before nonblock, so a failed F_SETFL changes
+    /// nothing at all). F_GETFD reports the kernel-proven
+    /// close-on-exec bit from #d metadata; F_SETFD is ENOSYS:
+    /// OCEXEC is chosen at open/create and cannot be changed
+    /// per descriptor, so accepting a value would pretend a
+    /// protection that may not exist. Descriptor validity and
+    /// access come from statting #d/<fd>, which allocates
+    /// nothing: a closed low descriptor is EBADF even though
+    /// an opened listing would reuse its number, a valid
+    /// descriptor answers even with the table full, and a
+    /// console descriptor with no stat of its own is still
+    /// told from a bad one.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
         const F_GETFD: c_int = 1;
         const F_SETFD: c_int = 2;
         const F_GETFL: c_int = 3;
         const F_SETFL: c_int = 4;
-        let Some((access, _dev, cloexec, append)) = dup_info(fd) else {
+        let Some(info) = dup_info(fd) else {
             return fail(EBADF, -1);
         };
         match command {
             F_GETFL => {
-                let mut flags = access;
-                if append {
+                let mut flags = info.access;
+                if info.append {
                     flags |= super::O_APPEND;
                 }
-                // SAFETY: single-threaded ABI.
-                unsafe {
-                    if fd_flag(&raw mut NONBLOCK_FDS, fd) {
-                        flags |= super::O_NONBLOCK;
-                    }
-                    if fd_flag(&raw mut PATH_ONLY_FDS, fd) {
-                        flags |= super::O_PATH;
-                    }
+                if info.nonblock {
+                    flags |= super::O_NONBLOCK;
+                }
+                if info.path_only {
+                    flags |= super::O_PATH;
                 }
                 flags
             }
             // F_GETFD answers from the kernel's #d metadata;
             // F_SETFD still refuses: the flag is chosen at
             // open/create and cannot be changed per descriptor.
-            F_GETFD => c_int::from(cloexec),
+            F_GETFD => c_int::from(info.cloexec),
             F_SETFD => fail(ENOSYS, -1),
             F_SETFL => {
                 // SAFETY: F_SETFL caller passes the flags argument.
                 let flags: c_int = unsafe { args.next_arg() };
-                if !in_table(fd) {
-                    return fail(ENOSYS, -1);
+                if let Err(error) = setfl_gate(info.path_only) {
+                    // Path-only: refuse before either toggle,
+                    // so the #d flags stay exactly as the open
+                    // left them. The kernel fdctl refuses too;
+                    // this keeps the errno and ordering exact.
+                    return fail(error, -1);
                 }
-                let nonblocking = flags & super::O_NONBLOCK != 0;
-                if nonblocking && !nonblock_proven(fd) {
+                let want_nonblock = flags & super::O_NONBLOCK != 0;
+                if want_nonblock && !nonblocking_supported(info.dev) {
+                    // Proven by the kernel device letter read
+                    // fresh above: no cached userspace proof,
+                    // no ordinary fstat a remote server can
+                    // answer for, and no spare descriptor
+                    // needed. A mounted or blocking device
+                    // refuses — ENOSYS, never a guess — before
+                    // append below is touched.
                     return fail(ENOSYS, -1);
                 }
                 // Append first, on the kernel channel: if the
                 // device cannot append atomically, fdctl
-                // refuses and the tracked nonblock state below
-                // is left exactly as it was, so a failed
-                // F_SETFL changes nothing at all. No spare
+                // refuses and the nonblock state is left
+                // exactly as it was, so a failed F_SETFL
+                // changes nothing at all. The nonblock toggle
+                // after it was proven above on the same
+                // channel, so it cannot then refuse. No spare
                 // descriptor is needed, so this works with a
                 // full table too.
                 let want_append = flags & super::O_APPEND != 0;
-                if want_append != append && libc::fdctl_append(fd, want_append) < 0 {
+                if want_append != info.append && libc::fdctl_append(fd, want_append) < 0 {
                     return fail_from_errstr(-1);
                 }
-                // SAFETY: single-threaded ABI. Update every alias
-                // in fd's open-description group; an untracked fd
-                // (group 0) updates only itself.
-                unsafe {
-                    set_access(fd, access as i8);
-                    let group = group_of(fd);
-                    for i in 0..FD_TABLE {
-                        let in_group = if group != 0 {
-                            group_of(i as c_int) == group
-                        } else {
-                            i as c_int == fd
-                        };
-                        if in_group {
-                            set_fd_flag(&raw mut NONBLOCK_FDS, i as c_int, nonblocking);
-                        }
-                    }
+                if want_nonblock != info.nonblock && libc::fdctl_nonblock(fd, want_nonblock) < 0 {
+                    return fail_from_errstr(-1);
                 }
                 0
             }
@@ -1156,7 +1072,7 @@ mod native {
     }
 }
 #[cfg(any(target_os = "none", target_os = "r9"))]
-pub(super) use native::{forget_fd, path_only_flag, track_stdio_fd};
+pub(super) use native::path_only_flag;
 
 #[cfg(test)]
 mod tests {
@@ -1224,8 +1140,16 @@ mod tests {
         assert!(plan.nonblocking);
         assert_eq!(plan.plan9_mode, 32 | 256);
         assert_eq!(plan.create_mode, 32 | 256);
-        assert_eq!(plan.access, 0);
-        assert_eq!(plan_open(2).unwrap().access, 2);
+        assert_eq!(plan_open(2).unwrap().plan9_mode, 2);
+        // O_PATH carries the kernel's OPATH (1024) into the
+        // open mode, with the access behind it preserved, so
+        // the channel itself records path-only (#254); the
+        // upstream directory opener's combination plans too.
+        let plan = plan_open(2 | O_PATH | O_CLOEXEC).unwrap();
+        assert_eq!(plan.plan9_mode, 2 | 32 | 1024);
+        assert_eq!(plan.create_mode, 2 | 32);
+        let plan = plan_open(O_DIRECTORY | O_PATH | O_CLOEXEC).unwrap();
+        assert_eq!(plan.plan9_mode, 32 | 1024);
         // Only the kernel's seekable trees accept it; every
         // other device — console, pipe, and a mount, whatever
         // directory mode or type its server claimed — refuses.
@@ -1266,6 +1190,18 @@ mod tests {
         assert!(append_from_dup_mode(0o2600));
         assert!(!append_from_dup_mode(0o1600));
         assert_eq!(access_from_dup_mode(0o2600), Some(2));
+        // The path-only and nonblock bits ride above those,
+        // likewise without disturbing the access decoding:
+        // together they are how F_GETFL and the path-only
+        // gates read the channel currently on a number.
+        assert!(path_only_from_dup_mode(0o4600));
+        assert!(!path_only_from_dup_mode(0o2600));
+        assert!(nonblock_from_dup_mode(0o10600));
+        assert!(!nonblock_from_dup_mode(0o4600));
+        assert_eq!(access_from_dup_mode(0o17600), Some(2));
+        assert!(append_from_dup_mode(0o17600));
+        assert!(path_only_from_dup_mode(0o17600));
+        assert!(nonblock_from_dup_mode(0o17600));
     }
 
     #[test]
@@ -1293,6 +1229,11 @@ mod tests {
         assert_eq!(fchmod_gate(Some(2), true), Err(9));
         assert_eq!(fchmod_gate(None, false), Err(9));
         assert_eq!(fchmod_gate(None, true), Err(9));
+        // F_SETFL likewise never mutates a path-only
+        // descriptor's status flags; a plain descriptor's
+        // append/nonblock toggles proceed to fdctl.
+        assert_eq!(setfl_gate(false), Ok(()));
+        assert_eq!(setfl_gate(true), Err(9));
     }
 
     #[test]

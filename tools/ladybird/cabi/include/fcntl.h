@@ -7,8 +7,13 @@
  * primitive yet), and O_NONBLOCK is accepted only on the
  * kernel's seekable regular trees (boot, /env — verified by
  * kernel device letter, not stat metadata), ENOSYS for devices
- * whose I/O may block and for mounted trees. F_GETFD/F_SETFD
- * are ENOSYS (no per-descriptor cloexec query/change). O_NOFOLLOW is a no-op (Plan 9 namespaces
+ * whose I/O may block and for mounted trees. O_PATH and
+ * O_NONBLOCK are kernel channel flags (OPATH/ONONBLOCK),
+ * shared by dup aliases and read back from #d metadata, so
+ * mixed native/C descriptor reuse cannot stale them (#254);
+ * an O_PATH open of #d/<fd> is ENOSYS. F_GETFD reports the
+ * kernel close-on-exec bit; F_SETFD is ENOSYS (no
+ * per-descriptor cloexec change). O_NOFOLLOW is a no-op (Plan 9 namespaces
  * have no symlinks). */
 #ifndef R9_CABI_FCNTL_H
 #define R9_CABI_FCNTL_H
