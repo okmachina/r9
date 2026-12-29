@@ -53,7 +53,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -79,6 +79,8 @@ libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
 libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
 libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
+# Real upstream LibGfx PNG translation unit, without the unrelated font/IPC crate closure.
+png = "=0.18.1"
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
 getrandom = "=0.4.2"

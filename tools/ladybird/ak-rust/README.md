@@ -406,3 +406,27 @@ This is useful compatibility wire coverage, not a new IPC transport.
 AGENTS.md requires native JetStream-backed 9P resource files and private
 namespaces for actual inter-service communication. No shared bitmap,
 Painter, rendering, or actual browser claim.
+
+## Actual LibGfx PNG frame encoder (#240)
+
+At the pinned commit, LibGfx no longer contains `Painter.h`/`Painter.cpp`.
+The painter is `Services/Compositor/SkiaPainter.cpp`, driven by Rust
+LibCompositing display lists. Port that real dependency chain; do not
+invent a legacy Painter API. The first narrow frame-export milestone
+compiles the original `Libraries/LibGfx/Rust/src/png_encoder.rs` directly
+from the checksum-verified archive in the native std fixture. No source
+algorithm is patched. The `png` dependency and its transitive checksums
+come from the original upstream lock; the restricted-std opt-in is
+limited to the relevant target crates. No LibIPC/LibCore or renderer is
+added to the Rust fixture dependency graph.
+
+Both native guest lanes require the real encoder symbol and exercise
+padded 2x2 RGBA and premultiplied BGRA rows in default and fast modes,
+color metadata, all pixels decoded through the separate PNG decoder,
+and failure on invalid width/stride or a callback rejecting writes.
+This is a native frame serialization proof, not an image renderer or
+an integrated C++ PNGWriter/Bitmap boundary. The pinned C++ PNGWriter
+and generated FFI, actual compositor, display lists, Skia, font and
+surface lifecycle still need integration. Any cross-process frame data
+must travel through native 9P file resources (#245), never descriptor
+passing or a parallel IPC bus.
