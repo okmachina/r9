@@ -501,3 +501,11 @@ unique named records before the fixture exits and writes the returned
 bytes unchanged to `target/r9-screenshots/<arch>-<seeded|unseeded>`;
 CI uploads the artifacts. These are the native 2x2 Bitmap sample images,
 not screenshots of a rendered web page. No host-side drawing is used.
+
+The #240 geometry probe exercises actual upstream `LibGfx/Rust/src` math
+modules in the native std guest: integer rectangle intersection/union,
+affine transforms and inverse, 4x4 transforms and inverse, rounded corner
+containment, color source-over blending and paint enums. The checked
+scratch overlay excludes non-9P wire derives only, preserving the numeric
+implementation, `zerocopy` and LibAllocator derives; no transport is
+introduced. This is a headless math prerequisite, not a rendered image.
