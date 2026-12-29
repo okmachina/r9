@@ -5,6 +5,8 @@
 //! background, then ndbdns with 127.0.0.1 as its resolver and
 //! mount -a '#s/dns' /net, and a ladybird tab can navigate to
 //! http://fixture.r9.test/ entirely through /net files.
+//! `fixture net-regression` is the guest /net lifecycle regression
+//! (#133), run in the smoke before the servers start.
 
 #![no_std]
 #![no_main]
@@ -15,7 +17,7 @@ use core::ffi::CStr;
 use core::net::IpAddr;
 use fixture::{FIXTURE_RESPONSE, dns_answer};
 use libc::net::{announce_tcp, announce_udp, dial_tcp, dial_udp};
-use libc::{Errstr, exits, fprint};
+use libc::{Errstr, ORDWR, OREAD, close, exits, fprint, open, pread, pwrite};
 
 fn fatal(message: &str) -> ! {
     fprint(2, format_args!("fixture: {message}: {Errstr}\n"));
@@ -124,6 +126,142 @@ fn external_tcp() -> ! {
     exits("");
 }
 
+/// Guest regression for the /net lifecycle on the mounted tree
+/// (#133): a 127/8 alias round trip, datagrams larger than the
+/// syscall layer's old 256-byte chunk in both connected and
+/// headers mode, a conversation directory open/close, hangup
+/// freeing a listener's port, and a reset after partial data
+/// reading as an error, not EOF.  One process: loopback delivery
+/// is synchronous, so each exchange completes in order.
+fn net_regression() -> ! {
+    // UDP: headers-mode server on the alias, connected client.
+    let mut server = announce_udp(IpAddr::from([127, 0, 0, 2]), 41101)
+        .unwrap_or_else(|_| fatal("net regression announce udp alias"));
+    let mut client = dial_udp(IpAddr::from([127, 0, 0, 2]), 41101)
+        .unwrap_or_else(|_| fatal("net regression dial udp alias"));
+    let mut payload = [0u8; 600];
+    for (i, byte) in payload.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    client.send(&payload).unwrap_or_else(|_| fatal("net regression udp send 600"));
+    let mut buf = [0u8; 1024];
+    let (n, ip, port) =
+        server.recv_from(&mut buf).unwrap_or_else(|_| fatal("net regression udp recv"));
+    if n != payload.len() || buf[..n] != payload {
+        fatal("net regression udp datagram split or truncated");
+    }
+    let mut reply = [0u8; 700];
+    for (i, byte) in reply.iter_mut().enumerate() {
+        *byte = ((i * 7) % 251) as u8;
+    }
+    server.send_to(ip, port, &reply).unwrap_or_else(|_| fatal("net regression udp reply 700"));
+    let n = client.recv(&mut buf).unwrap_or_else(|_| fatal("net regression udp client recv"));
+    if n != reply.len() || buf[..n] != reply {
+        fatal("net regression udp headers reply split or truncated");
+    }
+    drop(client);
+    drop(server);
+
+    // TCP on the alias, driven through the raw ctl files so the
+    // hangup and the conversation directory are exercised too.
+    let ctl = open(c"/net/tcp/clone", ORDWR);
+    if ctl < 0 {
+        fatal("net regression tcp clone");
+    }
+    let mut id_buf = [0u8; 32];
+    let n = pread(ctl, &mut id_buf, 0);
+    if n <= 0 {
+        fatal("net regression tcp clone id");
+    }
+    let lid: u32 = core::str::from_utf8(&id_buf[..n as usize])
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| fatal("net regression tcp clone id parse"));
+    let announce = b"announce 127.0.0.2!41102";
+    if pwrite(ctl, announce, 0) != announce.len() as isize {
+        fatal("net regression tcp announce alias");
+    }
+    // Opening and closing the conversation directory must not
+    // reap the listener.
+    for _ in 0..3 {
+        let dir_path = alloc::format!("/net/tcp/{lid}\0");
+        // SAFETY: dir_path is NUL-terminated and outlives the open.
+        let dir = open(unsafe { CStr::from_ptr(dir_path.as_ptr().cast()) }, OREAD);
+        if dir < 0 {
+            fatal("net regression tcp dir open");
+        }
+        if pread(dir, &mut buf, 0) <= 0 {
+            fatal("net regression tcp dir read");
+        }
+        close(dir);
+    }
+    let listen_path = alloc::format!("/net/tcp/{lid}/listen\0");
+    // SAFETY: listen_path is NUL-terminated and outlives the open.
+    let listen = open(unsafe { CStr::from_ptr(listen_path.as_ptr().cast()) }, ORDWR);
+    if listen < 0 {
+        fatal("net regression tcp listen open");
+    }
+    let mut conn =
+        dial_tcp("127.0.0.2", 41102).unwrap_or_else(|_| fatal("net regression tcp dial alias"));
+    let n = pread(listen, &mut id_buf, 0);
+    if n <= 0 {
+        fatal("net regression tcp accept");
+    }
+    let aid: u32 = core::str::from_utf8(&id_buf[..n as usize])
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| fatal("net regression tcp accept id parse"));
+    let accepted_ctl_path = alloc::format!("/net/tcp/{aid}/ctl\0");
+    // SAFETY: the path is NUL-terminated and outlives the open.
+    let accepted_ctl = open(unsafe { CStr::from_ptr(accepted_ctl_path.as_ptr().cast()) }, ORDWR);
+    let accepted_data_path = alloc::format!("/net/tcp/{aid}/data\0");
+    // SAFETY: the path is NUL-terminated and outlives the open.
+    let accepted = open(unsafe { CStr::from_ptr(accepted_data_path.as_ptr().cast()) }, ORDWR);
+    if accepted_ctl < 0 || accepted < 0 {
+        fatal("net regression tcp accepted open");
+    }
+    conn.write(b"ping").unwrap_or_else(|_| fatal("net regression tcp write"));
+    let n = pread(accepted, &mut buf, -1);
+    if n != 4 || &buf[..4] != b"ping" {
+        fatal("net regression tcp server read");
+    }
+    // Partial response, then hangup: the client drains the bytes
+    // and then reads an error, never a clean EOF.
+    if pwrite(accepted, b"partial", -1) != 7 {
+        fatal("net regression tcp partial write");
+    }
+    if pwrite(accepted_ctl, b"hangup", 0) != 6 {
+        fatal("net regression tcp hangup");
+    }
+    let n = conn.read(&mut buf).unwrap_or_else(|_| fatal("net regression tcp drain"));
+    if n != 7 || &buf[..7] != b"partial" {
+        fatal("net regression tcp partial read");
+    }
+    if conn.read(&mut buf).is_ok() {
+        fatal("net regression tcp reset read as EOF");
+    }
+    drop(conn);
+    close(accepted);
+    close(accepted_ctl);
+    // Hang up the listener: connects are refused and the port can
+    // be announced again.
+    if pwrite(ctl, b"hangup", 0) != 6 {
+        fatal("net regression listener hangup");
+    }
+    close(listen);
+    close(ctl);
+    if dial_tcp("127.0.0.2", 41102).is_ok() {
+        fatal("net regression connect after listener hangup");
+    }
+    let listener = announce_tcp(IpAddr::from([127, 0, 0, 2]), 41102)
+        .unwrap_or_else(|_| fatal("net regression re-announce after hangup"));
+    drop(listener);
+    fprint(1, format_args!("native /net regression: ok\n"));
+    exits("");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
     let arg = if argc > 1 {
@@ -137,8 +275,12 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
         "http" => http(),
         "external-udp" => external_udp(),
         "external-tcp" => external_tcp(),
+        "net-regression" => net_regression(),
         _ => {
-            fprint(2, format_args!("usage: fixture dns|http|external-udp|external-tcp\n"));
+            fprint(
+                2,
+                format_args!("usage: fixture dns|http|external-udp|external-tcp|net-regression\n"),
+            );
             exits("usage");
         }
     }

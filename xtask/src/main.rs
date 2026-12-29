@@ -694,7 +694,7 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 70] = [
+const SHELL_INPUT: [&[u8]; 71] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -761,6 +761,11 @@ const SHELL_INPUT: [&[u8]; 70] = [
     // name space holds /net/dns.
     b"ls /net\r",
     b"cat /net/ipifc/0/local\r",
+    // The /net lifecycle regression (#133): alias round trip,
+    // >256-byte UDP datagrams connected and in headers mode,
+    // conversation directory open/close, listener hangup freeing
+    // its port, and reset-after-partial-data as an error.
+    b"fixture net-regression\r",
     b"fixture dns &\r",
     b"fixture http &\r",
     b"ndbdns 127.0.0.1 &\r",
@@ -970,13 +975,15 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 68] = [
+const SERVE_OUTPUT: [&str; 70] = [
     "% ls /net",
     "tcp/",
     "udp/",
     "ipifc/",
     "% cat /net/ipifc/0/local",
     "127.0.0.1 255.0.0.0",
+    "% fixture net-regression",
+    "native /net regression: ok",
     "% fixture dns &",
     "% fixture http &",
     "% ndbdns 127.0.0.1 &",

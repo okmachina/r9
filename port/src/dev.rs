@@ -48,6 +48,17 @@ pub trait Dev: Sync {
     /// devwrite.
     fn write(&self, c: &Arc<Chan>, buf: &[u8], offset: u64) -> crate::Result<u64>;
 
+    /// The largest write this file takes as one indivisible unit, if
+    /// it has one: a guest write to such a file reaches the device
+    /// in a single call of at most this many bytes, and a longer
+    /// write is refused whole rather than split, as a datagram
+    /// file's boundaries require.  None keeps the syscall layer's
+    /// chunking.
+    fn write_unit(&self, c: &Arc<Chan>) -> Option<usize> {
+        let _ = c;
+        None
+    }
+
     /// Close the file, as Plan 9's close, when the channel's last reference
     /// is being dropped, from Chan's Drop, as cclose does at a zero count.
     fn close(&self, c: &Chan);

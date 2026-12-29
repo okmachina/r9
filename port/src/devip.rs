@@ -23,9 +23,10 @@
 //! plugs in as another medium without changing /net: it transmits
 //! the same datagrams (with ethernet framing of its own) and feeds
 //! received ones to ip_input.  The opt-in external medium (Dot's
-//! GENET, #122) supports connected IPv4 UDP to a statically
-//! configured peer through the same datagram layer; TCP remains
-//! loopback only.
+//! GENET, #122/#126) supports connected IPv4 UDP and TCP clients
+//! to a statically configured peer through the same datagram
+//! layer; headers-mode UDP is loopback only, and its header
+//! source must be the conversation's own bound endpoint.
 //!
 //! Provenance (AGENTS.md/C2RUST.md): the Plan 9 originals are
 //! sys/src/9/ip/{devip,ip,udp,tcp,loopbackmedium,ptclbsum}.c with
@@ -802,8 +803,13 @@ fn tcp_input(p: &Packet) {
             listener.rendez.wakeup();
         } else {
             // The listener hung up while the call was completing:
-            // refuse the accepted call rather than queue it nowhere.
+            // refuse the accepted call rather than queue it nowhere,
+            // and reap it: it was never handed out (refs == 0) and
+            // is in no pending queue, so nothing else ever would.
             send_close(&conv, true);
+            if conv.inner.ilock(&LockNode::new()).refs == 0 {
+                remove(&conv);
+            }
         }
     }
     if let Some(pkt) = reply {
@@ -1332,9 +1338,10 @@ fn data_read(conv: &Arc<Conv>, buf: &mut [u8]) -> crate::Result<u64> {
                 }
                 return Ok(n as u64);
             }
-            if let Some(err) = inner.err
-                && (inner.local.is_some_and(|l| !l.ip.is_loopback()) || !inner.eof)
-            {
+            // A reset is reported once queued bytes drain, before
+            // EOF: a truncated stream must not read as an orderly
+            // close, on loopback as on the external path.
+            if let Some(err) = inner.err {
                 return Err(err);
             }
             if inner.eof {
@@ -1490,18 +1497,37 @@ fn udp_write(conv: &Arc<Conv>, buf: &[u8]) -> crate::Result<u64> {
         }
         let ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
         let port = u16::from_be_bytes([buf[48], buf[49]]);
-        if port == 0 || !(ip.is_loopback() || external().is_some_and(|m| m.peer == ip)) {
+        // Headers mode is a loopback server mode: it must not
+        // transmit externally, bypassing the connected-only policy
+        // for the external medium.
+        if port == 0 || !ip.is_loopback() {
             return Err(ENOROUTE);
         }
-        // Reply from the address the datagram was sent to (the
-        // header's laddr), so a 127/8 alias answers as itself and
-        // the sender's exact demux matches.
+        // The header's laddr/lport name the source only within
+        // what this conversation is bound to: lport zero or the
+        // bound port, never another conversation's; laddr zero or
+        // the bound address, or, for a wildcard announce, any
+        // loopback alias -- the address the datagram was sent to,
+        // so a 127/8 alias answers as itself and the sender's
+        // exact demux matches.
         let laddr = Ipv4Addr::new(buf[28], buf[29], buf[30], buf[31]);
         let lport = u16::from_be_bytes([buf[50], buf[51]]);
-        let src = Ep {
-            ip: if laddr.is_unspecified() { LOOPBACK } else { laddr },
-            port: if lport == 0 { local.port } else { lport },
+        if lport != 0 && lport != local.port {
+            return Err(EPERM);
+        }
+        let src_ip = if laddr.is_unspecified() {
+            if local.ip.is_unspecified() { LOOPBACK } else { local.ip }
+        } else if local.ip.is_unspecified() {
+            if !laddr.is_loopback() {
+                return Err(EPERM);
+            }
+            laddr
+        } else if laddr == local.ip {
+            laddr
+        } else {
+            return Err(EPERM);
         };
+        let src = Ep { ip: src_ip, port: local.port };
         (src, Ep { ip, port }, &buf[UDP_HEADER..])
     } else {
         let Some(remote) = connected else { return Err(EBADCTL) };
@@ -1805,6 +1831,14 @@ impl Dev for IpDev {
             QLISTEN => listen_read(&conv, buf),
             _ => Ok(dev::readstr(offset, buf, conv_text(&conv, file).as_bytes())),
         }
+    }
+
+    fn write_unit(&self, c: &Arc<Chan>) -> Option<usize> {
+        // One guest write to a udp data file is one datagram: the
+        // syscall layer must hand it over whole, never split it,
+        // up to the largest IPv4 UDP payload plus its Udpheader.
+        let path = c.qid().path;
+        (proto_of(path) == P_UDP && file_of(path) == QDATA).then_some(UDP_HEADER + 65507)
     }
 
     fn write(&self, c: &Arc<Chan>, buf: &[u8], _offset: u64) -> crate::Result<u64> {
@@ -2414,5 +2448,165 @@ mod tests {
         write(&server, &reply).expect("reply from alias");
         let n = read(&uclient, &mut buf).expect("client recv") as usize;
         assert_eq!(&buf[..n], b"answer");
+    }
+
+    #[test]
+    fn udp_headers_forged_source_refused() {
+        // Wildcard announce: a reply may source from any loopback
+        // alias (the one it was sent to), but not from a forged
+        // port, a non-loopback laddr, or to an external raddr.
+        let (server_ctl, sid) = clone("udp");
+        write(&server_ctl, b"announce 0.0.0.0!41016").expect("announce");
+        write(&server_ctl, b"headers").expect("headers");
+        let server = data("udp", sid);
+        assert_eq!(IP.write_unit(&server), Some(UDP_HEADER + 65507));
+        let (client_ctl, cid) = clone("udp");
+        write(&client_ctl, b"connect 127.0.0.2!41016").expect("connect alias");
+        let client = data("udp", cid);
+        write(&client, b"query").expect("send");
+        let mut buf = [0u8; 256];
+        let n = read(&server, &mut buf).expect("recv") as usize;
+        assert_eq!(&buf[UDP_HEADER..n], b"query");
+        let header = buf[..UDP_HEADER].to_vec();
+        assert_eq!(&header[28..32], &[127, 0, 0, 2], "laddr is the alias");
+        let reply = |header: &[u8]| {
+            let mut datagram = header.to_vec();
+            datagram.extend_from_slice(b"answer");
+            write(&server, &datagram)
+        };
+        // Forged lport: another conversation's source port.
+        let mut forged = header.clone();
+        forged[50..52].copy_from_slice(&41099u16.to_be_bytes());
+        assert_eq!(reply(&forged), Err(EPERM), "forged lport");
+        // Forged laddr: the external interface's address.
+        let mut forged = header.clone();
+        forged[28..32].copy_from_slice(&[10, 0, 2, 15]);
+        assert_eq!(reply(&forged), Err(EPERM), "external laddr on wildcard");
+        // External raddr: headers mode never transmits externally,
+        // even to the configured peer's address.
+        let mut forged = header.clone();
+        forged[12..16].copy_from_slice(&[10, 0, 2, 2]);
+        assert_eq!(reply(&forged), Err(ENOROUTE), "external raddr in headers mode");
+        // The honest alias reply still round-trips, and nothing
+        // forged was delivered ahead of it.
+        assert_eq!(reply(&header).expect("alias reply"), (UDP_HEADER + 6) as u64);
+        let n = read(&client, &mut buf).expect("client recv") as usize;
+        assert_eq!(&buf[..n], b"answer");
+        // Zero laddr/lport fall back to the bound endpoint.
+        let mut zeroed = header.clone();
+        zeroed[28..32].copy_from_slice(&[0, 0, 0, 0]);
+        zeroed[50..52].copy_from_slice(&[0, 0]);
+        // Source is then 127.0.0.1!41016, which the alias-connected
+        // client does not accept; the write itself is permitted.
+        assert!(reply(&zeroed).is_ok(), "zero laddr/lport permitted");
+        drop(client);
+        drop(client_ctl);
+
+        // Explicit alias announce: laddr must be zero or that alias.
+        let (server_ctl, sid) = clone("udp");
+        write(&server_ctl, b"announce 127.0.0.2!41017").expect("announce alias");
+        write(&server_ctl, b"headers").expect("headers");
+        let server = data("udp", sid);
+        let (client_ctl, cid) = clone("udp");
+        write(&client_ctl, b"connect 127.0.0.2!41017").expect("connect alias");
+        let client = data("udp", cid);
+        write(&client, b"query").expect("send");
+        let n = read(&server, &mut buf).expect("recv") as usize;
+        assert_eq!(&buf[UDP_HEADER..n], b"query");
+        let header = buf[..UDP_HEADER].to_vec();
+        let reply = |header: &[u8]| {
+            let mut datagram = header.to_vec();
+            datagram.extend_from_slice(b"answer");
+            write(&server, &datagram)
+        };
+        let mut forged = header.clone();
+        forged[28..32].copy_from_slice(&[127, 0, 0, 3]);
+        assert_eq!(reply(&forged), Err(EPERM), "other alias laddr on explicit announce");
+        let mut forged = header.clone();
+        forged[28..32].copy_from_slice(&[10, 0, 2, 15]);
+        assert_eq!(reply(&forged), Err(EPERM), "external laddr on explicit announce");
+        assert!(reply(&header).is_ok(), "own alias reply");
+        let n = read(&client, &mut buf).expect("client recv") as usize;
+        assert_eq!(&buf[..n], b"answer");
+    }
+
+    #[test]
+    fn tcp_reset_after_data_is_error_not_eof() {
+        let (listen_ctl, lid) = clone("tcp");
+        write(&listen_ctl, b"announce 0.0.0.0!41018").expect("announce");
+        let listen = open(&format!("#I/tcp/{lid}/listen"));
+        let (client_ctl, cid) = clone("tcp");
+        write(&client_ctl, b"connect 127.0.0.1!41018").expect("connect");
+        let client = data("tcp", cid);
+        let mut buf = [0u8; 256];
+        let n = read(&listen, &mut buf).expect("accept") as usize;
+        let aid: u32 = core::str::from_utf8(&buf[..n]).unwrap().trim().parse().unwrap();
+        let accepted_ctl = open(&format!("#I/tcp/{aid}/ctl"));
+        let accepted = data("tcp", aid);
+        // A truncated response, then hangup (RST): the queued bytes
+        // drain, then the read errors -- it must not return the
+        // orderly EOF a complete HTTP response would end with.
+        write(&accepted, b"partial").expect("partial response");
+        write(&accepted_ctl, b"hangup").expect("hangup");
+        let n = read(&client, &mut buf).expect("drain queued bytes") as usize;
+        assert_eq!(&buf[..n], b"partial");
+        assert_eq!(read(&client, &mut buf), Err(ECONNRESET), "reset before EOF");
+        drop(client);
+        drop(client_ctl);
+    }
+
+    #[test]
+    fn late_accepted_child_reaped_after_listener_hangup() {
+        let (listen_ctl, lid) = clone("tcp");
+        write(&listen_ctl, b"announce 0.0.0.0!41019").expect("announce");
+        // A SYN spawns the accepted child in SynReceived; it is in
+        // no pending queue until the handshake ACK lands.
+        let client = Ep { ip: LOOPBACK, port: 42019 };
+        let listener = Ep { ip: LOOPBACK, port: 41019 };
+        // A client conversation that takes the SYN-ACK but never
+        // ACKs it (its snd_nxt does not match), so the child stays
+        // in SynReceived instead of the SYN-ACK drawing a RST from
+        // nowhere and closing it on the spot.
+        let client_conv = alloc_conv(P_TCP);
+        {
+            let node = LockNode::new();
+            let mut inner = client_conv.inner.ilock(&node);
+            inner.state = State::SynSent;
+            inner.local = Some(client);
+            inner.remote = Some(listener);
+            inner.snd_nxt = 999;
+        }
+        ip_input(&tcp_packet(client, listener, 100, 0, SYN, &[]));
+        let child = {
+            let node = LockNode::new();
+            let stack = STACK.ilock(&node);
+            stack
+                .convs
+                .iter()
+                .find(|c| {
+                    c.proto == P_TCP && c.inner.ilock(&LockNode::new()).remote == Some(client)
+                })
+                .cloned()
+                .expect("accepted child")
+        };
+        let ack = child.inner.ilock(&LockNode::new()).snd_nxt;
+        assert_eq!(child.inner.ilock(&LockNode::new()).refs, 0);
+        assert_eq!(child.inner.ilock(&LockNode::new()).state, State::SynReceived);
+        // The listener hangs up while the call is completing, then
+        // the ACK lands: the child is refused and removed, not
+        // left in STACK as a refs=0 orphan.
+        write(&listen_ctl, b"hangup").expect("listener hangup");
+        ip_input(&tcp_packet(client, listener, 101, ack, ACK, &[]));
+        let node = LockNode::new();
+        let inner = child.inner.ilock(&node);
+        assert!(
+            conv_by_id(P_TCP, child.id).is_none(),
+            "orphan child removed: state {:?} refs {} listener {:?}",
+            inner.state,
+            inner.refs,
+            inner.listener
+        );
+        remove(&client_conv);
+        let _ = lid;
     }
 }
