@@ -8,10 +8,15 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  DEBIAN_FRONTEND: noninteractive
 
 jobs:
+  # Every apt install step is bounded (timeout-minutes + Acquire timeouts/
+  # retries, --no-install-recommends): a slow mirror must fail fast and
+  # visibly, not stall a lane (see #244, #248).
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: LibJS probe categoriser fixture
@@ -19,7 +24,10 @@ jobs:
       - name: LibWeb probe categoriser fixture
         run: sh tools/ladybird/libweb-probe.sh --self-test
       - name: Install clang for cxxhello
-        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang lld cmake
       - name: Clippy aarch64
         run: cargo xtask clippy --arch aarch64 --verbose
       - name: Clippy aarch64 with semihosting
@@ -33,10 +41,14 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Install clang for cxxhello
-        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang lld cmake
       - name: Run tests
         run: cargo xtask test --verbose
       - name: Test the smoke runner
@@ -44,6 +56,7 @@ jobs:
 
   build-x86_64:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Build
@@ -51,15 +64,20 @@ jobs:
 
   build-aarch64:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Install clang for cxxhello
-        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang lld cmake
       - name: Build
         run: cargo xtask build --arch aarch64 --verbose
 
   build-riscv64:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
       - name: Build
@@ -89,7 +107,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install QEMU
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-x86
       - name: Boot smoke test
         run: cargo xtask smoke --arch x86-64 --verbose
 
@@ -99,7 +120,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install QEMU and OpenSBI
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-riscv opensbi
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-riscv opensbi
       - name: Boot smoke test
         run: cargo xtask smoke --arch riscv64 --verbose
 
@@ -111,9 +135,15 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install clang for cxxhello
-        run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang lld cmake
       - name: Install QEMU build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config ninja-build meson python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends build-essential pkg-config ninja-build meson python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev
       - name: Cache pinned QEMU
         id: qemu-cache
         uses: actions/cache@v4
@@ -122,8 +152,9 @@ jobs:
           key: qemu-11.2.0-aarch64-softmmu-slirp-${{ runner.os }}-${{ runner.arch }}-baae6eac
       - name: Build QEMU 11.2.0
         if: steps.qemu-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
         run: |
-          curl --fail --location --retry 3 https://download.qemu.org/qemu-11.2.0.tar.xz -o /tmp/qemu-11.2.0.tar.xz
+          curl --fail --location --retry 3 --connect-timeout 30 --max-time 300 https://download.qemu.org/qemu-11.2.0.tar.xz -o /tmp/qemu-11.2.0.tar.xz
           echo 'baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5  /tmp/qemu-11.2.0.tar.xz' | sha256sum --check
           tar -C /tmp -xf /tmp/qemu-11.2.0.tar.xz
           mkdir /tmp/qemu-build
@@ -146,7 +177,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - name: Install QEMU and clang
-        run: sudo apt-get update && sudo apt-get install -y qemu-system-arm clang lld cmake patch device-tree-compiler
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-arm clang lld cmake patch device-tree-compiler
       - name: Lint experimental std guest
         run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
       - name: Native Rust std guest smoke
