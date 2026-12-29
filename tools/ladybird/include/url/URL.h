@@ -636,7 +636,9 @@ struct Parser {
         if (count >= 8) return false; // "::" must compress at least one group
         // Expand: move the tail groups to the end, zero-fill between.
         int tail = count - compress_at;
-        for (int k = 0; k < tail; ++k)
+        // Backward: when "::" expands to fewer groups than the
+        // tail holds, source and destination overlap.
+        for (int k = tail - 1; k >= 0; --k)
             groups[8 - tail + k] = groups[compress_at + k];
         for (int k = compress_at; k < 8 - tail; ++k) groups[k] = 0;
         return true;
@@ -782,7 +784,8 @@ struct Parser {
         url.scheme_ = "file";
         // file://host/path, file:///path, file:/path, file:path.
         // (No Windows drive letters in this subset.)
-        if (rest.substr(0, 2) == "//" || rest.substr(0, 2) == "\\\\") {
+        if (rest.substr(0, 2) == "//" || rest.substr(0, 2) == "\\\\" ||
+            rest.substr(0, 2) == "/\\" || rest.substr(0, 2) == "\\/") {
             Result r = parse_authority_url(std::move(url), rest, true);
             if (!r) return r;
             if (r.url->path_.empty()) r.url->path_ = "/";

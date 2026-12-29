@@ -131,6 +131,9 @@ void check_url_parser() {
     expect_err("http://[::1.2.3.]/", URL::ParseError::InvalidIPv6);
     expect_err("http://[::1.2.65535.]/", URL::ParseError::InvalidIPv6);
     expect("foo:/a/..//host/x", "foo:/.//host/x");
+    expect("http://[::1:2:3:4:5:6:7]/", "http://[0:1:2:3:4:5:6:7]/");
+    expect("file:/\\host/a", "file://host/a");
+    expect("file:\\/host/a", "file://host/a");
     // Long trailing-dot host: ends-in-a-number is a single bounded
     // scan, not recursion (no quadratic work / stack exhaustion).
     {
