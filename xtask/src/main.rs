@@ -1044,7 +1044,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 137] = [
+const SERVE_OUTPUT: [&str; 138] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1153,6 +1153,7 @@ const SERVE_OUTPUT: [&str; 137] = [
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
     "akhello: LibGC Cell/Ptr/Member/NanBoxedValue ok (pre-region, no heap/collector yet)",
     "akhello: LibWeb DOM MutationType fly strings ok (generated Export.h, no DOM)",
+    "akhello: LibWebCommon PreferredColorScheme ok (generated Export.h, no CSSOM)",
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).
