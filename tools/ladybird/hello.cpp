@@ -138,6 +138,53 @@ struct AmbD : AmbB, AmbC, Clickable {}; // two AmbA subobjects
 __attribute__((noinline)) Node* make_button() { return new Button; }
 __attribute__((noinline)) Clickable* make_ambiguous() { return new AmbD; }
 
+// Source-relative casts (#141 review): the destination occurs
+// twice in the most-derived type, and only the occurrence
+// containing the actual source subobject is the result.
+struct RepB { virtual ~RepB() = default; };
+struct RepD : RepB {};
+struct RepL : RepD {};
+struct RepR : RepD {};
+struct RepWhole : RepL, RepR {};
+__attribute__((noinline)) RepWhole* make_rep() { return new RepWhole; }
+// Same shape one level up: A via L casts back to the B inside L,
+// not nullptr for the two B subobjects in D.
+struct RepA { virtual ~RepA() = default; };
+struct RepMid : RepA {};
+struct RepLeft : RepMid {};
+struct RepRight : RepMid {};
+struct RepTop : RepLeft, RepRight {};
+__attribute__((noinline)) RepTop* make_rep_top() { return new RepTop; }
+
+// Non-public paths: a private base source casts nowhere, even
+// to the most-derived type itself; but a public base of a
+// private destination still casts to that destination.
+struct PrivB { virtual ~PrivB() = default; };
+struct PrivWhole : private PrivB { PrivB* get() { return this; } };
+__attribute__((noinline)) PrivWhole* make_priv_whole() { return new PrivWhole; }
+struct PrivD : private PrivB { PrivB* get() { return this; } };
+struct PrivOuter : PrivD {};
+__attribute__((noinline)) PrivOuter* make_priv_outer() { return new PrivOuter; }
+struct PubD : PrivB {};
+struct PrivHolder : private PubD {
+    PrivB* get_b() { return this; }
+    PubD* get_d() { return this; }
+};
+__attribute__((noinline)) PrivHolder* make_priv_holder() { return new PrivHolder; }
+// Cross-cast publicness on both sides.
+struct CrossL { virtual ~CrossL() = default; };
+struct CrossR { virtual ~CrossR() = default; };
+struct CrossPrivSrc : private CrossL, public CrossR { CrossL* get() { return this; } };
+__attribute__((noinline)) CrossPrivSrc* make_cross_priv_src() { return new CrossPrivSrc; }
+struct CrossPrivDst : public CrossL, private CrossR {};
+__attribute__((noinline)) CrossPrivDst* make_cross_priv_dst() { return new CrossPrivDst; }
+// A virtual base whose subtree holds neither source nor
+// destination does not block an unrelated cross-cast; a cast
+// that would traverse it aborts loudly (not exercised here).
+struct VirtV { virtual ~VirtV() = default; };
+struct VirtWhole : CrossL, CrossR, virtual VirtV {};
+__attribute__((noinline)) VirtWhole* make_virt_whole() { return new VirtWhole; }
+
 template <typename T, typename U> bool is(U* p) { return dynamic_cast<T*>(p) != nullptr; }
 template <typename T, typename U> T* as(U* p) { return dynamic_cast<T*>(p); }
 
@@ -299,6 +346,56 @@ extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
         if (typeid(Button).before(typeid(Button))) fail("cxx: typeid before reflexive");
         delete node; // virtual destructor through base
         delete amb_click;
+    }
+    // Source-relative downcasts with repeated destinations, and
+    // non-public source/destination paths. Expected pointers are
+    // the exact subobjects, not just non-null.
+    {
+        RepWhole* whole = make_rep();
+        RepB* b = static_cast<RepL*>(whole);
+        if (dynamic_cast<RepD*>(b) != static_cast<RepD*>(static_cast<RepL*>(whole)))
+            fail("cxx: rtti repeated-target downcast wrong");
+        if (dynamic_cast<RepWhole*>(b) != whole)
+            fail("cxx: rtti repeated-target most-derived wrong");
+        if (dynamic_cast<RepR*>(b) != static_cast<RepR*>(whole))
+            fail("cxx: rtti repeated-target cross-cast wrong");
+        RepB* b_right = static_cast<RepR*>(whole);
+        if (dynamic_cast<RepD*>(b_right) != static_cast<RepD*>(static_cast<RepR*>(whole)))
+            fail("cxx: rtti repeated-target right downcast wrong");
+        delete whole;
+        RepTop* top = make_rep_top();
+        RepA* a = static_cast<RepLeft*>(top);
+        if (dynamic_cast<RepMid*>(a) != static_cast<RepMid*>(static_cast<RepLeft*>(top)))
+            fail("cxx: rtti source-relative mid downcast wrong");
+        delete top;
+        PrivWhole* priv = make_priv_whole();
+        if (dynamic_cast<PrivWhole*>(priv->get()))
+            fail("cxx: rtti private source to most-derived not null");
+        delete priv;
+        PrivOuter* outer = make_priv_outer();
+        if (dynamic_cast<PrivD*>(outer->get()) || dynamic_cast<PrivOuter*>(outer->get()))
+            fail("cxx: rtti private source in dst not null");
+        delete outer;
+        PrivHolder* holder = make_priv_holder();
+        if (dynamic_cast<PubD*>(holder->get_b()) != holder->get_d())
+            fail("cxx: rtti public source in private dst wrong");
+        if (dynamic_cast<PrivHolder*>(holder->get_b()))
+            fail("cxx: rtti source in private dst to most not null");
+        delete holder;
+        CrossPrivSrc* priv_src = make_cross_priv_src();
+        if (dynamic_cast<CrossR*>(priv_src->get()))
+            fail("cxx: rtti private source cross-cast not null");
+        delete priv_src;
+        CrossPrivDst* priv_dst = make_cross_priv_dst();
+        CrossL* cross_l = priv_dst;
+        if (dynamic_cast<CrossR*>(cross_l))
+            fail("cxx: rtti private destination cross-cast not null");
+        delete priv_dst;
+        VirtWhole* virt = make_virt_whole();
+        CrossL* virt_l = virt;
+        if (dynamic_cast<CrossR*>(virt_l) != static_cast<CrossR*>(virt))
+            fail("cxx: rtti unrelated virtual base cross-cast wrong");
+        delete virt;
     }
     std::string_view msg = "hello from C++23 on r9: vector+string_view+ctor+rtti ok\n";
     if (!msg.starts_with("hello") || msg.find("vector") == std::string_view::npos)

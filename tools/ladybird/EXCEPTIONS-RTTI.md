@@ -56,9 +56,13 @@ Provided in `cxx_runtime.cpp` / `include/typeinfo`:
   `__vmi_class_type_info` vtables, so compiler-emitted typeinfo
   objects link.
 - `__dynamic_cast`: most-derived type from the vtable
-  (offset-to-top + typeinfo), then a public/unambiguous search of
-  the inheritance graph. Downcast, upcast, cross-cast (multiple
-  inheritance), ambiguous or non-public target -> nullptr.
+  (offset-to-top + typeinfo), then a source-relative search of
+  the inheritance graph: the unique destination subobject that
+  contains the actual source subobject as a public base wins
+  (repeated destinations included), otherwise a cross-cast needs
+  a public source and a unique public destination in the
+  most-derived object. Ambiguous or non-public source or
+  destination -> nullptr; there is no most-derived shortcut.
 - Deliberate-abort stubs: `__cxa_bad_cast`, `__cxa_bad_typeid`
   (reference `dynamic_cast` failure / `typeid(*null)`),
   `__cxa_throw`, `__gxx_personality_v0`. With `-fno-exceptions`
@@ -70,10 +74,14 @@ Provided in `cxx_runtime.cpp` / `include/typeinfo`:
 
 Limits, stated:
 
-- `dynamic_cast` through a virtual base aborts with a message
-  rather than returning a wrong pointer or a wrong nullptr. No
-  upstream use today; proper handling arrives with vendored
-  libc++abi, which replaces this whole subset.
+- `dynamic_cast` that would have to traverse a virtual base to
+  decide (its subtree may contain the destination, or the
+  source's publicness is otherwise unresolved) aborts with a
+  message rather than returning a wrong pointer or a wrong
+  nullptr. A virtual base whose subtree contains neither source
+  nor destination type does not block the cast. No upstream use
+  today; proper handling arrives with vendored libc++abi, which
+  replaces this whole subset.
 - Single-threaded, like the rest of the subset: typeinfo is
   read-only after load, so RTTI itself needs no locks, but
   `__cxa_guard_*` statics are still not thread-safe. Threads/TLS
@@ -90,5 +98,7 @@ Limits, stated:
 
 Guest proof: `hello.cpp` exercises AK-shaped `is<>`/`as<>` over
 `dynamic_cast`, downcast success/failure, cross-cast between
-sibling bases, ambiguous-base nullptr, and `typeid` equality/name;
-exact output asserted in aarch64 guest smoke.
+sibling bases, ambiguous-base nullptr, repeated-destination
+source-relative downcasts, non-public source/destination paths,
+an unrelated virtual base, and `typeid` equality/name; exact
+output asserted in aarch64 guest smoke.

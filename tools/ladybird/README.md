@@ -41,9 +41,11 @@ and only this works:
   preserved.
 
 - RTTI (#141): exceptions OFF, RTTI ON — see `EXCEPTIONS-RTTI.md`.
-  `typeid`/`type_info` and `dynamic_cast` (down/cross-cast, ambiguous
-  or non-public target returns nullptr) work; AK's `is<>`/`as<>`
-  fallback needs exactly this. Virtual-base casts abort loudly.
+  `typeid`/`type_info` and `dynamic_cast` (source-relative
+  down/cross-cast, repeated destinations, ambiguous or non-public
+  source/target returns nullptr) work; AK's `is<>`/`as<>` fallback
+  needs exactly this. Casts that must traverse a virtual base
+  abort loudly.
 
 Honest limits: no exceptions (failed throwing `operator new` aborts
 with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no `<string>`, no

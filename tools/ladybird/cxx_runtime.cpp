@@ -154,33 +154,114 @@ bool ti_equal(const ClassTI* a, const ClassTI* b) {
     return name_equal(a->__name, b->__name);
 }
 
-struct CastSearch {
-    const ClassTI* dst;
-    long found_offset = 0;
-    int found_count = 0;      // distinct subobject offsets
-    bool found_public = false;
-    bool saw_virtual_edge = false;
-    bool overflow = false;
+// Source-relative __dynamic_cast search (#141 review). The result is
+// decided by where the actual source subobject sits in the
+// most-derived object, not by counting destination subobjects in
+// the whole tree:
+//
+// - If exactly one dst subobject contains the source subobject as
+//   a public base (public path from that dst occurrence down to
+//   the source at its exact offset), that dst is the result --
+//   even when dst occurs repeatedly in the most-derived type
+//   (Whole:L,R with L,R:D and D:B: a B obtained through L casts
+//   to the D inside L), and even when that dst occurrence is
+//   itself non-public in the most-derived type. Conversely
+//   dst == most-derived only succeeds when the source is a public
+//   base of it; there is no most==dst shortcut.
+// - Otherwise it is a cross-cast: the source must be a public
+//   base subobject of the most-derived object and dst must occur
+//   exactly once as a public base subobject of it. Ambiguous or
+//   non-public source/destination returns nullptr.
+//
+// A virtual-base edge cannot be followed to an offset from
+// type_info alone. Skipping one is only sound when its subtree
+// contains neither dst nor src type; if it may contain a dst
+// candidate, or the source's publicness is otherwise unresolved
+// and it may contain src, the cast aborts loudly rather than
+// returning a possibly wrong pointer or nullptr. (No virtual
+// inheritance upstream; vendored libc++abi replaces this subset.)
+struct DstOccurrence {
+    long offset;
+    bool public_in_most;
+    bool contains_src_publicly;
 };
 
+struct CastSearch {
+    const ClassTI* src;
+    const ClassTI* dst;
+    long src_offset; // source subobject offset within most-derived
+    DstOccurrence dsts[64] = {};
+    int dst_count = 0;
+    bool src_found = false;  // src type seen at src_offset
+    bool src_public = false; // ... by an all-public path
+    bool virtual_may_contain_dst = false;
+    bool virtual_may_contain_src = false;
+    bool overflow = false;
+    int visits = 0;
+};
+
+// Type-only reachability, following virtual edges too: does the
+// hierarchy under `ti` mention `target` at all?
+bool type_graph_contains(const ClassTI* ti, const ClassTI* target, int depth, CastSearch& s) {
+    if (depth > 64 || ++s.visits > 8192) { s.overflow = true; return false; }
+    if (ti_equal(ti, target)) return true;
+    switch (ti_kind(ti)) {
+    case TiKind::Class:
+        return false;
+    case TiKind::Single:
+        return type_graph_contains(reinterpret_cast<const SiTI*>(ti)->__base_type, target,
+                                   depth + 1, s);
+    case TiKind::Multiple: {
+        const auto* vmi = reinterpret_cast<const VmiTI*>(ti);
+        for (unsigned i = 0; i < vmi->__base_count; ++i)
+            if (type_graph_contains(vmi->__base_info[i].__base_type, target, depth + 1, s))
+                return true;
+        return false;
+    }
+    case TiKind::Unknown:
+        s.overflow = true;
+        return false;
+    }
+    return false;
+}
+
+// Note a skipped virtual edge to `base_type`: record whether its
+// subtree may hold a dst candidate or the source.
+void note_virtual_edge(const ClassTI* base_type, int depth, CastSearch& s) {
+    if (type_graph_contains(base_type, s.dst, depth, s)) s.virtual_may_contain_dst = true;
+    if (type_graph_contains(base_type, s.src, depth, s)) s.virtual_may_contain_src = true;
+}
+
+// Walk every subobject occurrence of the most-derived type,
+// recording dst occurrences (by offset; a polymorphic subobject
+// is never empty, so offset identifies it) and whether the
+// source subobject at src_offset is public in the most-derived
+// object. Descends into dst and src occurrences too: dst may
+// contain the source, src may contain dst.
 void cast_walk(const ClassTI* ti, long offset, bool public_path, int depth, CastSearch& s) {
-    if (depth > 64) { s.overflow = true; return; }
+    if (depth > 64 || ++s.visits > 8192) { s.overflow = true; return; }
     if (ti_equal(ti, s.dst)) {
-        if (s.found_count == 0 || s.found_offset != offset) {
-            if (s.found_count == 0) s.found_offset = offset;
-            ++s.found_count;
+        int i = 0;
+        while (i < s.dst_count && s.dsts[i].offset != offset) ++i;
+        if (i == s.dst_count) {
+            if (s.dst_count >= 64) { s.overflow = true; return; }
+            s.dsts[s.dst_count++] = {offset, public_path, false};
+        } else if (public_path) {
+            s.dsts[i].public_in_most = true;
         }
-        if (public_path) s.found_public = true;
-        return; // dst's own bases are not dst
+    }
+    if (ti_equal(ti, s.src) && offset == s.src_offset) {
+        s.src_found = true;
+        if (public_path) s.src_public = true;
     }
     switch (ti_kind(ti)) {
     case TiKind::Class:
         return;
     case TiKind::Single: {
-        const auto* si = reinterpret_cast<const SiTI*>(ti);
         // Single inheritance in the ABI is always public non-virtual
         // at offset 0 (otherwise it would be __vmi_class_type_info).
-        cast_walk(si->__base_type, offset, public_path, depth + 1, s);
+        cast_walk(reinterpret_cast<const SiTI*>(ti)->__base_type, offset, public_path,
+                  depth + 1, s);
         return;
     }
     case TiKind::Multiple: {
@@ -188,7 +269,7 @@ void cast_walk(const ClassTI* ti, long offset, bool public_path, int depth, Cast
         for (unsigned i = 0; i < vmi->__base_count; ++i) {
             long of = vmi->__base_info[i].__offset_flags;
             if (of & 1) { // virtual base: offset lives in the vtable
-                s.saw_virtual_edge = true;
+                note_virtual_edge(vmi->__base_info[i].__base_type, depth + 1, s);
                 continue;
             }
             cast_walk(vmi->__base_info[i].__base_type, offset + (of >> 8),
@@ -200,6 +281,40 @@ void cast_walk(const ClassTI* ti, long offset, bool public_path, int depth, Cast
         s.overflow = true;
         return;
     }
+}
+
+// Does a dst occurrence contain the source subobject as a public
+// base? Walk dst's own hierarchy for the src type at the exact
+// relative offset, by an all-public path from dst.
+bool contains_src_publicly(const ClassTI* ti, long offset, long rel_src_offset,
+                           bool public_path, int depth, CastSearch& s) {
+    if (depth > 64 || ++s.visits > 8192) { s.overflow = true; return false; }
+    if (public_path && offset == rel_src_offset && ti_equal(ti, s.src)) return true;
+    switch (ti_kind(ti)) {
+    case TiKind::Class:
+        return false;
+    case TiKind::Single:
+        return contains_src_publicly(reinterpret_cast<const SiTI*>(ti)->__base_type, offset,
+                                     rel_src_offset, public_path, depth + 1, s);
+    case TiKind::Multiple: {
+        const auto* vmi = reinterpret_cast<const VmiTI*>(ti);
+        for (unsigned i = 0; i < vmi->__base_count; ++i) {
+            long of = vmi->__base_info[i].__offset_flags;
+            if (of & 1) {
+                note_virtual_edge(vmi->__base_info[i].__base_type, depth + 1, s);
+                continue;
+            }
+            if (contains_src_publicly(vmi->__base_info[i].__base_type, offset + (of >> 8),
+                                      rel_src_offset, public_path && (of & 2), depth + 1, s))
+                return true;
+        }
+        return false;
+    }
+    case TiKind::Unknown:
+        s.overflow = true;
+        return false;
+    }
+    return false;
 }
 
 } // namespace
@@ -240,8 +355,9 @@ extern "C" void* __dynamic_cast(const void* sub, const ClassTI* src, const Class
     if (ti_equal(src, dst)) return const_cast<void*>(sub);
     // src2dst_offset is the offset of the src subobject within dst
     // (-1 unknown, -2 src is not a public base of dst). It is only a
-    // hint: a downcast with offset 0 still fails when the most-derived
-    // type is a sibling, so the search below always runs.
+    // hint: it says nothing about which dst occurrence in the
+    // most-derived object contains this source, or about public
+    // paths, so the source-relative search below always runs.
     (void)src2dst_offset;
     // Most-derived object via the vtable: [-2] offset-to-top,
     // [-1] most-derived typeinfo.
@@ -249,15 +365,41 @@ extern "C" void* __dynamic_cast(const void* sub, const ClassTI* src, const Class
     long offset_to_top = reinterpret_cast<const long*>(vtable)[-2];
     const auto* most = reinterpret_cast<const ClassTI* const*>(vtable)[-1];
     char* top = const_cast<char*>(static_cast<const char*>(sub)) + offset_to_top;
-    if (ti_equal(most, dst)) return top;
-    CastSearch s{dst};
+    CastSearch s{src, dst, static_cast<const char*>(sub) - top};
     cast_walk(most, 0, true, 0, s);
+    for (int i = 0; i < s.dst_count; ++i)
+        s.dsts[i].contains_src_publicly =
+            contains_src_publicly(dst, 0, s.src_offset - s.dsts[i].offset, true, 0, s);
     if (s.overflow)
         abort_with("dynamic_cast: unknown type_info kind or hierarchy too deep\n");
-    if (s.found_count == 1 && s.found_public) return top + s.found_offset;
-    if (s.found_count == 0 && s.saw_virtual_edge)
+    int containing = 0;
+    long containing_offset = 0;
+    for (int i = 0; i < s.dst_count; ++i)
+        if (s.dsts[i].contains_src_publicly) {
+            ++containing;
+            containing_offset = s.dsts[i].offset;
+        }
+    if (containing > 1) return nullptr; // ambiguous even source-relative
+    if (s.virtual_may_contain_dst)
         abort_with("dynamic_cast: through virtual base not supported yet (see EXCEPTIONS-RTTI.md)\n");
-    return nullptr; // not a base, ambiguous, or non-public
+    if (containing == 1) return top + containing_offset;
+    // Cross-cast: source public in the most-derived object, and a
+    // unique public dst subobject of it.
+    if (!s.src_public) {
+        if (s.virtual_may_contain_src)
+            abort_with(
+                "dynamic_cast: through virtual base not supported yet (see EXCEPTIONS-RTTI.md)\n");
+        return nullptr;
+    }
+    int public_dsts = 0;
+    long public_offset = 0;
+    for (int i = 0; i < s.dst_count; ++i)
+        if (s.dsts[i].public_in_most) {
+            ++public_dsts;
+            public_offset = s.dsts[i].offset;
+        }
+    if (public_dsts == 1) return top + public_offset;
+    return nullptr; // absent, ambiguous, or non-public destination
 }
 
 // Deliberate-abort paths (#141): with -fno-exceptions the compiler
