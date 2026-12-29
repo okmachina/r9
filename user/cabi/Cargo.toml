@@ -6,6 +6,9 @@ version = "0.1.0"
 edition = "2024"
 default-target = "aarch64-unknown-none"
 
+[features]
+guest-test = []
+
 [lib]
 crate-type = ["staticlib"]
 

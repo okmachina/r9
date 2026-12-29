@@ -1,9 +1,8 @@
 //! The shell's logic, apart from its system calls, so that it can be tested
 //! on the host: splitting a command into words as rc's lexer does, and
 //! finding the file to exec as rc's searchpath does, and where a `cd`
-//! goes.  Neither touches the
-//! heap, which never frees, since the shell reads commands until the end of
-//! its input.  The shell's variables are here too, a table the parser
+//! goes. These operations avoid heap allocations across the shell's input.
+//! The shell's variables are here too, a table the parser
 //! expands from: it is a cache of the process's environment, /env, which
 //! the shell reloads before parsing each job and writes assignments
 //! through to, as rc's variables live in its environment group.

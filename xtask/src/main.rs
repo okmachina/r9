@@ -1446,6 +1446,11 @@ impl SmokeStep {
                 "the serve round-trip isn't right".to_string()
             })
         } else if !before(
+            "cabi: shared Rust/C/C++ heap ok",
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+        ) {
+            Some("the shared native heap smoke did not complete".to_string())
+        } else if !before(
             "cabi: C++ string, stdio, math and native monotonic clock ok",
             "cabismoke: exited",
         ) || !before("cabismoke: exited", SHELL_OUTPUT[0])
@@ -1468,6 +1473,7 @@ impl SmokeStep {
                         "external browser fixture: ok (mounted /net/dns, external HTTP, body/title/event/history)"
                     );
                 }
+                println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("C ABI guest smoke: ok (C++ caller, native Plan 9 clock and stdio)");
                 println!("smoke test: ok");
                 Ok(())
@@ -1792,6 +1798,9 @@ impl ClippyStep {
         // The user crates are aarch64 programs, linted with the aarch64 kernel.
         if self.arch != Arch::Aarch64 {
             exclude_user(&mut cmd);
+        } else {
+            // Include the fixture-only Rust cross-ABI heap probe in lint.
+            cmd.arg("--features").arg("r9-cabi/guest-test");
         }
         if self.semihosting {
             cmd.arg("--features").arg("aarch64/semihosting");
@@ -1990,7 +1999,7 @@ fn build_user(arch: Arch, profile: Profile, verbose: bool) -> Result<Option<Path
         cmd.arg("--package").arg(p);
     }
     if arch == Arch::Aarch64 {
-        cmd.arg("--package").arg("r9-cabi");
+        cmd.arg("--package").arg("r9-cabi").arg("--features").arg("r9-cabi/guest-test");
     }
     cmd.arg("--target").arg(target);
     if profile == Profile::Release {

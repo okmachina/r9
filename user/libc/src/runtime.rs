@@ -3,9 +3,13 @@
 
 use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char};
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FSTAT, FWSTAT, MOUNT, OPEN,
@@ -278,9 +282,9 @@ pub fn fork() -> i32 {
 }
 
 /// Replace this process's program with the file `name`, run with `argv`, as
-/// Plan 9's exec.  It returns only on failure, with -1.  The array of
-/// pointers it passes is on the heap, which never frees, so a failed exec
-/// leaves it there: a caller execs in a child that exits when it fails.
+/// Plan 9's exec. It returns only on failure, with -1. The temporary
+/// argv pointer array is released by Vec on failure; on success the
+/// whole previous address space is replaced.
 pub fn exec(name: &CStr, argv: &[&CStr]) -> i32 {
     let mut ptrs: Vec<*const c_char> = argv.iter().map(|a| a.as_ptr()).collect();
     ptrs.push(core::ptr::null());
@@ -383,49 +387,163 @@ fn bloc() -> usize {
     }
 }
 
-/// Set the break to `p`, rounded up to 8 bytes, as Plan 9's brk.  Return 0, or
-/// -1 if it couldn't be set.
+/// Set the break to `p`, rounded up to 8 bytes, as Plan 9's brk.
+/// Refuse to shrink through the heap's owned arenas.
 pub fn brk(p: usize) -> i32 {
-    let bl = p.next_multiple_of(8);
-    if brk_(bl) < 0 {
-        return -1;
-    }
-    BLOC.store(bl, Ordering::Relaxed);
-    0
+    HEAP.with(|state| {
+        let Some(bl) = align_up(p, 8) else { return -1 };
+        if bl < state.managed_end || brk_(bl) < 0 {
+            return -1;
+        }
+        BLOC.store(bl, Ordering::Relaxed);
+        0
+    })
 }
 
-/// Grow the break by `n` bytes, from the current break rounded up to 8 bytes,
-/// as Plan 9's sbrk.  Return the start of the new memory, or None.
-pub fn sbrk(n: usize) -> Option<*mut u8> {
-    let bl = bloc().next_multiple_of(8);
-    if brk_(bl.checked_add(n)?) < 0 {
+/// The serialized low-level break operation. Call only while holding the
+/// allocator lock; on failure the old break is unchanged.
+fn sbrk_locked(n: usize) -> Option<*mut u8> {
+    let bl = align_up(bloc(), 8)?;
+    let next = bl.checked_add(n)?;
+    if brk_(next) < 0 {
         return None;
     }
-    BLOC.store(bl + n, Ordering::Relaxed);
-    Some(bl as *mut u8)
+    BLOC.store(next, Ordering::Relaxed);
+    Some(ptr::with_exposed_provenance_mut(bl))
 }
 
-/// The heap: memory from sbrk, which is never freed.
-struct Brk;
+/// Grow the break by `n` bytes. Explicit sbrk regions remain outside the
+/// managed heap; the same lock serializes them with heap arena growth.
+pub fn sbrk(n: usize) -> Option<*mut u8> {
+    HEAP.with(|_| sbrk_locked(n))
+}
 
-// SAFETY: alloc returns new memory from sbrk, aligned as asked, which no
-// other allocation overlaps.
-unsafe impl GlobalAlloc for Brk {
+struct HeapState {
+    pool: Heap,
+    /// Manual brk cannot unmap any previously donated heap arena.
+    managed_end: usize,
+}
+
+impl HeapState {
+    fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        if let Some(data) = self.pool.allocate(layout) {
+            return Some(data);
+        }
+        let size = align_up(Heap::arena_size(layout)?, 4096)?;
+        let start = align_up(bloc(), 8)?;
+        let base = align_up(start, ALIGN)?;
+        let pad = base.checked_sub(start)?;
+        let region_end = base.checked_add(size)?;
+        sbrk_locked(size.checked_add(pad)?)?;
+        self.managed_end = region_end;
+        // SAFETY: successful sbrk maps the aligned new region exclusively
+        // for this pool. Neither metadata nor growth calls the Rust heap.
+        unsafe { self.pool.add_region(ptr::with_exposed_provenance_mut(base), size) };
+        self.pool.allocate(layout)
+    }
+}
+
+struct UserHeap {
+    locked: AtomicBool,
+    state: UnsafeCell<HeapState>,
+}
+
+// SAFETY: all state access (and native break changes) is serialized by
+// the non-allocating lock. The r9 syscall returns before the lock releases.
+unsafe impl Sync for UserHeap {}
+
+struct Unlock<'a>(&'a AtomicBool);
+
+impl Drop for Unlock<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl UserHeap {
+    fn with<T>(&self, f: impl FnOnce(&mut HeapState) -> T) -> T {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let _unlock = Unlock(&self.locked);
+        // SAFETY: this guard holds the sole mutable access to the state.
+        f(unsafe { &mut *self.state.get() })
+    }
+}
+
+/// Allocate through the same native user heap used by Rust's GlobalAlloc.
+/// The caller owns the returned block and can release it with heap_release.
+pub fn heap_allocate(layout: Layout) -> Option<NonNull<u8>> {
+    HEAP.with(|state| state.allocate(layout))
+}
+
+/// # Safety
+/// data is a live allocation from this heap, with no outstanding references
+/// after release.
+pub unsafe fn heap_release(data: NonNull<u8>) {
+    HEAP.with(|state| {
+        // SAFETY: ownership supplied by caller, access serialized.
+        unsafe { state.pool.release(data) }
+    });
+}
+
+/// Allocate a replacement, copy the common requested byte range, and free
+/// the old block only after success. Failure preserves the original block.
+///
+/// # Safety
+/// data is a live allocation from this heap, exclusively owned by caller.
+/// On success it must no longer be used.
+pub unsafe fn heap_reallocate(data: NonNull<u8>, layout: Layout) -> Option<NonNull<u8>> {
+    HEAP.with(|state| {
+        // SAFETY: data is still a live allocation, with its original size.
+        let old_size = unsafe { Heap::requested(data) };
+        let replacement = state.allocate(layout)?;
+        // SAFETY: two distinct live allocations; both are at least this
+        // long. Raw copy preserves any uninitialized object padding.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                replacement.as_ptr(),
+                old_size.min(layout.size()),
+            );
+            state.pool.release(data);
+        }
+        Some(replacement)
+    })
+}
+
+// SAFETY: heap_allocate returns disjoint aligned live blocks; release and
+// reallocate use the allocation's own size metadata under the same lock.
+unsafe impl GlobalAlloc for UserHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let start = bloc().next_multiple_of(8);
-        let pad = start.next_multiple_of(layout.align()) - start;
-        match sbrk(pad + layout.size()) {
-            // SAFETY: the pad bytes are within what sbrk returned.
-            Some(p) => unsafe { p.add(pad) },
-            None => core::ptr::null_mut(),
+        heap_allocate(layout).map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
+    unsafe fn dealloc(&self, data: *mut u8, _layout: Layout) {
+        if let Some(data) = NonNull::new(data) {
+            unsafe { heap_release(data) };
         }
     }
 
-    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+    unsafe fn realloc(&self, data: *mut u8, old: Layout, size: usize) -> *mut u8 {
+        let (Some(data), Ok(layout)) =
+            (NonNull::new(data), Layout::from_size_align(size, old.align()))
+        else {
+            return ptr::null_mut();
+        };
+        unsafe { heap_reallocate(data, layout) }.map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
 }
 
 #[global_allocator]
-static HEAP: Brk = Brk;
+static HEAP: UserHeap = UserHeap {
+    locked: AtomicBool::new(false),
+    state: UnsafeCell::new(HeapState { pool: Heap::new(), managed_end: 0 }),
+};
 
 /// Formatted output to a file descriptor, through a buffer.
 struct Out {
