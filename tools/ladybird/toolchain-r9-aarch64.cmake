@@ -15,7 +15,10 @@ set(CMAKE_CXX_COMPILER ${R9_CLANG})
 set(CMAKE_CXX_COMPILER_ARG1 --driver-mode=g++)
 
 set(R9_TARGET_TRIPLE aarch64-unknown-none)
-set(R9_COMMON_FLAGS "--target=${R9_TARGET_TRIPLE} -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector")
+# Exceptions OFF, RTTI ON: the Ladybird decision (#141,
+# EXCEPTIONS-RTTI.md). Upstream builds -fno-exceptions and relies on
+# dynamic_cast in AK/TypeCasts.h, so -fno-rtti would break real AK.
+set(R9_COMMON_FLAGS "--target=${R9_TARGET_TRIPLE} -ffreestanding -fno-exceptions -frtti -fno-stack-protector")
 set(CMAKE_C_FLAGS_INIT ${R9_COMMON_FLAGS})
 set(CMAKE_CXX_FLAGS_INIT ${R9_COMMON_FLAGS})
 set(CMAKE_EXE_LINKER_FLAGS_INIT

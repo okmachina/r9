@@ -1095,7 +1095,7 @@ const SERVE_OUTPUT: [&str; 115] = [
     "% unmount /proc",
     "% cxxhello",
     "cxxhello: shared heap cross-reuse ok",
-    "hello from C++23 on r9: vector+string_view+ctor ok",
+    "hello from C++23 on r9: vector+string_view+ctor+rtti ok",
     "cxxhello: atexit destructors ok",
     "cxxhello: shared C/C++ atexit order ok",
     "% exportfs boot /bin &",

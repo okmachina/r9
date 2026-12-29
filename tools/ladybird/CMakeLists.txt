@@ -14,7 +14,10 @@ endif()
 
 # Freestanding C++ subset headers (#125): hand-written for r9, not
 # libc++. -nostdinc++ so only these are visible; what works is listed
-# in README.md. C headers come only from the r9 C ABI (cabi/include)
+# in README.md. Exceptions OFF, RTTI ON (#141, EXCEPTIONS-RTTI.md);
+# repeated in compile options below so a build bypassing the
+# toolchain still gets -fno-exceptions -frtti, not defaults.
+# C headers come only from the r9 C ABI (cabi/include)
 # plus clang's freestanding resource headers: -nostdinc keeps the
 # host's libc headers out, as in cabi/build-smoke.sh.
 execute_process(COMMAND ${CMAKE_CXX_COMPILER} -print-resource-dir
@@ -24,5 +27,5 @@ target_include_directories(hello PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(hello PRIVATE -nostdinc -nostdinc++
-    -isystem ${R9_CLANG_RESOURCE}/include -Wall -Wextra -Werror)
+    -isystem ${R9_CLANG_RESOURCE}/include -fno-exceptions -frtti -Wall -Wextra -Werror)
 target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})

@@ -1,0 +1,46 @@
+// Minimal <typeinfo> for the r9 freestanding C++ subset (#141).
+// RTTI is ON for Ladybird on r9 (AK/TypeCasts.h falls back to
+// dynamic_cast); exceptions are OFF, so bad_cast/bad_typeid are
+// declared for type completeness but their throw paths abort in
+// __cxa_bad_cast/__cxa_bad_typeid. See ../EXCEPTIONS-RTTI.md.
+// Layout matches the Itanium ABI __class_type_info (vptr, name) so
+// compiler-emitted typeinfo objects work through these methods.
+// — Muse (ok machina)
+#pragma once
+
+#include <cstddef>
+
+namespace std {
+
+class type_info {
+public:
+    virtual ~type_info();
+    const char* name() const noexcept;
+    bool before(const type_info& other) const noexcept;
+    std::size_t hash_code() const noexcept;
+    bool operator==(const type_info& other) const noexcept;
+    bool operator!=(const type_info& other) const noexcept {
+        return !(*this == other);
+    }
+    type_info(const type_info&) = delete;
+    type_info& operator=(const type_info&) = delete;
+
+private:
+    const char* __name;
+};
+
+class bad_cast {
+public:
+    bad_cast() noexcept;
+    virtual ~bad_cast();
+    virtual const char* what() const noexcept;
+};
+
+class bad_typeid {
+public:
+    bad_typeid() noexcept;
+    virtual ~bad_typeid();
+    virtual const char* what() const noexcept;
+};
+
+} // namespace std

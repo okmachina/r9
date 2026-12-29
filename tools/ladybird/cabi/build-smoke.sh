@@ -8,7 +8,7 @@ archive=$1
 out=$2
 clang=${R9_CLANG:-clang++}
 "$clang" --target=aarch64-unknown-none -ffreestanding -std=c++23 \
-    -fno-exceptions -fno-rtti -fno-stack-protector -fno-builtin -O2 \
+    -fno-exceptions -frtti -fno-stack-protector -fno-builtin -O2 \
     -Wall -Wextra -Werror -nostdinc -isystem "$("$clang" -print-resource-dir)/include" \
     -I "$here/include" -I "$here/../include" -nostdlib \
     -static -fuse-ld=lld -Wl,-m,aarch64elf -Wl,-zmax-page-size=4096 \

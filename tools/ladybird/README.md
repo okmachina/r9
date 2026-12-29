@@ -17,7 +17,8 @@ and only this works:
 
 - Headers: `<cstddef>`, `<cstdint>`, `<utility>` (move/forward/swap),
   `<new>`, `<string_view>` (basic_string_view<char>), `<vector>`
-  (contiguous, geometric growth, move semantics; no allocator param).
+  (contiguous, geometric growth, move semantics; no allocator param),
+  `<typeinfo>`.
 - Runtime: `.init_array` global constructors and `__cxa_atexit`
   destructors use the native 128-entry shared C/C++ exit registry,
   composed into r9-libc's one `_start` via weak
@@ -39,9 +40,15 @@ and only this works:
   aliased `push_back(v[0])`/`emplace_back` across growth is
   preserved.
 
+- RTTI (#141): exceptions OFF, RTTI ON — see `EXCEPTIONS-RTTI.md`.
+  `typeid`/`type_info` and `dynamic_cast` (source-relative
+  down/cross-cast, repeated destinations, ambiguous or non-public
+  source/target returns nullptr) work; AK's `is<>`/`as<>` fallback
+  needs exactly this. Casts that must traverse a virtual base
+  abort loudly.
+
 Honest limits: no exceptions (failed throwing `operator new` aborts
-with a message, no `std::bad_alloc`; nothrow returns nullptr), no
-RTTI, no threads or thread-safe statics, no `<string>`, no
+with a message, no `std::bad_alloc`; nothrow returns nullptr), no threads or thread-safe statics, no `<string>`, no
 iostreams, no locale, no filesystem. A C++ main's int return value
 is not propagated yet (returning main exits success after
 destructors; `exit`/`_Exit` composition is #140, and calling them
