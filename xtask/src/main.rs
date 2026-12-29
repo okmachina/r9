@@ -1069,7 +1069,7 @@ const SERVE_OUTPUT: [&str; 107] = [
     "r9 fixture",
     "Fetched through /net.",
     "% cat /proc/tabs/1/url",
-    "http://fixture.r9.test/?from=redirect",
+    "http://fixture.r9.test?from=redirect",
     "% fixture fid-access",
     "mounted OWRITE read: inappropriate use of fd",
     "mounted OREAD write: inappropriate use of fd",
