@@ -9,7 +9,10 @@ mod mixed;
 mod env;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod exit;
-#[cfg(any(test, target_os = "none", target_os = "r9"))]
+// The POSIX fd surface is for the none-target C++ guests
+// (akhello/cabismoke); the r9 std lane has std's own file I/O
+// and must not carry it as dead code.
+#[cfg(any(test, target_os = "none"))]
 mod fd;
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native;
