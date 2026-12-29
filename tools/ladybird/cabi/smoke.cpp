@@ -22,6 +22,7 @@ extern "C" bool r9_fd_test_wait(int);
 extern "C" int r9_fd_test_exec_cloexec(int, int);
 extern "C" [[noreturn]] void r9_fd_test_exit();
 extern "C" int r9_secure_random(void*, size_t);
+extern "C" int r9_fd_test_pipe(int*, int*);
 
 namespace {
 [[noreturn]] void fail(const char* detail) {
@@ -432,6 +433,22 @@ void fd_flags_test() {
     check(write(fd, "cabi: append console setfl write ok\n", 36) == 36,
           "append console setfl write");
     check(close(fd) == 0, "append console setfl close");
+    // Append on a pipe likewise: F_SETFL succeeds and the
+    // write lands without a seek, read back whole.
+    {
+        int pipe_read = -1;
+        int pipe_write = -1;
+        check(r9_fd_test_pipe(&pipe_read, &pipe_write) == 0 && pipe_read >= 3 &&
+                  pipe_write >= 3,
+              "append pipe create");
+        check(fcntl(pipe_write, F_SETFL, O_APPEND) == 0, "append pipe setfl");
+        check(write(pipe_write, "pipe-append", 11) == 11, "append pipe write");
+        char pipe_bytes[16] = {};
+        check(read(pipe_read, pipe_bytes, sizeof pipe_bytes) == 11 &&
+                  memcmp(pipe_bytes, "pipe-append", 11) == 0,
+              "append pipe read back");
+        check(close(pipe_read) == 0 && close(pipe_write) == 0, "append pipe close");
+    }
     // Create-with-CLOEXEC then exec: the child creates a new
     // file O_CLOEXEC (the creation path that used to drop
     // OCEXEC), opens the sentinel without it as a control, and

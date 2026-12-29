@@ -385,16 +385,16 @@ mod native {
     }
 
     /// Whether an append write on `fd` must seek to the live
-    /// end first: only seekable regular trees (boot, env and
-    /// mounted files, whose length fstat reports). On a
-    /// console, pipe or other nonseekable device append is
-    /// already the semantics — every write lands at the end
-    /// — so seeking would only fail the write (the console
-    /// has no stat to seek by). Unknown descriptors seek, so
-    /// a real seek failure is reported, not masked.
+    /// end first. Only the verified offset-ignoring streams
+    /// skip it: console ('c') and pipe ('|'), where append
+    /// is already the semantics — every write lands at the
+    /// end — and seeking would only fail the write (the
+    /// console has no stat to seek by). Every other device,
+    /// classified or not, seeks and reports a real seek
+    /// failure rather than masking it.
     pub fn append_needs_seek(fd: c_int) -> bool {
         match dup_info(fd) {
-            Some((_, dev, _)) => dev == b'/' as u16 || dev == b'e' as u16 || dev == b'M' as u16,
+            Some((_, dev, _)) => dev != b'c' as u16 && dev != b'|' as u16,
             None => true,
         }
     }

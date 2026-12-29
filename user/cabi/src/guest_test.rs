@@ -84,3 +84,24 @@ extern "C" fn r9_fd_test_exec_cloexec(cloexec_fd: i32, control_fd: i32) -> i32 {
 extern "C" fn r9_fd_test_exit() -> ! {
     libc::exits("")
 }
+
+/// A native pipe for the append regression: no incomplete
+/// POSIX pipe() in the production C library, same reason as
+/// the fork/exec hooks above. Writes the read and write
+/// descriptors through the out pointers, 0 on success.
+///
+/// # Safety
+/// Both pointers are writable ints.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_fd_test_pipe(read_fd: *mut i32, write_fd: *mut i32) -> i32 {
+    let mut fds = [-1; 2];
+    if libc::pipe(&mut fds) < 0 {
+        return -1;
+    }
+    // SAFETY: caller contract above.
+    unsafe {
+        read_fd.write(fds[0]);
+        write_fd.write(fds[1]);
+    }
+    0
+}
