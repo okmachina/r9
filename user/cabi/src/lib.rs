@@ -4,6 +4,10 @@
 
 #[cfg(any(test, target_os = "none"))]
 mod clock;
+#[cfg(any(test, target_os = "none"))]
+mod env;
+#[cfg(any(test, target_os = "none"))]
+mod exit;
 #[cfg(target_os = "none")]
 mod native;
 #[cfg(any(test, target_os = "none"))]

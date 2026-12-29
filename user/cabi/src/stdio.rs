@@ -49,8 +49,29 @@ fn missing_error(error: &[u8]) -> bool {
 }
 
 #[cfg(target_os = "none")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PathState {
+    Present,
+    Missing,
+    Unknown,
+}
+
+#[cfg(target_os = "none")]
+pub(super) fn path_state(path: &core::ffi::CStr) -> PathState {
+    let mut stat = [0; 8192];
+    if libc::stat(path, &mut stat) >= 0 {
+        return PathState::Present;
+    }
+    // Do not mistake a failed or inaccessible stat for absence.
+    let mut error = [0; libc::ERRMAX];
+    libc::rerrstr(&mut error);
+    let n = error.iter().position(|&b| b == 0).unwrap_or(error.len());
+    if missing_error(&error[..n]) { PathState::Missing } else { PathState::Unknown }
+}
+
+#[cfg(target_os = "none")]
 mod native {
-    use super::{Mode, missing_error, open_or_create};
+    use super::{Mode, PathState, open_or_create, path_state};
     use crate::native::{EBADF, EINVAL, EIO, EMFILE, EOVERFLOW, set_errno};
     use core::ffi::{CStr, c_char, c_int, c_long, c_void};
     use core::ptr;
@@ -136,18 +157,7 @@ mod native {
         open_or_create(
             mode,
             || libc::open(path, flags),
-            || {
-                let mut stat = [0; 8192];
-                if libc::stat(path, &mut stat) >= 0 {
-                    return false;
-                }
-                // Distinguish confirmed absence from permission/I/O
-                // failure. Never fall back merely because open failed.
-                let mut error = [0; libc::ERRMAX];
-                libc::rerrstr(&mut error);
-                let n = error.iter().position(|&b| b == 0).unwrap_or(error.len());
-                missing_error(&error[..n])
-            },
+            || path_state(path) == PathState::Missing,
             || libc::create(path, access, 0o666),
         )
     }

@@ -56,4 +56,5 @@ confirmed missing native stat, never permission/I/O failure or an existing
 file; this prevents an append/update from truncating a pre-existing file.
 Check-then-create is not atomic across arbitrary remote 9P servers.
 Native syscall failures map coarsely to EIO. C thread/TLS, signal-handler
-reentrancy, getenv/setenv and common C/C++ atexit remain follow-ups.
+reentrancy remain follow-ups. See [native environment and exit](user-env-exit.md)
+for getenv/setenv and common C/C++ atexit.

@@ -50,20 +50,11 @@ void* alloc(std::size_t n, std::size_t align) noexcept {
 
 void dealloc(void* p) noexcept { free(p); } // free(nullptr) is a no-op
 
-// --- __cxa_atexit registry ---------------------------------------------
-struct AtExit { void (*fn)(void*); void* arg; };
-AtExit g_atexit[64];
-std::size_t g_atexit_n = 0;
-
+// C and C++ share the native C ABI exit registry. Keep only the
+// Itanium ABI DSO handle here; __cxa_atexit / __cxa_finalize are in Rust.
 } // namespace
 
 extern "C" void* __dso_handle = nullptr;
-
-extern "C" int __cxa_atexit(void (*fn)(void*), void* arg, void*) {
-    if (g_atexit_n >= 64) return -1;
-    g_atexit[g_atexit_n++] = {fn, arg};
-    return 0;
-}
 
 extern "C" void __cxa_pure_virtual() { abort_with("pure virtual call\n"); }
 
@@ -126,8 +117,5 @@ extern "C" void r9_cxx_init() {
 }
 
 extern "C" void r9_cxx_fini() {
-    while (g_atexit_n) {
-        AtExit e = g_atexit[--g_atexit_n];
-        e.fn(e.arg);
-    }
+    __cxa_finalize(nullptr);
 }

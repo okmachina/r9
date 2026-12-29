@@ -38,7 +38,7 @@ script and lld, never the host's libc or C++ runtime.
 | `string.h` | `memcpy`, `memmove`, `memset`, `memcmp` (Rust compiler-builtins); `memchr`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strerror` |
 | `stdio.h` | Opaque inherited streams plus `fopen`/`fclose`, `fread`/`fwrite`, `fgetc`/`getchar`, `fputs`, `fputc`, `puts`, `putchar`, `feof`/`ferror`/`clearerr`, `fileno`, `fflush`, `fseek`/`ftell`/`rewind`, `remove`. Unbuffered native I/O, complete items, separate EOF/error and checked counts; see [native file stdio](../../../docs/user-stdio.md). |
 | `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `ENOMEM`, `EINVAL`, `EMFILE`, `ENOSYS`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
-| `stdlib.h` | Immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); no ISO C `exit` or atexit behavior. |
+| `stdlib.h` | Immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); `getenv`/`setenv` over native `/env`, shared `atexit`/`__cxa_atexit`/`__cxa_finalize` and `exit` (see [native environment and exit](../../../docs/user-env-exit.md)). |
 | `math.h` | `sqrt`, `modf` over existing Rust math, including signed zero/infinity/NaN adaptation; compiler classification macros. Not a libm. No errno/fenv math signaling. |
 | `time.h` | `clock_gettime(CLOCK_MONOTONIC)` reads one native clock snapshot and computes normalized seconds/nanoseconds from count/frequency, not adjustable wall-time fields. `CLOCK_REALTIME` explicitly returns ENOSYS until UTC is trustworthy; unknown IDs EINVAL. |
 | `unistd.h`, `sys/types.h` | `sysconf(_SC_PAGESIZE)` is r9's 4096-byte user ELF page size; all other selectors fail EINVAL. `ssize_t` only. |
@@ -75,6 +75,8 @@ too: it calls the production C++ runtime's weak init/fini hooks
 (`../cxx_runtime.cpp`, linked into both `cxxhello` and this smoke)
 around `main`, and operator new/delete forward to this archive's
 malloc family on the shared heap — no second startup or C++ heap.
-Exceptions, constructors, TLS, POSIX sockets, general libc++, full Lagom,
+The native exit registry is shared with the C++ runtime; actual compiler
+constructors/destructors and C callbacks are checked together.
+Exceptions, TLS, POSIX sockets, general libc++, full Lagom,
 LibWeb and rendering are not claimed by this slice. Networking remains
 native `/net` and mounted DNS.

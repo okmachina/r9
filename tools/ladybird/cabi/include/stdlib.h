@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Native shared C/Rust allocation. No atexit support yet. */
+ * Native shared C/Rust allocation, environment and exit registration. */
 #ifndef R9_CABI_STDLIB_H
 #define R9_CABI_STDLIB_H
 #include <stddef.h>
@@ -14,6 +14,12 @@ void* realloc(void*, size_t);
 void* aligned_alloc(size_t, size_t);
 void free(void*);
 __attribute__((noreturn)) void abort(void);
+char* getenv(const char*);
+int setenv(const char*, const char*, int);
+int atexit(void (*)(void));
+int __cxa_atexit(void (*)(void*), void*, void*);
+void __cxa_finalize(void*);
+__attribute__((noreturn)) void exit(int);
 __attribute__((noreturn)) void _Exit(int);
 #ifdef __cplusplus
 }
