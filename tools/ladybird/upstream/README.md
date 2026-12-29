@@ -112,3 +112,43 @@ freestanding C++ headers `<concepts>`, `<limits>`, `<bit>`,
 wrapper headers. `akhello` guest proof now covers AK::String,
 StringBuilder, Utf8View and AK::Format (`String::formatted` with
 zmij float output), asserted in aarch64 smoke.
+
+## LibCore file-IO closure (#179)
+
+11 files under `LibCore/`, byte-identical to the pinned commit
+(verified by `cmp` against the pin): `File.h/.cpp`,
+`FilePosix.cpp`, `Handle.h/.cpp`, `ElapsedTimer.h/.cpp`,
+`System.h`, `AddressInfoVector.h`, `Forward.h`, and upstream
+`CMakeLists.txt` for provenance. Plus 8 more AK files the closure
+needs, also byte-identical: `BufferedStream.h`, `CircularBuffer.h`,
+`NonnullOwnPtr.h`, `OwnPtr.h`, `Random.h`, `RefCounted.h`,
+`Stream.cpp`, `CircularBuffer.cpp`. Same BSD-2-Clause licence as above.
+
+What runs: pinned upstream `Core::File` (open/read/write/seek/
+tell/stat/truncate/append/create_temporary/read_until_eof,
+`InputBufferedFile` line reads, `open_regular_file_or_directory`)
+and `Core::ElapsedTimer`, in the `akhello` aarch64 guest proof,
+asserted in xtask. There is no `Core::IODevice` at this pin; the
+stream abstraction is `AK::Stream`/`SeekableStream`, which `File`
+implements.
+
+The substrate is real Plan 9 fds, not a FILE* table: r9-cabi
+gained a POSIX-shaped fd surface (`user/cabi/src/fd.rs`:
+open/create/read/write/close/lseek/dup/stat/fstat/ftruncate/
+unlink/usleep/fcntl over the Plan 9 syscalls, Dir records parsed
+for struct stat, fwstat length for truncate). `write(2)` moved
+there from ak_shim.cpp's stdout/stderr-only version.
+
+Hand-written and labelled in `tools/ladybird/libcore_shim/`:
+`libcore_shim.cpp` implements the `Core::System` subset
+File/Handle link against (upstream `LibCore/System.cpp` is not
+vendored: it wraps sockets/spawn/mmap/poll/signals in POSIX
+shape, and r9's are /net files, rfork/exec, waitread), `flock`
+failing ENOSYS, and a non-cryptographic `AK::fill_with_random`
+(upstream `AK/Random.cpp` static_asserts on an unknown OS; no
+random device yet, #174 — temp-file names only, never secrets).
+Its headers are the POSIX-shaped declarations `LibCore/System.h`
+includes (fcntl/signal/poll/netdb/spawn/termios/…), each stating
+what is and is not implemented; `LibCore/Export.h` there stands
+in for CMake's `generate_export_header` on a static target.
+Exact gaps: `GAPS.md`, #179 update.

@@ -191,3 +191,59 @@ nothing). Headlines, so this file stays the one gap list:
 - C++ LibUnicode links ICU (`i18n/uc/data`) and `LibJSHeaders`
   drags it into every JS process: Intl is the largest external
   dependency in the graph and is undecided, not stubbed.
+
+
+## Update (#179): LibCore File/ElapsedTimer closed, EventLoop open
+
+Pinned upstream `Core::File`, `Core::Handle` and
+`Core::ElapsedTimer` build and run in the aarch64 guest over
+r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
+
+- Event loop: `Core::EventLoop`/`EventLoopImplementationUnix`
+  (poll, Notifier, Timer, ThreadEventQueue, Promise) is not
+  vendored. `Core::System::poll` is declared (System.h) but not
+  linkable; the r9 mapping is waitread/helper procs (#151, #167),
+  and that slice is Dot's next piece (see #179's follow-up issue).
+  ElapsedTimer + `System::sleep_ms` are the timer pieces that run.
+- `LibCore/System.cpp` is not vendored; `libcore_shim.cpp`
+  implements only the System subset File/Handle need (open,
+  openat, close, read, write, lseek, ftruncate, stat, lstat,
+  fstat, fstatat, dup, set_socket_blocking, getpid, sleep_ms).
+  Declared in System.h but not linkable: sockets and getaddrinfo
+  (/net + ndb/dns are the r9 shapes), posix_spawn (rfork/exec),
+  mmap/munmap/anon_create and the memory-reservation family,
+  sigaction/signal/kill (Plan 9 notes), ioctl, tcgetattr/tcsetattr,
+  chmod/chown/fchown, link/symlink/readlink, mkdir/rmdir/chdir/
+  getcwd/rename/unlink/utimensat/access/mkstemp at the System
+  layer (cabi has unlink; File does not use the rest), waitpid,
+  resource limits, pipe2/socketpair, current_executable_path,
+  hardware_concurrency, physical_memory_bytes, isatty,
+  terminal_size, set_close_on_exec, is_socket.
+- POSIX fd semantics Plan 9 cannot honour, failing honestly:
+  O_NONBLOCK open and fcntl F_SETFL O_NONBLOCK are ENOSYS;
+  `set_blocking(false)` is ENOSYS; flock is ENOSYS, so
+  `File::try_lock_until_closed` errors. O_NOFOLLOW is a no-op
+  (no symlinks in a namespace; lstat is stat). O_EXCL|O_CREAT
+  (MustBeNew, create_temporary) is stat-then-create with a race:
+  Plan 9 create truncates an existing writable file, so two
+  racing creators can both succeed. O_APPEND is tracked per-fd in
+  r9-cabi (write seeks to live EOF first); `File::tell()` after an
+  append write reports File's own offset, not the append position.
+  O_PATH opens OREAD with read/write refused EBADF in cabi.
+  openat/fstatat join paths remembered by the shim (no fd-relative
+  open, nameless channels); openat on an adopted fd is ENOSYS.
+- `AK::fill_with_random` is not cryptographic (clock+pid+counter
+  xorshift in libcore_shim.cpp): upstream Random.cpp
+  static_asserts on an unknown OS and r9 has no random device
+  (#174). Only create_temporary names consume it in this slice.
+  `get_random_uniform`, UUID generation and XorShift128PlusRNG
+  are declared in Random.h but not linkable.
+- errno mapping is coarse: cabi maps Plan 9 error strings to
+  ENOENT/EACCES/EEXIST/ENOTDIR/EISDIR, everything else EIO.
+- struct stat is r9's own layout (mode/size/atime/mtime/ino from
+  the Dir record); no uid/gid, blocks, or nanosecond times.
+- Rest of LibCore not vendored: Directory/DirIterator, Socket/
+  TCPServer/UDPServer/LocalServer, Process, ConfigFile,
+  ArgsParser, StandardPaths, Environment, MappedFile,
+  AnonymousBuffer, Resource, FileWatcher, TimeZone, CrashHandler,
+  and the Rust crate under LibCore/Rust.

@@ -447,18 +447,7 @@ extern "C" int getpid(void)
     }
     return any && pid > 0 ? static_cast<int>(pid) : -1;
 }
-extern "C" ssize_t write(int fd, void const* buf, size_t count)
-{
-    FILE* f = fd == STDOUT_FILENO ? stdout : fd == STDERR_FILENO ? stderr : nullptr;
-    if (!f) {
-        errno = EBADF;
-        return -1;
-    }
-    size_t written = fwrite(buf, 1, count, f);
-    if (written < count && ferror(f))
-        return -1;
-    return static_cast<ssize_t>(written);
-}
+// write(2) is r9-cabi fd.rs since #179 (real Plan 9 fds).
 extern "C" struct tm* localtime_r(time_t const* timep, struct tm* result)
 {
     return gmtime_r(timep, result);

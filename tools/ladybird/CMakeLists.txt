@@ -55,9 +55,28 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
     upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
     upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp)
+    upstream/simdutf/simdutf.cpp
+    # Pinned upstream LibCore file-IO closure (#179), byte-identical:
+    # Core::File (File.cpp + FilePosix.cpp), Handle, ElapsedTimer.
+    # LibCore/System.cpp is not vendored (it wraps sockets/spawn/
+    # mmap/poll/signals in POSIX shape; r9 networking is /net files
+    # and readiness is waitread), so libcore_shim/ implements the
+    # Core::System subset File/Handle link against, over r9-cabi's
+    # Plan 9 fd surface. Its headers are the labelled POSIX-shaped
+    # declarations LibCore/System.h includes; LibCore/Export.h there
+    # stands in for CMake's generate_export_header (static target).
+    # (LibTextCodec is NOT here: its handwritten shim #177 is parked;
+    # main carries Dot's native LibTextCodec Rust FFI, #194.)
+    upstream/AK/Stream.cpp
+    upstream/AK/CircularBuffer.cpp
+    upstream/LibCore/File.cpp
+    upstream/LibCore/FilePosix.cpp
+    upstream/LibCore/Handle.cpp
+    upstream/LibCore/ElapsedTimer.cpp
+    libcore_shim/libcore_shim.cpp)
 target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
     ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij

@@ -78,6 +78,42 @@ fn parse_record(record: &[u8]) -> Option<(Entry<'_>, u64)> {
     Some((Entry { name, is_dir: mode & DMDIR != 0 }, length))
 }
 
+/// The fields of one complete stat record that a POSIX-shaped
+/// struct stat carries (#179, for LibCore): mode with its directory
+/// bit, length, access/modify times, and the qid path as inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatFields {
+    pub mode: u32,
+    pub length: u64,
+    pub atime: u32,
+    pub mtime: u32,
+    pub qid_path: u64,
+}
+
+/// Parse one complete stat record (size prefix included), or None
+/// for a record that runs short or has trailing bytes.
+pub fn stat_fields(buf: &[u8]) -> Option<StatFields> {
+    let size = u16::from_le_bytes(buf.get(..2)?.try_into().ok()?) as usize;
+    if size + 2 != buf.len() {
+        return None;
+    }
+    let mut r = Reader::new(&buf[2..]);
+    let _type = r.u16()?;
+    let _dev = r.u32()?;
+    let _qid_type = r.u8()?;
+    let _vers = r.u32()?;
+    let qid_path = r.u64()?;
+    let mode = r.u32()?;
+    let atime = r.u32()?;
+    let mtime = r.u32()?;
+    let length = r.u64()?;
+    let _name = r.str()?;
+    let _uid = r.str()?;
+    let _gid = r.str()?;
+    let _muid = r.str()?;
+    Some(StatFields { mode, length, atime, mtime, qid_path })
+}
+
 /// Read the current file length from one complete native fstat record.
 /// The channel's cached open-time length may be stale after writes.
 pub fn stat_length(buf: &[u8]) -> Option<u64> {
@@ -94,6 +130,17 @@ pub fn stat_length(buf: &[u8]) -> Option<u64> {
 /// and every string empty, which a wstat reads as "leave it as it
 /// is".  The record is the size, then the fields convD2M writes.
 pub fn nulldir(mode: u32) -> Vec<u8> {
+    nulldir_record(Some(mode), None)
+}
+
+/// A stat record that changes nothing but the length, for
+/// ftruncate through fwstat (#179): nulldir's shape with the mode
+/// left alone and the length set.
+pub fn nulldir_length(length: u64) -> Vec<u8> {
+    nulldir_record(None, Some(length))
+}
+
+fn nulldir_record(mode: Option<u32>, length: Option<u64>) -> Vec<u8> {
     let mut buf = Vec::new();
     let put_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_le_bytes());
     let put_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
@@ -104,10 +151,10 @@ pub fn nulldir(mode: u32) -> Vec<u8> {
     buf.push(u8::MAX);
     put_u32(&mut buf, u32::MAX);
     put_u64(&mut buf, u64::MAX);
-    put_u32(&mut buf, mode);
+    put_u32(&mut buf, mode.unwrap_or(u32::MAX));
     put_u32(&mut buf, u32::MAX);
     put_u32(&mut buf, u32::MAX);
-    put_u64(&mut buf, u64::MAX);
+    put_u64(&mut buf, length.unwrap_or(u64::MAX));
     for _ in 0..4 {
         put_u16(&mut buf, 0);
     }
@@ -146,6 +193,36 @@ mod tests {
         assert_eq!(stat_length(&buf), Some(12345));
         assert_eq!(stat_length(&buf[..buf.len() - 1]), None);
         assert_eq!(stat_length(&record("dir", DMDIR)), None);
+    }
+
+    #[test]
+    fn stat_fields_parse_mode_length_times_qid() {
+        let mut buf = record("file", DMDIR | 0o755);
+        // qid path at 13..21, mode 21..25, atime 25..29, mtime 29..33, length 33..41
+        // (record layout: size, type, dev, qid type/vers/path, mode, ...).
+        buf[13..21].copy_from_slice(&77_u64.to_le_bytes());
+        buf[25..29].copy_from_slice(&100_u32.to_le_bytes());
+        buf[29..33].copy_from_slice(&200_u32.to_le_bytes());
+        buf[33..41].copy_from_slice(&12345_u64.to_le_bytes());
+        assert_eq!(
+            stat_fields(&buf),
+            Some(StatFields {
+                mode: DMDIR | 0o755,
+                length: 12345,
+                atime: 100,
+                mtime: 200,
+                qid_path: 77,
+            })
+        );
+        assert_eq!(stat_fields(&buf[..buf.len() - 1]), None);
+    }
+
+    #[test]
+    fn nulldir_length_changes_only_the_length() {
+        let buf = nulldir_length(42);
+        // Mode field (offset 21..25) stays all-ones; length is set.
+        assert_eq!(&buf[21..25], &u32::MAX.to_le_bytes());
+        assert_eq!(&buf[33..41], &42_u64.to_le_bytes());
     }
 
     /// A stat record for `name`, as the kernel encodes it: the size,

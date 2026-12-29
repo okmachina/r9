@@ -9,6 +9,8 @@ mod mixed;
 mod env;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod exit;
+#[cfg(any(test, target_os = "none", target_os = "r9"))]
+mod fd;
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
