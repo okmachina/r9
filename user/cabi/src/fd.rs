@@ -798,7 +798,13 @@ mod native {
 
     #[unsafe(no_mangle)]
     extern "C" fn dup(fd: c_int) -> c_int {
-        if dup_info(fd).is_some_and(|(_, _, cloexec)| cloexec) {
+        // Fail closed: a failed metadata lookup is not proof
+        // of absent close-on-exec. No #d entry means the
+        // descriptor is not open.
+        let Some((_, _, cloexec)) = dup_info(fd) else {
+            return fail(EBADF, -1);
+        };
+        if cloexec {
             // The kernel dup shares the channel, close-on-exec
             // included, so the duplicate would close on exec
             // where POSIX dup must clear FD_CLOEXEC. There is
@@ -840,7 +846,10 @@ mod native {
             // none of, and no spare descriptor.
             return if libc::dup(old, old) == old { new } else { fail(EBADF, -1) };
         }
-        if dup_info(old).is_some_and(|(_, _, cloexec)| cloexec) {
+        let Some((_, _, cloexec)) = dup_info(old) else {
+            return fail(EBADF, -1);
+        };
+        if cloexec {
             // As dup: the duplicate would inherit close-on-exec
             // through the shared channel. Refuse before
             // replacing `new`, which stays exactly as it was.

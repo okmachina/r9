@@ -290,6 +290,10 @@ void fd_flags_test() {
     fd = open(path, O_RDONLY);
     check(fd >= 3 && close(fd) == 0, "dup2 negative setup");
     errno = 0;
+    check(dup(fd) == -1 && errno == EBADF, "dup closed fd refused");
+    errno = 0;
+    check(dup2(fd, 1) == -1 && errno == EBADF, "dup2 closed source refused");
+    errno = 0;
     check(dup2(1, -1) == -1 && errno == EBADF, "dup2 negative target refused");
     errno = 0;
     check(dup2(-1, 1) == -1 && errno == EBADF, "dup2 negative source refused");
