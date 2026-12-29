@@ -447,6 +447,7 @@ mod tests {
         short_ctl: bool,
         fail_data: bool,
         short_datagram: bool,
+        udp_headers: bool,
     }
 
     #[derive(Default)]
@@ -466,6 +467,12 @@ mod tests {
     impl File for Handle {
         fn pread(&mut self, buf: &mut [u8], off: i64) -> Result<usize, NetError> {
             self.state.borrow_mut().history.push(Op::Read(self.path, off));
+            if self.path == "/net/udp/19/data" && off == -1 && self.state.borrow().udp_headers {
+                let header = udp_header(Ipv4Addr::new(127, 0, 0, 2), 49152);
+                buf[..UDP_HEADER].copy_from_slice(&header);
+                buf[UDP_HEADER..UDP_HEADER + 8].copy_from_slice(b"response");
+                return Ok(UDP_HEADER + 8);
+            }
             const FIRST: &[u8] = b"fixture.r9.test ip\t192.0.2.4";
             const SECOND: &[u8] = b"fixture.r9.test ip\t192.0.2.5";
             let response = match (self.path, off) {
@@ -654,5 +661,25 @@ mod tests {
         let header = udp_header(Ipv4Addr::new(127, 0, 0, 1), 49152);
         assert_eq!(parse_udp_header(&header), Some((Ipv4Addr::new(127, 0, 0, 1), 49152)));
         assert_eq!(parse_udp_header(&header[..20]), None);
+    }
+
+    #[test]
+    fn headers_server_replies_with_one_datagram() {
+        let mut fs = Fake::default();
+        fs.0.borrow_mut().udp_headers = true;
+        let mut server = files::announce_udp(&mut fs, "0.0.0.0".parse().unwrap(), 53).unwrap();
+        let mut buf = [0; 8];
+        let (n, ip, port) = server.recv_from(&mut buf).unwrap();
+        assert_eq!((n, ip, port), (8, Ipv4Addr::new(127, 0, 0, 2), 49152));
+        assert_eq!(&buf, b"response");
+        server.send_to(ip, port, b"answer").unwrap();
+        let mut expected = udp_header(ip, port).to_vec();
+        expected.extend_from_slice(b"answer");
+        assert_eq!(
+            fs.0.borrow().history.last(),
+            Some(&Op::Write("/net/udp/19/data", -1, expected))
+        );
+        fs.0.borrow_mut().short_datagram = true;
+        assert_eq!(server.send_to(ip, port, b"answer"), Err(NetError::ShortWrite));
     }
 }

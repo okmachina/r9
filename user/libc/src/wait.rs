@@ -1,6 +1,6 @@
 //! A child's exit, as Plan 9's wait parses await's text into a Waitmsg, with
 //! tokenize, which splits it into fields as rc quotes them.  Neither touches
-//! the heap, which never frees, since a shell waits once a command.
+//! the heap, so a shell can wait for each command without allocations.
 
 use sys::ERRMAX;
 

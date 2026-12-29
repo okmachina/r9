@@ -2,12 +2,15 @@
 //! subsystem. All I/O and exit go through r9-libc. Four memory primitives
 //! (memcpy, memmove, memset, memcmp) come from Rust compiler-builtins.
 
+use core::alloc::Layout;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr;
+use core::ptr::NonNull;
 use core::slice;
 
 const EIO: c_int = 5;
 const EBADF: c_int = 9;
+const ENOMEM: c_int = 12;
 const EINVAL: c_int = 22;
 const ENOSYS: c_int = 38;
 const EOVERFLOW: c_int = 75;
@@ -106,12 +109,91 @@ extern "C" fn strerror(error: c_int) -> *mut c_char {
         0 => c"Success",
         EIO => c"I/O error",
         EBADF => c"Bad file descriptor",
+        ENOMEM => c"Out of memory",
         EINVAL => c"Invalid argument",
         ENOSYS => c"Function not implemented",
         EOVERFLOW => c"Value too large",
         _ => c"Unknown error",
     };
     s.as_ptr().cast_mut()
+}
+
+// The 64-bit r9 C ABI guarantees 16-byte fundamental alignment.
+// The Rust GlobalAlloc and every C allocation use the same native heap.
+const MALLOC_ALIGN: usize = 16;
+
+fn allocate(size: usize, align: usize) -> *mut c_void {
+    let Ok(layout) = Layout::from_size_align(size, align) else {
+        set_errno(ENOMEM);
+        return ptr::null_mut();
+    };
+    match libc::heap_allocate(layout) {
+        Some(p) => p.as_ptr().cast(),
+        None => {
+            set_errno(ENOMEM);
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn malloc(size: usize) -> *mut c_void {
+    allocate(size, MALLOC_ALIGN)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
+    let Some(total) = count.checked_mul(size) else {
+        set_errno(ENOMEM);
+        return ptr::null_mut();
+    };
+    let data = malloc(total);
+    if !data.is_null() {
+        // SAFETY: malloc allocated at least total writable bytes.
+        unsafe { data.cast::<u8>().write_bytes(0, total) };
+    }
+    data
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
+    if !alignment.is_power_of_two() || !size.is_multiple_of(alignment) {
+        set_errno(EINVAL);
+        return ptr::null_mut();
+    }
+    allocate(size, alignment.max(MALLOC_ALIGN))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn free(data: *mut c_void) {
+    if let Some(data) = NonNull::new(data.cast::<u8>()) {
+        // SAFETY: C caller supplies a live block from the shared heap.
+        unsafe { libc::heap_release(data) };
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn realloc(data: *mut c_void, size: usize) -> *mut c_void {
+    let Some(data) = NonNull::new(data.cast::<u8>()) else {
+        return malloc(size);
+    };
+    // Explicit r9 behavior (as Plan 9 realloc): free on zero.
+    if size == 0 {
+        unsafe { libc::heap_release(data) };
+        return ptr::null_mut();
+    }
+    let Ok(layout) = Layout::from_size_align(size, MALLOC_ALIGN) else {
+        set_errno(ENOMEM);
+        return ptr::null_mut();
+    };
+    // SAFETY: C guarantees a live, exclusively owned block from this heap.
+    match unsafe { libc::heap_reallocate(data, layout) } {
+        Some(p) => p.as_ptr().cast(),
+        None => {
+            set_errno(ENOMEM);
+            ptr::null_mut()
+        }
+    }
 }
 
 /// An immediate exit, not ISO C exit (which would run atexit handlers).
