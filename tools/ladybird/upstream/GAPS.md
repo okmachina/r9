@@ -793,22 +793,31 @@ backend remain unlinked. This is encoding preexisting pixels, not
 rasterization, rendering, or browser integration. #245 tracks the native
 9P file contract for the actual compositor service boundary.
 
-## LibHTTP core TUs linked, Header/transport open (#193)
+## LibHTTP core + Header/HeaderList linked, transport open (#193, #250)
 
-Pinned upstream `LibHTTP/{HTTP,Method,StructuredFields}.cpp` plus
-`Forward/HTTP/Method/Status/StructuredFields` headers and
-`AK/Base64` are vendored byte-identical and linked in the `stdhttp`
-aarch64 guest against the genuine `libhttp_rust` (#204) in the mixed
-native-std archive, through the real cbindgen `LibHTTP/RustFFI.h`
-from that exact build. No handwritten token check or FFI header
-remains; the stale #196 draft's gated shim was not carried over.
+Pinned upstream `LibHTTP/{HTTP,Method,StructuredFields,Header,
+HeaderList}.cpp`, `Forward/HTTP/Method/Status/StructuredFields/
+Header/HeaderList/RustInterop` headers and `AK/Base64` are vendored
+byte-identical (blob hashes in README.md; build-http.py filecmp-
+verifies them against the checksum-verified archive) and linked in
+the `stdhttp` aarch64 guest against the genuine `libhttp_rust`
+(#204) in the mixed native-std archive, through the real cbindgen
+`LibHTTP/RustFFI.h` from that exact build. `isomorphic_encode`
+comes from the pinned LibTextCodec C++ wrappers (#257); Header's
+IPC encode/decode specializations link the genuine LibIPC
+Encoder/Decoder data wire compiled from the verified archive as in
+stdipc (#216) — codec compatibility only, no transport, connection
+or descriptor passing (r9 IPC is 9P; the build asserts no
+Transport/Connection symbols). No handwritten header rule, token
+check, FFI header or IPC codec remains; the stale #196 draft's
+gated shim was not carried over. Guest proof covers append/get/set/
+combine/sort_and_combine, extract_length (duplicate same-value ok,
+differing values fail, malformed lengths null upstream),
+extract_header_list_values, forbidden request/response headers,
+range parsing and the IPC Header round-trip, asserted exactly in
+xtask std-smoke.
 
 Open, deliberately not shimmed:
-- `Header.cpp`/`HeaderList.cpp`/`RustInterop.h`: HeaderList calls
-  Header.cpp helpers; Header.cpp includes LibIPC Encoder/Decoder
-  and LibTextCodec C++ Decoder/Encoder (`isomorphic_encode`). The
-  LibTextCodec C++ wrapper closure landed with #176 (see below);
-  Header/HeaderList remain #250.
 - Client fetch over Plan 9 `/net` files (#251), carrying Dot's #196
   review requirements (KeepEmpty TE/DNS labels, strict chunk/trailer
   and aggregate limits, incremental decoding, 4MiB EOF probe,
@@ -853,9 +862,8 @@ Still open, deliberately not shimmed:
 - `libtextcodec_rust` is built without upstream's `allocator`
   feature (#194 boundary); shared AK/Rust string ABI and panic
   bridge integration remain outstanding.
-- LibHTTP `Header`/`HeaderList` (#250) can now use
-  `isomorphic_encode`, but still need their LibIPC Encoder/Decoder
-  closure; not vendored here.
+- LibHTTP `Header`/`HeaderList` (#250) now link over
+  `isomorphic_encode` in stdhttp; see the LibHTTP section above.
 
 ### Rust geometry prerequisites for actual display-list replay (#240)
 

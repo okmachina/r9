@@ -446,10 +446,28 @@ SQLite symbols. The guest asserts token/quoted-string/method/status/
 structured-fields behaviour including malformed input, and xtask
 requires its exact line before `stdhttp: exited` in std-smoke.
 
-Header/HeaderList closure (#250; LibTextCodec C++ landed with #176
-below) and client fetch over Plan 9 `/net` files (#251) are
-separate slices; no transport, TLS, cookies or cache are claimed
-here.
+Header/HeaderList closure landed with #250 (below); client fetch
+over Plan 9 `/net` files (#251) is a separate slice; no transport,
+TLS, cookies or cache are claimed here.
+
+## Actual pinned LibHTTP Header/HeaderList over libhttp_rust (#250)
+
+`build-http.py` also compiles the vendored byte-identical upstream
+`LibHTTP/{Header,HeaderList}.cpp` (plus `Header/HeaderList/
+RustInterop` headers, filecmp-verified against the checksum-verified
+archive) and the pinned LibTextCodec C++ wrappers (#257), and links
+Header.cpp's IPC specializations against the genuine LibIPC
+Encoder/Decoder data wire from that archive, as stdipc does (#216):
+codec only, no transport/connection/descriptor passing (r9 IPC is
+9P). Every header rule calls genuine `libhttp_rust` `http_*` FFI
+through the real cbindgen header; the build requires each provider
+symbol defined exactly once and forbids Transport/Connection and
+EVP/OpenSSL/SQLite symbols. The guest asserts append/get/set/
+combine/delete/sort_and_combine, extract_length duplicate/malformed
+semantics, extract_header_list_values, forbidden request/response
+headers, range parsing, isomorphic_encode identity and the IPC
+Header round-trip; xtask requires its exact line before
+`stdhttp: exited` in std-smoke.
 
 ## Actual pinned LibTextCodec C++ wrappers over libtextcodec_rust (#176)
 
