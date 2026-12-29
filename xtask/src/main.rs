@@ -1044,7 +1044,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 134] = [
+const SERVE_OUTPUT: [&str; 138] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1151,6 +1151,10 @@ const SERVE_OUTPUT: [&str; 134] = [
     "akhello: AK::Format ok",
     "akhello: posix_memalign + partial_ordering regressions ok",
     "akhello: fly-string + getpid + limits + mktime + printf regressions ok",
+    "akhello: LibCore ElapsedTimer + sleep_ms ok",
+    "akhello: LibCore File write/read/seek/stat ok",
+    "akhello: LibCore File append/truncate/buffered ok",
+    "akhello: LibCore open_regular_file_or_directory ok",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

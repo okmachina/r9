@@ -13,12 +13,17 @@ pub(super) const EBADF: c_int = 9;
 pub(super) const ENOMEM: c_int = 12;
 pub(super) const EINVAL: c_int = 22;
 pub(super) const EMFILE: c_int = 24;
-const ENOSYS: c_int = 38;
+pub(super) const ENOSYS: c_int = 38;
 pub(super) const EOVERFLOW: c_int = 75;
 
 // r9 has processes, but no supported C thread/TLS ABI. This storage and
 // the unbuffered stream state are for the one-thread-per-process subset.
 static mut ERRNO: c_int = 0;
+
+pub(super) fn errno_value() -> c_int {
+    // SAFETY: no concurrent C threads in this ABI.
+    unsafe { ERRNO }
+}
 
 pub(super) fn set_errno(error: c_int) {
     // SAFETY: no concurrent C threads in this ABI.

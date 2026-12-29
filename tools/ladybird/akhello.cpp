@@ -19,6 +19,9 @@
 #include <AK/Utf8View.h>
 #include <AK/Variant.h>
 #include <AK/Vector.h>
+#include <LibCore/ElapsedTimer.h>
+#include <LibCore/File.h>
+#include <LibCore/System.h>
 
 #include <compare>
 #include <errno.h>
@@ -27,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <sys/stat.h>
 
 namespace {
 
@@ -328,6 +332,92 @@ extern "C" void main(int, char const* const*)
             "printf supported forms broken");
     }
     print_line("akhello: fly-string + getpid + limits + mktime + printf regressions ok");
+
+    // LibCore closure (#179): pinned upstream Core::File/Handle/
+    // ElapsedTimer over r9-cabi's Plan 9 fd surface. /bin is the
+    // guest's writable ramfs (the smoke already creates /bin/new).
+    {
+        auto timer = Core::ElapsedTimer::start_new();
+        expect(timer.is_valid(), "ElapsedTimer not valid");
+        expect(!Core::System::sleep_ms(20).is_error(), "System::sleep_ms errored");
+        expect(timer.elapsed_milliseconds() >= 1, "ElapsedTimer did not advance");
+        print_line("akhello: LibCore ElapsedTimer + sleep_ms ok");
+
+        auto temporary = Core::File::create_temporary(
+            "/bin"sv, "akhello-"sv, ".tmp"sv, Core::File::OpenMode::ReadWrite);
+        expect(!temporary.is_error(), "File::create_temporary errored");
+        auto& file = *temporary.value().file;
+        expect(file.is_open(), "temporary File not open");
+        expect(!file.write_until_depleted("ladybird on r9\nsecond line\n"sv).is_error(),
+            "File write_until_depleted errored");
+        auto tell = file.tell();
+        expect(!tell.is_error() && tell.value() == 28, "File tell after write");
+        auto stat = file.stat();
+        expect(!stat.is_error() && stat.value().st_size == 28
+                && S_ISREG(stat.value().st_mode),
+            "File stat size/mode");
+        auto seeked = file.seek(0, AK::SeekMode::SetPosition);
+        expect(!seeked.is_error() && seeked.value() == 0, "File seek to start");
+        u8 buffer[64] = {};
+        auto read = file.read_some({ buffer, sizeof(buffer) });
+        expect(!read.is_error()
+                && AK::StringView { read.value() } == "ladybird on r9\nsecond line\n"sv,
+            "File read_some contents");
+        expect(file.is_eof(), "File is_eof after full read");
+        print_line("akhello: LibCore File write/read/seek/stat ok");
+
+        // Append through a reopened File (O_APPEND tracked in
+        // r9-cabi; Plan 9 has no append mode), then truncate back
+        // through fwstat's length field, then buffered line reads.
+        file.close();
+        auto appended = Core::File::open(temporary.value().path,
+            Core::File::OpenMode::Write | Core::File::OpenMode::Append);
+        expect(!appended.is_error(), "File open append errored");
+        expect(!appended.value()->write_until_depleted("third\n"sv).is_error(),
+            "File append write errored");
+        appended.value()->close();
+        auto reopened = Core::File::open(temporary.value().path,
+            Core::File::OpenMode::ReadWrite);
+        expect(!reopened.is_error(), "File reopen errored");
+        auto contents = reopened.value()->read_until_eof();
+        expect(!contents.is_error()
+                && AK::StringView { contents.value().bytes() }
+                    == "ladybird on r9\nsecond line\nthird\n"sv,
+            "File read_until_eof after append");
+        expect(!reopened.value()->truncate(15).is_error(), "File truncate errored");
+        auto truncated_stat = reopened.value()->stat();
+        expect(!truncated_stat.is_error() && truncated_stat.value().st_size == 15,
+            "File stat after truncate");
+        expect(!reopened.value()->seek(0, AK::SeekMode::SetPosition).is_error(),
+            "File seek after truncate");
+        auto buffered = Core::InputBufferedFile::create(move(reopened.value()));
+        expect(!buffered.is_error(), "InputBufferedFile::create errored");
+        u8 line_buffer[64] = {};
+        auto line = buffered.value()->read_line({ line_buffer, sizeof(line_buffer) });
+        expect(!line.is_error() && line.value() == "ladybird on r9"sv,
+            "InputBufferedFile read_line");
+        buffered.value()->close();
+        expect(remove(temporary.value().path.characters()) == 0,
+            "remove temporary file");
+        print_line("akhello: LibCore File append/truncate/buffered ok");
+
+        // open_regular_file_or_directory walks components through
+        // System::openat/fstatat (path-joining shim; Plan 9 has no
+        // fd-relative open). /bin/akhello is this very binary.
+        auto self = Core::File::open_regular_file_or_directory("/bin/akhello"sv);
+        expect(!self.is_error(), "open_regular_file_or_directory errored");
+        u8 magic[4] = {};
+        auto magic_read = self.value()->read_some({ magic, sizeof(magic) });
+        expect(!magic_read.is_error() && magic_read.value().size() == 4
+                && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L'
+                && magic[3] == 'F',
+            "open_regular_file_or_directory ELF magic");
+        auto missing = Core::File::open("/bin/akhello-no-such-file"sv,
+            Core::File::OpenMode::Read);
+        expect(missing.is_error() && missing.error().code() == ENOENT,
+            "File open missing is ENOENT");
+        print_line("akhello: LibCore open_regular_file_or_directory ok");
+    }
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");
 }

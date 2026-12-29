@@ -30,13 +30,15 @@ mod wait;
 
 #[cfg(any(target_os = "none", target_os = "r9"))]
 pub use clock::{ClockError, monotonic_clock};
-pub use dir::{Entry, entries, nulldir, stat_length};
+pub use dir::{
+    Entry, StatFields, entries, nulldir, nulldir_length, stat_fields, stat_length,
+};
 pub use lines::Lines;
 pub use math::{modf, sqrt};
 pub use parse::{atof, strtol};
 #[cfg(any(target_os = "none", target_os = "r9"))]
 pub use runtime::{
-    ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
+    DMDIR, ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OCEXEC, OEXEC, ORCLOSE, ORDWR,
     OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG, RFFDG, RFMEM, RFNAMEG, RFNOMNT,
     RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_, chdir, close, create, dup, errstr,
     exec, exits, fork, fprint, fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount,
