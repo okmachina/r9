@@ -183,6 +183,84 @@ void file_stdio_test() {
     check(puts("cabi: native file stdio ok") >= 0, "file stdio smoke marker");
 }
 
+
+void env_test() {
+    const char name[] = "r9-cabi-env";
+    const char path[] = "/env/r9-cabi-env";
+    remove(path);
+    check(getenv(name) == nullptr, "getenv missing");
+    check(setenv(name, "value", 0) == 0 && strcmp(getenv(name), "value") == 0,
+          "setenv create and native read");
+    FILE* f = fopen(path, "r");
+    char bytes[8];
+    check(f && fread(bytes, 1, sizeof bytes, f) == 5 &&
+          memcmp(bytes, "value", 5) == 0 && fclose(f) == 0,
+          "setenv backed by /env file");
+    check(setenv(name, "ignored", 0) == 0 && strcmp(getenv(name), "value") == 0,
+          "setenv no overwrite");
+    check(setenv(name, "x", 1) == 0 && strcmp(getenv(name), "x") == 0,
+          "setenv overwrite truncates");
+    check(setenv(name, getenv(name), 1) == 0 && strcmp(getenv(name), "x") == 0,
+          "setenv value from getenv");
+    check(setenv(name, "", 1) == 0 && getenv(name) && getenv(name)[0] == 0,
+          "empty value differs from unset");
+    f = fopen(path, "w");
+    const char list[] = {'a', 0, 'b', 0};
+    check(f && fwrite(list, 1, sizeof list, f) == sizeof list && fclose(f) == 0 &&
+          strcmp(getenv(name), "a b") == 0, "Plan 9 NUL-separated environment list");
+    const char* invalid_names[] = {"", ".", "..", "a/b", "a=b"};
+    for (const char* invalid : invalid_names) {
+        check(setenv(invalid, "x", 1) == -1 && errno == EINVAL &&
+              getenv(invalid) == nullptr, "reject invalid environment name");
+    }
+    check(remove(path) == 0 && getenv(name) == nullptr, "getenv reflects removal");
+    check(puts("cabi: native environment ok") >= 0, "environment smoke marker");
+}
+
+int order[8] = {};
+int order_n = 0;
+int dso_a, dso_b;
+bool compiler_ctor_ran = false;
+bool manual_callbacks_done = false;
+
+// An actual nontrivial global object compiled with the production
+// C++ ABI. exit(), not just the returning-main fini hook, must invoke
+// the compiler-registered destructor after the later C callbacks.
+struct ExitGlobal {
+    ExitGlobal() { compiler_ctor_ran = true; }
+    ~ExitGlobal() {
+        check(compiler_ctor_ran && manual_callbacks_done && order_n == 4,
+              "explicit exit did not compose with compiler destructor");
+        check(puts("cabi: explicit exit compiler destructor ok") >= 0,
+              "compiler destructor marker");
+    }
+};
+ExitGlobal exit_global;
+void record(int value) { check(order_n < 8, "exit callback overflow"); order[order_n++] = value; }
+void last_exit() {
+    check(order_n == 4 && order[0] == 11 && order[1] == 33 &&
+          order[2] == 44 && order[3] == 22, "shared exit LIFO and DSO order");
+    manual_callbacks_done = true;
+    check(puts("cabi: shared C/C++ exit registry ok") >= 0, "exit registry smoke marker");
+}
+void c_exit() { record(22); }
+void registered_during_exit() { record(44); }
+void cxx_exit(void* arg) {
+    record(*static_cast<int*>(arg));
+    if (*static_cast<int*>(arg) == 33)
+        check(atexit(registered_during_exit) == 0, "register while finalizing");
+}
+void exit_test() {
+    static int first = 11, second = 33;
+    check(atexit(last_exit) == 0 && __cxa_atexit(cxx_exit, &first, &dso_a) == 0 &&
+          atexit(c_exit) == 0 && __cxa_atexit(cxx_exit, &second, &dso_b) == 0,
+          "mixed exit registration");
+    __cxa_finalize(&dso_a);
+    __cxa_finalize(&dso_a);
+    check(order_n == 1 && order[0] == 11, "selective DSO exactly once");
+    exit(EXIT_SUCCESS);
+}
+
 bool valid(timespec t) {
     return t.tv_sec >= 0 && t.tv_nsec >= 0 && t.tv_nsec < 1000000000;
 }
@@ -195,8 +273,10 @@ bool not_before(timespec a, timespec b) {
 // r9-libc's _start invokes the C ABI main then expects an explicit exit.
 extern "C" void main(int argc, const char* const* argv) {
     check(argc > 0 && argv && argv[0], "missing native argv");
+    check(compiler_ctor_ran && !manual_callbacks_done, "production C++ constructor");
     heap_test();
     file_stdio_test();
+    env_test();
     const char source[] = "abcabc";
     char buffer[12];
     check(memset(buffer, 0xA5, sizeof buffer) == buffer, "memset result");
@@ -258,5 +338,5 @@ extern "C" void main(int argc, const char* const* argv) {
           fwrite(message, 1, sizeof message - 1, stdout) == sizeof message - 1,
           "fputs and fwrite success");
     check(putchar('\n') == '\n' && fflush(stdout) == 0 && !ferror(stdout), "flush");
-    _Exit(EXIT_SUCCESS);
+    exit_test();
 }

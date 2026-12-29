@@ -10,7 +10,7 @@ use core::slice;
 
 pub(super) const EIO: c_int = 5;
 pub(super) const EBADF: c_int = 9;
-const ENOMEM: c_int = 12;
+pub(super) const ENOMEM: c_int = 12;
 pub(super) const EINVAL: c_int = 22;
 pub(super) const EMFILE: c_int = 24;
 const ENOSYS: c_int = 38;
@@ -199,7 +199,7 @@ unsafe extern "C" fn realloc(data: *mut c_void, size: usize) -> *mut c_void {
 
 /// An immediate exit, not ISO C exit (which would run atexit handlers).
 #[unsafe(no_mangle)]
-extern "C" fn _Exit(status: c_int) -> ! {
+pub(super) extern "C" fn _Exit(status: c_int) -> ! {
     libc::exits(if status == 0 { "" } else { "C exit failure" })
 }
 

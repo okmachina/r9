@@ -1007,7 +1007,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 114] = [
+const SERVE_OUTPUT: [&str; 115] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1097,6 +1097,7 @@ const SERVE_OUTPUT: [&str; 114] = [
     "cxxhello: shared heap cross-reuse ok",
     "hello from C++23 on r9: vector+string_view+ctor ok",
     "cxxhello: atexit destructors ok",
+    "cxxhello: shared C/C++ atexit order ok",
     "% exportfs boot /bin &",
     "% sleep 1",
     "% mount '#s/boot' /bin",
@@ -1524,6 +1525,21 @@ impl SmokeStep {
         ) {
             Some("the native file stdio smoke did not complete".to_string())
         } else if !before(
+            "cabi: native environment ok",
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+        ) || !before(
+            "cabi: C++ string, stdio, math and native monotonic clock ok",
+            "cabi: shared C/C++ exit registry ok",
+        ) || !before(
+            "cabi: shared C/C++ exit registry ok",
+            "cabi: explicit exit compiler destructor ok",
+        ) || !before("cabi: explicit exit compiler destructor ok", "cabismoke: exited")
+        {
+            Some(
+                "the native environment and shared exit registry smoke did not complete"
+                    .to_string(),
+            )
+        } else if !before(
             "cabi: C++ string, stdio, math and native monotonic clock ok",
             "cabismoke: exited",
         ) || !before("cabismoke: exited", SHELL_OUTPUT[0])
@@ -1548,6 +1564,7 @@ impl SmokeStep {
                 }
                 println!("shared native heap guest smoke: ok (Rust/C/C++)");
                 println!("native file stdio guest smoke: ok");
+                println!("native environment and shared C/C++ exit registry guest smoke: ok");
                 println!("C ABI guest smoke: ok (C++ caller, native Plan 9 clock and stdio)");
                 println!("smoke test: ok");
                 Ok(())

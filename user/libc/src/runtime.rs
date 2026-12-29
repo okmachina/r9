@@ -94,8 +94,8 @@ unsafe extern "C" {
 /// return to. If main returns, exit with "main", as Plan 9's _main does —
 /// except a C++ program, whose returning main is success: its fini hook
 /// runs the destructors and the program exits "". (A C++ main's int
-/// return value is not propagated yet; exit/_Exit composition is #140.
-/// A main that calls exits/_Exit/abort itself bypasses the destructors,
+/// return value is not propagated yet. The C ABI exit runs the same
+/// registry as the fini hook; exits/_Exit/abort bypass destructors,
 /// as _Exit does everywhere.)
 #[unsafe(no_mangle)]
 extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {

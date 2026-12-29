@@ -31,6 +31,24 @@ bool write_all(std::string_view s) {
 
 int g_ctor_value = 0;
 bool g_second_dtor_ran = false;
+bool g_first_dtor_ran = false;
+bool g_main_c_atexit_ran = false;
+
+// Registered before the compiler registers g_first's destructor.
+void ctor_c_atexit() {
+    if (!g_first_dtor_ran || !g_second_dtor_ran || !g_main_c_atexit_ran)
+        fail("cxx: ctor C atexit did not run last");
+    if (!write_all("cxxhello: shared C/C++ atexit order ok\n"))
+        fail("cxx: C atexit write failed");
+}
+
+// Registered after both global constructors, hence runs before
+// either compiler-generated destructor.
+void main_c_atexit() {
+    if (g_first_dtor_ran || g_second_dtor_ran || g_main_c_atexit_ran)
+        fail("cxx: main C atexit did not run first");
+    g_main_c_atexit_ran = true;
+}
 int* g_ctor_alloc = nullptr; // allocated by a global ctor, freed in main
 // Destructors run via __cxa_atexit in reverse construction order after
 // main returns. g_first is constructed first, so it is destroyed last:
@@ -40,20 +58,24 @@ int* g_ctor_alloc = nullptr; // allocated by a global ctor, freed in main
 struct GlobalFirst {
     GlobalFirst() {
         g_ctor_value = 40;
+        if (atexit(ctor_c_atexit) != 0) fail("cxx: ctor C atexit register");
         // Allocation during .init_array, before main: the shared heap
         // needs no init step. main checks the value and releases the
         // block with C free (cross-release of a C++ allocation).
         g_ctor_alloc = new int(1234);
     }
     ~GlobalFirst() {
-        if (!g_second_dtor_ran || g_ctor_value != -1)
+        if (!g_second_dtor_ran || !g_main_c_atexit_ran || g_ctor_value != -1)
             fail("cxx: atexit destructor order wrong");
+        g_first_dtor_ran = true;
         if (!write_all("cxxhello: atexit destructors ok\n"))
             fail("cxx: destructor write failed");
     }
 };
 struct GlobalSecond {
     ~GlobalSecond() {
+        if (!g_main_c_atexit_ran || g_first_dtor_ran)
+            fail("cxx: main C atexit/second destructor order wrong");
         g_second_dtor_ran = true;
         g_ctor_value = -1;
     }
@@ -95,6 +117,7 @@ bool heap_usable() {
 
 extern "C" void main(int /*argc*/, const char* const* /*argv*/) {
     if (g_ctor_value != 40) fail("cxx: global ctor did not run");
+    if (atexit(main_c_atexit) != 0) fail("cxx: main C atexit register");
     if (!g_ctor_alloc || *g_ctor_alloc != 1234) fail("cxx: ctor allocation wrong");
     // Shared-heap cross-reuse (#146), first allocations in main so the
     // exact addresses are deterministic best-fit reuse, not luck:

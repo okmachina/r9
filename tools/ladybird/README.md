@@ -19,8 +19,11 @@ and only this works:
   `<new>`, `<string_view>` (basic_string_view<char>), `<vector>`
   (contiguous, geometric growth, move semantics; no allocator param).
 - Runtime: `.init_array` global constructors and `__cxa_atexit`
-  destructors (64 entries) composed into r9-libc's one `_start` via
-  weak `r9_cxx_init`/`r9_cxx_fini` hooks — no second C++ startup.
+  destructors use the native 128-entry shared C/C++ exit registry,
+  composed into r9-libc's one `_start` via weak
+  `r9_cxx_init`/`r9_cxx_fini` hooks — no second C++ startup or
+  exit registry. Guest checks interleave real global destructors and
+  C atexit callbacks on returning main and explicit exit.
   `__cxa_pure_virtual`, single-threaded `__cxa_guard_*`;
   memcpy/memmove/memset/memcmp from the archive's compiler builtins.
 - Heap (#146): operator new/delete incl. array, sized, aligned and
