@@ -1,0 +1,6 @@
+AK/Utf8View.h:12:10: fatal error: 'AK/Debug.h' file not found
+Libraries/LibWeb/DOM/MutationType.h:10:10: fatal error: 'LibWeb/Export.h' file not found
+Libraries/LibWeb/DOM/Node.h:20:10: fatal error: 'LibWeb/DOM/RustFFI.h' file not found
+AK/Vector.h:20:10: fatal error: 'concepts' file not found
+Libraries/LibWeb/DOM/Document.h:15:10: fatal error: 'LibGC/Heap.h' file not found
+Libraries/LibWeb/DOM/MutationType.cpp:13:5: error: use of undeclared identifier 'Utf16FlyString'
