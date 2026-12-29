@@ -48,12 +48,12 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibCompress/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -75,6 +75,8 @@ libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, 
 libunicode_rust = {{ path = "../Libraries/LibUnicode/Rust", default-features = false }}
 libjs_abi = {{ path = "../Libraries/LibJS/ABI" }}
 libjs_parser = {{ path = "../Libraries/LibJS/Parser/Rust" }}
+libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
+libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
 getrandom = "=0.4.2"
@@ -131,6 +133,22 @@ replace(source / "Libraries/LibCrypto/Rust/src/lib.rs", 'use core::ffi::{CStr, c
 replace(source / "Libraries/LibJS/Parser/Rust/src/base.rs",
         "        for i in captures..captures + capture_count {\n            let capture = index.capture_names[i];",
         "        for &capture in &index.capture_names[captures..captures + capture_count] {")
+# Preserve the actual collector algorithms; implement only the native OS
+# memory operations in the scratch overlay.
+gc = source / "Libraries/LibGC/Rust"
+replace(gc / "Cargo.toml", "[target.'cfg(unix)'.dependencies]",
+        f"[target.'cfg(target_os = \"r9\")'.dependencies]\nr9_native = {{ package = \"r9-libc\", path = \"{native.as_posix()}\" }}\n\n[target.'cfg(unix)'.dependencies]")
+replace(gc / "src/lib.rs", '#[cfg(feature = "allocator")]', '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\n#[cfg(feature = "allocator")]')
+replace(gc / "src/os.rs", "#[cfg(unix)]\nmod platform {", '#[cfg(target_os = "r9")]\n#[path = "gc-os-r9.rs"]\nmod platform;\n\n#[cfg(unix)]\nmod platform {')
+replace(gc / "src/os.rs", "#[cfg(unix)]\npub(crate) use platform::discard_granularity;", '#[cfg(any(unix, target_os = "r9"))]\npub(crate) use platform::discard_granularity;')
+(gc / "src/gc-os-r9.rs").write_bytes((here / "gc-os-r9.rs").read_bytes())
+# The pinned compiler renamed this atomic method; preserve operation/order.
+replace(gc / "src/marker.rs", ".fetch_update(", ".try_update(")
+replace(source / "Libraries/LibAllocator/Cargo.toml", 'allocator-api2 = { version = "0.2.21", optional = true }',
+        'allocator-api2 = { version = "0.2.21", optional = true, default-features = false, features = ["alloc"] }')
+replace(source / "Libraries/LibAllocator/src/lib.rs", "#![no_std]", '#![no_std]\n#![cfg_attr(target_os = "r9", feature(restricted_std))]')
+replace(source / "Libraries/LibCompress/Rust/src/lib.rs", "mod compressor;",
+        '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n\nmod compressor;')
 # Native calendar closure uses the actual upstream Rust/ICU4X crate.
 # Non-ASCII character property functions still call upstream C++ ICU
 # and remain unlinked in this isolated Rust executable.

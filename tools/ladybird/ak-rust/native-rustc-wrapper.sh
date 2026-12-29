@@ -1,0 +1,24 @@
+#!/bin/sh
+# Exact pinned crates that require std for their existing APIs. Apply
+# the restricted-std opt-in only to these crates on the r9 target; this
+# does not imply full std, networking or worker-thread support.
+set -eu
+compiler=$1
+shift
+name=
+target=
+previous=
+for arg do
+    case "$previous" in
+        --crate-name) name=$arg ;;
+        --target) target=$arg ;;
+    esac
+    previous=$arg
+done
+case "$target:$name" in
+    *aarch64-unknown-r9.json:crossbeam_deque|*aarch64-unknown-r9.json:crossbeam_epoch|*aarch64-unknown-r9.json:crossbeam_utils|\
+    *aarch64-unknown-r9.json:alloc_stdlib|*aarch64-unknown-r9.json:brotli_decompressor|*aarch64-unknown-r9.json:brotli|\
+    *aarch64-unknown-r9.json:flate2|*aarch64-unknown-r9.json:zlib_rs)
+        exec "$compiler" "$@" '-Zcrate-attr=feature(restricted_std)' ;;
+esac
+exec "$compiler" "$@"
