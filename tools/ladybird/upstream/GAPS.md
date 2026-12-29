@@ -252,3 +252,49 @@ upstream pointer arithmetic in the aarch64 guest. What does
 - No JavaScript executes because of this slice; LibJS still
   needs Dot's `libjs_parser` (#207), then the collector above,
   then `libjs_rust`.
+
+## LibWeb generated headers + first TU; css_syntax blocked (#222)
+
+Assessment of the next closure after Dot's html_tokenizer (#219),
+per the LibWeb audit (#218): pinned `libweb_css_syntax`
+(`Libraries/LibWeb/CSS/Syntax/Rust`) depends on `ak`, `smallvec`
+and `libwebcommon_rust`. The syntax crate itself uses exactly one
+symbol from the last of those —
+`libwebcommon_rust::infra::character_types::is_ascii_whitespace`,
+two call sites — but Cargo builds the whole `libwebcommon_rust`
+crate, whose manifest drags `libhttp_rust` and `liburl_rust`
+(both native already), `rustc-demangle`, and `libipc_rust`.
+`libipc_rust` unconditionally depends on the `libc` crate and on
+`libcore_rust`, and contains socket/shared-memory transport code:
+that is Dot's LibIPC territory (#216) plus a libc surface r9
+deliberately does not fake. So css_syntax is blocked on an honest
+LibIPC/libcore decision, not on CSS. It was not shimmed around
+with a fake `libwebcommon_rust`, and no CSS tokenising runs on r9
+after this slice. Unblocking options, in order: Dot's #216
+landing a native LibIPC surface the Rust crate can build against,
+or an upstream-shaped feature split in `libwebcommon_rust` that
+lets `infra` build without IPC — either is its own slice.
+
+What landed instead is the audit's other recorded blocker, the
+generated-headers configure step, scoped to exactly what the
+first vendored LibWeb TU needs:
+
+- `LibWeb/Export.h` is generated in the akhello build tree by
+  CMake's `GenerateExportHeader` with `EXPORT_MACRO_NAME WEB_API`,
+  mirroring upstream `ladybird_generate_export_header`
+  (`Meta/CMake/targets.cmake` at the pin), including
+  `-fvisibility=hidden`. It is a build product, never checked in
+  or hand-edited. No other library's `Export.h` is generated yet.
+- `LibWeb/DOM/MutationType.{h,cpp}` are vendored byte-identical
+  at the pin (BSD-2-Clause, provenance in README.md) and run in
+  the aarch64 akhello guest: the three mutation-type fly strings
+  (`attributes`, `characterData`, `childList`) with interned
+  identity for the long name. That is the first real LibWeb TU
+  in the guest — and only that. No DOM node, document, HTML or
+  CSS code runs; the static fly-string table is still empty, so
+  `_static_utf16_fly_string` literals remain unusable.
+- Still ungenerated, each needing its recorded host step before
+  the TU that includes it can vendor: every other `Export.h`,
+  the 179 cbindgen `*RustFFI.h` headers, CSS generator output
+  (PropertyID/Keyword/… tables), HTML entity/known-name tables
+  (Dot's #219), and the IDL bindings. None may be hand-faked.
