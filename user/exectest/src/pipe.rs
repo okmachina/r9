@@ -1,5 +1,6 @@
 //! Exercise the pipe syscall from a real aarch64 user process.
 
+use crate::clock_sleep::monotonic_ns;
 use libc::{close, exits, fork, pipe, read, sleep, wait, waitread, write};
 
 /// Check both directions and that closing a writer preserves its queued bytes.
@@ -133,24 +134,4 @@ fn readiness() {
     if write(1, marker) != marker.len() as isize {
         exits("waitread: marker");
     }
-}
-
-fn monotonic_ns() -> u128 {
-    let fd = libc::open(c"#c/time", libc::OREAD);
-    let mut buf = [0; 128];
-    let n = read(fd, &mut buf);
-    if fd < 0 || n <= 0 || close(fd) != 0 {
-        exits("waitread: clock");
-    }
-    let Ok(text) = core::str::from_utf8(&buf[..n as usize]) else {
-        exits("waitread: clock text");
-    };
-    let mut fields = text.split_ascii_whitespace().skip(2);
-    let Some(ticks) = fields.next().and_then(|s| s.parse::<u64>().ok()) else {
-        exits("waitread: clock ticks");
-    };
-    let Some(freq) = fields.next().and_then(|s| s.parse::<u64>().ok()).filter(|&f| f != 0) else {
-        exits("waitread: clock frequency");
-    };
-    u128::from(ticks) * 1_000_000_000 / u128::from(freq)
 }

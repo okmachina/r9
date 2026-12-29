@@ -369,7 +369,8 @@ pub fn werrstr(msg: &str) {
 
 /// Put the process to sleep for at least `ms` milliseconds, as Plan 9's
 /// sleep: the SLEEP syscall.  Zero or negative yields the CPU instead of
-/// sleeping.
+/// sleeping. Returns 0 on success or -1 if a positive delay cannot be
+/// represented as a monotonic timer deadline (see errstr).
 pub fn sleep(ms: i64) -> i64 {
     syscall(SLEEP, ms as u64, 0, 0, 0, 0, 0) as i64
 }

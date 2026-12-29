@@ -3,6 +3,7 @@
 //! interrupt context, so it must be bounded, and mustn't allocate.
 
 use crate::clock;
+use crate::error::EBADARG;
 use crate::iprintln;
 use crate::mcslock::{Lock, LockNode};
 use core::cell::Cell;
@@ -27,6 +28,9 @@ pub enum Mode {
     Relative(Duration),
     /// Fire every period, from one period after `add`.
     Periodic(Duration),
+    /// Fire at this absolute monotonic counter value, without a second
+    /// relative conversion or deadline recomputation.
+    Absolute(u64),
 }
 
 pub struct Timer {
@@ -143,37 +147,43 @@ fn now_and_hz() -> (u64, u64) {
 /// Queue `t` to fire after its duration, moving it if it's already queued,
 /// as Plan 9's timeradd.
 pub fn add(t: &'static Timer) {
-    queue(t)
+    queue(t).expect("kernel timer deadline is outside the clock range");
 }
 
 /// Add `t` as `add`, without owning it for the program's life.
+/// An unrepresentable relative deadline returns EBADARG without queuing
+/// or removing a previous arm of the timer.
 ///
 /// # Safety
 ///
 /// `t` is removed before it's freed: Plan 9's tsleep removes the process's
 /// own timer on every wake, and a process can't exit while in tsleep.
-pub unsafe fn add_unowned(t: &Timer) {
+pub unsafe fn add_unowned(t: &Timer) -> crate::Result<()> {
     queue(t)
 }
 
-fn queue(t: &Timer) {
-    let d = match t.mode {
+fn queue(t: &Timer) -> crate::Result<()> {
+    let node = LockNode::new();
+    let q = timers().ilock(&node);
+    let (now, hz) = now_and_hz();
+    let when = match t.mode {
         Mode::Relative(d) => {
             assert!(!d.is_zero(), "add: zero duration");
-            d
+            clock::checked_deadline(now, d, hz).ok_or(EBADARG)?
         }
         Mode::Periodic(p) => {
             assert!(p >= MIN_PERIOD, "add: period under {MIN_PERIOD:?}");
-            p
+            clock::checked_deadline(now, p, hz).ok_or(EBADARG)?
         }
+        Mode::Absolute(when) => when,
     };
-    let node = LockNode::new();
-    let q = timers().ilock(&node);
+    // Validate before touching an existing queued timer, so a rejected
+    // re-arm doesn't silently remove it or change the hardware timer.
     q.remove(t as *const Timer);
-    let (now, hz) = now_and_hz();
-    t.when.set(now + clock::to_counts(d, hz));
+    t.when.set(when);
     q.insert(t as *const Timer);
     q.arm();
+    Ok(())
 }
 
 /// Unqueue `t`, so it doesn't fire, as Plan 9's timerdel.  A periodic timer
@@ -208,10 +218,14 @@ pub fn interrupt() {
             // SAFETY: t was on the queue above with TIMERS held, and a queued
             // timer is alive: it's removed before its owner is freed.
             unsafe {
-                if !(*t).queued.get() {
-                    (*t).when.set((*t).when.get() + clock::to_counts(period, hz));
+                if !(*t).queued.get()
+                    && let Some(next) = clock::checked_deadline((*t).when.get(), period, hz)
+                {
+                    (*t).when.set(next);
                     q.insert(t);
                 }
+                // If the next period is beyond the representable clock
+                // range, retire the timer rather than wrap/re-fire it.
             }
         }
         fired += 1;
@@ -272,6 +286,60 @@ mod tests {
 
     const fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn rejected_rearm_preserves_old_deadline_and_queue() {
+        static A: Timer = Timer::new(Mode::Relative(ms(10)), |_| {});
+        set_up();
+        NOW.set(u64::MAX - 10);
+        add(&A);
+        assert_eq!(ARMED.get(), Some(u64::MAX));
+        NOW.set(u64::MAX - 9);
+        assert_eq!(queue(&A), Err(EBADARG));
+        assert_eq!(ARMED.get(), Some(u64::MAX));
+        remove(&A);
+        assert_eq!(ARMED.get(), None);
+    }
+
+    #[test]
+    fn unrepresentable_relative_timer_does_not_change_queue() {
+        static A: Timer = Timer::new(Mode::Relative(Duration::MAX), |_| {});
+        static B: Timer = Timer::new(Mode::Absolute(30), |_| {});
+        set_up();
+        add(&B);
+        assert_eq!(queue(&A), Err(EBADARG));
+        assert_eq!(ARMED.get(), Some(30));
+        at(30);
+        assert_eq!(ARMED.get(), None);
+    }
+
+    #[test]
+    fn absolute_deadline_is_not_recomputed_after_clock_advances() {
+        static A: Timer =
+            Timer::new(Mode::Absolute(20), |_| FIRED.with(|f| f.borrow_mut().push('a')));
+        set_up();
+        NOW.set(15);
+        add(&A);
+        assert_eq!(ARMED.get(), Some(20));
+        at(19);
+        assert!(fired().is_empty());
+        at(20);
+        assert_eq!(fired(), ['a']);
+        assert_eq!(ARMED.get(), None);
+    }
+
+    #[test]
+    fn last_periodic_deadline_retires_without_wrap() {
+        static A: Timer =
+            Timer::new(Mode::Periodic(ms(10)), |_| FIRED.with(|f| f.borrow_mut().push('a')));
+        set_up();
+        NOW.set(u64::MAX - 10);
+        add(&A);
+        assert_eq!(ARMED.get(), Some(u64::MAX));
+        at(u64::MAX);
+        assert_eq!(fired(), ['a']);
+        assert_eq!(ARMED.get(), None);
     }
 
     #[test]

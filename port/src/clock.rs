@@ -70,8 +70,22 @@ const NS_PER_SEC: u128 = 1_000_000_000;
 /// `d` as a number of counts at `hz`, rounded up, so a deadline is never
 /// early.  It saturates at u64::MAX.
 pub fn to_counts(d: Duration, hz: u64) -> u64 {
-    let t = d.as_nanos().saturating_mul(hz.into()).div_ceil(NS_PER_SEC);
-    u64::try_from(t).unwrap_or(u64::MAX)
+    checked_counts(d, hz).unwrap_or(u64::MAX)
+}
+
+/// The non-saturating variant for arming a timer. If the exact rounded-up
+/// count cannot be represented, callers must reject the request rather than
+/// silently turn a long duration into an earlier deadline.
+pub fn checked_counts(d: Duration, hz: u64) -> Option<u64> {
+    let t = d.as_nanos().checked_mul(hz.into())?.div_ceil(NS_PER_SEC);
+    u64::try_from(t).ok()
+}
+
+/// A relative delay is representable only if both its count conversion and
+/// the addition to the monotonic counter fit. No wrapping or saturation:
+/// this counter is monotonically increasing, not a modular deadline clock.
+pub fn checked_deadline(now: u64, d: Duration, hz: u64) -> Option<u64> {
+    now.checked_add(checked_counts(d, hz)?)
 }
 
 /// `t` counts at `hz`, which mustn't be 0, as a duration, rounded down.
@@ -87,6 +101,18 @@ mod tests {
     const PI4: u64 = 54_000_000;
     const QEMU: u64 = 62_500_000;
     const GHZ: u64 = 1_000_000_000;
+
+    #[test]
+    fn checked_deadlines_never_wrap_or_saturate() {
+        assert_eq!(checked_counts(Duration::from_nanos(1), PI4), Some(1));
+        assert_eq!(checked_counts(Duration::from_secs(u64::MAX), 1), Some(u64::MAX));
+        assert_eq!(checked_counts(Duration::from_secs(u64::MAX), 2), None);
+        assert_eq!(checked_counts(Duration::MAX, u64::MAX), None);
+        assert_eq!(checked_deadline(u64::MAX - 1, Duration::from_nanos(1), GHZ), Some(u64::MAX));
+        assert_eq!(checked_deadline(u64::MAX, Duration::from_nanos(1), GHZ), None);
+        assert_eq!(checked_deadline(1, Duration::from_secs(u64::MAX), 1), None);
+        assert_eq!(checked_deadline(1, Duration::from_millis(i64::MAX as u64), PI4), None);
+    }
 
     #[test]
     fn whole_seconds_are_exact() {
