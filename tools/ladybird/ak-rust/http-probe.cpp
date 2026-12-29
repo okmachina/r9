@@ -122,8 +122,8 @@ extern "C" int r9_mixed_main(int, char const* const*)
             && !HTTP::is_header_name(""sv),
         "is_header_name");
     expect(HTTP::is_header_value("text/html"sv) && HTTP::is_header_value(""sv)
-            && HTTP::is_header_value("\t padded \t"sv) && !HTTP::is_header_value("bad\x01value"sv)
-            && !HTTP::is_header_value("bad\nvalue"sv),
+            && HTTP::is_header_value("a\tb"sv) && !HTTP::is_header_value("\t padded \t"sv)
+            && !HTTP::is_header_value("bad\0value"sv) && !HTTP::is_header_value("bad\nvalue"sv),
         "is_header_value");
     expect(HTTP::normalize_header_value(" \t value \t "sv) == "value"sv, "normalize_header_value trims");
     expect(HTTP::normalize_header_value("   "sv) == ""sv, "normalize_header_value all whitespace");
