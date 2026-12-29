@@ -48,12 +48,12 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibIPC/Rust", "Libraries/LibIPC/Rust/macros", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -79,8 +79,9 @@ libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libcompress_rust = {{ path = "../Libraries/LibCompress/Rust" }}
 libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
 libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
-# Upstream LibGfx PNG-only native closure and separate decode path.
+# Upstream LibGfx numeric/filter/PNG native closure and separate decode path.
 libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
+libipc_rust = {{ path = "../Libraries/LibIPC/Rust", default-features = false, features = ["r9-data-only"] }}
 png = "=0.18.1"
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 liburl_rust = {{ path = "../Libraries/LibURL/Rust", default-features = false }}
@@ -272,15 +273,98 @@ for ty, native_name in [('f32', 'sincosf'), ('f64', 'sincos')]:
             }}'''
     replace(math, old, new)
 # Real LibGfx native math and PNG closure. Keep upstream numeric bodies,
-# actual zerocopy/allocator derives and cbindgen config. The scratch overlay
-# omits only legacy IPC wire derives for the in-process math types; no
-# transport crate, fabricated codecs, font endpoints or IPC implementation.
+# actual zerocopy/allocator and pure-data wire derives. The scratch overlay
+# enables the genuine scalar/string/vector codec and derive macros but excludes
+# all transport, connection, endpoint, File, and real attachment code.
+ipc = source / "Libraries/LibIPC/Rust"
+replace(ipc / "Cargo.toml", 'libc = "0.2"', 'libc = { version = "0.2", optional = true }')
+replace(ipc / "Cargo.toml", 'libcore_rust = { path = "../../LibCore/Rust" }',
+        'libcore_rust = { path = "../../LibCore/Rust", optional = true }')
+replace(ipc / "Cargo.toml", 'default = []', 'default = ["r9-data-only"]\nr9-data-only = []')
+ipc_root = ipc / "src/lib.rs"
+original_ipc_root = ipc_root.read_text()
+assert original_ipc_root.count('pub mod wire;') == 1
+assert original_ipc_root.count('mod anonymous_buffer;') == 1
+ipc_root.write_text(original_ipc_root.split('//! LibIPC')[0] + """//! Checked r9 scratch boundary: pinned LibIPC data codec only, never a transport.
+#![deny(unsafe_code)]
+#![cfg_attr(target_os = "r9", feature(restricted_std))]
+extern crate self as libipc_rust;
+#[cfg(any(not(feature = "r9-data-only"), feature = "cpp_transport", feature = "local_handle_broker", feature = "allocator", feature = "libc", feature = "libcore_rust"))]
+compile_error!("r9 uses only the incompatible-with-transport data codec feature");
+pub mod wire;
+""")
+wire_path = ipc / "src/wire.rs"
+replace(wire_path, """#[cfg(windows)]
+use crate::transport_windows::OwnedDescriptor;
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::fd::OwnedFd as OwnedDescriptor;
+
+use crate::attachment::Attachment;
+use crate::reply::ReplyTo;
+use crate::transport::ReceivedMessage;
+use crate::transport_handle::TransportHandle;
+""", """use std::collections::VecDeque;
+// The genuine byte codec keeps the tuple/slice shape used by upstream
+// Filter. No attachment can be constructed: the second collection is
+// necessarily empty. This is not a descriptor type or a transport.
+type Attachment = core::convert::Infallible;
+""")
+# No method can add or extract an attachment on the data-only feature.
+replace(wire_path, """    pub fn append_attachment(&mut self, attachment: Attachment) {
+        self.attachments.push(attachment);
+    }
+
+""", '')
+replace(wire_path, """    pub fn take_attachment(&mut self) -> Result<Attachment, DecodeError> {
+        self.attachments.pop_front().ok_or(DecodeError::MissingAttachment)
+    }
+
+""", '')
+wire = wire_path.read_text()
+file_boundary = '/// `IPC::File`: a file descriptor, which goes as an attachment.'
+tests_boundary = '#[cfg(all(test, unix))]\nmod tests {'
+assert wire.count(file_boundary) == 1 and wire.count(tests_boundary) == 1
+assert wire.index(file_boundary) < wire.index(tests_boundary)
+# Retain the entire exact upstream data codec and its tests, excluding the
+# transport/file/endpoint section and only the attachment-specific test tail.
+wire_path.write_text(wire[:wire.index(file_boundary)] + wire[wire.index(tests_boundary):])
+replace(wire_path, tests_boundary, '#[cfg(test)]\nmod tests {')
+replace(wire_path, '    use std::os::fd::OwnedFd;\n', '')
+replace(wire_path, """        let (reader, writer) = std::io::pipe().unwrap();
+        let bytes = 1u32.to_ne_bytes();
+        let attachments = [Attachment::from_fd(OwnedFd::from(writer)).unwrap()];
+        let files = Decoder::new(&bytes, attachments).decode::<Vec<File>>().unwrap();
+        assert_eq!(files.len(), 1);
+        drop(files);
+        drop(reader);
+        assert!(matches!(
+            Decoder::new(&bytes, []).decode::<Vec<File>>(),
+            Err(DecodeError::UnexpectedEnd)
+        ));
+""", '')
+
+# Two additional test groups exercise moving actual File attachments, which
+# are not part of this data-only feature. Keep the shared/boxed and prior
+# scalar/derived codec tests, excluding just those unavailable groups.
+wire = wire_path.read_text()
+attach_tests = "    #[derive(Encode, Decode)]\n    struct CarriedFile {"
+shared_test = "    #[test]\n    fn shared_and_boxed_slices_go_as_vectors()"
+file_tests = "    #[test]\n    fn files_go_as_attachments()"
+for boundary in (attach_tests, shared_test, file_tests):
+    assert wire.count(boundary) == 1, boundary
+assert wire.index(attach_tests) < wire.index(shared_test) < wire.index(file_tests)
+assert wire.rstrip().endswith("}")
+wire_path.write_text(wire[:wire.index(attach_tests)] +
+                     wire[wire.index(shared_test):wire.index(file_tests)] + "}\n")
+
 gfx = source / "Libraries/LibGfx/Rust"
 original_manifest = (gfx / "Cargo.toml").read_text()
 assert 'name = "libgfx_rust"' in original_manifest and 'png = "0.18"' in original_manifest
 (gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[dependencies]
 ak = { path = "../../../AK/Rust" }
 liballocator = { path = "../../LibAllocator" }
+libipc_rust = { path = "../../LibIPC/Rust", default-features = false, features = ["r9-data-only"] }
 png = "0.18"
 zerocopy = { version = "0.8", features = ["derive"] }
 [build-dependencies]
@@ -292,17 +376,56 @@ original_lib = (gfx / "src/lib.rs").read_text()
 assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums', 'png_encoder', 'trigonometry'))
+    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'filter', 'geometry', 'matrix', 'paint_enums', 'png_encoder', 'trigonometry'))
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
-# Keep layout and algorithm source intact. Only remove imports and the exact
-# number of derive entries that require the upstream non-9P wire crate.
-for name, count in [('geometry', 6), ('color', 1), ('corner_radii', 2), ('paint_enums', 6)]:
-    path = gfx / 'src' / f'{name}.rs'
-    replace(path, 'use libipc_rust::wire::{Decode, Encode};\n', '')
-    text = path.read_text()
-    assert text.count(', Encode, Decode') == count, name
-    path.write_text(text.replace(', Encode, Decode', ''))
+# Restore the upstream derives unchanged now that the genuine data-only codec
+# is present. Native r9 has a 64 KiB stack, unlike upstream's thread stacks.
+# Limit external graph bytes/nodes/depth before any bounds traversal.
+filter_path = gfx / "src/filter.rs"
+replace(filter_path, 'pub const MAXIMUM_FILTER_DEPTH: usize = 1024;', """// This scratch crate is the r9-only bounded configuration, including
+// the cbindgen output. A single constant keeps the generated C++
+// depth limit consistent with the Rust caller.
+pub const MAXIMUM_FILTER_DEPTH: usize = 32;
+pub const R9_FILTER_MAX_BYTES: usize = 16 * 1024;
+pub const R9_FILTER_MAX_NODES: usize = 1024;""")
+replace(filter_path, '    pub fn serialized_may_affect_output_bounds(bytes: &[u8]) -> bool {',
+        '''    pub fn serialized_may_affect_output_bounds(bytes: &[u8]) -> bool {
+        // This upstream helper walks raw bytes recursively. Do not walk an
+        // unvalidated peer graph on r9; malformed/deep inputs conservatively
+        // affect bounds. The actual traversal below remains upstream.
+        #[cfg(target_os = "r9")]
+        if Self::deserialize(bytes).is_none() {
+            return true;
+        }''')
+replace(filter_path, """        self.nests_no_deeper_than(MAXIMUM_FILTER_DEPTH)
+            .then(|| self.serialize())""", """        if !self.nests_no_deeper_than(MAXIMUM_FILTER_DEPTH) {
+            return None;
+        }
+        #[cfg(target_os = "r9")]
+        if self.node_count_up_to(R9_FILTER_MAX_NODES) > R9_FILTER_MAX_NODES {
+            return None;
+        }
+        let bytes = self.serialize();
+        #[cfg(target_os = "r9")]
+        if bytes.len() > R9_FILTER_MAX_BYTES {
+            return None;
+        }
+        Some(bytes)""")
+replace(filter_path, """    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::decode_node(decoder, 0)
+    }""", """    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        #[cfg(target_os = "r9")]
+        if decoder.remaining_bytes() > R9_FILTER_MAX_BYTES {
+            return Err(DecodeError::SizeTooLarge(decoder.remaining_bytes()));
+        }
+        let graph = Self::decode_node(decoder, 0)?;
+        #[cfg(target_os = "r9")]
+        if graph.node_count_up_to(R9_FILTER_MAX_NODES) > R9_FILTER_MAX_NODES {
+            return Err(DecodeError::InvalidValue("filter node budget"));
+        }
+        Ok(graph)
+    }""")
 original_build = (gfx / "build.rs").read_text()
 assert original_build.count('ladybird_build_support::generate_crate_ffi_header("RustFFI.h");') == 1
 (gfx / "build.rs").write_text(original_build.split("use std::env;")[0] +

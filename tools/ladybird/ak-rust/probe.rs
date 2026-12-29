@@ -14,6 +14,8 @@ mod css_probe;
 mod gc_probe;
 #[path = "getrandom-r9.rs"]
 mod getrandom_backend;
+#[path = "gfx-filter-probe.rs"]
+mod gfx_filter_probe;
 #[path = "gfx-geometry-probe.rs"]
 mod gfx_geometry_probe;
 #[path = "html-probe.rs"]
@@ -167,6 +169,7 @@ fn main() {
     css_probe::css_fixture();
     png_probe::png_fixture();
     gfx_geometry_probe::geometry_fixture();
+    gfx_filter_probe::filter_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no

@@ -1950,6 +1950,13 @@ impl SmokeStep {
             Some("actual LibGfx geometry guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibGfx Rust filter: genuine data codec, graph bounds, depth and malformed inputs ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibGfx filter guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual C++ PNGWriter: Bitmap, generated Rust FFI, decoded pixels, metadata and native close ok",
                 "stdgfx: exited",
             )
