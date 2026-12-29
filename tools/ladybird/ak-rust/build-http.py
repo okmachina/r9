@@ -14,11 +14,12 @@ libtextcodec_rust. Header.cpp's IPC encode/decode specializations
 link the genuine LibIPC Encoder/Decoder data wire from the
 checksum-verified pinned archive, exactly as the stdipc guest
 (build-ipc.py, #216) compiles it: codec compatibility only, no
-transport, connection or descriptor passing (r9 IPC is 9P; client
-fetch over Plan 9 /net files is #251). No HTTP logic, header rule,
-FFI declaration or IPC codec is hand-written here; the only r9 code
-is the labelled fixture (http-probe.cpp) and the established
-AK/libcore/libthreading shims.
+transport, connection or descriptor passing (r9 IPC is 9P). No upstream
+header rule, FFI declaration or IPC codec is hand-written. The r9-side
+client fetch and strict framing (#251) use the actual upstream method,
+status and Header wrappers over native /net files, not a socket shim.
+The labelled tests and established AK/libcore/libthreading shims are
+r9 code.
 """
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -154,6 +155,8 @@ for include in [
 
 sources = [
     here / "ak-rust/http-probe.cpp",
+    here / "ak-rust/http-net.cpp",
+    here / "ak-rust/http-net-probe.cpp",
     here / "upstream/LibHTTP/HTTP.cpp",
     here / "upstream/LibHTTP/Method.cpp",
     here / "upstream/LibHTTP/StructuredFields.cpp",
@@ -207,6 +210,12 @@ for symbol in ("http_is_token", "http_is_header_value", "http_normalize_header_v
         line for line in symbols.splitlines()
         if line.split()[-1:] == [symbol] and " UND " not in line
     ]
+    assert len(defs) == 1, f"{symbol} definitions: {defs}"
+# The native bridge is part of r9-cabi, not a transport socket ABI.
+for symbol in ("r9_http_valid_host", "r9_http_dial", "r9_http_read",
+               "r9_http_write", "r9_http_close"):
+    defs = [line for line in symbols.splitlines()
+            if line.split()[-1:] == [symbol] and " UND " not in line]
     assert len(defs) == 1, f"{symbol} definitions: {defs}"
 demangled = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
 # StructuredFields::parse<T> inlines at -O2, so it has no symbol to

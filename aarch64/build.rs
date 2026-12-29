@@ -6,6 +6,10 @@ fn main() {
     if let Ok(probe) = std::env::var("R9_MIXED_PROBE") {
         println!("cargo:rerun-if-changed={probe}");
     }
+    println!("cargo:rerun-if-env-changed=R9_HTTP_PROBE");
+    if let Ok(probe) = std::env::var("R9_HTTP_PROBE") {
+        println!("cargo:rerun-if-changed={probe}");
+    }
     println!("cargo:rerun-if-env-changed=R9_STD_PROBE");
     if let Ok(probe) = std::env::var("R9_STD_PROBE") {
         println!("cargo:rerun-if-changed={probe}");

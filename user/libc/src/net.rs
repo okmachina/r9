@@ -76,7 +76,7 @@ pub fn parse_udp_header(header: &[u8]) -> Option<(Ipv4Addr, u16)> {
     (port != 0).then_some((ip, port))
 }
 
-#[cfg(any(test, target_os = "none"))]
+#[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod files {
     use super::*;
     use alloc::format;
@@ -302,7 +302,7 @@ mod files {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 mod guest {
     use super::files::{self, File, Fs};
     use super::*;
@@ -438,7 +438,7 @@ mod guest {
     }
 }
 
-#[cfg(target_os = "none")]
+#[cfg(any(target_os = "none", target_os = "r9"))]
 pub use guest::{
     TcpConnection, TcpListener, UdpConnection, UdpServer, announce_tcp, announce_udp, dial_tcp,
     dial_udp, resolve_ipv4,
@@ -491,8 +491,8 @@ mod tests {
                 buf[UDP_HEADER..UDP_HEADER + 8].copy_from_slice(b"response");
                 return Ok(UDP_HEADER + 8);
             }
-            const FIRST: &[u8] = b"fixture.r9.test ip\t192.0.2.4";
-            const SECOND: &[u8] = b"fixture.r9.test ip\t192.0.2.5";
+            const FIRST: &[u8] = b"a.test ip\t192.0.2.4";
+            const SECOND: &[u8] = b"a.test ip\t192.0.2.5";
             let response = match (self.path, off) {
                 ("/net/dns", 0) => FIRST,
                 ("/net/dns", n) if n == FIRST.len() as i64 => SECOND,
@@ -556,6 +556,10 @@ mod tests {
         assert_eq!(parse_dns_ipv4_record(b"host.test ip 192.0.2.4\n"), Ok(ip));
         for bad in [
             b"host.test ip 999.1.2.3".as_slice(),
+            b"host.test ip 01.2.3.4",
+            b"host.test ip 1..2.3.4",
+            b"host.test ip 1.2.3.4.",
+            b"host..test ip 1.2.3.4",
             b"host.test ipv6 ::1",
             b"host.test ip 1.2.3.4 1.2.3.5",
             b"host.test ip",
@@ -573,7 +577,7 @@ mod tests {
         assert_eq!(c.read(&mut buf), Ok(2));
         assert_eq!(&buf[..2], b"ok");
         drop(c);
-        let first = b"fixture.r9.test ip\t192.0.2.4".len() as i64;
+        let first = b"a.test ip\t192.0.2.4".len() as i64;
         assert_eq!(
             fs.0.borrow().history,
             [

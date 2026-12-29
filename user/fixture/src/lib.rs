@@ -67,6 +67,22 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         .unwrap_or_else(|| "none".into());
     match path {
         "/" => FIXTURE_RESPONSE.to_vec(),
+        "/http-head"
+            if head.starts_with("HEAD /http-head HTTP/1.1\r\n")
+                && head.contains("Host: fixture.r9.test:80\r\n")
+                && head.contains("Connection: close\r\n") =>
+        {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n".to_vec()
+        }
+        "/http-fixed" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
+        "/http-ambiguous" => {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()
+        }
+        "/http-bad-trailer" => {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Bad: a\x01b\r\n\r\n"
+                .to_vec()
+        }
+        "/http-truncated" => b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx".to_vec(),
         "/set-cookie" => ok(
             "Set-Cookie: session=guest42; Path=/\r\n",
             &page("Set Cookie", "cookie set", "Stored from Set-Cookie."),

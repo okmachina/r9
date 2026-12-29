@@ -793,7 +793,7 @@ backend remain unlinked. This is encoding preexisting pixels, not
 rasterization, rendering, or browser integration. #245 tracks the native
 9P file contract for the actual compositor service boundary.
 
-## LibHTTP core + Header/HeaderList linked, transport open (#193, #250)
+## LibHTTP core + Header/HeaderList and native HTTP client (#193, #250, #251)
 
 Pinned upstream `LibHTTP/{HTTP,Method,StructuredFields,Header,
 HeaderList}.cpp`, `Forward/HTTP/Method/Status/StructuredFields/
@@ -818,11 +818,13 @@ range parsing and the IPC Header round-trip, asserted exactly in
 xtask std-smoke.
 
 Open, deliberately not shimmed:
-- Client fetch over Plan 9 `/net` files (#251), carrying Dot's #196
-  review requirements (KeepEmpty TE/DNS labels, strict chunk/trailer
-  and aggregate limits, incremental decoding, 4MiB EOF probe,
-  HEAD/304 metadata). This slice contains no transport or response
-  parser of ours, so those points do not apply here.
+- Native plain HTTP client over `/net` files (#251): the r9-side
+  strict response framing and real guest connectivity use the
+  upstream Header wrappers and existing shared native network client,
+  separate from upstream LibRequests or integrated WebContent. See
+  [http-net.md](../ak-rust/http-net.md) for limits and tests. Still
+  missing request deadlines, TLS, redirect/cache/cookie integration,
+  URL/IDNA parsing, HeaderList delivery and full browser integration.
 - `HttpRequest`, Cookie, Proxy, Authentication, HSTS, cache and
   TLS/OpenSSL (#186/#198) remain unvendored/unlinked; the guest is
   asserted free of EVP/OpenSSL/SQLite symbols.

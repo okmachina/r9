@@ -8,7 +8,9 @@
 // C++ wrappers (#257) for isomorphic_encode, and the genuine LibIPC
 // Encoder/Decoder data wire from the checksum-verified archive (the
 // #216 stdipc closure; codec only, no transport — r9 IPC is 9P). No
-// HTTP logic is reimplemented here.
+// upstream HTTP logic is reimplemented here; the independent r9-native
+// HTTP/1.x framing and transport tests live in http-net*.cpp.
+#include "http-net.h"
 #include <AK/GenericLexer.h>
 #include <AK/MemoryStream.h>
 #include <AK/Utf16View.h>
@@ -22,6 +24,7 @@
 #include <LibIPC/Encoder.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 namespace {
 void expect(bool ok, char const* message)
@@ -34,8 +37,13 @@ void expect(bool ok, char const* message)
 }
 }
 
-extern "C" int r9_mixed_main(int, char const* const*)
+extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
+    if (argc == 2 && strcmp(argv[1], "network") == 0) {
+        R9HTTP::native_regressions();
+        return 0;
+    }
+    R9HTTP::parser_regressions();
     // HTTP::is_token -> genuine libhttp_rust http_is_token.
     expect(HTTP::is_token("Content-Length"sv), "is_token header name");
     expect(HTTP::is_token("!#$%&'*+-.^_`|~012azAZ"sv), "is_token tchars");

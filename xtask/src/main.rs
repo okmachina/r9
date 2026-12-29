@@ -1614,7 +1614,17 @@ impl SmokeStep {
         let mut timed_out = false;
         let mut exited = false;
         let mut typed = 0;
-        let shell_input = smoke_input(self.network_smoke);
+        let mut shell_input = smoke_input(self.network_smoke);
+        if self.std_smoke {
+            let at = shell_input
+                .iter()
+                .position(|&line| line == b"mount -a '#s/dns' /net\r")
+                .expect("DNS mount command");
+            shell_input.splice(
+                at + 1..at + 1,
+                [b"stdhttp network\r".as_slice(), b"cat /env/status\r".as_slice()],
+            );
+        }
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
@@ -1695,27 +1705,47 @@ impl SmokeStep {
         // after SHELL_OUTPUT, its numbers checked against the counter's
         // frequency, and BIND_OUTPUT starts right after that line.
         let shell_at = lines.windows(SHELL_OUTPUT.len()).position(|w| w == SHELL_OUTPUT);
+        let mut bind_output = BIND_OUTPUT.to_vec();
+        if self.std_smoke {
+            let at = bind_output
+                .iter()
+                .position(|&line| line == "unmount")
+                .expect("boot directory listing");
+            bind_output.insert(at, "stdhttp");
+        }
         let bind_at = shell_at.and_then(|s| {
             let t = s + SHELL_OUTPUT.len();
             let time_ok =
                 lines.get(t).is_some_and(|l| bind_time_line(l).is_some_and(|f| Some(f[3]) == hz));
             let b = t + 1;
             (time_ok
-                && lines.len() >= b + BIND_OUTPUT.len()
-                && lines[b..b + BIND_OUTPUT.len()] == BIND_OUTPUT)
+                && lines.len() >= b + bind_output.len()
+                && lines[b..b + bind_output.len()] == bind_output)
                 .then_some(b)
         });
         // Then the process filesystem's listing, right after
         // BIND_OUTPUT: ls /proc and ps, and after it the serve
         // round-trip and the shell's exit.
-        let proc_at = bind_at.and_then(|b| proc_output_ok(&lines, b + BIND_OUTPUT.len()));
+        let proc_at = bind_at.and_then(|b| proc_output_ok(&lines, b + bind_output.len()));
         // Then the environment, right after the /proc listing,
         // and the serve round-trip right after that.
         let env_at = proc_at.and_then(|p| {
             (lines.len() >= p + ENV_OUTPUT.len() && lines[p..p + ENV_OUTPUT.len()] == ENV_OUTPUT)
                 .then_some(p + ENV_OUTPUT.len())
         });
-        let serve_output = smoke_serve_output(self.network_smoke, self.entropy_smoke);
+        let mut serve_output = smoke_serve_output(self.network_smoke, self.entropy_smoke);
+        if self.std_smoke {
+            let at = serve_output
+                .iter()
+                .position(|&line| line == "unmount")
+                .expect("mounted boot directory listing");
+            serve_output.insert(at, "stdhttp");
+            let at = serve_output
+                .iter()
+                .position(|&line| line == "% mount -a '#s/dns' /net")
+                .expect("DNS mount output");
+            serve_output.splice(at + 1..at + 1, ["% stdhttp network", "r9 actual LibHTTP client: mounted DNS, native /net TCP, GET/HEAD/chunked/404 and malformed responses ok", "% cat /env/status"]);
+        }
         let serve_ok = env_at.is_some_and(|p| {
             lines.len() >= p + serve_output.len()
                 && lines[p..p + serve_output.len()] == serve_output
@@ -1966,6 +1996,13 @@ impl SmokeStep {
             )
         {
             Some("actual LibHTTP Rust guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 native HTTP framing: strict incremental fixed, chunked, EOF, metadata and bounds ok",
+                "stdhttp: exited",
+            )
+        {
+            Some("native HTTP framing guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual LibHTTP C++ core and Header/HeaderList: is_token via libhttp_rust, quoted-string, method, status, structured fields, header list append/get/set/combine/sort, extract length/values, forbidden headers, range and IPC header codec ok",
