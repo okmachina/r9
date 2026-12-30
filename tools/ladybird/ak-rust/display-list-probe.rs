@@ -133,6 +133,63 @@ pub fn tape_fixture() {
     let malformed = group(&filter, false);
     assert!(validate_tape(&malformed.bytes, malformed.command_runs.as_slice().as_bytes()).is_err());
 
+    // Each isolated group places two independent, nonoverlapping record
+    // streams on the validator's pending stack. Use one top-level run so
+    // pending is not drained between groups. 512 groups exactly fill the
+    // dedicated pending-stream budget, 513 exceed it while still below the
+    // tape bytes, run bytes and aggregate command caps.
+    let many_groups = |count: usize| {
+        let mut builder = DisplayListBuilder::new();
+        for _ in 0..count {
+            let mut group = builder.begin_group::<DrawIsolatedGroup>(Vec::new());
+            let fill = FillRect {
+                rect,
+                color,
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                background_color_animation_effect: EffectNodeIndex::NONE,
+            };
+            builder.append(&fill, &[], ContextRef::default());
+            builder.begin_group_mask(&mut group);
+            builder.append(&fill, &[], ContextRef::default());
+            let content = builder.group_content_span(&group);
+            let mask = builder.group_mask_span(&group);
+            assert_ne!(content.offset, mask.offset);
+            assert_eq!(content.size, 40);
+            assert_eq!(mask.size, 40);
+            builder.finish_group(
+                group,
+                &DrawIsolatedGroup {
+                    clip_rect: rect.to_float(),
+                    content,
+                    mask,
+                    filter: DisplayListDataSpan::default(),
+                    opacity: 1.0,
+                    compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                    mask_kind: libgfx_rust::MaskKind::Alpha,
+                },
+                ContextRef::default(),
+            );
+        }
+        let recorded = builder.finish();
+        assert_eq!(recorded.command_runs.len(), 1);
+        assert!(recorded.bytes.len() < 256 * 1024);
+        assert!(recorded.command_runs.as_slice().as_bytes().len() < 64 * 1024);
+        assert!(count * 3 < 4096);
+        recorded
+    };
+    for count in [511, 512] {
+        let accepted = many_groups(count);
+        assert_eq!(
+            validate_tape(&accepted.bytes, accepted.command_runs.as_slice().as_bytes()).unwrap(),
+            accepted.command_runs
+        );
+    }
+    let rejected = many_groups(513);
+    assert_eq!(
+        validate_tape(&rejected.bytes, rejected.command_runs.as_slice().as_bytes()),
+        Err("Display list native nested stream budget exceeded")
+    );
+
     // Actual well-framed stream below byte cap but over record work cap.
     let mut builder = DisplayListBuilder::new();
     for _ in 0..4097 {

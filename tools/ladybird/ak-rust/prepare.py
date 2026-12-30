@@ -53,7 +53,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs", "animation-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -521,7 +521,40 @@ comp_original = comp_root.read_text()
 assert comp_original.count("pub mod display_list;") == 1
 comp_root.write_text(comp_original.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + "pub mod css_pixels;\npub mod display_list;\npub mod fast_hash;\n")
+    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod host;\npub mod visual_animation;\npub mod visual_context;\n")
+# Actual visual animation data and sampling. Preserve the complete
+# upstream visual_context/ffi_types.rs; expose only the real host re-export,
+# without the host implementation, generated FFI or any transport.
+visual_context_root = compositing / "src/visual_context/mod.rs"
+visual_context_original = visual_context_root.read_text()
+assert visual_context_original.count("pub mod ffi_types;") == 1
+visual_context_root.write_text(visual_context_original.split("pub mod ffi_types;")[0] + "pub mod ffi_types;\n")
+host_root = compositing / "src/host/mod.rs"
+host_original = host_root.read_text()
+reexport = "pub use crate::visual_context::ffi_types::*;"
+assert host_original.count(reexport) == 1
+host_root.write_text(host_original.split("*/")[0] + "*/\n\n" + reexport + "\n")
+# Upstream keeps the transform operation's manual wire implementation
+# in the unported full visual tree codec. Extract precisely its actual
+# two impls unchanged; no invented codec or visual tree admission.
+serialize = compositing / "src/visual_context/serialize.rs"
+serialize_original = serialize.read_text()
+start = "impl Encode for VisualAnimationTransformOperation {"
+end = "fn spatial_node_has_ancestor("
+assert serialize_original.count(start) == 1 and serialize_original.count(end) == 1
+serialize.write_text(serialize_original.split("*/")[0] + "*/\n\n"
+    + "use crate::host::FfiVisualAnimationTransformOperationKind;\n"
+    + "use crate::visual_animation::{VisualAnimationTransformOperation, MAXIMUM_TRANSFORM_OPERATION_VALUE_COUNT};\n"
+    + "use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};\n\n"
+    + serialize_original[serialize_original.index(start):serialize_original.index(end)])
+with visual_context_root.open("a") as root_file:
+    root_file.write("mod serialize;\n")
+# This upstream helper is used by the unported host descriptor FFI.
+# Expose the existing implementation to the native probe, rather than
+# suppressing unused-code warnings or inventing a replacement.
+replace(compositing / "src/visual_animation.rs",
+        "pub(crate) fn values_padded_with_zeros(",
+        "pub fn values_padded_with_zeros(")
 display_root = compositing / "src/display_list/mod.rs"
 display_original = display_root.read_text()
 assert display_original.count("pub mod validate;") == 1

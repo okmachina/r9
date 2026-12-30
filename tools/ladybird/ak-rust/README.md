@@ -654,3 +654,32 @@ rasterizer and native 9P compositor are separate requirements.
 No new transport or fabricated rendered images; guest Bitmap PNG
 baseline stays a CI artifact. Both native lanes assert the exact tape
 marker before stdak exits.
+
+## Native LibCompositing visual animation timing and sampling (#284)
+
+The pinned `easing.rs`, `animation_timing/{mod,calculations,effect_timing,playback,time_value}.rs`,
+`filter_bytes.rs`, `visual_animation.rs` and `visual_context/ffi_types.rs`
+are used from the SHA-256 verified upstream archive (the build compares
+those files byte for byte, modulo a single visibility change exposing the
+existing `values_padded_with_zeros` helper to the native guest probe). The native feature boundary exposes
+only the original host re-export of the FFI types, without the host
+runtime. The original `VisualAnimationTransformOperation` manual
+Encode/Decode implementations are extracted verbatim from
+`visual_context/serialize.rs`; the rest of visual context serialization
+is not yet compiled.
+
+The native guest proof exercises linear, cubic and stepped easing,
+alternate playback, delayed/backwards fill, finite-end sampling,
+translation, premultiplied color, actual filter sampling, independent
+transform operation wire bytes, truncation, an invalid value count,
+bounded locally constructed animation codec round trips and invalid
+timing, keyframes, transform and filter values. No external animation
+data is admitted by this proof; full tree validation, resource ownership,
+quotas, raster budgets, replay and actual Skia rendering remain separate.
+No additional IPC transport or image is created; the actual Bitmap/PNG
+baseline is still required in both native smoke lanes.
+
+The #286 regression additionally builds genuine top-level isolated groups
+with distinct content/mask streams: 511 and 512 groups validate (1022/1024
+pending streams), 513 are rejected by the specific pending-stream budget
+before the 4096-command, 256 KiB tape or 64 KiB run limits.

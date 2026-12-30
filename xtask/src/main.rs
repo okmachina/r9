@@ -2030,6 +2030,13 @@ impl SmokeStep {
             Some("actual LibCompositing tape guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibCompositing animation: timing, easing, sampling, wire and invalid data ok",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibCompositing animation guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual C++ Path FFI: native decoded contours and lifetime ok",
                 "stdgfx: exited",
             )
