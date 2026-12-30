@@ -186,7 +186,16 @@ struct Input {
 
 impl Input {
     const fn new() -> Input {
-        Input { ring: [0; RING], r: 0, n: 0, ends: 0, line: [0; LINE], x: 0, pos: 0, sent: false }
+        Input {
+            ring: [0; RING],
+            r: 0,
+            n: 0,
+            ends: 0,
+            line: [0; LINE],
+            x: 0,
+            pos: 0,
+            sent: false,
+        }
     }
 
     /// Put `b` in the ring, and return whether it's kept: when the ring is
