@@ -2170,6 +2170,17 @@ impl SmokeStep {
             Some("actual native selector evaluator guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual CSS longhand cascade: matched declarations, priority and rollback ok"
+                } else {
+                    "r9 actual CSS longhand cascade: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native CSS longhand cascade guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )

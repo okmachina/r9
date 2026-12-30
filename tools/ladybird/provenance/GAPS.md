@@ -1518,3 +1518,24 @@ Native unseeded entropy refusal is checked before entering the parser.
 This is not a full DOM, cascade engine, style calculation or layout; no
 new graphical output is asserted. Existing native guest captures
 remain required and the eventual actual webpage screenshot remains open.
+
+### Actual native CSS longhand cascade winner/rollback (#333)
+
+The restricted ordinary-rule host stages the actual pinned Rust cascade
+priority module and the original pipeline `longhand_below`, `rolled_back`
+and `is_revert` implementation byte-for-byte. Six additional original
+source digests and all generated closure members are verified; negative
+original/generated tamper fixtures fail closed. Real parsed HTML elements,
+real selectors and typed parser declaration entries feed the original
+winner algorithm. A separate native entropy gate refuses before parsing.
+
+The finite fixture supplies stylesheet/layer ranks for normal document
+rules; it does not yet build the full retained rule index or consume
+`@layer` syntax, inline styles, custom property environments, pseudo
+elements, logical property counterparts or dynamic/shadow state. Eleven
+actual guest cases cover selector eligibility, specificity and source
+order, normal and important origins, layer precedence reversal,
+revert/revert-layer/revert-rule and absence of a winning value. This is
+the native longhand selection boundary, not computed style, layout or
+rendering. Existing guest screenshots remain required; this change
+adds no standalone visual output.
