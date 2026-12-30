@@ -714,7 +714,7 @@ stage_selector(source, mixed / "src/css")
 # its complete tests remain independent.
 (mixed / "src/html_tree_probe.rs").write_bytes(
     (here / "html-tree-probe.rs").read_bytes()
-    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::run_selector_fixture;\n"
+    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::{run_selector_fixture, run_cascade_fixture};\n"
 )
 (mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
 (mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())

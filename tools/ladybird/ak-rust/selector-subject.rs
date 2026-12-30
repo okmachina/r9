@@ -330,3 +330,177 @@ pub(crate) fn run_selector_fixture() {
     }
     assert!(parser.finish().0 > 8);
 }
+
+// Finite fixture placement comes from this harness, not from parsed @layer or
+// a full retained rule store. Only real parsed declarations and matched DOM
+// selectors enter the exact upstream longhand winner/rollback function.
+pub(crate) fn run_cascade_fixture() {
+    use crate::css::cascaded_properties::CascadeOrigin::{self, *};
+    use crate::css::style::{
+        cascade::{CascadePriority, ElementAttachment, PriorityInputs},
+        pipeline::restricted_longhand::choose,
+    };
+    use libweb_css_parser::css::{
+        property_metadata::property_id_from_name, style_compute::px_length_unit,
+        style_value::StyleValueData,
+    };
+    let parser = parse(&[
+        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p>"#,
+    ]);
+    let dom = &parser.dom;
+    let node_for = |id: &str| {
+        dom.nodes
+            .iter()
+            .enumerate()
+            .find_map(|(node, _)| {
+                let (_, attrs) = html_parts(dom, node)?;
+                attrs
+                    .iter()
+                    .any(|a| unqualified(a, "id") && a.value.iter().copied().eq(id.encode_utf16()))
+                    .then_some(node)
+            })
+            .unwrap()
+    };
+    let width = property_id_from_name(b"width").unwrap();
+    let context = ParseContext::default();
+    let compute = |id: &str, sources: &[(&str, CascadeOrigin, u64)]| {
+        let node = node_for(id);
+        let sheets: Vec<_> = sources
+            .iter()
+            .map(|(css, _, _)| {
+                parse_shared_stylesheet(TokenizerInput::Latin1(css.as_bytes()), Some(&context))
+            })
+            .collect();
+        let mut blocks = Vec::new();
+        let mut values = Vec::new();
+        for (sheet_rank, (sheet, &(_, origin, layer_rank))) in
+            sheets.iter().zip(sources).enumerate()
+        {
+            for (rule_rank, &root) in sheet.roots.as_slice().iter().enumerate() {
+                let ParsedRulePayload::Style {
+                    selectors: Some(selectors),
+                    declaration_block,
+                } = &sheet.rules.as_slice()[root as usize].payload
+                else {
+                    panic!("unsupported rule")
+                };
+                let list = sheet.selectors.list(selectors.0);
+                let spec = list
+                    .iter()
+                    .filter_map(|selector| match match_node(dom, node, selector) {
+                        Ok(true) => Some(selector.specificity()),
+                        Ok(false) => None,
+                        Err(_) => panic!("unsupported selector"),
+                    })
+                    .max();
+                let Some(specificity) = spec else { continue };
+                let declarations = declaration_block.properties();
+                let priorities = [false, true].map(|important| {
+                    CascadePriority::new(PriorityInputs {
+                        origin,
+                        important,
+                        context_depth: 0,
+                        element_attachment: ElementAttachment::Rule,
+                        layer_rank,
+                        specificity,
+                        scope_proximity: 0,
+                        sheet_rank: sheet_rank as u64,
+                        rule_rank: rule_rank as u64,
+                    })
+                });
+                blocks.push((declarations.entries(), priorities));
+                values.push(declarations.values());
+            }
+        }
+        choose(&blocks, width).map(|(block, index)| match &*values[block][index] {
+            StyleValueData::Length { value, unit } if *unit == px_length_unit() => *value,
+            _ => panic!("unsupported winning value"),
+        })
+    };
+    let basic = [(
+        "p {width:10px} .note {width:20px} #main {width:30px} #main {width:31px} #absent {width:99px!important}",
+        Author,
+        0,
+    )];
+    assert_eq!(compute("main", &basic), Some(31.0));
+    assert_eq!(compute("other", &basic), Some(20.0));
+    let importance = [(
+        "#main {width:31px} p.note {width:42px!important}",
+        Author,
+        0,
+    )];
+    assert_eq!(compute("main", &importance), Some(42.0));
+    assert_eq!(
+        compute(
+            "main",
+            &[importance[0], ("p {width:51px!important}", User, 0)]
+        ),
+        Some(51.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[
+                importance[0],
+                ("p {width:51px!important}", User, 0),
+                ("p {width:61px!important}", UserAgent, 0)
+            ]
+        ),
+        Some(61.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[
+                ("p {width:25px}", User, 0),
+                ("p {width:44px} #main {width:revert}", Author, 0)
+            ]
+        ),
+        Some(25.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[("p {width:44px} #main {width:revert}", Author, 0)]
+        ),
+        None
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[
+                ("#main {width:19px}", Author, 1),
+                ("p {width:26px}", Author, 2)
+            ]
+        ),
+        Some(26.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[
+                ("p {width:19px!important}", Author, 1),
+                ("#main {width:26px!important}", Author, 2)
+            ]
+        ),
+        Some(19.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[
+                ("p {width:19px}", Author, 1),
+                ("#main {width:revert-layer}", Author, 2)
+            ]
+        ),
+        Some(19.0)
+    );
+    assert_eq!(
+        compute(
+            "main",
+            &[("p {width:13px} #main {width:revert-rule}", Author, 0)]
+        ),
+        Some(13.0)
+    );
+    assert!(parser.finish().0 > 4);
+}

@@ -10,6 +10,7 @@ also verify the actual fork gitlink and source provenance.
 from hashlib import sha256
 import shutil
 import tempfile
+from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT, select as select_cascade
 from pathlib import Path
 
 ROOT = Path("Libraries/LibWeb/Rust/src/css/style")
@@ -43,6 +44,7 @@ def select(source):
     files = {name: originals[name] for name in ("selector_evaluation.rs", "component_matching.rs", "compiler.rs")}
     files["selector.rs"] = (
         header
+        + "pub use crate::css::selector::Specificity;\n"
         + between("selector.rs", "/// An `an+b` positional test", "/// Why a match evaluation")
         + between("selector.rs", "/// `index` is a 1-based position", "#[cfg(test)]\nmod tests")
     )
@@ -55,7 +57,14 @@ def select(source):
         + between("bridge.rs", "pub const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND", "/// The element facts the style computation")
         + between("bridge.rs", "#[derive(Clone, Default)]\npub(crate) struct BoundScopeChain", "// NB: The arenas of the levels")
     )
-    files["mod.rs"] = """pub(crate) use libweb_css_parser::css::style::{index,input_types,atoms::process_atoms,index::StyleAtomID};
+    files["mod.rs"] = """pub(crate) use libweb_css_parser::css::style::{index,atoms::process_atoms,index::StyleAtomID};
+pub(crate) mod input_types {
+    pub use libweb_css_parser::css::style::input_types::*;
+    pub use super::element_kind::ElementDeclarationKind;
+}
+pub(crate) mod cascade;
+pub(crate) mod element_kind;
+pub(crate) mod pipeline;
 pub(crate) mod selector;
 pub(crate) mod tree;
 pub(crate) mod compiler;
@@ -64,7 +73,8 @@ pub(crate) mod selector_evaluation;
 pub(crate) mod component_matching;
 """
     result = {Path("style") / k: v.encode() for k, v in files.items()}
-    result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena};\npub(crate) mod style;\n"
+    result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
+    result.update(select_cascade(source))
     return result
 
 def stage(source, destination):
@@ -92,6 +102,10 @@ def self_test(source):
         (root / ROOT).mkdir(parents=True)
         for name in DIGESTS:
             shutil.copyfile(source / ROOT / name, root / ROOT / name)
+        for name in CASCADE_DIGESTS:
+            path = root / CASCADE_ROOT / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / CASCADE_ROOT / name, path)
         out = root / "closure"
         stage(root, out)
         verify(root, out)
@@ -103,6 +117,25 @@ def self_test(source):
             pass
         else:
             raise RuntimeError("modified generated selector closure accepted")
+        stage(root, out)
+        (out / "style/pipeline/longhand.rs").write_bytes(b"tamper")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated cascade closure accepted")
+        stage(root, out)
+        cascade_original = root / CASCADE_ROOT / "style/pipeline/cascade.rs"
+        original_data = cascade_original.read_bytes()
+        cascade_original.write_bytes(original_data + b"\n")
+        try:
+            select(root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified upstream cascade accepted")
+        cascade_original.write_bytes(original_data)
         original = root / ROOT / "selector_evaluation.rs"
         original.write_bytes(original.read_bytes() + b"\n")
         try:

@@ -12,6 +12,7 @@ from replay_overlays import OVERLAYS
 from source_pin import checked_source
 from css_overlays import transform as css_transform, verify_foldhash
 from selector_overlays import DIGESTS, ROOT, verify as verify_selector, self_test as selector_self_test
+from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT
 
 
 def expected_files():
@@ -75,6 +76,8 @@ def expected_files():
     paths["Libraries/LibURL/Rust/src/url/blob_url_entry.rs"] = ()
     for name in DIGESTS:
         paths[str(ROOT / name)] = ()
+    for name in CASCADE_DIGESTS:
+        paths[str(CASCADE_ROOT / name)] = ()
     return paths
 
 
@@ -195,7 +198,7 @@ def main():
     verify_foldhash(args.source, args.foldhash)
     selector_self_test(args.source)
     verified_selector = verify_selector(args.source, args.source / "r9-mixed/src/css")
-    print(f"Verified {verified_selector} exact generated selector closure files")
+    print(f"Verified {verified_selector} exact generated selector/cascade closure files")
     print(f"Verified {count} pinned upstream sources in one archive pass")
 
 
