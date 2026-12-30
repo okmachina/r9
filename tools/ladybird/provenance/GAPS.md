@@ -568,6 +568,10 @@ limits, nothing stubbed silently:
   ran, join returned its value (8 MiB stack path), and two raw
   pthreads' mutex counter, cond ping-pong, distinct TLS/errno,
   raced guard static and a detached thread.
+- The mixed native-std guests (ak-rust) still use the
+  single-thread shim (`libthreading_shim.cpp`, create ENOSYS):
+  std owns TPIDR_EL0 there, so real threads need TP/TLS
+  coexistence first. `__cxa_guard_*` is thread-safe in both.
 - Limits: at most 8 created threads at once; no cancellation
   (ENOSYS), no cleanup handlers, no ELF TLS (keys + per-thread
   errno are the TLS surface), no priority inheritance. A default
