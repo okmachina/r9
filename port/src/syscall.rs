@@ -33,9 +33,9 @@ use crate::vmregion;
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
-    FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
-    SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WORDWAIT,
-    WORDWAKE, WSTAT,
+    FDCTL_CEXEC, FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK,
+    SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD,
+    WORDWAIT, WORDWAKE, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -797,8 +797,8 @@ fn sysseek<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 }
 
 /// fdctl(fd, cmd, arg): set or clear a flag on the descriptor's
-/// channel (r9 extension). The commands are FDCTL_APPEND and
-/// FDCTL_NONBLOCK, arg 1 to set OAPPEND or ONONBLOCK and 0 to
+/// channel (r9 extension). The commands are FDCTL_APPEND,
+/// FDCTL_NONBLOCK and FDCTL_CEXEC, arg 1 to set OAPPEND, ONONBLOCK or OCEXEC and 0 to
 /// clear it, as fcntl F_SETFL toggles O_APPEND and O_NONBLOCK
 /// on a POSIX descriptor: the flags are the channel's, so
 /// every descriptor naming it — dup aliases, a forked child's
@@ -818,7 +818,7 @@ fn sysseek<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 /// Ebadarg.
 fn sysfdctl<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let (fd, cmd, arg) = (args[0], args[1], args[2]);
-    if !matches!(cmd, FDCTL_APPEND | FDCTL_NONBLOCK) || arg > 1 {
+    if !matches!(cmd, FDCTL_APPEND | FDCTL_NONBLOCK | FDCTL_CEXEC) || arg > 1 {
         return Err(EBADARG.into());
     }
     let c = with_fds::<A, _>(|fds| fdtochan(fds, fd, None))?;
@@ -832,12 +832,16 @@ fn sysfdctl<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
             }
             c.set_append(arg == 1);
         }
-        _ => {
+        FDCTL_NONBLOCK => {
             if arg == 1 && !nonblocking_dc(c.dev().dc()) {
                 return Err(ENOTSUP.into());
             }
             c.set_nonblock(arg == 1);
         }
+        // OCEXEC is a channel flag like the others, so a pipe
+        // created without an open mode can still be made
+        // close-on-exec (#364); dup aliases share it.
+        _ => c.set_cexec(arg == 1),
     }
     Ok(0)
 }

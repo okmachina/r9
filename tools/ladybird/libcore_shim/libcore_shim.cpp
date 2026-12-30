@@ -396,9 +396,10 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 // read lock against loop destruction's write lock. There is
 // no second coalescing mechanism: the pipe itself refuses the
 // redundant wake, exactly as upstream's does. O_CLOEXEC is
-// accepted but not honoured (the descriptors are inherited
-// across exec; recorded in provenance/GAPS.md). Any other flag
-// is EINVAL, touching nothing.
+// honoured on both ends through fcntl F_SETFD, which toggles
+// the kernel channel's OCEXEC (#364); dup aliases share that
+// flag, as they share O_NONBLOCK. Any other flag is EINVAL,
+// touching nothing.
 ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
 {
     if (flags & ~(O_CLOEXEC | O_NONBLOCK))
@@ -409,6 +410,14 @@ ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
         return Error::from_syscall("pipe2"sv, errno);
     if (flags & O_NONBLOCK) {
         if (::fcntl(read_fd, F_SETFL, O_NONBLOCK) < 0 || ::fcntl(write_fd, F_SETFL, O_NONBLOCK) < 0) {
+            int error = errno;
+            ::close(read_fd);
+            ::close(write_fd);
+            return Error::from_syscall("pipe2"sv, error);
+        }
+    }
+    if (flags & O_CLOEXEC) {
+        if (::fcntl(read_fd, F_SETFD, FD_CLOEXEC) < 0 || ::fcntl(write_fd, F_SETFD, FD_CLOEXEC) < 0) {
             int error = errno;
             ::close(read_fd);
             ::close(write_fd);

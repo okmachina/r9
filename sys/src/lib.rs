@@ -40,8 +40,9 @@ pub const VMCOMMIT: u64 = 55;
 pub const VMDECOMMIT: u64 = 56;
 pub const VMRELEASE: u64 = 57;
 /// Set or clear a channel flag on a descriptor (r9 extension, not
-/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND and
-/// fdctl(fd, FDCTL_NONBLOCK, 0|1) toggles ONONBLOCK on the
+/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND,
+/// fdctl(fd, FDCTL_NONBLOCK, 0|1) toggles ONONBLOCK and
+/// fdctl(fd, FDCTL_CEXEC, 0|1) toggles OCEXEC on the
 /// descriptor's channel, as fcntl F_SETFL does for a POSIX
 /// descriptor. It exists because the flags live on the channel,
 /// shared by every descriptor naming it, and toggling them must
@@ -55,6 +56,12 @@ pub const FDCTL_APPEND: u64 = 1;
 /// channel's ONONBLOCK flag. Setting it on a device whose I/O
 /// may block is refused, as an ONONBLOCK open there is.
 pub const FDCTL_NONBLOCK: u64 = 2;
+/// The fdctl command that sets (arg 1) or clears (arg 0) the
+/// channel's OCEXEC flag, as fcntl F_SETFD toggles FD_CLOEXEC.
+/// It exists so a pipe created without an open mode (pipe2)
+/// can still be close-on-exec; the flag is the channel's, so
+/// dup aliases share it, as OAPPEND/ONONBLOCK do.
+pub const FDCTL_CEXEC: u64 = 3;
 /// Wait on a user word (r9 extension, not Plan 9 ABI; #309): the
 /// rendezvous/futex-like primitive threads block on.
 /// wordwait(addr, expected, timeout_ms) sleeps only if the aligned

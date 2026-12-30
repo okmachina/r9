@@ -47,10 +47,10 @@ pub use runtime::{
     DMDIR, ERRMAX, Errstr, MAFTER, MBEFORE, MCACHE, MCREATE, MORDER, MREPL, OAPPEND, OCEXEC, OEXEC,
     ONONBLOCK, OPATH, ORCLOSE, ORDWR, OREAD, OTRUNC, OWRITE, RFCENVG, RFCFDG, RFCNAMEG, RFENVG,
     RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_,
-    chdir, close, create, dup, errstr, exec, exits, fdctl_append, fdctl_nonblock, fork, fprint,
-    fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount, open, pipe, pread,
-    pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk, secure_random, seek, serve,
-    sleep, stat, unmount, vmcommit, vmdecommit, vmrelease, vmreserve, wait, waitread, werrstr,
-    word_wait, word_wake, write, wstat,
+    chdir, close, create, dup, errstr, exec, exits, fdctl_append, fdctl_cexec, fdctl_nonblock,
+    fork, fprint, fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount, open, pipe,
+    pread, pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk, secure_random, seek,
+    serve, sleep, stat, unmount, vmcommit, vmdecommit, vmrelease, vmreserve, wait, waitread,
+    werrstr, word_wait, word_wake, write, wstat,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

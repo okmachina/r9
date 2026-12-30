@@ -276,8 +276,8 @@ impl Chan {
         self.cexec.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn set_cexec(&self) {
-        self.cexec.store(true, Ordering::Relaxed)
+    pub(crate) fn set_cexec(&self, cexec: bool) {
+        self.cexec.store(cexec, Ordering::Relaxed)
     }
 
     /// Whether closing it removes its file, as Plan 9's CRCLOSE.

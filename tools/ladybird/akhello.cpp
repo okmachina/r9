@@ -2709,6 +2709,38 @@ extern "C" void main(int, char const* const*)
         expect(::write(write_fd, "wake", 4) == 4, "nonblocking pipe write after drain failed");
     }
     {
+        // pipe2(O_CLOEXEC) is honoured on both ends (#364):
+        // F_GETFD reports the kernel OCEXEC bit, F_SETFD
+        // clears and re-sets it, unknown F_SETFD bits are
+        // EINVAL touching nothing, and a plain pipe2 starts
+        // inheritable. Exec closing OCEXEC channels is the
+        // kernel's existing sysexec behaviour.
+        auto cloexec_pipe_or_error = Core::System::pipe2(O_CLOEXEC);
+        expect(!cloexec_pipe_or_error.is_error(), "cloexec pipe2 failed");
+        auto cloexec_pipe = cloexec_pipe_or_error.release_value();
+        int cloexec_read = cloexec_pipe[0].fd();
+        int cloexec_write = cloexec_pipe[1].fd();
+        expect(::fcntl(cloexec_read, F_GETFD) == FD_CLOEXEC
+                && ::fcntl(cloexec_write, F_GETFD) == FD_CLOEXEC,
+            "pipe2 O_CLOEXEC not on both ends");
+        expect(::fcntl(cloexec_read, F_SETFD, 0) == 0
+                && ::fcntl(cloexec_read, F_GETFD) == 0,
+            "F_SETFD clear cloexec failed");
+        errno = 0;
+        expect(::fcntl(cloexec_read, F_SETFD, 2) == -1 && errno == EINVAL
+                && ::fcntl(cloexec_read, F_GETFD) == 0,
+            "F_SETFD unknown bit not EINVAL/no-op");
+        expect(::fcntl(cloexec_read, F_SETFD, FD_CLOEXEC) == 0
+                && ::fcntl(cloexec_read, F_GETFD) == FD_CLOEXEC,
+            "F_SETFD set cloexec failed");
+        auto plain_pipe_or_error = Core::System::pipe2(0);
+        expect(!plain_pipe_or_error.is_error(), "plain pipe2 failed");
+        auto plain_pipe = plain_pipe_or_error.release_value();
+        expect(::fcntl(plain_pipe[0].fd(), F_GETFD) == 0
+                && ::fcntl(plain_pipe[1].fd(), F_GETFD) == 0,
+            "plain pipe2 not inheritable");
+    }
+    {
         // Public wake() saturation, same thread before exec and
         // inside a callback, plus a cross-thread producer
         // queueing more deferred invocations than the wake

@@ -1729,13 +1729,15 @@ there, data told from EOF by reading. What does not work, exactly:
   when a wake is already pending, so wake saturation — same
   thread before `exec()`, inside a callback, or a cross-thread
   producer against loop teardown — coalesces in the pipe
-  itself instead of deadlocking. O_CLOEXEC is accepted but not
-  honoured: both ends are bidirectional Plan 9 pipe channels,
-  inherited across exec, so a general pipe2 caller must not
-  rely on close-on-exec yet. Other flags are EINVAL.
+  itself instead of deadlocking. O_CLOEXEC is honoured on
+  both ends (#364): fcntl F_SETFD toggles the kernel
+  channel's OCEXEC through fdctl, and exec closes such
+  channels; dup aliases share the flag, where POSIX
+  FD_CLOEXEC is per descriptor. Both ends remain
+  bidirectional Plan 9 pipe channels. Other flags are EINVAL.
 - Fork: `EventLoopManagerUnix::did_fork` cannot complete —
-  dup2 of the close-on-exec wake pipe and fcntl F_SETFD are
-  ENOSYS in r9-cabi — so an event loop carried across a
+  dup2 of the close-on-exec wake pipe is ENOSYS in r9-cabi
+  (F_SETFD itself now works, #364) — so an event loop carried across a
   fork-without-exec is unsupported; exec a fresh program (its
   ThreadData and wake pipe are its own) instead.
 - `pthread_rwlock` (new, for AK::RWLock) is reader-preference:

@@ -1046,10 +1046,14 @@ mod native {
     /// metadata before append is touched, and append is
     /// toggled before nonblock, so a failed F_SETFL changes
     /// nothing at all). F_GETFD reports the kernel-proven
-    /// close-on-exec bit from #d metadata; F_SETFD is ENOSYS:
-    /// OCEXEC is chosen at open/create and cannot be changed
-    /// per descriptor, so accepting a value would pretend a
-    /// protection that may not exist. Descriptor validity and
+    /// close-on-exec bit from #d metadata; F_SETFD toggles
+    /// the channel's OCEXEC through fdctl (#364), so a pipe
+    /// created without an open mode can be made
+    /// close-on-exec — dup aliases share the flag, as they
+    /// share append/nonblock, where POSIX FD_CLOEXEC is per
+    /// descriptor; unknown F_SETFD bits are EINVAL touching
+    /// nothing, and a path-only descriptor refuses EBADF.
+    /// Descriptor validity and
     /// access come from statting #d/<fd>, which allocates
     /// nothing: a closed low descriptor is EBADF even though
     /// an opened listing would reuse its number, a valid
@@ -1080,10 +1084,23 @@ mod native {
                 flags
             }
             // F_GETFD answers from the kernel's #d metadata;
-            // F_SETFD still refuses: the flag is chosen at
-            // open/create and cannot be changed per descriptor.
+            // F_SETFD toggles the channel's OCEXEC via fdctl.
             F_GETFD => c_int::from(info.cloexec),
-            F_SETFD => fail(ENOSYS, -1),
+            F_SETFD => {
+                // SAFETY: F_SETFD caller passes the flags argument.
+                let flags: c_int = unsafe { args.next_arg() };
+                const FD_CLOEXEC: c_int = 1;
+                if flags & !FD_CLOEXEC != 0 {
+                    return fail(EINVAL, -1);
+                }
+                if info.path_only {
+                    return fail(EBADF, -1);
+                }
+                if libc::fdctl_cexec(fd, flags & FD_CLOEXEC != 0) < 0 {
+                    return fail_from_errstr(-1);
+                }
+                0
+            }
             F_SETFL => {
                 // SAFETY: F_SETFL caller passes the flags argument.
                 let flags: c_int = unsafe { args.next_arg() };
