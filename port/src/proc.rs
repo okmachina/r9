@@ -222,10 +222,13 @@ fn alloc<A: ProcArch>(
     let kstack = match A::kstack_alloc() {
         Ok(kstack) => kstack,
         Err(err) => {
-            // Release the address space only if this was its last
-            // reference: a shared one still belongs to its other
-            // processes.  Nothing has used a new one.
-            if let Ok(space) = Arc::try_unwrap(space) {
+            // Relinquish this ownership reference: the space is
+            // released only by whichever relinquish is last, so
+            // a shared one still belongs to its other processes
+            // unless they are detaching at the same moment, in
+            // which case exactly one caller releases it.
+            // Nothing has used a new one.
+            if let Some(space) = crate::dat::relinquish_space(space) {
                 // SAFETY: nothing has used the new address space.
                 unsafe { A::release(space, |_| {}) };
             }
@@ -1124,7 +1127,7 @@ pub(crate) unsafe fn reap<A: ProcArch>(p: Proc<A>) -> Vec<u8> {
     // stack.
     unsafe {
         if let Some(space) = space
-            && let Ok(space) = Arc::try_unwrap(space)
+            && let Some(space) = crate::dat::relinquish_space(space)
         {
             A::release(space, |pa| free_physpage(pa).expect("reap: couldn't free a process page"));
         }

@@ -265,10 +265,25 @@ impl<P> PmmuSlot<P> {
     }
 
     /// Whether another slot (an RFMEM sibling's) holds the same
-    /// space.
+    /// space.  Both slots are locked, in address order so two
+    /// opposite comparisons can't deadlock, and no inner `Arc`
+    /// is cloned: a temporary clone would defeat the exactly-one
+    /// last-release rule in `relinquish_space`.
     pub fn same_space(&self, other: &Self) -> bool {
-        match (self.share(), other.share()) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+        if core::ptr::eq(self, other) {
+            return self.with(|_| ()).is_some();
+        }
+        let (first, second) = if (self as *const Self) < (other as *const Self) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let first_node = crate::mcslock::LockNode::new();
+        let first_space = first.space.lock(&first_node);
+        let second_node = crate::mcslock::LockNode::new();
+        let second_space = second.space.lock(&second_node);
+        match (&*first_space, &*second_space) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -282,19 +297,36 @@ impl<P> PmmuSlot<P> {
     }
 
     /// Put `space` in the slot (exec), returning the old space for
-    /// the caller to release if it was the last reference.
+    /// the caller to relinquish with `relinquish_space`.
     pub fn replace(&self, space: Arc<P>) -> Option<Arc<P>> {
         let node = crate::mcslock::LockNode::new();
         self.space.lock(&node).replace(space)
     }
 
     /// Empty the slot (reap), returning the space for the caller
-    /// to release if it was the last reference.  Handles made
+    /// to relinquish with `relinquish_space`.  Handles made
     /// from this slot fail closed from here on.
     pub fn clear(&self) -> Option<Arc<P>> {
         let node = crate::mcslock::LockNode::new();
         self.space.lock(&node).take()
     }
+}
+
+/// Relinquish one ownership reference to an address space,
+/// returning the space itself to exactly one caller: the one
+/// whose relinquish drops the last reference.  Every ownership
+/// reference — each RFMEM sibling's slot, and the reference
+/// `alloc` holds while creating a process — must be given up
+/// through here, never merely dropped and never with
+/// `Arc::try_unwrap`: two siblings detaching concurrently can
+/// both see `try_unwrap` fail (each still counted by the other)
+/// and then both drop, so nobody releases the page tables and
+/// leaves.  `Arc::into_inner` instead hands the inner value to
+/// exactly one of the relinquishing callers.  The guarantee
+/// rests on there being no other clones: handles clone the
+/// slot, and `same_space` compares without cloning.
+pub(crate) fn relinquish_space<P>(space: Arc<P>) -> Option<P> {
+    Arc::into_inner(space)
 }
 
 /// A process's memory, as a device reaches another process's address space
@@ -348,9 +380,10 @@ impl<M: MMU> ProcMem for MemAccess<M> {
             // wait for this page; they proceed between pages, so
             // a multi-page read can still span an exec, page by
             // page.  Cloning the inner `Arc` instead would keep
-            // the space alive but break exec/reap's last-reference
-            // release (`Arc::try_unwrap` would fail on the clone
-            // and the page tables would leak), and would make
+            // the space alive but break exec/reap's exactly-one
+            // last release (`relinquish_space` would hand the
+            // space to nobody once the clone was merely dropped,
+            // leaking the page tables), and would make
             // `is_shared` report a sibling that isn't there.
             let copied = self.pmmu.with(|space| {
                 let pa = M::translate(space, va)?;
@@ -817,7 +850,6 @@ mod tests {
     #[test]
     fn mem_copy_holds_the_slot_against_exec_and_reap() {
         use std::sync::mpsc;
-        use std::time::Duration;
 
         // Arm the copy gate; returns the channels to observe the
         // copy pausing inside kmap and to release it.
@@ -842,6 +874,14 @@ mod tests {
             })
         };
         announced.recv().unwrap();
+        // Deterministic, no wall clock: while the copy is gated
+        // inside kmap the slot lock itself must be held, so a
+        // try_lock fails.  The old translate-then-copy code had
+        // released it by now and this would succeed.
+        assert!(
+            slot.space.try_lock(&crate::mcslock::LockNode::new()).is_none(),
+            "exec could replace the space mid-copy"
+        );
         let (done_tx, done_rx) = mpsc::channel();
         let replacer = {
             let slot = slot.clone();
@@ -850,10 +890,8 @@ mod tests {
                 done_tx.send(*old).unwrap();
             })
         };
-        let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
         release.send(()).unwrap();
         let (ok, buf) = reader.join().unwrap();
-        assert!(blocked, "exec replaced the space mid-copy");
         assert!(ok && buf == [7], "the copy read the space it translated");
         assert_eq!(done_rx.recv().unwrap(), 7, "exec proceeded after the copy");
         replacer.join().unwrap();
@@ -870,6 +908,10 @@ mod tests {
             std::thread::spawn(move || mem.write_mem(0x10000, b"z"))
         };
         announced.recv().unwrap();
+        assert!(
+            slot.space.try_lock(&crate::mcslock::LockNode::new()).is_none(),
+            "reap could clear the slot mid-copy"
+        );
         let (done_tx, done_rx) = mpsc::channel();
         let clearer = {
             let slot = slot.clone();
@@ -878,12 +920,50 @@ mod tests {
                 done_tx.send(*old).unwrap();
             })
         };
-        let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
         release.send(()).unwrap();
         assert!(writer.join().unwrap(), "the write landed in the space it translated");
-        assert!(blocked, "reap cleared the slot mid-copy");
         assert_eq!(done_rx.recv().unwrap(), 9, "reap proceeded after the copy");
         clearer.join().unwrap();
         assert!(!mem.read_mem(0x10000, &mut buf), "reaped: no space");
+    }
+
+    #[test]
+    fn relinquishing_a_shared_space_releases_it_exactly_once() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Two RFMEM siblings detaching at the same moment: each
+        // relinquishes its ownership reference, and exactly one
+        // must be handed the space to release.  With
+        // Arc::try_unwrap both could fail and the release count
+        // would stay at zero — the page tables would leak.
+        let releases = Arc::new(AtomicUsize::new(0));
+        let space = Arc::new(11u8);
+        let siblings = [space.clone(), space];
+        let barrier = Arc::new(Barrier::new(siblings.len()));
+        let threads: Vec<_> = siblings
+            .into_iter()
+            .map(|sibling| {
+                let barrier = barrier.clone();
+                let releases = releases.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if let Some(space) = relinquish_space(sibling) {
+                        assert_eq!(space, 11);
+                        releases.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(releases.load(Ordering::SeqCst), 1, "exactly one last release");
+
+        // Sequentially, the first sibling to detach gets nothing
+        // and the last gets the space.
+        let space = Arc::new(12u8);
+        assert_eq!(relinquish_space(space.clone()), None);
+        assert_eq!(relinquish_space(space), Some(12));
     }
 }

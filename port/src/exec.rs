@@ -164,7 +164,7 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
         (*up).info.set_bss(None);
         (*up).pmmu.with(|space| A::switch(space)).expect("the new space");
         if let Some(old) = old
-            && let Ok(old) = Arc::try_unwrap(old)
+            && let Some(old) = crate::dat::relinquish_space(old)
         {
             A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
         }
