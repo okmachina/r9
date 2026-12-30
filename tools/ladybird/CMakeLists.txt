@@ -101,15 +101,15 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     ladybird/Libraries/LibCore/Handle.cpp
     ladybird/Libraries/LibCore/ElapsedTimer.cpp
     libcore_shim/libcore_shim.cpp
-    # LibThreading closure (#214): upstream Thread + ThreadPOSIX +
-    # AK Mutex/ConditionVariable POSIX TUs + LibCore ThreadQoS,
-    # byte-identical at the pin, over the labelled single-thread
-    # pthread shim. ThreadPool.cpp is vendored but NOT linked: its
-    # ctor MUSTs starting 4 workers, impossible until #143.
+    # LibThreading closure (#214, #309): upstream Thread +
+    # ThreadPOSIX + AK Mutex/ConditionVariable POSIX TUs + LibCore
+    # ThreadQoS, byte-identical at the pin, over the real pthread
+    # C ABI in the native archive (user/cabi/src/pthread.rs, RFMEM
+    # threads on kernel wordwait/wordwake). ThreadPool.cpp is not
+    # linked yet: its worker/queue proof is a follow-up slice.
     ladybird/AK/MutexPOSIX.cpp ladybird/AK/ConditionVariablePOSIX.cpp
     ladybird/Libraries/LibThreading/Thread.cpp ladybird/Libraries/LibThreading/ThreadPOSIX.cpp
     ladybird/Libraries/LibCore/Platform/ThreadQoS.cpp
-    libthreading_shim/libthreading_shim.cpp
     # LibGfx groundwork (#233): first LibGfx TU in the guest.
     # RasterizerData.cpp is byte-identical at the pin; its closure
     # is AK Atomic/Once/NonnullOwnPtr/kmalloc (vendored). Color.h

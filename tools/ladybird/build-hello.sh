@@ -25,11 +25,15 @@ esac
 
 gen=Ninja
 command -v ninja >/dev/null 2>&1 || gen="Unix Makefiles"
+# Keep the build quiet on success but show the log on failure:
+# a bare "build cxxhello failed" in CI hides the compiler error.
 cmake -S "$here" -B "$out" -G "$gen" \
     -DCMAKE_TOOLCHAIN_FILE="$here/toolchain-r9-aarch64.cmake" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DR9_CABI_ARCHIVE="$archive" >/dev/null
-cmake --build "$out" >/dev/null
+    -DR9_CABI_ARCHIVE="$archive" >"$out/configure.log" 2>&1 || {
+        cat "$out/configure.log"; exit 1; }
+cmake --build "$out" >"$out/build.log" 2>&1 || {
+    cat "$out/build.log"; exit 1; }
 
 for bin in hello akhello; do
     readelf -h -l "$out/$bin" > "$out/$bin.readelf"

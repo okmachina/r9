@@ -14,8 +14,8 @@
 // Exceptions are off (-fno-exceptions, as upstream Ladybird builds):
 // a failed throwing allocation aborts with a message, it does not
 // throw std::bad_alloc; the nothrow forms return nullptr. No
-// thread-safe statics guard beyond a plain flag
-// (single-threaded programs only). Not libc++abi; the subset that
+// statics guard of its own (__cxa_guard_* is thread-safe in the
+// native archive, #309). Not libc++abi; the subset that
 // works is listed in README.md. — Muse (ok machina)
 #include <cstddef>
 #include <cstdint>
@@ -61,13 +61,9 @@ extern "C" void* __dso_handle = nullptr;
 
 extern "C" void __cxa_pure_virtual() { abort_with("pure virtual call\n"); }
 
-// Function-local statics: single-threaded guard only (documented limit).
-extern "C" int __cxa_guard_acquire(std::uint64_t* g) {
-    if (*reinterpret_cast<char*>(g)) return 0;
-    return 1;
-}
-extern "C" void __cxa_guard_release(std::uint64_t* g) { *reinterpret_cast<char*>(g) = 1; }
-extern "C" void __cxa_guard_abort(std::uint64_t*) {}
+// Function-local statics: __cxa_guard_acquire/release/abort are
+// thread-safe in the native archive (user/cabi/src/pthread.rs,
+// #309), sleeping on the kernel wordwait/wordwake pair.
 
 // Throwing forms abort on OOM (exceptions off, documented above); they
 // share the nothrow allocation path, so the guest nothrow nullptr

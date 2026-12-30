@@ -5,6 +5,7 @@
  * EDEADLK/ETIMEDOUT added for the pthread surface (#214). */
 #define EPERM 1
 #define ENOENT 2
+#define ESRCH 3
 #define EBUSY 16
 #define EDEADLK 35
 #define ETIMEDOUT 110

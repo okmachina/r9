@@ -51,6 +51,6 @@ pub use runtime::{
     fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount, open, pipe, pread,
     pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk, secure_random, seek, serve,
     sleep, stat, unmount, vmcommit, vmdecommit, vmrelease, vmreserve, wait, waitread, werrstr,
-    write, wstat,
+    word_wait, word_wake, write, wstat,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

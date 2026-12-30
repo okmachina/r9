@@ -1,9 +1,13 @@
-// r9 single-thread pthread surface for vendored upstream
-// LibThreading + AK Mutex/ConditionVariable (#214, epic #88).
-// Hand-written for r9, NOT upstream Ladybird code.
+// r9 single-thread pthread surface for the mixed native-std
+// guests only (ak-rust/build-*.py), which link the cabi archive
+// for target_os=r9 where the real pthread module is not compiled
+// (std owns TPIDR_EL0 there). The ordinary guest (akhello) uses
+// the real pthread C ABI in user/cabi/src/pthread.rs (#309) and
+// does not compile this file. Hand-written for r9, NOT upstream
+// Ladybird code.
 //
-// r9 has no user threads yet (Dot #143 kernel threads/TLS, #156),
-// so exactly one thread exists. This shim implements the POSIX
+// In those std guests exactly one thread exists, so this shim
+// implements the POSIX
 // semantics that are meaningful for that one thread, honestly:
 //  - mutexes: NORMAL/ERRORCHECK/RECURSIVE types, owner + recursion
 //    count, EBUSY on trylock of a held mutex, EDEADLK on relocking
@@ -28,9 +32,9 @@
 //  - pthread_create/join/detach/setname_np fail closed ENOSYS.
 //    Upstream Thread::try_start() turns that into a real AK::Error
 //    and leaves the thread Startable; nothing pretends a thread ran.
-// When #143 lands, this file is replaced by the real thing; the
-// guest proof in akhello asserts the ENOSYS behaviour so the
-// transition cannot happen silently.
+// Wiring real threads into the std guests needs TP/TLS
+// coexistence with std first; until then create/join/detach fail
+// closed ENOSYS there, honestly.
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>

@@ -15,6 +15,7 @@ crate-type = ["staticlib", "rlib"]
 
 [target.'cfg(any(target_os = "none", target_os = "r9"))'.dependencies]
 r9-libc = { path = "../libc" }
+sys = { package = "r9-sys", path = "../../sys" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("r9"))'] }

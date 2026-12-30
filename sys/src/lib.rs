@@ -55,6 +55,26 @@ pub const FDCTL_APPEND: u64 = 1;
 /// channel's ONONBLOCK flag. Setting it on a device whose I/O
 /// may block is refused, as an ONONBLOCK open there is.
 pub const FDCTL_NONBLOCK: u64 = 2;
+/// Wait on a user word (r9 extension, not Plan 9 ABI; #309): the
+/// rendezvous/futex-like primitive threads block on.
+/// wordwait(addr, expected, timeout_ms) sleeps only if the aligned
+/// u32 at `addr` still equals `expected`, checked under the kernel
+/// wait-queue lock so a wake between the check and the sleep cannot
+/// be lost. It returns 0 when woken by wordwake or when the word no
+/// longer equals `expected` (including on entry), and 1 when the
+/// timeout expires with the word still equal. timeout_ms -1 waits
+/// indefinitely, 0 only checks, below -1 is a bad argument. Waiters
+/// are keyed by (address space, addr): a wake in one RFMEM space
+/// never wakes a waiter in another space reusing the same virtual
+/// address, and RFMEM siblings, sharing one space, do wake each
+/// other. There is no cancellation: a kill/note is delivered on
+/// wake, as for every kernel sleep.
+pub const WORDWAIT: u64 = 59;
+/// Wake wordwait sleepers (r9 extension; #309):
+/// wordwake(addr, n) wakes at most `n` waiters on `addr` in the
+/// caller's address space, oldest first, and returns how many it
+/// woke. n of u32::MAX wakes all of them (condvar broadcast).
+pub const WORDWAKE: u64 = 60;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

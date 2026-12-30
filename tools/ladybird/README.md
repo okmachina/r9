@@ -46,7 +46,7 @@ and only this works:
   `r9_cxx_init`/`r9_cxx_fini` hooks — no second C++ startup or
   exit registry. Guest checks interleave real global destructors and
   C atexit callbacks on returning main and explicit exit.
-  `__cxa_pure_virtual`, single-threaded `__cxa_guard_*`;
+  `__cxa_pure_virtual`, thread-safe `__cxa_guard_*` in the native archive (#309);
   memcpy/memmove/memset/memcmp from the archive's compiler builtins.
 - Heap (#146): operator new/delete incl. array, sized, aligned and
   nothrow forms route into the one shared native heap

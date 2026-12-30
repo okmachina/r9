@@ -268,6 +268,8 @@ fn alloc<A: ProcArch>(
         sleep: Rendez::new(),
         timer: Timer::new(Mode::Relative(Duration::from_millis(1)), |_| {}),
         trend: ptr::null(),
+        word_wake_reason: 0,
+        word_timeout_expired: false,
         text: [0; KNAMELEN],
         waitq,
         parent: None,
@@ -654,7 +656,7 @@ pub fn wakeup<A: ProcArch>(r: &Rendez) -> bool {
 ///
 /// `p` is a Proc<A> from Box::into_raw, which the Rendez or QLock that owned
 /// it has given up.
-unsafe fn awaken<A: ProcArch>(p: *mut Proc<A>) {
+pub(crate) unsafe fn awaken<A: ProcArch>(p: *mut Proc<A>) {
     // SAFETY: the caller's guarantee.
     let mut p = unsafe { Box::from_raw(p) };
     p.set_state(State::Ready);

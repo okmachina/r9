@@ -19,23 +19,86 @@ pub(super) const EDOM: c_int = 33;
 pub(super) const ERANGE: c_int = 34;
 pub(super) const EOVERFLOW: c_int = 75;
 
-// r9 has processes, but no supported C thread/TLS ABI. This storage and
-// the unbuffered stream state are for the one-thread-per-process subset.
-static mut ERRNO: c_int = 0;
+// errno is per-thread (#309): a created thread's errno lives in
+// its TCB (pthread.rs asserts the layout: magic at offset 0, id at
+// 8, errno at offset 16), reached through TPIDR_EL0. The layout
+// is duplicated here by offset rather than by symbol so programs
+// that use errno but no threads do not link the thread pool. The
+// main thread uses the static below until pthread_create installs
+// its TCB, whose errno field is then the main thread's.
+//
+// A TP is only ever compared against the registered TCB
+// addresses below, never dereferenced to check a magic word: a
+// foreign TP (static ELF TLS, a manually set value) need not
+// point at mapped TCB storage, and probing it would fault. A
+// foreign or zero TP falls back to the static errno. TCBs are
+// statics that never move or free, so registration is permanent
+// and address equality is the whole validation.
+struct StaticErrno(core::cell::UnsafeCell<c_int>);
+// SAFETY: the fallback errno is one cell; the main thread uses it
+// before its TCB is installed, and a foreign-TP thread (which
+// pthread_create refuses, ENOSYS) shares it — the documented
+// fallback, not per-thread storage.
+unsafe impl Sync for StaticErrno {}
+static ERRNO: StaticErrno = StaticErrno(core::cell::UnsafeCell::new(0));
 
-pub(super) fn errno_value() -> c_int {
-    // SAFETY: no concurrent C threads in this ABI.
-    unsafe { ERRNO }
-}
+/// Registered TCB addresses: the main TCB plus pthread.rs's slot
+/// pool (8). Kept here, not in pthread.rs, so __errno_location
+/// validates without linking the pool into errno-only programs.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+static KNOWN_TCBS: [core::sync::atomic::AtomicUsize; 9] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; 9];
 
-pub(super) fn set_errno(error: c_int) {
-    // SAFETY: no concurrent C threads in this ABI.
-    unsafe { ERRNO = error };
+/// Register a TCB address as known, idempotently. Called by
+/// pthread.rs before the TCB is installed in any TP, so a thread
+/// calling __errno_location always finds its own TCB registered.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub(crate) fn register_known_tcb(addr: usize) {
+    use core::sync::atomic::Ordering;
+    for slot in &KNOWN_TCBS {
+        match slot.compare_exchange(0, addr, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            // Already registered (by us or a racing creator).
+            Err(actual) if actual == addr => return,
+            Err(_) => {}
+        }
+    }
+    // More TCBs than main + pool cannot exist; if the pool ever
+    // grows past this table, fail loudly rather than silently
+    // falling back to a shared errno.
+    panic!("register_known_tcb: table full");
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn __errno_location() -> *mut c_int {
-    &raw mut ERRNO
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        let tp: u64;
+        // SAFETY: EL0 may read its own thread pointer register.
+        unsafe {
+            core::arch::asm!("mrs {tp}, tpidr_el0", tp = out(reg) tp, options(nomem, nostack, preserves_flags));
+        }
+        if tp != 0
+            && KNOWN_TCBS
+                .iter()
+                .any(|slot| slot.load(core::sync::atomic::Ordering::SeqCst) == tp as usize)
+        {
+            // A registered TCB: offset 16 is its errno field
+            // (layout asserted in pthread.rs).
+            return (tp as usize + 16) as *mut c_int;
+        }
+    }
+    ERRNO.0.get()
+}
+
+pub(super) fn errno_value() -> c_int {
+    // SAFETY: __errno_location names this thread's errno.
+    unsafe { *__errno_location() }
+}
+
+pub(super) fn set_errno(error: c_int) {
+    // SAFETY: as errno_value.
+    unsafe { *__errno_location() = error };
 }
 
 /// Caller provides a valid, NUL-terminated C string.
