@@ -11,6 +11,7 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "cow_column.rs": "d98cd64a947f83c283d5e05a8ebaad236ea4e892d2db790db25c3e4065b9c355",
     "layout/geometry.rs": "a3e6359bf373a38a9119937d174745c63fa9ed7054b5cff02d23f5e141db2d75",
     "layout/replaced_sizing.rs": "0ab1aa8ca0c680d7393c75fccfa958ad3df66bdbea605f2d90490294c62e6570",
     "layout/used_values.rs": "85249938e252ed4952c0690eac48be38c01d3aa258e97c0edfddacd341adbecc",
@@ -50,6 +51,7 @@ pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
 }
 """,
         "layout/geometry.rs": geometry[:geometry.index(end)],
+        "layout/cow_column.rs": originals["cow_column.rs"],
         "layout/replaced_sizing.rs": originals["layout/replaced_sizing.rs"],
         "layout/used_values.rs": header + "use super::*;\n\n" + used,
         "painting/mod.rs": header + "pub(crate) mod host {\nuse crate::layout::used_values;\n" + paint + "}\n",
@@ -91,6 +93,25 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated geometry accepted")
         stage(root, out)
+        column = out / "layout/cow_column.rs"
+        column.write_bytes(column.read_bytes() + b"\n")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated column accepted")
+        stage(root, out)
+        source_column = root / ROOT / "cow_column.rs"
+        original_column = source_column.read_bytes()
+        source_column.write_bytes(original_column + b"\n")
+        try:
+            select(root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified original column accepted")
+        source_column.write_bytes(original_column)
         pin = root / ROOT / "layout/replaced_sizing.rs"
         pin.write_bytes(pin.read_bytes() + b"\n")
         try:
