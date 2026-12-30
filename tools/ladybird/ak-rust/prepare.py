@@ -53,7 +53,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs", "animation-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs", "animation-probe.rs", "visual-context-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -378,6 +378,7 @@ assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
     + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'filter', 'geometry', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry'))
+    + 'mod ipc;\n'
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
 # Restore the upstream derives unchanged now that the genuine data-only codec
@@ -509,6 +510,7 @@ crate-type = ["rlib"]
 [dependencies]
 ak = { path = "../../../AK/Rust" }
 foldhash = { version = "0.2", default-features = false }
+smallvec = { version = "1", features = ["union"] }
 libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
 libipc_rust = { path = "../../LibIPC/Rust", default-features = false, features = ["r9-data-only"] }
 zerocopy = { version = "0.8", features = ["derive"] }
@@ -521,34 +523,70 @@ comp_original = comp_root.read_text()
 assert comp_original.count("pub mod display_list;") == 1
 comp_root.write_text(comp_original.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod host;\npub mod visual_animation;\npub mod visual_context;\n")
+    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
 # Actual visual animation data and sampling. Preserve the complete
 # upstream visual_context/ffi_types.rs; expose only the real host re-export,
 # without the host implementation, generated FFI or any transport.
-visual_context_root = compositing / "src/visual_context/mod.rs"
-visual_context_original = visual_context_root.read_text()
-assert visual_context_original.count("pub mod ffi_types;") == 1
-visual_context_root.write_text(visual_context_original.split("pub mod ffi_types;")[0] + "pub mod ffi_types;\n")
 host_root = compositing / "src/host/mod.rs"
 host_original = host_root.read_text()
 reexport = "pub use crate::visual_context::ffi_types::*;"
 assert host_original.count(reexport) == 1
 host_root.write_text(host_original.split("*/")[0] + "*/\n\n" + reexport + "\n")
-# Upstream keeps the transform operation's manual wire implementation
-# in the unported full visual tree codec. Extract precisely its actual
-# two impls unchanged; no invented codec or visual tree admission.
+# The upstream scale helper is re-exported for the still-unused
+# placement module; keep the implementation unchanged, exposing it to
+# the native math fixture to prove the actual calculation.
+replace(compositing / "src/visual_context/transforms_in_motion.rs",
+        "pub(crate) fn largest_axis_scale(", "pub fn largest_axis_scale(")
+replace(compositing / "src/visual_context/mod.rs",
+        "pub(crate) use transforms_in_motion::largest_axis_scale;",
+        "pub use transforms_in_motion::largest_axis_scale;")
+# Existing placement/replay helper visibility only, so the native
+# fixture can exercise these actual queries before replay is compiled.
+queries = compositing / "src/visual_context/queries.rs"
+for symbol in ("struct BackdropReader", "effect_with_backdrop_filter:", "fn backdrop_reader_by_reading_effect_index(",
+               "struct NestingOfLiveEffects", "fn of(tree: &'a VisualContextTree)", "fn is_or_is_inside("):
+    replace(queries, "pub(crate) " + symbol, "pub " + symbol)
+replace(compositing / "src/visual_context/world_transforms.rs",
+        "pub(crate) fn raster_inputs(", "pub fn raster_inputs(")
+# These two visual-context maps key only bounded internal node/effect
+# indices, never origins, security credentials or free-form peer strings.
+# Use upstream LibCompositing's deterministic FastMap (already native)
+# rather than std RandomState, which correctly fails closed without
+# secure entropy on r9. Do not change the native CSPRNG policy.
+tree_module = compositing / "src/visual_context/mod.rs"
+replace(tree_module, "use std::collections::HashMap;", "use crate::fast_hash::FastMap;")
+tree_source = tree_module.read_text()
+assert tree_source.count("HashMap<u32,") == 2
+assert tree_source.count("HashMap::new()") == 3
+tree_module.write_text(tree_source.replace("HashMap<u32,", "FastMap<u32,")
+    .replace("HashMap::new()", "FastMap::default()"))
+# The actual complete visual context module now supplies its original
+# transform-operation codec, instead of the previous extracted impls.
 serialize = compositing / "src/visual_context/serialize.rs"
-serialize_original = serialize.read_text()
-start = "impl Encode for VisualAnimationTransformOperation {"
-end = "fn spatial_node_has_ancestor("
-assert serialize_original.count(start) == 1 and serialize_original.count(end) == 1
-serialize.write_text(serialize_original.split("*/")[0] + "*/\n\n"
+replace(serialize, "    if node_count > decoder.remaining_bytes() / T::MIN_ENCODED_SIZE {",
+        """    if node_count > 1024 {
+        return Err(DecodeError::SizeTooLarge(node_count));
+    }
+    if node_count > decoder.remaining_bytes() / T::MIN_ENCODED_SIZE {""")
+replace(serialize, "let path = Path::from_serialized_bytes(decoder.read_bytes(serialized_path_size)?);",
+        """let path = Path::try_from_serialized_bytes(decoder.read_bytes(serialized_path_size)?)
+            .ok_or(DecodeError::InvalidValue("VisualContextTree clip path"))?;""")
+replace(serialize, "        let structural_epoch = decoder.decode()?;",
+        """        if decoder.remaining_bytes() > 256 * 1024 {
+            return Err(DecodeError::SizeTooLarge(decoder.remaining_bytes()));
+        }
+        let structural_epoch = decoder.decode()?;""")
+# This is the real pinned predicate used by visual animation targets,
+# extracted unchanged while placement/animated raster spaces are not built.
+animated = compositing / "src/display_list/animated_transform_spaces.rs"
+animated_original = animated.read_text()
+start_plane = "/// Whether every sample of a transform animation"
+end_plane = "/// Per spatial node of the tree"
+assert animated_original.count(start_plane) == 1 and animated_original.count(end_plane) == 1
+animated.write_text(animated_original.split("*/")[0] + "*/\n\n"
     + "use crate::host::FfiVisualAnimationTransformOperationKind;\n"
-    + "use crate::visual_animation::{VisualAnimationTransformOperation, MAXIMUM_TRANSFORM_OPERATION_VALUE_COUNT};\n"
-    + "use libipc_rust::wire::{Decode, DecodeError, Decoder, Encode, EncodeError, Encoder};\n\n"
-    + serialize_original[serialize_original.index(start):serialize_original.index(end)])
-with visual_context_root.open("a") as root_file:
-    root_file.write("mod serialize;\n")
+    + "use crate::visual_animation::{VisualAnimation, VisualAnimationTransformOperation, VisualAnimationValue};\n\n"
+    + animated_original[animated_original.index(start_plane):animated_original.index(end_plane)])
 # This upstream helper is used by the unported host descriptor FFI.
 # Expose the existing implementation to the native probe, rather than
 # suppressing unused-code warnings or inventing a replacement.
@@ -559,7 +597,7 @@ display_root = compositing / "src/display_list/mod.rs"
 display_original = display_root.read_text()
 assert display_original.count("pub mod validate;") == 1
 display_root.write_text(display_original.split("pub mod animated_transform_spaces;")[0] +
-    ''.join(f"pub mod {module};\n" for module in ("builder", "chunks", "commands", "nested_records", "placement", "record_fields", "tape", "validate")) +
+    ''.join(f"pub mod {module};\n" for module in ("animated_transform_spaces", "builder", "chunks", "commands", "nested_records", "placement", "record_fields", "tape", "validate")) +
     "pub use zerocopy::{Immutable, IntoBytes};\n")
 # The real builder uses only this original placement extent helper.
 # Extract precisely checked original bodies, not a stand-in placement
@@ -575,7 +613,9 @@ for boundary in (extent_start, extent_end, helper_start, helper_end):
 placement.write_text(placement_source.split("//! Where the content")[0] +
     "use libgfx_rust::{FloatRect, IntRect, enclosing_int_rect};\n" +
     placement_source[placement_source.index(extent_start):placement_source.index(extent_end)] +
-    placement_source[placement_source.index(helper_start):placement_source.index(helper_end)])
+    placement_source[placement_source.index(helper_start):placement_source.index(helper_end)] +
+    placement_source[placement_source.index("pub(crate) fn is_finite_rect("):
+                     placement_source.index("/// What the filters and clips of a list")])
 # The record's glyph wire layout remains genuine; exclude only the
 # conversion from the unported shaped-text runtime, which is not needed
 # to build/validate a non-text tape.

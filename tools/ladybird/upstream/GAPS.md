@@ -1195,3 +1195,19 @@ clock support, C math and string/number parsing closure, genuine libc++
 localization/iostream or explicitly justified source-local alternatives,
 SkSL runtime effect support, fonts and actual canvas/SkiaPainter replay.
 Do not present a mock or host-rendered frame as browser output.
+
+## Native LibCompositing visual context (#287)
+
+Actual complete pinned visual context/world transform/scroll and effect
+tree modules plus their original data codec now build natively on r9,
+with a checked native structural epoch owner (not an authorization
+identity), deterministic engine FastMap for internal bounded numeric
+keys only, strict clip-path decode and native tree/vector byte/count
+bounds. The original upstream matrix wire codec is used. Native guest
+checks cover transforms, clip/effect queries, tree and matrix data
+codec, invalid node/path/filter inputs, and both entropy lanes. The
+visual context proof is not a claim of arbitrary peer publication or
+visual output; ownership, aggregate admission/work budgets, canvas
+storage, full placement, actual replay, full Skia Canvas and native 9P
+compositor remain outstanding. PNG baseline fixtures remain mandatory;
+screenshot evidence for this data-only delta is not applicable.

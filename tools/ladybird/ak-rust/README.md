@@ -696,3 +696,46 @@ guest, and emits the PNG as `skia-raster`. Both native std QEMU lanes
 must produce the screenshot and all existing baseline PNGs. The exact
 PR Artifacts report carries the actual three captures per lane; this is
 not a browser page or a claim the full Skia CPU library runs.
+
+## Native LibCompositing visual context (#287)
+
+The actual pinned `visual_context` tree, world transforms, queries, scroll
+state/table, visual animation target bookkeeping, `node_slot_id` and
+original visual context serialization now compile in the native Rust
+guest. This retires the earlier isolated transform-operation codec
+extraction. Uses the genuine original Gfx matrix data codec (`ipc.rs`)
+and `smallvec` with upstream's union feature. The two numeric node/effect
+index maps use the pinned engine's own deterministic `FastMap` (no
+unbounded external string keys), preserving fail-closed secure entropy in
+unseeded guests. The native RustProcessState adapter implements a
+process-local checked monotonic structural epoch; it is never a principal,
+security identity or cross-service resource authorization.
+
+The remaining scratch source boundary extracts the actual placement
+finite-rect helper and animated-transform in-plane predicate, and exposes
+a few existing replay-only helpers to the native fixture via visibility
+changes. Strict Path decoding replaces the legacy malformed-to-empty
+fallback; tree decode begins with a 256 KiB limit and each spatial, clip
+and effect node vector has a 1024-node cap before reservation. The
+original reference, root, filter, animation and scroll-table validation
+remains. This is not a general untrusted visual pipeline admission policy:
+aggregate resource/work limits, peer authorization, raster bounds,
+ownership and publication over native 9P remain separate.
+
+Guest assertions cover exact native matrix bytes, transforms, real tree
+and clip/effect queries, original wire serialization, strict Path and
+filter rejection, cycle/dangling references, truncation and oversized
+data. Repeated native QEMU smoke exercises both unseeded and
+secure-entropy guests. This probe does not invoke the renderer; the actual
+Skia raster-pipeline fixture is separate and full browser UI remains absent.
+
+The #291 provenance verifier streams the already-SHA-256-verified archive
+once, comparing all 41 selected sources (the previous checks plus the
+original numerical scale helper, with explicit visibility-only changes
+normalized). It rejects missing/duplicate/nonregular members, unexpected
+normalization anchors and changed bytes. Its own miniature archive
+positive/negative fixtures run before each real scan. On the same local
+archive and extracted source, the former repeated tar comparisons took
+74.258 s versus 2.652 s for one streaming pass; the guest smoke and
+artifact gates are unchanged. This is local timing, not a claimed CI
+runtime reduction.
