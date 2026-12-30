@@ -232,8 +232,9 @@ pub enum State {
 /// contents and detaches it, and reaping clears the slot.  A
 /// `MemAccess` handle clones the slot's `Arc` — never the inner
 /// space's, so holding a handle adds no address-space ownership —
-/// and reads the current space under the lock on each use, so it
-/// tracks an exec and fails closed once the process is reaped.
+/// and holds the lock across each page's translate and copy, so
+/// it tracks an exec, fails closed once the process is reaped,
+/// and an exec or reap can't free a page mid-copy.
 /// Holding a raw pointer to a process's `Arc` field instead would
 /// be unsound: replacing the field invalidates a pointer derived
 /// from a shared reference to it (Miri, both borrow models), even
@@ -329,10 +330,6 @@ impl<M: MMU> MemAccess<M> {
     pub fn new(pmmu: &Arc<PmmuSlot<M::Pmmu>>) -> Self {
         MemAccess { pmmu: pmmu.clone() }
     }
-
-    fn translate(&self, va: usize) -> Option<PhysAddr> {
-        self.pmmu.with(|space| M::translate(space, va)).flatten()
-    }
 }
 
 impl<M: MMU> ProcMem for MemAccess<M> {
@@ -340,17 +337,36 @@ impl<M: MMU> ProcMem for MemAccess<M> {
         let mut done = 0;
         while done < buf.len() {
             let va = addr + done;
-            let Some(pa) = self.translate(va) else {
-                return false;
-            };
             let off = va & 0xfff;
             let n = (crate::mem::PAGE_SIZE_4K - off).min(buf.len() - done);
-            M::kmap(pa, |base| {
-                // SAFETY: kmap maps the page at base, and n stays within
-                // it (off + n <= PAGE_SIZE_4K).
-                let src = unsafe { base.add(off) };
-                unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(done), n) };
+            // Translate and copy under the slot lock, as one step:
+            // releasing it between the two would let a concurrent
+            // exec or reap replace or clear the slot and free the
+            // translated page (or hand it to another process)
+            // before the copy, so the copy would read freed or
+            // reused memory.  Holding the lock makes exec/reap
+            // wait for this page; they proceed between pages, so
+            // a multi-page read can still span an exec, page by
+            // page.  Cloning the inner `Arc` instead would keep
+            // the space alive but break exec/reap's last-reference
+            // release (`Arc::try_unwrap` would fail on the clone
+            // and the page tables would leak), and would make
+            // `is_shared` report a sibling that isn't there.
+            let copied = self.pmmu.with(|space| {
+                let pa = M::translate(space, va)?;
+                M::kmap(pa, |base| {
+                    // SAFETY: kmap maps the page at base, and n stays
+                    // within it (off + n <= PAGE_SIZE_4K).  The slot
+                    // lock held by `with` keeps the page mapped in
+                    // this space for the whole copy.
+                    let src = unsafe { base.add(off) };
+                    unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr().add(done), n) };
+                });
+                Some(())
             });
+            if copied.flatten().is_none() {
+                return false;
+            }
             done += n;
         }
         true
@@ -360,24 +376,32 @@ impl<M: MMU> ProcMem for MemAccess<M> {
         let mut done = 0;
         while done < buf.len() {
             let va = addr + done;
-            let Some(pa) = self.translate(va) else {
-                return false;
-            };
             let off = va & 0xfff;
             let n = (crate::mem::PAGE_SIZE_4K - off).min(buf.len() - done);
-            M::kmap(pa, |base| {
-                // SAFETY: as in read_mem, the write stays within the page.
-                let dst = unsafe { base.add(off) };
-                unsafe { ptr::copy_nonoverlapping(buf.as_ptr().add(done), dst, n) };
-                // The write doesn't know the page's permission, and a text
-                // page must stay coherent for instruction fetch, as Plan 9's
-                // procctlmemio flushes the icache after a write (it converts
-                // text to data first; r9 never shares text pages, so no
-                // conversion is needed, only the flush).  Flush through the
-                // kmap address, which is valid in the current address space;
-                // the target's user address is not.
-                M::flushva(dst as *const ());
+            // As in read_mem: translate and copy under the slot
+            // lock, so a concurrent exec/reap can't free or reuse
+            // the translated page before the write lands in it.
+            let copied = self.pmmu.with(|space| {
+                let pa = M::translate(space, va)?;
+                M::kmap(pa, |base| {
+                    // SAFETY: as in read_mem, the write stays within
+                    // the page, and the slot lock keeps it mapped.
+                    let dst = unsafe { base.add(off) };
+                    unsafe { ptr::copy_nonoverlapping(buf.as_ptr().add(done), dst, n) };
+                    // The write doesn't know the page's permission, and a text
+                    // page must stay coherent for instruction fetch, as Plan 9's
+                    // procctlmemio flushes the icache after a write (it converts
+                    // text to data first; r9 never shares text pages, so no
+                    // conversion is needed, only the flush).  Flush through the
+                    // kmap address, which is valid in the current address space;
+                    // the target's user address is not.
+                    M::flushva(dst as *const ());
+                });
+                Some(())
             });
+            if copied.flatten().is_none() {
+                return false;
+            }
             done += n;
         }
         true
@@ -689,6 +713,15 @@ mod tests {
             const { core::cell::RefCell::new([0; crate::mem::PAGE_SIZE_4K]) };
     }
 
+    /// A one-shot gate a test can arm to pause a copy inside
+    /// `kmap`: the copy announces itself on the sender, then waits
+    /// for a release on the receiver.  Only copies of spaces 7 and
+    /// 9 engage it, so the other test's spaces (1–3) never trip it
+    /// when tests run in parallel.
+    static COPY_GATE: std::sync::Mutex<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    > = std::sync::Mutex::new(None);
+
     impl MMU for Spaces {
         type Pmmu = u8;
 
@@ -718,6 +751,12 @@ mod tests {
         }
 
         fn kmap<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
+            if matches!(pa.addr(), 7 | 9)
+                && let Some((announce, release)) = COPY_GATE.lock().unwrap().take()
+            {
+                announce.send(()).unwrap();
+                release.recv().unwrap();
+            }
             PAGE.with(|page| {
                 let mut page = page.borrow_mut();
                 page.fill(pa.addr() as u8);
@@ -773,5 +812,78 @@ mod tests {
         drop(slot.clear());
         assert!(!mem.read_mem(0x10000, &mut buf), "reaped: no space");
         assert!(!mem.write_mem(0x10000, b"x"), "reaped: no space");
+    }
+
+    #[test]
+    fn mem_copy_holds_the_slot_against_exec_and_reap() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // Arm the copy gate; returns the channels to observe the
+        // copy pausing inside kmap and to release it.
+        fn arm() -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (announce_tx, announce_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            *COPY_GATE.lock().unwrap() = Some((announce_tx, release_rx));
+            (announce_rx, release_tx)
+        }
+
+        // Read vs exec: while the copy is paused after translate,
+        // replacing the slot's space must wait — if it didn't, it
+        // could free the translated page before the copy reads it.
+        let slot = Arc::new(PmmuSlot::new(Arc::new(7u8)));
+        let mem = Spaces::proc_mem(&slot);
+        let (announced, release) = arm();
+        let reader = {
+            let mem = mem.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0; 1];
+                (mem.read_mem(0x10000, &mut buf), buf)
+            })
+        };
+        announced.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let replacer = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                let old = slot.replace(Arc::new(8u8)).expect("the old space");
+                done_tx.send(*old).unwrap();
+            })
+        };
+        let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
+        release.send(()).unwrap();
+        let (ok, buf) = reader.join().unwrap();
+        assert!(blocked, "exec replaced the space mid-copy");
+        assert!(ok && buf == [7], "the copy read the space it translated");
+        assert_eq!(done_rx.recv().unwrap(), 7, "exec proceeded after the copy");
+        replacer.join().unwrap();
+        let mut buf = [0; 1];
+        assert!(mem.read_mem(0x10000, &mut buf) && buf == [8], "then the new space");
+
+        // Write vs reap: clearing the slot must likewise wait for
+        // the write's copy, then the handle fails closed.
+        let slot = Arc::new(PmmuSlot::new(Arc::new(9u8)));
+        let mem = Spaces::proc_mem(&slot);
+        let (announced, release) = arm();
+        let writer = {
+            let mem = mem.clone();
+            std::thread::spawn(move || mem.write_mem(0x10000, b"z"))
+        };
+        announced.recv().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let clearer = {
+            let slot = slot.clone();
+            std::thread::spawn(move || {
+                let old = slot.clear().expect("the space");
+                done_tx.send(*old).unwrap();
+            })
+        };
+        let blocked = done_rx.recv_timeout(Duration::from_millis(200)).is_err();
+        release.send(()).unwrap();
+        assert!(writer.join().unwrap(), "the write landed in the space it translated");
+        assert!(blocked, "reap cleared the slot mid-copy");
+        assert_eq!(done_rx.recv().unwrap(), 9, "reap proceeded after the copy");
+        clearer.join().unwrap();
+        assert!(!mem.read_mem(0x10000, &mut buf), "reaped: no space");
     }
 }
