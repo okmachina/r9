@@ -14,6 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 from pathlib import Path
+from harfbuzz_build import compile_harfbuzz
 
 root = Path(__file__).resolve().parents[3]
 here = root / "tools/ladybird/ak-rust"
@@ -305,6 +306,12 @@ std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListLIFOThreadPool(int, int, bo
                 raise ValueError(f"missing actual Skia symbol: {symbol}")
         tmp.replace(output)
         print("actual pinned Skia CPU raster/Canvas and native LLVM numeric/printf objects compiled")
+        # Reuse the exact restricted libc++ header profile; HarfBuzz is
+        # an independent pinned library, not part of Skia's GN graph.
+        hb_flags = [flag for flag in flags if flag not in (
+            "-I" + str(source), "-I" + str(llvm / "libc"),
+            "-DSK_BUILD_FOR_R9=1", "-DSK_DISABLE_EFFECT_DESERIALIZATION")]
+        compile_harfbuzz(cxx, hb_flags, cache, scratch, ladybird_source, here, verified_download)
 
 
 if __name__ == "__main__":

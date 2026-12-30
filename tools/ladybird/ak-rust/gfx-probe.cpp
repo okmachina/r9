@@ -20,6 +20,7 @@ extern "C" bool r9_skia_canvas_render(u32*, size_t);
 extern "C" bool r9_actual_replay_fixture(u32*, size_t);
 extern "C" bool r9_actual_replay_reject_fixture(u32*, size_t);
 extern "C" bool r9_skia_sksl_numeric_check();
+extern "C" bool r9_actual_harfbuzz_shape();
 extern "C" void r9_skia_unsupported_format(u32);
 
 static void expect(bool test, char const* message)
@@ -164,6 +165,8 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts("r9 actual SkSL numeric: pinned classic-locale reference and bounded format failure ok");
     check_canvas();
     check_replay();
+    expect(r9_actual_harfbuzz_shape(), "actual HarfBuzz OpenType glyph shaping");
+    puts("r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok");
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

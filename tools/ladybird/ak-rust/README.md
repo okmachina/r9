@@ -868,3 +868,32 @@ This is genuine bounded display-list replay, not a rendered HTML
 page or a full compositor: further paint ops, images, fonts, layout,
 placement of actual frames, trusted 9P resource admission and
 compositor service integration remain open.
+
+### Native HarfBuzz shaping
+
+The stdgfx guest also links the original HarfBuzz 10.2.0 aggregate
+`src/harfbuzz.cc` in a separate native static archive: the Ladybird
+vcpkg override and baseline are checked, the source archive is
+SHA512-pinned to the corresponding original vcpkg port, and every build
+extracts fresh verified source and fixture bytes. The shared restricted
+libc++ profile and real native C ABI are used, with no host library or
+font service. Compile-time upstream options disable threads, mmap/open,
+host environment and locale discovery, and atexit. The actual caller
+uses a bounded read-only memory font blob; unavailable file APIs must
+not remain in the linked ELF.
+
+The exact Apache-2.0 Unicode `TestGSUBOne.otf` and Adobe
+`gsub4_1_simple_f1.otf` test fonts are extracted from the pinned archive;
+see ../upstream/harfbuzz for their license notices and the HarfBuzz
+software license. The guest checks actual contextual substitution,
+ligature formation, feature-disabled control, glyph IDs, clusters and
+horizontal advances against the upstream tests and same-version host
+OpenType reference. This is text shaping, not font discovery, glyph
+rasterization, CSS font selection, or page rendering. The existing
+five native PNG captures per lane remain mandatory; there is no new
+visual output to fabricate for this nonvisual dependency.
+
+Rust is preferred for the small native C ABI adapters; HarfBuzz's
+large upstream OpenType algorithms remain original C++ rather than
+being rewritten or approximated. The Ladybird Rust font integration
+and native 9P font resource contract are separate dependencies.
