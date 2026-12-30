@@ -74,6 +74,15 @@ unary_f!(
 binary!(atan2, copysign, fdim, fmax, fmin, fmod, hypot, nextafter, pow, remainder);
 binary_f!(atan2f, copysignf, fdimf, fmaxf, fminf, fmodf, hypotf, nextafterf, powf, remainderf);
 
+/// One fused rounding via the pinned libm provider (Skia raster).
+pub fn fma(x: f64, y: f64, z: f64) -> f64 {
+    libm::fma(x, y, z)
+}
+
+pub fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+    libm::fmaf(x, y, z)
+}
+
 pub fn scalbn(x: f64, n: i32) -> f64 {
     libm::scalbn(x, n)
 }
@@ -127,6 +136,16 @@ pub fn sincosf(x: f32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_multiply_add_rounds_once() {
+        let delta = 2f64.powi(-27);
+        assert_eq!(fma(1.0 + delta, 1.0 - delta, -1.0), -delta * delta);
+        let delta_f = 2f32.powi(-13);
+        assert_eq!(fmaf(1.0 + delta_f, 1.0 - delta_f, -1.0), -delta_f * delta_f);
+        assert!(fma(f64::INFINITY, 0.0, 1.0).is_nan());
+        assert!(fmaf(f32::INFINITY, 0.0, 1.0).is_nan());
+    }
 
     fn ulp_diff(a: f64, b: f64) -> i64 {
         if a.is_nan() && b.is_nan() {

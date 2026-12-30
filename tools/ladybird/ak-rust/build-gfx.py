@@ -51,6 +51,12 @@ sources.extend(here / f"upstream/AK/{name}.cpp" for name in ["Error", "kmalloc",
     "StringBuilder", "ByteString", "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString", "Format", "LexicalPath", "ThreadID", "Time", "StringConversions"])
 sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+# Real native Skia objects use the separately pinned libc++ header profile.
+# Only r9_skia_raster_render's C ABI crosses into this legacy AK TU.
+skia = output.parent / "skia" / "raster.a"
+subprocess.run(["python3", str(here / "ak-rust/build-skia.py"),
+                "--compiler", compiler, "--output", str(skia),
+                "--ladybird-source", str(source)], check=True)
 compiled = []
 for i, path in enumerate(sources):
     obj = objects / f"{i}-{path.name}.o"
@@ -60,11 +66,13 @@ for i, path in enumerate(sources):
 temporary = output.with_name(output.name + ".tmp")
 subprocess.run(cxx + ["--target=aarch64-unknown-none", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,-m,aarch64elf",
     "-Wl,-zmax-page-size=4096", "-Wl,--gc-sections", "-Wl,-u,_start", "-Wl,--strip-debug", "-T" + str(root / "user/lib/user.ld")]
-    + compiled + [str(archive), "-o", str(temporary)], check=True)
+    + compiled + [str(skia), str(archive), "-o", str(temporary)], check=True)
 headers = subprocess.check_output(["readelf", "-h", "-l", str(temporary)], text=True)
 assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
+assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(temporary)], text=True)
 symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
-for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback"):
+for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback", "SkRasterPipeline::run(",
+               "SkRasterPipeline::appendLoadDst(", "r9_skia_raster_render", "r9_skia_png_check_readback"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols

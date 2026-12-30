@@ -12,6 +12,8 @@
 extern "C" {
 #endif
 typedef struct r9_cabi_stream FILE;
+/* Native file offsets; fgetpos/fsetpos are not implemented yet. */
+typedef long fpos_t;
 extern FILE* stdin;
 extern FILE* stdout;
 extern FILE* stderr;
@@ -37,6 +39,7 @@ int fflush(FILE*);
 /* printf subset (#170): implemented in ak_shim.cpp; %s %c %d %i %u %x %X %p %% with width/zero-pad/length modifiers. */
 int printf(const char*, ...);
 int fprintf(FILE*, const char*, ...);
+int vfprintf(FILE*, const char*, va_list);
 int snprintf(char*, size_t, const char*, ...);
 int vsnprintf(char*, size_t, const char*, va_list);
 #ifdef __cplusplus

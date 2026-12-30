@@ -1495,11 +1495,11 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 2] = ["bitmap-rgba", "bitmap-bgra"];
+const GUEST_PNG_NAMES: [&str; 3] = ["bitmap-rgba", "bitmap-bgra", "skia-raster"];
 
-/// Read only the two named guest captures emitted by stdgfx before exit.
+/// Read only the named guest captures emitted by stdgfx before exit.
 /// These are actual PNG bytes from the previously decoded and asserted
-/// native Bitmap fixture, not host-created screenshots.
+/// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     let end =
         lines.iter().position(|line| line == "stdgfx: exited").ok_or("missing stdgfx exit")?;
@@ -2049,6 +2049,13 @@ impl SmokeStep {
             Some("actual LibGfx Path FFI guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual Skia CPU raster: native solid fill, source-over, odd-width tail, padding and PNG readback ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native Skia CPU raster guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual C++ PNGWriter: Bitmap, generated Rust FFI, decoded pixels, metadata and native close ok",
                 "stdgfx: exited",
             )
@@ -2261,6 +2268,7 @@ impl SmokeStep {
                     );
 
                     println!("actual C++ PNGWriter native guest smoke: ok");
+                    println!("actual native Skia raster pipeline: ok (solid fill, blend and PNG)");
                     println!("actual LibTextCodec mixed guest smoke: ok");
                     println!("actual LibGC generated FFI guest smoke: ok");
                     if self.entropy_smoke {

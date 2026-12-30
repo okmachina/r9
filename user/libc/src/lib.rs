@@ -35,8 +35,8 @@ pub use lines::Lines;
 pub use math::{
     acos, acosf, acosh, acoshf, asin, asinf, asinh, asinhf, atan, atan2, atan2f, atanf, atanh,
     atanhf, cbrt, cbrtf, ceil, ceilf, copysign, copysignf, cos, cosf, cosh, coshf, exp, exp2,
-    exp2f, exp10, exp10f, expf, expm1, expm1f, fabs, fabsf, fdim, fdimf, floor, floorf, fmax,
-    fmaxf, fmin, fminf, fmod, fmodf, frexp, frexpf, hypot, hypotf, ldexp, ldexpf, log, log1p,
+    exp2f, exp10, exp10f, expf, expm1, expm1f, fabs, fabsf, fdim, fdimf, floor, floorf, fma, fmaf,
+    fmax, fmaxf, fmin, fminf, fmod, fmodf, frexp, frexpf, hypot, hypotf, ldexp, ldexpf, log, log1p,
     log1pf, log2, log2f, log10, log10f, logf, modf, modff, nextafter, nextafterf, pow, powf,
     remainder, remainderf, rint, rintf, round, roundf, scalbn, scalbnf, sin, sincos, sincosf, sinf,
     sinh, sinhf, sqrt, sqrtf, tan, tanf, tanh, tanhf, trunc, truncf,
