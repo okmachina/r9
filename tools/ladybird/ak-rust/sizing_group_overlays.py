@@ -70,7 +70,7 @@ def select(original):
     return ("\nuse std::alloc::{Layout, alloc, dealloc};\nuse std::ffi::c_void;\n"
             "use std::sync::atomic::{AtomicUsize, Ordering};\n"
             "use libweb_css_parser::css::table_group_builder::group_index;\n"
-            "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField};\n"
+            "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord};\n"
             f"const SIZING_TYPED_SLOTS: usize = {count[0]};\n"
             f"const SURROUND_TYPED_SLOTS: usize = {surround_count[0]};\n"
             + typed + membership + flow + home + dispatch + type_ops + alloc + trait + ref + share + held + builder
