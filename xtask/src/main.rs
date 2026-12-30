@@ -1509,7 +1509,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 9] = [
+const GUEST_PNG_NAMES: [&str; 10] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1519,10 +1519,11 @@ const GUEST_PNG_NAMES: [&str; 9] = [
     "fontsrv-client",
     "fontsrv-zero-advance",
     "css-cascade-paint",
+    "css-box-model-paint",
 ];
 
 fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
-    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || *name != "css-cascade-paint")
+    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || !name.starts_with("css-"))
 }
 
 /// Read only the named guest captures emitted by stdgfx before exit.
@@ -2229,6 +2230,18 @@ impl SmokeStep {
                 && lines.iter().any(|line| line.starts_with("r9 guest-png css-cascade-paint "))))
         {
             Some("actual native CSS cascade paint guest smoke did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual CSS box model paint: computed margin/border/padding geometry, native replay and PNG pixel readback ok"
+                } else {
+                    "r9 actual CSS cascade paint: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-box-model-paint "))))
+        {
+            Some("actual native CSS box model paint guest smoke did not complete or ran without entropy".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
@@ -3161,9 +3174,11 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 9);
+        assert_eq!(required_guest_png_names(true).count(), 10);
         assert!(!required_guest_png_names(false).any(|name| name == "css-cascade-paint"));
         assert!(required_guest_png_names(true).any(|name| name == "css-cascade-paint"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-box-model-paint"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-box-model-paint"));
     }
 
     #[test]

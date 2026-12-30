@@ -1581,3 +1581,15 @@ The scheme is an explicit test input; style inheritance and retained
 computed groups have not been implemented by this fixture. The next
 fixture below asserts actual native paint, but placement is supplied
 explicitly; no document layout is claimed.
+
+### Computed box model paint (#349)
+
+Actual cascaded margin, border-width, padding, width and height
+longhands (including a `calc()` padding resolved against explicit font
+metrics, and specificity deciding margin-left) now derive the painted
+geometry of a single block box: margin offset, per-side border widths
+and colors, padding box and content size, painted through the pinned
+LibCompositing replay into native Skia and verified pixel-for-pixel in
+the seeded guest, with a seeded-only `css-box-model-paint` capture.
+Longhands only: no shorthand expansion, margin collapsing, auto sizing,
+retained layout tree or document layout is claimed.

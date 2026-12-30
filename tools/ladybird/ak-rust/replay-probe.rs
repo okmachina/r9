@@ -349,9 +349,6 @@ pub unsafe extern "C" fn r9_actual_replay_reject_fixture(pixels: *mut u32, count
 // to the fixture. Actual computed colors/widths come from the native
 // parsed-DOM cascade. No claim of browser layout or compositor IPC.
 pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
-    use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
-    use std::io::Cursor;
-
     const W: usize = 127;
     const H: usize = 61;
     const STRIDE: usize = 131;
@@ -393,6 +390,21 @@ pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
         assert!(row[W..].iter().all(|&pixel| pixel == PAD));
     }
 
+    emit_guest_png("css-cascade-paint", &pixels, expected);
+    println!(
+        "r9 actual CSS cascade paint: computed values, native replay and PNG pixel readback ok"
+    );
+}
+
+// Encode the verified surface with the pinned PNG encoder, decode it back,
+// check every pixel again, and emit the capture for the host smoke lane.
+fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
+    use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
+    use std::io::Cursor;
+    const W: usize = 127;
+    const H: usize = 61;
+    const STRIDE: usize = 131;
+    assert_eq!(pixels.len(), STRIDE * H);
     unsafe extern "C" fn append(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
         // SAFETY: synchronous encoder callback lends live bytes; ctx is our vector.
         let bytes = unsafe { ak::slice_from_raw_parts(data, len) };
@@ -448,8 +460,91 @@ pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
     for byte in bytes {
         write!(&mut hex, "{byte:02x}").unwrap();
     }
-    println!("r9 guest-png css-cascade-paint {hex}");
+    println!("r9 guest-png {name} {hex}");
+}
+
+// Box-model bridge (#349): every offset and extent below was computed by the
+// caller from actual cascaded margin/border/padding/width/height longhands.
+// Margin area stays canvas-white; border sides paint in their cascaded
+// colors; background covers the padding box (and therefore the content box,
+// as in CSS). Single block box only: no margin collapsing, no auto sizing,
+// no retained layout tree is claimed.
+pub(crate) struct BoxModelPaint {
+    // [margin_left, margin_top, border_left, border_right, border_top,
+    //  border_bottom, padding_left, padding_right, padding_top,
+    //  padding_bottom, content_width, content_height]
+    pub geometry: [i32; 12],
+    // [background, border_top, border_right, border_bottom, border_left]
+    pub colors: [[u8; 4]; 5],
+}
+
+pub(crate) fn paint_box_model_fixture(paint: BoxModelPaint) {
+    const W: usize = 127;
+    const H: usize = 61;
+    const STRIDE: usize = 131;
+    const PAD: u32 = 0xdeadbeef;
+    let [ml, mt, bl, br, bt, bb, pl, pr, pt, pb, cw, ch] = paint.geometry;
+    assert!(paint.geometry.iter().all(|&v| (0..=64).contains(&v)));
+    let border_x = ml;
+    let border_y = mt;
+    let border_w = bl + pl + cw + pr + br;
+    let border_h = bt + pt + ch + pb + bb;
+    assert!(border_x + border_w <= W as i32 && border_y + border_h <= H as i32);
+    let pad_x = border_x + bl;
+    let pad_y = border_y + bt;
+    let pad_w = pl + cw + pr;
+    let pad_h = pt + ch + pb;
+    let [background, top, right, bottom, left] =
+        paint.colors.map(|[r, g, b, a]| Color::from_rgba(r, g, b, a));
+    let mut pixels = vec![PAD; STRIDE * H];
+    let mut builder = DisplayListBuilder::new();
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    let rects = [
+        (IntRect::new(0, 0, W as i32, H as i32), Color::from_rgb(255, 255, 255)),
+        (IntRect::new(border_x, border_y, border_w, bt), top),
+        (IntRect::new(border_x, border_y + border_h - bb, border_w, bb), bottom),
+        (IntRect::new(border_x, pad_y, bl, pad_h), left),
+        (IntRect::new(pad_x + pad_w, pad_y, br, pad_h), right),
+        (IntRect::new(pad_x, pad_y, pad_w, pad_h), background),
+    ];
+    for (rect, color) in rects {
+        builder.append(&fill(rect, color), &[], ContextRef::default());
+    }
+    // SAFETY: vector owns the exact writable, exclusive stride*height surface.
+    assert!(unsafe { render_rect_tape(&builder.finish(), pixels.as_mut_ptr(), pixels.len()) });
+
+    // Expected pixels are derived from the declared stylesheet values in the
+    // caller, independently of the cascade result and the rasterizer:
+    // margin (9,3), border L2 R3 T2 B4, padding L8 R6 T4 B7, content 40x18.
+    let expected = |x: usize, y: usize| -> [u8; 4] {
+        let (x, y) = (x as i32, y as i32);
+        if (11..65).contains(&x) && (5..34).contains(&y) {
+            [37, 128, 75, 255]
+        } else if (9..68).contains(&x) && (3..5).contains(&y) {
+            [185, 28, 28, 255]
+        } else if (9..68).contains(&x) && (34..38).contains(&y) {
+            [109, 40, 217, 255]
+        } else if (9..11).contains(&x) && (5..34).contains(&y) {
+            [252, 186, 3, 255]
+        } else if (65..68).contains(&x) && (5..34).contains(&y) {
+            [29, 78, 216, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    for (y, row) in pixels.as_chunks::<STRIDE>().0.iter().enumerate() {
+        for (x, pixel) in row[..W].iter().enumerate() {
+            assert_eq!(pixel.to_le_bytes(), expected(x, y), "pixel {x},{y}");
+        }
+        assert!(row[W..].iter().all(|&pixel| pixel == PAD));
+    }
+    emit_guest_png("css-box-model-paint", &pixels, expected);
     println!(
-        "r9 actual CSS cascade paint: computed values, native replay and PNG pixel readback ok"
+        "r9 actual CSS box model paint: computed margin/border/padding geometry, native replay and PNG pixel readback ok"
     );
 }
