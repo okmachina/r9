@@ -1124,5 +1124,133 @@ pub(crate) fn run_cascade_fixture() {
             "r9 actual layout column: slot generations, retained sizing and snapshot isolation ok"
         );
     }
+    {
+        // Exercise genuine upstream fork logs and dirty-tree publication
+        // bookkeeping. Node/slot assignment is fixture input, not an arena.
+        use crate::css::computed_value_types::ComputedSize;
+        use crate::fork_vec::ForkVec;
+        use crate::shape_writes::{ShapeCell, ShapeWrites};
+        use libcompositing_rust::node_slot_id::NodeSlotId;
+        use libweb_css_parser::css::{css_pixels::CssPixels, style_value::RetainedStyleValueData};
+
+        // Copy rows cross the 256-row segment boundary, with several live
+        // log generations and holes in the fork's own writes.
+        let mut live: ForkVec<u64> = (0..520).collect();
+        live.reserve_for_len(700);
+        let mut older = live.clone();
+        assert!(live.shares_row(255));
+        live.reserve_log(520);
+        live[255] = 701;
+        live[256] = 702;
+        assert!(!live.shares_row(255));
+        assert_eq!(older[255], 255);
+        assert_eq!(older[256], 256);
+        let later = live.clone();
+        live[255] = 801;
+        live[519] = 999;
+        assert_eq!(live.pop(), Some(999));
+        live.resize_with_default(256);
+        live.resize_with_default(522);
+        assert_eq!(live[255], 801);
+        assert_eq!(live[256], 0);
+        assert_eq!(later[255], 701);
+        assert_eq!(later[256], 702);
+        assert_eq!(later[519], 519);
+        older[256] = 901;
+        assert_eq!(older[256], 901);
+        assert_eq!(later[256], 702);
+        older.resize_with_default(257);
+        older.resize_with_default(523);
+        assert_eq!(older[257], 0);
+        assert_eq!(older[522], 0);
+        let fork_of_fork = older.clone();
+        older[256] = 902;
+        assert_eq!(fork_of_fork[256], 901);
+        assert_eq!(live.take_rows().len(), 522);
+        assert_eq!(live.len(), 0);
+        assert_eq!(older[255], 255);
+        assert_eq!(later[519], 519);
+        drop(live);
+        assert_eq!(fork_of_fork[256], 901);
+        assert_eq!(later[255], 701);
+
+        // Non-Copy retained CSS values save one row per log entry; the
+        // source owners can go away while the real retained handles live.
+        #[derive(Clone)]
+        struct StyledRow {
+            slot: NodeSlotId,
+            dom_node: usize,
+            width: ComputedSize,
+        }
+        let make_row = |id: &str, generation: u8| {
+            let source = RetainedStyleValueData::from_arc(winner(id, &basic, width).unwrap());
+            StyledRow {
+                slot: NodeSlotId::new(4, generation),
+                dom_node: node_for(id),
+                width: ComputedSize::from_data(&source),
+            }
+        };
+        let px = CssPixels::from_integer;
+        let mut rows = ForkVec::<Option<StyledRow>>::default();
+        rows.resize_with_default(5);
+        rows[4] = Some(make_row("main", 1));
+        let first = rows.clone();
+        rows[4] = Some(make_row("other", 2));
+        let second = rows.clone();
+        assert_eq!(rows.pop().unwrap().unwrap().slot.generation(), 2);
+        rows.resize_with_default(5);
+        assert!(rows[4].is_none());
+        drop(rows);
+        let a = first[4].as_ref().unwrap();
+        let b = second[4].as_ref().unwrap();
+        assert_eq!(a.slot.slot_index(), 4);
+        assert_eq!(b.slot.slot_index(), 4);
+        assert_ne!(a.slot, b.slot);
+        assert_ne!(a.dom_node, b.dom_node);
+        assert_eq!(a.width.to_px(px(200)), px(31));
+        assert_eq!(b.width.to_px(px(200)), px(20));
+
+        // Actual ShapeCell and ShapeWrites tracking: separate identity and
+        // style counters; drain affected chunks exactly once, in index order.
+        // We call the original bookkeeping operations directly (no full
+        // ShapeWriter or NodeData available in the restricted profile).
+        let mut slot = ShapeCell::new(a.slot);
+        let mut writes = ShapeWrites::default();
+        writes.add_chunk(0);
+        writes.add_chunk(63);
+        writes.add_chunk(64);
+        writes.add_chunk(129);
+        let mut prior = writes.clone();
+        assert_eq!(writes.take_written_chunks().collect::<Vec<_>>(), [0, 63, 64, 129]);
+        assert_eq!(writes.all(), 0);
+        assert_eq!(writes.identity(), 0);
+        assert_eq!(writes.style(), 0);
+        assert_eq!(prior.take_written_chunks().collect::<Vec<_>>(), [0, 63, 64, 129]);
+        assert!(writes.take_written_chunks().next().is_none());
+        assert!(prior.take_written_chunks().next().is_none());
+
+        assert_eq!(slot.get(), a.slot);
+        *slot.get_mut() = b.slot;
+        writes.note_identity();
+        writes.note_chunk_written(64);
+        assert_eq!(slot.get(), b.slot);
+        writes.note_style();
+        writes.note_chunk_written(129);
+        writes.note();
+        writes.note_chunk_written(64);
+        assert_eq!((writes.all(), writes.identity(), writes.style()), (3, 1, 1));
+        let mut forked = writes.clone();
+        writes.note_style();
+        writes.note_chunk_written(63);
+        assert_eq!((writes.all(), writes.identity(), writes.style()), (4, 1, 2));
+        assert_eq!((forked.all(), forked.identity(), forked.style()), (3, 1, 1));
+        assert_eq!(writes.take_written_chunks().collect::<Vec<_>>(), [63, 64, 129]);
+        assert_eq!(forked.take_written_chunks().collect::<Vec<_>>(), [64, 129]);
+        assert!(writes.take_written_chunks().next().is_none());
+        assert!(forked.take_written_chunks().next().is_none());
+        println!(
+            "r9 actual layout shape writes: forked rows, retained values and dirty chunk generations ok"
+        );
+    }
     assert!(parser.finish().0 > 4);
 }

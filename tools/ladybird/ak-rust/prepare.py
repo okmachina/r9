@@ -708,7 +708,7 @@ mixed = source / "r9-mixed"
 # Retain the whole generic evaluator; only the ordinary-selector fixture
 # uses it. Unused broader upstream APIs are deliberately out of profile.
 with (mixed / "src/lib.rs").open("ab") as out:
-    out.write(b"\n#[allow(dead_code)]\nmod css;\n#[allow(dead_code)]\nmod html_tree_probe;\nmod selector_entry;\n#[allow(dead_code)]\nmod layout;\n#[allow(dead_code)]\nmod painting;\n#[allow(dead_code)]\n#[path = \"layout/cow_column.rs\"]\nmod cow_column;\npub(crate) use libweb_css_parser::heap_size;\n")
+    out.write(b"\n#[allow(dead_code)]\nmod css;\n#[allow(dead_code)]\nmod html_tree_probe;\nmod selector_entry;\n#[allow(dead_code)]\nmod layout;\n#[allow(dead_code)]\nmod painting;\n#[allow(dead_code)]\n#[path = \"layout/cow_column.rs\"]\nmod cow_column;\n#[allow(dead_code)]\n#[path = \"layout/fork_vec.rs\"]\nmod fork_vec;\n#[allow(dead_code)]\n#[path = \"layout/shape_writes.rs\"]\nmod shape_writes;\npub(crate) use libweb_css_parser::heap_size;\n")
 stage_selector(source, mixed / "src/css")
 stage_layout(source, mixed / "src")
 # Use the already-reviewed HTML host fixture unchanged, adding the new

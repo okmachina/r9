@@ -59,6 +59,7 @@ def select(source):
         + between("bridge.rs", "#[derive(Clone, Default)]\npub(crate) struct BoundScopeChain", "// NB: The arenas of the levels")
     )
     files["mod.rs"] = """pub(crate) use libweb_css_parser::css::style::{index,atoms::process_atoms,index::StyleAtomID};
+pub(crate) use libcompositing_rust::fast_hash;
 pub(crate) mod input_types {
     pub use libweb_css_parser::css::style::input_types::*;
     pub use super::element_kind::ElementDeclarationKind;
