@@ -113,9 +113,9 @@ pub struct ProcInfo {
     pub waitq: Arc<WaitQueue>,
     /// Its memory, as a device reaches it (its mem file), set when the
     /// process is made, after its address space exists.  See
-    /// `ProcMem`: the handle points at the process's pmmu field, so it
-    /// tracks an exec, and is only used within one syscall, while the
-    /// process can't be reaped or exec'd.
+    /// `ProcMem` and `PmmuSlot`: the handle holds the process's own
+    /// slot, so it tracks an exec and fails closed once reaped,
+    /// without owning the space.
     address_space: Lock<Option<Arc<dyn ProcMem>>>,
     /// Its notes, as Plan 9's p->note: the notes posted to it, in
     /// order, at most NNOTE.  A note is delivered at its next syscall

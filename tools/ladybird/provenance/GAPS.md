@@ -552,12 +552,21 @@ and malformed reference recovery, not DOM/tree-building or rendering.
 Vendored and linked as described in `README.md` here. Honest
 limits, nothing stubbed silently:
 
-- **No thread has ever started on r9.** `pthread_create` fails
-  closed ENOSYS until kernel threads/TLS (Dot #143/#156);
-  upstream `Thread::try_start()` therefore returns `Error(ENOSYS)`
-  and the thread stays Startable. `Thread::start()` (`MUST`) would
-  abort. The akhello proof asserts exactly this, so real thread
-  creation cannot arrive unnoticed.
+- **Kernel threads exist; `pthread_create` does not yet.** RFMEM
+  (#143) shares the parent's reference-counted address space, and
+  the exectest guest proof runs a thread on a distinct stack with a
+  distinct TPIDR_EL0 writing shared memory. While the space is
+  shared its layout is immutable: brk, vm-region
+  reserve/commit/decommit/release and ordinary copy-fork fail
+  EINUSE from any sibling (per-proc segment metadata is a snapshot),
+  so heap growth must happen before threads start or after they
+  exec/exit; coherent shared metadata is future work. `pthread_create` still
+  fails closed ENOSYS until the C ABI wires stack/TLS allocation
+  and join/rendezvous on top; upstream `Thread::try_start()`
+  therefore returns `Error(ENOSYS)` and the thread stays
+  Startable. `Thread::start()` (`MUST`) would abort. The akhello
+  proof asserts exactly this, so real pthread creation cannot
+  arrive unnoticed.
 - `ThreadPool.cpp` is vendored byte-identical but not linked: its
   ctor `MUST`s `start()` on 4 workers (and needs
   `ak_release_idle_thread_memory`/`ak_kmalloc_collect`). Linking
@@ -585,9 +594,9 @@ limits, nothing stubbed silently:
   is header-only (its `.cpp`, EventLoop and timers are #191/#184),
   and `LibCore/Export.h` is the labelled generated-header shim
   (deduplicate with #191's `libcore_shim/` copy when it lands).
-- Next honest step is Dot's #143 (shared-memory procs, TPIDR_EL0,
-  rendezvous/futex); after it, `pthread_create` becomes real,
-  ThreadPool links, and this section shrinks.
+- Next honest step is the pthread_create/join wiring on RFMEM
+  (stack/TLS allocation, rendezvous/futex for cond waits); after
+  it, ThreadPool links and this section shrinks.
 
 ## Actual LibWeb CSS syntax lexer native closure (#225)
 

@@ -146,8 +146,9 @@ fn close_cexec<A: ProcArch>() {
 }
 
 /// Make `pmmu` the current process's address space, with no segments, and
-/// release the old one and every page in it, which the process owns, as
-/// nothing shares a segment yet.
+/// release the old one and every page in it unless an RFMEM sibling
+/// still shares it, in which case this process simply detaches and
+/// the siblings keep the old image.
 fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
@@ -155,14 +156,18 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     // time, change its address space and segments.  Nothing refers to memory
     // through the old address space: what exec needs from it is copied in.
     unsafe {
-        let old = core::mem::replace(&mut (*up).pmmu, pmmu);
+        let old = (*up).pmmu.replace(Arc::new(pmmu));
         (*up).segments.clear();
         (*up).vm_regions.clear();
         (*up).bss = None;
         (*up).info.set_segments(Vec::new());
         (*up).info.set_bss(None);
-        A::switch(&(*up).pmmu);
-        A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
+        (*up).pmmu.with(|space| A::switch(space)).expect("the new space");
+        if let Some(old) = old
+            && let Some(old) = crate::dat::relinquish_space(old)
+        {
+            A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
+        }
     }
 }
 
@@ -708,6 +713,50 @@ mod tests {
         Fake::set_up(core::ptr::null_mut());
         // SAFETY: nothing runs in the fake process.
         unsafe { crate::proc::reap(*p) };
+    }
+
+    /// Exec detaches an RFMEM thread: replacing its address space
+    /// leaves the sibling's space and metadata untouched, the
+    /// sibling's layout mutable again, and each space released only
+    /// at its last reference.  The /proc mem handle is the same one
+    /// throughout; that it names the new space is dat's
+    /// mem_handle_tracks_exec_replacing_the_address_space.
+    #[test]
+    fn exec_detaches_an_rfmem_sibling() {
+        use crate::fake::held;
+        use sys::{RFMEM, RFPROC};
+        let mut parent = crate::proc::newproc::<Fake>(|| {}).expect("newproc");
+        parent.segments =
+            vec![UserSegment { range: VirtRange::new(0x20000, 0x21000), perm: Perm::Data }];
+        parent.bss = Some(VirtRange::new(0x21000, 0x22000));
+        Fake::set_up(&mut *parent);
+        crate::proc::rfork::<Fake>(RFPROC | RFMEM).expect("rfork RFMEM");
+        Fake::set_up(core::ptr::null_mut());
+        let node = crate::mcslock::LockNode::new();
+        let mut child = Fake::run_queue().ilock(&node).pop().expect("the RFMEM child");
+        assert!(child.pmmu.same_space(&parent.pmmu), "shared before exec");
+        assert_eq!(held().0, 1);
+        assert!(child.info.address_space().is_some(), "a mem handle before exec");
+
+        Fake::set_up(&mut *child);
+        replace_pmmu::<Fake>(Fake::newpmmu().expect("a new address space"));
+        Fake::set_up(core::ptr::null_mut());
+        assert!(!child.pmmu.same_space(&parent.pmmu), "detached by exec");
+        assert_eq!(held().0, 2, "the sibling keeps the old space");
+        assert!(child.segments.is_empty() && child.vm_regions.is_empty() && child.bss.is_none());
+        assert_eq!(parent.segments.len(), 1, "the sibling's metadata is untouched");
+        assert_eq!(parent.bss, Some(VirtRange::new(0x21000, 0x22000)));
+        assert!(child.info.address_space().is_some(), "a mem handle after exec");
+        Fake::set_up(&mut *parent);
+        assert_eq!(crate::proc::check_layout_mutable::<Fake>(), Ok(()), "mutable again");
+        Fake::set_up(core::ptr::null_mut());
+
+        // SAFETY: nothing runs in the fake processes.
+        unsafe { crate::proc::reap(*parent) };
+        assert_eq!(held().0, 1, "the exec'd child's own space remains");
+        // SAFETY: as above.
+        unsafe { crate::proc::reap(*child) };
+        assert_eq!(held(), (0, 0), "each space released at its last reference");
     }
 
     #[test]

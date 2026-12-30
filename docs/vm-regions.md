@@ -19,7 +19,10 @@ into a reservation. Commit never creates writable-executable memory; this
 slice does not add JIT permission transitions or shared mappings. Private
 fork copies committed pages and reservation metadata, preserving independent
 state; exec discards both and exit releases mapped pages through the existing
-PMMU lifecycle. There is no `RFMEM` support here.
+PMMU lifecycle. While an `RFMEM` sibling shares the address space (#143),
+all four operations — like brk and ordinary copy-fork — fail with EINUSE:
+the layout is immutable until the last sibling execs or exits, because
+each sibling's reservation/segment metadata is a snapshot.
 
 ## From Plan 9 C
 
