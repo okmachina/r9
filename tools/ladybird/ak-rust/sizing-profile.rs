@@ -6,7 +6,7 @@ use libweb_css_parser::css::{
     style_compute::LENGTH_UNIT_CANONICAL_PX_RATIOS, style_value::StyleValueData,
 };
 
-fn length_percentage(value: &StyleValueData) -> bool {
+pub(crate) fn length_percentage(value: &StyleValueData) -> bool {
     match value {
         StyleValueData::Length { value, unit } => {
             value.is_finite()

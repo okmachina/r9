@@ -33,24 +33,26 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData};\n"
         "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
         + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
         + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
-        + between(ownership, "/// A handle to the calculated style value wrapping", "impl ComputedLengthPercentageOrAuto {")
+        + between(ownership, "/// A handle to the calculated style value wrapping", "impl ComputedAspectRatio {")
+        + between(ownership, "impl Clone for ComputedLengthPercentageOrAuto {", "macro_rules! impl_computed_payload_clone_and_eq")
+        + between(ownership, "impl Clone for SurroundValues {", "retained_list!(RetainedTextDecorationLineList")
     )
     views = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, ComputedLengthPercentageOrAuto};\n"
         "use super::css_pixels::CssPixels;\n"
         "use super::style_value::{CalculatedPayload, StyleValueData};\n"
         "use std::ffi::c_void;\n\n"
-        + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "impl ComputedLengthPercentageOrAuto {")
+        + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "impl ComputedGap {")
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): types[:types.index("/// A computed flex-basis value.")].encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// A computed flex-basis value.")] + between("computed_value_types.rs", "/// A computed length-percentage-or-auto value.", "/// A computed vertical-align value:")).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }

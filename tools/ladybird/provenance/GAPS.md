@@ -1762,3 +1762,20 @@ The DOM element's kind and construction facts are supplied by the
 bounded fixture, not the full style mirror; no tree mutation or layout
 arena is claimed. No formatting-context algorithm runs here. No new IPC
 or visual result; the real prior guest PNG baselines remain mandatory.
+
+
+### Retained surround group (#360)
+
+The pinned Rust layout-side `ComputedLengthPercentageOrAuto`, `ComputedLengthBox`,
+`SurroundValues`, allocation/share/clone/release and
+`rust_build_surround_group` plus the original typed-longhand offset table
+and lazy readers now run in the restricted native profile. The genuine
+builder receives actual physical cascade winners for inset, margin and
+padding, including auto, negative margin, percentage and absolutized calc;
+layout queries use two different bases after the source values and
+original group have dropped. Native tests verify parent/default sharing,
+separate clone and final handle release. No anchor or named-position
+input is admitted by the fixture; the upstream builder is retained, not
+replaced. This is a dependency of style-record/row publication, not
+a complete StyleGroups mirror, formatting context or a new visual output.
+Existing guest screenshot regressions remain unchanged.
