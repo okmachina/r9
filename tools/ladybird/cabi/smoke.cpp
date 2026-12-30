@@ -272,14 +272,16 @@ void fd_flags_test() {
     check(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == ENOSYS,
           "fcntl nonblock console refused");
     // The console has no stat; fcntl must still tell a valid
-    // descriptor from a bad one (kernel fd listing, not fstat),
-    // and F_GETFD/F_SETFD refuse rather than pretend a
-    // close-on-exec state the kernel cannot query or set.
+    // descriptor from a bad one (kernel fd listing, not fstat).
+    // F_GETFD/F_SETFD report and toggle the channel OCEXEC
+    // (#364), so the roundtrip works even on the console.
     check(fcntl(fd, F_GETFL) == 0, "fcntl getfl console");
     check(fcntl(fd, F_GETFD) == 0, "fcntl getfd console clear");
-    errno = 0;
-    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 && errno == ENOSYS,
-          "fcntl setfd refused");
+    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+              && fcntl(fd, F_GETFD) == FD_CLOEXEC,
+          "fcntl setfd console set");
+    check(fcntl(fd, F_SETFD, 0) == 0 && fcntl(fd, F_GETFD) == 0,
+          "fcntl setfd console clear");
     errno = 0;
     check(fcntl(200, F_GETFL) == -1 && errno == EBADF, "fcntl bad fd");
     check(close(fd) == 0, "console close");
