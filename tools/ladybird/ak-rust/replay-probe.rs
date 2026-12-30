@@ -548,3 +548,58 @@ pub(crate) fn paint_box_model_fixture(paint: BoxModelPaint) {
         "r9 actual CSS box model paint: computed margin/border/padding geometry, native replay and PNG pixel readback ok"
     );
 }
+
+pub(crate) fn paint_layout_fixture(actual: &[(IntRect, [u8; 4])]) {
+    // Independent expected coordinates for the fixture: three actual
+    // upstream transformed boxes, not derived from the output geometry.
+    let expected = |x, y| {
+        if (3..33).contains(&x) && (4..19).contains(&y) {
+            [37, 128, 75, 255]
+        } else if (77..107).contains(&x) && (38..53).contains(&y) {
+            [252, 186, 3, 255]
+        } else if (20..50).contains(&x) && (38..53).contains(&y) {
+            [18, 52, 86, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    paint_layout_rects(actual, expected);
+    println!(
+        "r9 actual CSS layout primitives: replaced sizing and writing-mode geometry through replay and PNG ok"
+    );
+}
+
+fn paint_layout_rects(actual: &[(IntRect, [u8; 4])], expected: impl Fn(usize, usize) -> [u8; 4]) {
+    const W: usize = 127;
+    const H: usize = 61;
+    const STRIDE: usize = 131;
+    const PAD: u32 = 0xdeadbeef;
+    let mut pixels = vec![PAD; STRIDE * H];
+    let mut builder = DisplayListBuilder::new();
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(IntRect::new(0, 0, W as i32, H as i32), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    for &(rect, [r, g, b, a]) in actual {
+        builder.append(&fill(rect, Color::from_rgba(r, g, b, a)), &[], ContextRef::default());
+    }
+    // SAFETY: vector owns the exact writable, exclusive stride*height surface.
+    assert!(unsafe { render_rect_tape(&builder.finish(), pixels.as_mut_ptr(), pixels.len()) });
+
+    // Independently supplied expected pixels; check row padding as well.
+    for (y, row) in pixels.as_chunks::<STRIDE>().0.iter().enumerate() {
+        for (x, pixel) in row[..W].iter().enumerate() {
+            assert_eq!(pixel.to_le_bytes(), expected(x, y));
+        }
+        assert!(row[W..].iter().all(|&pixel| pixel == PAD));
+    }
+
+    emit_guest_png("css-layout-primitives", &pixels, expected);
+}

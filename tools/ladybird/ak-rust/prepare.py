@@ -6,6 +6,7 @@ import sys
 from replay_overlays import apply_replay_overlays
 from css_overlays import apply_css_overlays, prepare_foldhash
 from selector_overlays import stage as stage_selector
+from layout_overlays import stage as stage_layout
 
 source = pathlib.Path(sys.argv[1])
 native = pathlib.Path(sys.argv[2]).resolve()
@@ -707,8 +708,9 @@ mixed = source / "r9-mixed"
 # Retain the whole generic evaluator; only the ordinary-selector fixture
 # uses it. Unused broader upstream APIs are deliberately out of profile.
 with (mixed / "src/lib.rs").open("ab") as out:
-    out.write(b"\n#[allow(dead_code)]\nmod css;\n#[allow(dead_code)]\nmod html_tree_probe;\nmod selector_entry;\n")
+    out.write(b"\n#[allow(dead_code)]\nmod css;\n#[allow(dead_code)]\nmod html_tree_probe;\nmod selector_entry;\n#[allow(dead_code)]\nmod layout;\n#[allow(dead_code)]\nmod painting;\n")
 stage_selector(source, mixed / "src/css")
+stage_layout(source, mixed / "src")
 # Use the already-reviewed HTML host fixture unchanged, adding the new
 # subject module only to the mixed crate. The original stdak fixture and
 # its complete tests remain independent.

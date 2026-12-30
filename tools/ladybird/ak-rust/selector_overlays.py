@@ -73,7 +73,7 @@ pub(crate) mod selector_evaluation;
 pub(crate) mod component_matching;
 """
     result = {Path("style") / k: v.encode() for k, v in files.items()}
-    result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
+    result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena,css_pixels};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
     result.update(select_cascade(source))
     return result
 
