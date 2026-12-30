@@ -344,3 +344,112 @@ pub unsafe extern "C" fn r9_actual_replay_reject_fixture(pixels: *mut u32, count
     corrupted.bytes[0] = 255;
     !unsafe { render_rect_tape(&corrupted, pixels, count) }
 }
+
+// Paint-only bridge: geometry placement and containing-block basis belong
+// to the fixture. Actual computed colors/widths come from the native
+// parsed-DOM cascade. No claim of browser layout or compositor IPC.
+pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
+    use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
+    use std::io::Cursor;
+
+    const W: usize = 127;
+    const H: usize = 61;
+    const STRIDE: usize = 131;
+    const PAD: u32 = 0xdeadbeef;
+    let mut pixels = vec![PAD; STRIDE * H];
+    let mut builder = DisplayListBuilder::new();
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    let [green, amber] = colors.map(|[r, g, b, a]| Color::from_rgba(r, g, b, a));
+    builder.append(
+        &fill(IntRect::new(0, 0, W as i32, H as i32), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    builder.append(&fill(IntRect::new(3, 4, width, 22), green), &[], ContextRef::default());
+    builder.append(&fill(IntRect::new(71, 33, 35, 20), amber), &[], ContextRef::default());
+    // SAFETY: vector owns the exact writable, exclusive stride*height surface.
+    assert!(unsafe { render_rect_tape(&builder.finish(), pixels.as_mut_ptr(), pixels.len()) });
+
+    // Expected pixels come from fixture geometry and declarations, not the
+    // result of the cascade or rasterizer. Check every row and its padding.
+    let expected = |x, y| {
+        if (3..63).contains(&x) && (4..26).contains(&y) {
+            [37, 128, 75, 255]
+        } else if (71..106).contains(&x) && (33..53).contains(&y) {
+            [252, 186, 3, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    for (y, row) in pixels.as_chunks::<STRIDE>().0.iter().enumerate() {
+        for (x, pixel) in row[..W].iter().enumerate() {
+            assert_eq!(pixel.to_le_bytes(), expected(x, y));
+        }
+        assert!(row[W..].iter().all(|&pixel| pixel == PAD));
+    }
+
+    unsafe extern "C" fn append(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
+        // SAFETY: synchronous encoder callback lends live bytes; ctx is our vector.
+        let bytes = unsafe { ak::slice_from_raw_parts(data, len) };
+        let output = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+        output.extend_from_slice(bytes);
+        true
+    }
+    let options = PNGEncodeOptions {
+        icc_profile: core::ptr::null(),
+        icc_profile_len: 0,
+        has_cicp: false,
+        cicp_color_primaries: 0,
+        cicp_transfer_function: 0,
+        cicp_matrix_coefficients: 0,
+        cicp_video_full_range_flag: 0,
+        fast: false,
+        premultiplied: true,
+    };
+    let mut bytes = Vec::<u8>::new();
+    // SAFETY: native RGBA pixels, valid dimensions and full stride coverage; synchronous sink.
+    assert!(unsafe {
+        png_rust_encode(
+            pixels.as_ptr().cast(),
+            W as u32,
+            H as u32,
+            STRIDE * 4,
+            false,
+            &raw const options,
+            (&raw mut bytes).cast(),
+            append,
+        )
+    });
+    assert!(bytes.len() <= 4096);
+    let mut reader = png::Decoder::new(Cursor::new(&bytes)).read_info().unwrap();
+    assert_eq!(
+        (
+            reader.info().width,
+            reader.info().height,
+            reader.info().color_type,
+            reader.info().bit_depth
+        ),
+        (W as u32, H as u32, png::ColorType::Rgba, png::BitDepth::Eight)
+    );
+    let mut decoded = vec![0; W * H * 4];
+    let frame = reader.next_frame(&mut decoded).unwrap();
+    assert_eq!(frame.buffer_size(), decoded.len());
+    reader.finish().unwrap();
+    for (index, pixel) in decoded.as_chunks::<4>().0.iter().enumerate() {
+        assert_eq!(*pixel, expected(index % W, index / W));
+    }
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    println!("r9 guest-png css-cascade-paint {hex}");
+    println!(
+        "r9 actual CSS cascade paint: computed values, native replay and PNG pixel readback ok"
+    );
+}

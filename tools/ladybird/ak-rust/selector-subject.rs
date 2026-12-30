@@ -591,5 +591,63 @@ pub(crate) fn run_cascade_fixture() {
     assert!(absolutize_calculation_value(&unresolved, &resolution, None, &[]).is_none());
     actual_calculated("p {width:calc(10cqw + 2px)}", &container, &[(400.0, 32.0)]);
     assert!(winner("main", &[("p {width:calc(20px + 5s)}", Author, 0)], width).is_none());
+    // Actual native color resolution. A supplied scheme and the actual
+    // cascaded foreground provide context; no inherited group or layout
+    // record is synthesized.
+    use libweb_css_parser::css::color_resolution::{
+        ColorResolutionInput, EMPTY_INPUT, PREFERRED_COLOR_SCHEME_DARK, Rgba, to_color,
+    };
+    let color = property_id_from_name(b"color").unwrap();
+    let background = property_id_from_name(b"background-color").unwrap();
+    let rgba = |r, g, b, a| Some(Rgba { r, g, b, a });
+    let resolve_color = |id: &str, css: &str, property: u16, input: &ColorResolutionInput| {
+        winner(id, &[(css, Author, 0)], property).and_then(|value| to_color(&value, input))
+    };
+    let css = "p {color:red} #main {color:#123456} #absent {color:lime!important}";
+    assert_eq!(resolve_color("main", css, color, &EMPTY_INPUT), rgba(18, 52, 86, 255));
+    assert_eq!(resolve_color("other", css, color, &EMPTY_INPUT), rgba(255, 0, 0, 255));
+    for (css, expected) in [
+        ("p {color:#12345680}", rgba(18, 52, 86, 128)),
+        ("p {color:rgb(100% 0% 0% / 50%)}", rgba(255, 0, 0, 128)),
+        ("p {color:hsl(120 100% 50%)}", rgba(0, 255, 0, 255)),
+        ("p {color:color(srgb 0 0 1)}", rgba(0, 0, 255, 255)),
+        ("p {color:color-mix(in srgb, red 50%, blue 50%)}", rgba(128, 0, 128, 255)),
+        ("p {color:transparent}", rgba(0, 0, 0, 0)),
+        ("p {color:Canvas}", rgba(255, 255, 255, 255)),
+        ("p {color:light-dark(#fff, #000)}", rgba(255, 255, 255, 255)),
+        ("p {color:rgb(1 2)}", None),
+    ] {
+        assert_eq!(resolve_color("main", css, color, &EMPTY_INPUT), expected, "{css}");
+    }
+    let dark = ColorResolutionInput { scheme: Some(PREFERRED_COLOR_SCHEME_DARK), ..EMPTY_INPUT };
+    assert_eq!(resolve_color("main", "p {color:Canvas}", color, &dark), rgba(28, 28, 30, 255));
+    assert_eq!(
+        resolve_color("main", "p {color:light-dark(#fff, #000)}", color, &dark),
+        rgba(0, 0, 0, 255)
+    );
+    let css = "#main {color:#25804b; background-color:currentColor} #other {color:#fcba03; background-color:currentColor}";
+    let mut colors = Vec::new();
+    for (id, expected) in [("main", rgba(37, 128, 75, 255)), ("other", rgba(252, 186, 3, 255))] {
+        let foreground = winner(id, &[(css, Author, 0)], color).unwrap();
+        let input = ColorResolutionInput {
+            current_color: to_color(&foreground, &EMPTY_INPUT),
+            current_color_value: Some(&foreground),
+            ..EMPTY_INPUT
+        };
+        assert_eq!(input.current_color, expected);
+        let resolved = resolve_color(id, css, background, &input);
+        assert_eq!(resolved, expected);
+        let Rgba { r, g, b, a } = resolved.unwrap();
+        colors.push([r, g, b, a]);
+    }
+    let value = calc_winner("p {width:99px} #main {width:calc(50% - 2em)}");
+    let computed = absolutize_calculation_value(&value, &resolution, None, &[]).unwrap();
+    let AbsolutizedCalculation::Value(computed) = computed else {
+        panic!("expected computed mixed length");
+    };
+    let px =
+        resolve_calculated_length_percentage_with_context(&computed, 200.0, &resolution).unwrap();
+    assert_eq!(px, 60.0);
+    crate::replay_probe::paint_css_fixture(px as i32, colors.try_into().unwrap());
     assert!(parser.finish().0 > 4);
 }
