@@ -192,8 +192,52 @@ jobs:
       - name: Lint experimental std guest
         run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
       - name: Native Rust std guest smoke (unseeded and secure entropy)
+        id: native-smoke
         # One exact-head build, two independent QEMU invocations.
-        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --std-smoke-both --verbose
+        # Preserve the existing failure status even when recording diagnostics.
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          cargo xtask smoke --arch aarch64 --semihosting --std-smoke --std-smoke-both --verbose 2>&1 | tee target/r9-native-smoke.log
+      - name: Collect exact native smoke failure evidence
+        if: failure() && steps.native-smoke.outcome == 'failure'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=target/r9-native-smoke-failure
+          mkdir -p "$dir"
+          {
+            git rev-parse HEAD
+            qemu-system-aarch64 --version
+            rustc --version --verbose
+            clang --version
+          } > "$dir/versions.txt"
+          # Explicit build outputs only. No environment dump, entropy data
+          # or guest memory; the seed is generated inside QEMU, not on disk.
+          # Some outputs may be missing if the build failed before boot.
+          for path in target/r9-native-smoke.log \
+            target/aarch64-unknown-none-elf/debug/aarch64 \
+            target/r9-std-probe/stdprobe target/r9-std-probe/stdmixed \
+            target/r9-std-probe/stdak target/r9-std-probe/stdcodec \
+            target/r9-std-probe/stdipc target/r9-std-probe/stdgfx \
+            target/r9-std-probe/stdhttp target/r9-std-probe/stdtextcodec; do
+            if test -f "$path" && test ! -L "$path"; then
+              cp -- "$path" "$dir/"
+            else
+              printf 'Unavailable: %s\n' "$path" >> "$dir/versions.txt"
+            fi
+          done
+          (cd "$dir" && sha256sum -- * > ../r9-native-smoke-failure.sha256)
+          mv target/r9-native-smoke-failure.sha256 "$dir/SHA256SUMS"
+      - name: Upload native smoke failure evidence
+        if: failure() && steps.native-smoke.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: r9-std-aarch64-failure-evidence
+          path: target/r9-native-smoke-failure/
+          retention-days: 7
+          if-no-files-found: error
       - name: Upload native guest PNG screenshots
         uses: actions/upload-artifact@v4
         with:
