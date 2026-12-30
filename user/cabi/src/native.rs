@@ -27,6 +27,7 @@ pub(super) const EOVERFLOW: c_int = 75;
 // static below until pthread_create installs its TCB, whose errno
 // field is then the main thread's.
 static mut ERRNO: c_int = 0;
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
 const TCB_MAGIC: u64 = 0x7239_7463_6200_0001;
 
 #[unsafe(no_mangle)]

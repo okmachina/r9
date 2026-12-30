@@ -387,7 +387,7 @@ struct Attr {
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_self() -> c_ulong {
-    self_id() as c_ulong
+    self_id()
 }
 
 #[unsafe(no_mangle)]
@@ -484,7 +484,7 @@ unsafe extern "C" fn pthread_create(
         b.store(0, Ordering::SeqCst);
     }
     // SAFETY: thread is writable, checked above.
-    unsafe { *thread = id as c_ulong };
+    unsafe { *thread = id };
     core::sync::atomic::fence(Ordering::SeqCst);
     // SAFETY: stack_top is this slot's stack top, the TCB is
     // initialised, and thread_start never returns.
@@ -509,10 +509,10 @@ unsafe extern "C" fn pthread_create(
 /// `retval` is null or writable.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int {
-    if thread as u64 == self_id() {
+    if thread == self_id() {
         return EDEADLK;
     }
-    let Some(slot) = slot_for(thread as u64) else { return ESRCH };
+    let Some(slot) = slot_for(thread) else { return ESRCH };
     if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
         return EINVAL;
     }
@@ -536,7 +536,7 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_detach(thread: c_ulong) -> c_int {
-    let Some(slot) = slot_for(thread as u64) else { return ESRCH };
+    let Some(slot) = slot_for(thread) else { return ESRCH };
     if slot.tcb.detached.swap(1, Ordering::SeqCst) != 0 {
         return EINVAL;
     }
@@ -640,10 +640,10 @@ unsafe extern "C" fn pthread_setname_np(thread: c_ulong, name: *const c_char) ->
     if name.is_null() {
         return EINVAL;
     }
-    let Some(tcb) = tcb_for(thread as u64) else { return ESRCH };
+    let Some(tcb) = tcb_for(thread) else { return ESRCH };
     for (i, slot) in tcb.name.iter().enumerate() {
         // SAFETY: name is NUL-terminated; we stop at the NUL.
-        let b = unsafe { *name.add(i) } as u8;
+        let b = unsafe { *name.add(i) };
         slot.store(b, Ordering::SeqCst);
         if b == 0 {
             break;
@@ -662,7 +662,7 @@ unsafe extern "C" fn pthread_getname_np(thread: c_ulong, buf: *mut c_char, len: 
     if buf.is_null() || len == 0 {
         return EINVAL;
     }
-    let Some(tcb) = tcb_for(thread as u64) else { return ESRCH };
+    let Some(tcb) = tcb_for(thread) else { return ESRCH };
     let name: [u8; 16] = core::array::from_fn(|i| tcb.name[i].load(Ordering::SeqCst));
     let n = name.iter().position(|&b| b == 0).unwrap_or(16);
     if len <= n {
@@ -670,7 +670,7 @@ unsafe extern "C" fn pthread_getname_np(thread: c_ulong, buf: *mut c_char, len: 
     }
     for (i, &b) in name[..=n].iter().enumerate() {
         // SAFETY: len > n, so buf has room through the NUL.
-        unsafe { *buf.add(i) = b as c_char };
+        unsafe { *buf.add(i) = b };
     }
     0
 }
