@@ -16,6 +16,9 @@ extern "C" bool r9_skia_png_check_readback(u8 const*, size_t);
 extern "C" bool r9_skia_executor_check();
 extern "C" void r9_skia_unsupported_runtime(u32);
 extern "C" bool r9_gfx_expect_c_abort(u32, void (*)(u32));
+extern "C" bool r9_skia_canvas_render(u32*, size_t);
+extern "C" bool r9_skia_sksl_numeric_check();
+extern "C" void r9_skia_unsupported_format(u32);
 
 static void expect(bool test, char const* message)
 {
@@ -60,6 +63,25 @@ static void check_skia()
     expect(r9_skia_png_check_readback(png.value().data(), png.value().size()), "Skia PNG independent pixel decode");
     emit_png("skia-raster", png.value().data(), png.value().size());
     puts("r9 actual Skia CPU raster: native solid fill, source-over, odd-width tail, padding and PNG readback ok");
+}
+
+static void check_canvas()
+{
+    constexpr int width=127,height=61,stride=131;
+    alignas(64) static u32 pixels[stride*height];
+    expect(!r9_skia_canvas_render(nullptr, stride*height), "Canvas null rejection");
+    expect(!r9_skia_canvas_render(pixels, stride*height-1), "Canvas short buffer rejection");
+    expect(r9_skia_canvas_render(pixels, stride*height), "actual SkSurface Canvas readback");
+    auto bitmap=Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888,
+        Gfx::AlphaType::Premultiplied,{width,height},stride*sizeof(u32),
+        reinterpret_cast<u8*>(pixels));
+    expect(!bitmap.is_error(), "Canvas bitmap wrapping");
+    Gfx::PNGWriterOptions options;
+    auto png=Gfx::PNGWriter::encode(*bitmap.value(),options);
+    expect(!png.is_error(), "Canvas actual PNG encoding");
+    expect(r9_skia_png_check_readback(png.value().data(),png.value().size()), "Canvas independent pixel decode");
+    emit_png("skia-canvas",png.value().data(),png.value().size());
+    puts("r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok");
 }
 
 static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompression compression, char const* capture_name, u8* bytes)
@@ -110,6 +132,11 @@ extern "C" int r9_mixed_main(int, char const* const*)
         expect(r9_gfx_expect_c_abort(mode, r9_skia_unsupported_runtime),
             "Skia unavailable runtime must terminate child");
     puts("r9 actual Skia runtime: immediate executor, semaphore fast path and unsupported child aborts ok");
+    expect(r9_skia_sksl_numeric_check(), "actual SkSL numeric C-locale reference");
+    expect(r9_gfx_expect_c_abort(0, r9_skia_unsupported_format),
+        "unsupported SkSL formatter must fail closed");
+    puts("r9 actual SkSL numeric: pinned classic-locale reference and bounded format failure ok");
+    check_canvas();
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

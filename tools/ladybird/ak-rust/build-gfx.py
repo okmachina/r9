@@ -52,7 +52,7 @@ sources.extend(here / f"upstream/AK/{name}.cpp" for name in ["Error", "kmalloc",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString", "Format", "LexicalPath", "ThreadID", "Time", "StringConversions"])
 sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
 # Real native Skia objects use the separately pinned libc++ header profile.
-# Only r9_skia_raster_render's C ABI crosses into this legacy AK TU.
+# Only the native rendering and runtime probes' C ABI crosses into AK.
 skia = output.parent / "skia" / "raster.a"
 subprocess.run(["python3", str(here / "ak-rust/build-skia.py"),
                 "--compiler", compiler, "--output", str(skia),
@@ -61,6 +61,8 @@ compiled = []
 for i, path in enumerate(sources):
     obj = objects / f"{i}-{path.name}.o"
     extra = ["-w"] if path.name in {"zmij.cc", "simdutf.cpp"} else []
+    if path.name == "ak_shim.cpp":
+        extra.append("-DR9_NATIVE_LLVM_PRINTF=1")
     subprocess.run(cxx + flags + extra + ["-c", str(path), "-o", str(obj)], check=True)
     compiled.append(str(obj))
 temporary = output.with_name(output.name + ".tmp")
@@ -74,7 +76,10 @@ symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
 for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback", "SkRasterPipeline::run(",
                "SkRasterPipeline::appendLoadDst(", "r9_skia_raster_render", "r9_skia_png_check_readback",
                "r9_skia_executor_check", "r9_skia_unsupported_runtime",
-               "SkExecutor::GetDefault()", "SkSemaphore::try_wait()"):
+               "SkExecutor::GetDefault()", "SkSemaphore::try_wait()", "SkSL::stod(",
+               "SkSL::stoi(", "skstd::to_string(", "r9_skia_sksl_numeric_check",
+               "SkSurfaces::WrapPixels(", "SkCanvas::drawRect(", "SkSurface::peekPixels(",
+               "r9_skia_canvas_render", "vfprintf", "vsnprintf"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols

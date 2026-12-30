@@ -1148,53 +1148,36 @@ limits, nothing stubbed silently:
   and the IDL bindings. Data prerequisite with no visual output;
   screenshot evidence is not applicable.
 
-### Native pinned Skia CPU raster-pipeline slice (#285)
+### Native pinned Skia CPU raster and canvas (#285/#297)
 
-The full Skia build is not yet available. Ladybird's Skia overlay portfile
-pins google/skia `e7c90ecca9444fe09598f1630ab7cee2c0ee027a` with SHA512
-`f52286fcac1d1b2b45046d7df72cee384b664f0b512c4b4a76bca743747f2113fef6991059b4e71ad804d0209103003ba0f01aa90afac786de20a52e8484018d`.
-The verified original GN raster-only graph has 540 build steps (upstream
-GN 2175 and Ninja 1.12.1) targeting `r9/arm64`, without GPU, font
-managers other than empty, external codecs or tool targets. The first
-native closure takes the actual SkRasterPipeline, SkOpts, arena/container
-allocators, image info, skcms and upstream malloc/log ports from that
-graph, rather than rewriting pixel operations or linking a host library.
-The script also checks the Ladybird portfile pin at build time. The
-vcpkg patches are not needed for these native static TUs (the allocator
-BSD patch changes only Unix/BSD detection; the other relevant header
-change adds dynamic export annotations).
-The sole Skia source overlay avoids the unknown-platform Mac fallback
-when explicit SK_BUILD_FOR_R9 is defined; the upstream allocator's
-conservative requested-size fallback is retained.
+Ladybird pins google/skia `e7c90ecca9444fe09598f1630ab7cee2c0ee027a`
+with the SHA512 checked by build-skia.py. The checked original GN graph
+compiles 492 CPU translation units, plus the original native stdio
+log port; three explicit exclusions are HDR metadata, stdio and POSIX
+file ports. GPU, external codecs, font managers other than empty,
+effect deserialization, general filesystem and native thread-pool
+support are not admitted. No host library or substitute renderer is
+linked. The actual default/immediate executor and semaphore atomic
+fast path run; unsupported blocking/thread creation aborts.
 
-`build-skia.py` verifies the pinned source archive before extracting fresh
-bytes and uses actual LLVM libc++ 22.1.8 inline headers from the
-checksum-pinned Debian development package (not its Linux libraries).
-The isolated config disables threads, terminal, filesystem, locale,
-random device, wide chars, timezone and monotonic clock. The selected
-objects use the existing r9 C ABI and one shared allocator; no standard
-library C++ objects cross the boundary to the legacy freestanding AK
-headers, only an explicit native C buffer. Native div/ldiv/lldiv and
-fma/fmaf/lrint/lrintf are real C ABI calls with guest regressions,
-using the pinned libm provider, default ties-even rounding only, and
-explicit EDOM for out-of-range lrint. C ABI mbstate_t/fpos_t are type
-declarations; conversion and fgetpos/fsetpos operations remain absent.
-No host libc/libc++ binary is linked. The genuine Skia objects are
-checked in the linked native static AArch64 ELF.
+The native graphics guest uses checksum-verified LLVM libc++ headers
+and actual pinned LLVM numeric, printf, string and shared-count
+sources. Source-local overlays preserve real native monotonic-clock,
+classic C-locale, SPIR-V hex, debug trace and SkSL number formatting
+semantics without inventing localization or iostream support. This is
+a restricted single-thread profile, not a complete libc/libc++ or fenv
+implementation. See ak-rust/README.md for exact verified source
+manifest and native symbol/guest checks.
 
-Native stdgfx uses actual Skia raster pipeline solid fill and source-over
-stages on a 127×61 RGBA8888 image with padded rows, odd-width SIMD tail
-and separate bounds checks, then actual Ladybird Bitmap/PNGWriter and
-the upstream Rust encoder. An independent guest PNG decoder compares
-every pixel and dimensions before serial capture; existing bitmap
-fixtures remain unchanged. The actual guest image is published alongside
-them in the native PR Artifacts report. This is **a Skia raster-pipeline
-fixture, not a full SkCanvas/SkSurface, compositor replay, UI or rendered
-HTML page**. Full CPU closure still needs native thread/semaphore and
-clock support, C math and string/number parsing closure, genuine libc++
-localization/iostream or explicitly justified source-local alternatives,
-SkSL runtime effect support, fonts and actual canvas/SkiaPainter replay.
-Do not present a mock or host-rendered frame as browser output.
+Both genuine QEMU lanes independently check actual SkRasterPipeline
+fill/blend and SkSurface/SkCanvas clipping, transform, paint and
+readback on padded odd-width 127×61 RGBA buffers, wrapped by original
+Ladybird Bitmap and PNGWriter with independent native Rust PNG decoding.
+The exact PR Artifacts report carries the actual captured PNGs.
+This is **native rendering primitives, not a rendered browser page**.
+Remaining work includes full admitted SkSL runtime effects, fonts,
+actual SkiaPainter replay and private JetStream 9P compositor/frame
+service. Do not present a mock or host-rendered frame as browser output.
 
 ## Native LibCompositing visual context (#287)
 

@@ -694,7 +694,7 @@ libraries). It verifies solid rectangles and source-over on an odd-width
 encodes it through PNGWriter, independently decodes every pixel in the
 guest, and emits the PNG as `skia-raster`. Both native std QEMU lanes
 must produce the screenshot and all existing baseline PNGs. The exact
-PR Artifacts report carries the actual three captures per lane; this is
+PR Artifacts report carries the actual captures per lane; this is
 not a browser page or a claim the full Skia CPU library runs.
 
 ## Native LibCompositing visual context (#287)
@@ -757,4 +757,70 @@ six disposable children to check blocking wait, each pool constructor and
 an empty std::function terminate with the exact C-abort status. The stdgfx
 marker requires every child status before exit. This is a restricted native
 runtime prerequisite, not general synchronization; #143 remains responsible
-for actual thread lifecycle, and SkCanvas/SkSurface remain #297.
+for actual thread lifecycle.
+
+### Native SkSL string/numeric closure (first #306 slice)
+
+Use the exact Debian LLVM 22.1.8 upstream source archive (matching the
+checksum-pinned native libc++ headers). Stream only the selected 1,149
+regular source/support files and verify their canonical SHA256 manifest;
+every one was independently compared against official upstream
+llvmorg-22.1.8 commit ca7933e47d3a3451d81e72ac174dcb5aa28b59d1.
+Compile genuine libc++ charconv/Ryu and basic_string external
+instantiations, genuine LLVM libc strtof/strtod against the same native
+errno and C-runtime boundary, not any Linux binary. No full standard
+library or fenv implementation is implied.
+
+The checked source-local SkSLString overlay preserves the pinned
+classic-locale stream's actual formatting precision and roundtrip rule,
+NaN spelling, leading whitespace/sentry, numeric subject sequence,
+end-pointer and ERANGE behavior using the original numeric implementations.
+Tested against the original pinned SkSLString with actual libc++ 22.1.8
+host reference: 60,061 identical records after initially finding and
+correcting the NaN and empty-input differences. Both the ordinary host
+C parser and genuine LLVM libc parser gave exact matches. Native
+QEMU asserts an independent reference digest (957c20bff32b66fa) from
+1,597 formatting/parsing cases, actual unsigned conversion, and
+short/long supported variadic formatting. A negative native vsnprintf
+result now aborts instead of being cast to size_t and used for a
+huge append/allocation; the guest proves an isolated child fails closed.
+The initial slice used a restricted formatter; the real LLVM formatting
+provider below replaces it for stdgfx. Existing native PNGs are unchanged.
+
+### Native CPU SkSurface/SkCanvas and LLVM printf (#297/#306)
+
+The checked `skia-raster-gn-sources.json` records 495 original translation
+units from Skia GN 2175 (the upstream `bin/fetch-gn` pin
+b2afae122eeb6ce09c52d63f67dc53fc517dbdc8). To regenerate it at the pinned
+Skia source, run `bin/gn gen out/r9-raster --args='<args from manifest>'`
+then `ninja -C out/r9-raster -t commands skia` and inspect the compile
+commands. Build all 492 admitted TUs, preserving their target definitions,
+plus the original stdio log port and the native probes. No GPU, font
+system, native thread pool, HDR metadata or OS file ports are claimed.
+The upstream effect-deserialization disable switch is selected; this is
+not production untrusted-input admission.
+
+Use checked source-local adaptations for SkTime's original monotonic
+clock path, SkMesh classic single-byte character classification, SPIR-V
+hex formatting and the debug trace line splitter. The native graphics
+guest links actual LLVM libc printf-core, vsnprintf/snprintf and error
+string conversion, actual libc++ shared-count implementation and string
+formatting from source. The native vfprintf adapter writes through the
+existing native FILE ABI using the real LLVM flushing writer, preserving
+native errno on success. Other guests retain their existing restricted
+formatter. The admitted profile has default IEEE rounding only and no
+public fenv API, filesystem, localization or threads. The native numeric
+probe verifies float/integer formatting, count-only, truncation and
+stream return values; a null %n target fails closed in an isolated child.
+
+The native SkSurface wraps a real 127×61 padded RGBA buffer, uses SkCanvas
+clear, saved clipping, translation, rectangle drawing, restore and
+source-over paint. SkSurface::peekPixels and an independent per-pixel
+oracle verify the full image and untouched row padding. Native
+Bitmap/PNGWriter wraps this exact buffer, and the original Rust PNG
+decoder independently validates it. The two genuine QEMU lanes each
+produce four PNGs in the exact-head PR Artifacts report, including
+`skia-canvas`; no host screenshot or generated mock is used.
+This is an actual CPU canvas rendering primitive, not a rendered browser
+page, actual SkiaPainter replay, full SkRuntimeEffect, font shaping,
+compositor or 9P frame service.
