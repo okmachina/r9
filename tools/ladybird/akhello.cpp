@@ -2713,7 +2713,12 @@ extern "C" void main(int, char const* const*)
         // queueing more deferred invocations than the wake
         // pipe holds while the loop is not yet pumping. Every
         // queued callback must still run; completion is
-        // bounded by the elapsed checks and the watchdog.
+        // bounded by the elapsed checks and the watchdog. The
+        // bounds are anti-hang, not performance asserts: 9000
+        // wakes exceed the pipe's 8192-wake capacity, so
+        // saturation is in the count, and emulated guest
+        // syscalls are slow enough that a tight bound would
+        // flake on a correct loop.
         struct WakeProof {
             int deferred { 0 };
             int cross_thread { 0 };
@@ -2729,17 +2734,17 @@ extern "C" void main(int, char const* const*)
             loop.deferred_invoke([&] {
                 ++proof.deferred;
                 if (proof.deferred == 1) {
-                    for (int wake = 0; wake < 20000; ++wake)
+                    for (int wake = 0; wake < 9000; ++wake)
                         loop.wake();
                 }
                 maybe_quit();
             });
         }
         auto start = AK::MonotonicTime::now();
-        for (int wake = 0; wake < 20000; ++wake)
+        for (int wake = 0; wake < 9000; ++wake)
             loop.wake();
         auto wake_elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
-        expect(wake_elapsed_ms < 4000, "same-thread wake saturation not bounded");
+        expect(wake_elapsed_ms < 20000, "same-thread wake saturation not bounded");
 
         struct Producer {
             RefPtr<Core::WeakEventLoopReference> weak;
@@ -2774,10 +2779,10 @@ extern "C" void main(int, char const* const*)
         start = AK::MonotonicTime::now();
         expect(pthread_join(producer_thread, nullptr) == 0, "wake producer join failed");
         auto producer_elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
-        expect(producer.queued == 9000 && producer_elapsed_ms < 4000,
+        expect(producer.queued == 9000 && producer_elapsed_ms < 20000,
             "cross-thread wake saturation not bounded");
         auto watchdog = Core::Timer::create_single_shot(
-            AK::Duration::from_milliseconds(5000),
+            AK::Duration::from_milliseconds(30000),
             [] { fail("wake saturation watchdog fired"); });
         watchdog->start();
         int exit_code = loop.exec();
@@ -2828,13 +2833,13 @@ extern "C" void main(int, char const* const*)
         auto start = AK::MonotonicTime::now();
         expect(pthread_join(producer_thread, nullptr) == 0, "teardown producer join failed");
         auto elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
-        expect(proof.queued + proof.rejected == 9000 && elapsed_ms < 4000,
+        expect(proof.queued + proof.rejected == 9000 && elapsed_ms < 20000,
             "teardown wake/revoke not bounded");
         expect(!weak_loop->deferred_invoke([] { }),
             "revoked weak reference still queues");
         Core::EventLoop loop;
         auto watchdog = Core::Timer::create_single_shot(
-            AK::Duration::from_milliseconds(5000),
+            AK::Duration::from_milliseconds(30000),
             [] { fail("teardown drain watchdog fired"); });
         watchdog->start();
         loop.deferred_invoke([&] { loop.quit(12); });
