@@ -775,6 +775,48 @@ pub(crate) fn run_cascade_fixture() {
         ],
     });
 
+    // Genuine retained surround group, using the cascade over the parsed DOM.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "p {left:5px; top:auto; right:10%; bottom:calc(50% - 2em); margin-top:-3px; margin-right:auto; margin-bottom:8%; margin-left:2px; padding-top:4px; padding-right:5%; padding-bottom:calc(20% - 2px); padding-left:1px} #main {margin-left:9px; padding-left:calc(0.5em - 2px)}";
+        let longhands: [&[u8]; 12] = [
+            b"top",
+            b"right",
+            b"bottom",
+            b"left",
+            b"margin-top",
+            b"margin-right",
+            b"margin-bottom",
+            b"margin-left",
+            b"padding-top",
+            b"padding-right",
+            b"padding-bottom",
+            b"padding-left",
+        ];
+        let values = longhands.map(|name| {
+            let value = winner(
+                "main",
+                &[(css, Author, 0)],
+                property_id_from_name(name).unwrap(),
+            )
+            .unwrap();
+            if matches!(&*value, StyleValueData::Calculated(_)) {
+                let AbsolutizedCalculation::Value(computed) =
+                    absolutize_calculation_value(&value, &resolution, None, &[]).unwrap()
+                else {
+                    panic!("surround group requires a dimensional calculation");
+                };
+                RetainedStyleValueData::from_owned(computed)
+            } else {
+                RetainedStyleValueData::from_arc(value)
+            }
+        });
+        crate::css::computed_values::verify_surround_publication(values);
+        println!(
+            "r9 actual retained surround style group: auto, mixed bases, sharing and retained values ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
