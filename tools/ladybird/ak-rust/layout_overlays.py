@@ -3,6 +3,10 @@
 Do not pretend the unrelated layout arena/formatting-context closure is
 available. Extract complete independent upstream code ranges, retaining
 the actual original geometry methods and natural-size FFI declarations.
+The inherited-value decision ranges from the same pinned style_compute.rs
+that already supplies the display range are staged the same way (#366):
+the genuine longhand inherit/initial/unset decision, with only visibility
+and the property-metadata path adapted to the restricted profile.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -67,8 +71,31 @@ def select(source):
     plan = between("layout/tree_plan/mod.rs", "/// What the style of a planned box says", "/// A box the planner makes")
     plan += between("layout/tree_plan/mod.rs", "/// The facts `display` alone decides.", "/// The slots of a fresh row")
     display = between("css/style_compute.rs", "/// The display a computed `display` value holds.", "/// The document's own style, computed from `defaults`.")
+    # The genuine inherit-or-initial decision for one longhand, plus the
+    # initial/unset test the upstream drive applies to an inherited fetch.
+    # Only visibility and the one crate-relative property-metadata path are
+    # adapted; the decision logic itself is staged byte-for-byte.
+    decision = between("css/style_compute.rs", "/// The inherit-or-initial decision for one longhand", "// https://drafts.csswg.org/css-pseudo-4/#highlight-cascade\n// When any supported property")
+    decision += between("css/style_compute.rs", "fn value_is_initial_or_unset(", "fn set_longhand_bit(")
+    for old, new in (
+        ("fn longhand_decision(", "pub(crate) fn longhand_decision("),
+        ("fn value_is_initial_or_unset(", "pub(crate) fn value_is_initial_or_unset("),
+        ("crate::css::property_metadata::property_id::COLOR",
+         "libweb_css_parser::css::property_metadata::property_id::COLOR"),
+    ):
+        if decision.count(old) != 1:
+            raise ValueError(f"unexpected pinned inheritance range: {old}")
+        decision = decision.replace(old, new)
+    inherited = (
+        header
+        + "use libweb_css_parser::css::css_enums::keyword;\n"
+        + "use libweb_css_parser::css::property_metadata::property_is_inherited;\n\n"
+        + decision
+        + (Path(__file__).with_name("inherited-host.rs")).read_text()
+    )
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\n",
+        "layout/inherited_values.rs": inherited,
         "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
 // The computed sizing fixture explicitly refuses unresolved anchor input.
 pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
@@ -135,7 +162,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs"):
+        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:

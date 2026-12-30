@@ -1828,3 +1828,29 @@ This is the upstream baseline fallback, not actual baseline layout; cross
 property computation and full group-set/materializer/layout remain separate.
 The trailing slots are allocated, not populated by the complete materializer.
 No new IPC or rendered webpage; existing actual guest screenshots required.
+
+### Inherited computed values down the parsed DOM (#366)
+
+The genuine pinned `LonghandDecision` / `longhand_decision` and
+`value_is_initial_or_unset` ranges from LibWeb Rust `style_compute.rs`
+(already digest-pinned for the display range) are staged byte-for-byte
+apart from visibility and one property-metadata path, alongside the
+parser crate's original inherited-property range, initial-value table and
+absolute-length admission. Real parsed-DOM ancestors and real cascade
+winners feed a restricted host that supplies only the parent value the
+full style engine's snapshot would: ancestor-declared color, font-size,
+visibility, direction and writing-mode reach nested descendants, a
+descendant winner overrides, `inherit`/`initial`/`unset` and
+`color: currentColor` follow the upstream decision (including `inherit`
+of non-inherited width/margin and root `inherit` falling back to
+initial), and non-inherited width/margin do not leak. Admission fails
+closed for `var()`, font-relative/percentage/calc font sizes, container
+units and properties outside the admitted longhand set; descendants
+inheriting a refused value are refused rather than reset to initial,
+while their own winners still resolve. This is not the full
+StyleGroups/NodeData style engine: no logical-alias pairing, zoom,
+animation/highlight inheritance, custom-property environment, font
+selection or layout tree is claimed, and initial values such as
+`font-size: medium` are carried as the upstream table's values for the
+later font machinery, not resolved here. No new IPC or visual output;
+existing guest PNG captures remain mandatory and unchanged.
