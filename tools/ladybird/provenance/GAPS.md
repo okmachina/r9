@@ -1634,3 +1634,25 @@ full group sharing/publication engine or LayoutNodeArena is implemented by
 this dependency. It is nonvisual; retained prior screenshots remain
 mandatory and the full rendered page still requires actual document
 layout and compositor integration.
+
+
+### Native sizing group publication (#348)
+
+The original pinned allocation header, typed payload layout, trailing
+retained-value slot, reference count operations, clone/release, actual
+`build_sizing_group` and `share_or_publish_group_payload` now run for the
+sizing group. Only that group's type dispatch is admitted. The selected
+one-slot constant comes from the original typed-slot initialization;
+the fixture also runs the original `home` and `maps_in_every_flow` over
+the actual generated style group masks and property metadata and checks
+all six physical typed field offsets. Atomic header initialization writes
+a constructed AtomicUsize into uninitialised allocation storage, preserving
+the upstream ABI rather than creating a reference to uninitialised bytes.
+An actual owned initial payload and actual computed cascade winner handles
+exercise default/parent sharing, clone/patch, refcounts and final release
+of a real style value (with a separate arc witness). The replaced sizing
+fixture now reads from the actual published group after its input handles
+are dropped. No complete StyleGroups set, group value cache/untold
+typed-value publication, anonymous or inherited style logic, full DOM
+tree, or formatting context is claimed. This slice is nonvisual; the
+preceding real CSS-paint and layout images remain mandatory and unchanged.
