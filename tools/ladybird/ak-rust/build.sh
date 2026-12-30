@@ -3,37 +3,39 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../.." && pwd)
-# The Gitlink is authoritative. Verify the actual committed source checkout
-# before either consuming or reusing its sources.
+# The committed gitlink and exact source bytes are checked by the shared helper.
 export PYTHONDONTWRITEBYTECODE=1
-submodule="$root/tools/ladybird/ladybird"
 pin=$(python3 "$here/source_pin.py")
 cache="$root/target/r9-std-probe"
 mkdir -p "$cache"
-key=$(cat "$here/source_pin.py" "$here/verify-sources.py" "$here/build.sh" "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+archive="$cache/ladybird-$pin-object.tar.gz"
+archive_tmp=$(mktemp -d "$cache/.ladybird-archive.XXXXXX")
+trap 'rm -rf "$archive_tmp"' EXIT HUP INT TERM
+python3 "$here/source_pin.py" --archive "$archive_tmp/source.tar.gz" \
+    --archive-format tar.gz --archive-prefix="ladybird-$pin/" >/dev/null
+mv "$archive_tmp/source.tar.gz" "$archive"
+rm -rf "$archive_tmp"
+trap - EXIT HUP INT TERM
+key=$(cat "$here/source_pin.py" "$here/verify-sources.py" "$here/build.sh" "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/font-unpack-probe.rs" "$here/fontsrv-codec.rs" "$here/fontsrv-native-face.rs" "$here/fontsrv-classic-server.rs" "$here/fontsrv-runner.rs" "$here/fontsrv-client.rs" "$here/fontsrv-service.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-    # Use Git object bytes, not an uncontrolled working-tree tar.
-    python3 "$here/source_pin.py" --archive "$tmp/pristine.tar" >/dev/null
-    mkdir "$tmp/tree"
-    tar -xf "$tmp/pristine.tar" -C "$tmp/tree"
-    python3 "$here/source_pin.py" --extracted "$tmp/tree" >/dev/null
-    python3 "$here/prepare.py" "$tmp/tree" "$root/user/libc"
-    cp "$here/Cargo.lock" "$tmp/tree/Cargo.lock"
-    mv "$tmp/tree" "$source"
-    rm -rf "$tmp"
+    tar -xzf "$archive" -C "$tmp" --strip-components=1
+    python3 "$here/source_pin.py" --extracted "$tmp" >/dev/null
+    python3 "$here/prepare.py" "$tmp" "$root/user/libc"
+    cp "$here/Cargo.lock" "$tmp/Cargo.lock"
+    mv "$tmp" "$source"
     trap - EXIT HUP INT TERM
 fi
 # The original upstream build.rs runs the actual static string generator
 # over the pinned manifest and complete sources. Do not substitute a table.
 cd "$source"
 # Reverify every selected source even when reusing scratch state,
-# comparing exact bytes against the pristine submodule checkout or
+# comparing exact bytes against the verified Git-object archive or
 # explicitly checked visibility-only overlays, and run the
 # verifier's negative fixtures.
-python3 "$here/verify-sources.py" "$submodule" "$source"
+python3 "$here/verify-sources.py" "$archive" "$pin" "$source"
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.
 # Nightly 1.101 contains newer mappings that violate upstream's generator
 # assumptions. Use the exact original host toolchain here.

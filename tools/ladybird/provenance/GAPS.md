@@ -1382,3 +1382,81 @@ stubbed silently:
   cbindgen `*RustFFI.h` headers, and the IDL bindings. Data
   prerequisite with no visual output; screenshot evidence is not
   applicable.
+
+### Native Rust SFNT / WOFF / WOFF2 data closure (#316)
+
+The pinned original LibGfx Rust `sfnt.rs`, `woff.rs` and `woff2.rs`
+compile with fixture-only visibility of `woff::unpack` and a mechanical
+newer-Clippy update to iterate the already resized WOFF2 xMin table.
+Actual LibCompress Rust zlib/Brotli decoders are used. The probe owns
+decoded bytes, caps its final allocation at 10 MiB, validates the face
+and checks exact reconstructed length, directory count, units per em,
+glyph count and FNV-1a against the original host decoder; separately
+checks raw SFNT copying, allocation refusal and original malformed
+container fixtures. WOFF2's `totalSfntSize` is informational in the
+original implementation; its mismatched-size fixture correctly accepts
+with the recomputed actual length.
+
+Original fixtures are read directly from the checksum-verified Ladybird
+archive and source verification includes them: Lato valid WOFF (Lukasz
+Dziedzic, SIL OFL 1.1 metadata), FiraCode-Latin WOFF2 (adjacent
+`Tests/LibWeb/Assets/FiraCode-LICENSE.txt`, SIL OFL 1.1) and original
+upstream malformed test cases. No host font service or new transport.
+This is **trusted fixture only**: WOFF2 allocates temporary decoder
+storage before the destination callback; final output budgeting alone
+is not sufficient for accepting arbitrary untrusted web fonts. Restore
+actual owned FontData/Typeface and enforce a full resource/admission
+boundary before exposing them to untrusted content. The container decoder itself has no visual output or
+font discovery, CSS parser or rendered-page integration.
+
+### Native installed-font glyph raster prerequisite (#321)
+
+Use the exact decoded FiraCode-Latin fixture with the actual pinned
+HarfBuzz OpenType library. Native draw callbacks construct SkPathBuilder
+paths from genuine glyph outlines, and actual SkCanvas paints the
+three glyphs into a 96×44 RGBA image. FontTools independently checks
+glyph IDs, design-unit extents and advances. Native tests assert
+nonempty antialiased coverage in the expected bounded glyph regions;
+the original Bitmap/PNGWriter result is independently decoded and
+compared with every source pixel and a deterministic pinned-pixel
+regression signature. Include the actual glyph PNG in each native
+guest lane and exact-head PR Artifacts (six per lane, twelve total).
+
+This is a trusted in-process engine proof for the future fontsrv,
+not the mounted service, contextual text layout or a rendered web
+page. All font parsing, installed-face discovery, shaping and
+rasterization will be owned by native fontsrv behind JetStream 9P.
+No client-side font engine objects, host font substitution, shared
+HB_NO_MT handles or webfont admission are introduced. Original
+HarfBuzz and Skia are vendored as substantial upstream C++ rather
+than translated; Rust keeps ownership of the byte buffer and
+validates PNG readback.
+
+### Classic native fontsrv file-service proof (#321)
+
+The portable qpath, descriptor and Fontchar bitmap-stream codec was cleaned
+from C2Rust output of the original Plan9port fontsrv/main.c and real headers at
+5eb5c9fab5b89313c0ccc53e0fe48bddeb9fd33e. The original license is included.
+New Rust JetStream 9P2000 server glue owns fixed-size per-connection fid
+snapshots; only read-only installed-face access is admitted. This limited
+provider uses actual pinned HarfBuzz OpenType name/cmap/metrics/outlines and
+actual pinned Skia CPU coverage, not host Fontconfig/FreeType or CoreText.
+HarfBuzz and Skia remain pinned C++ dependencies; Rust owns the source bytes,
+protocol, bitmap packing and process lifetime. The initial trusted FiraCode
+fixture has no webfont admission or client-side font parsing.
+
+The opt-in native std guest builds a separate fontsrv executable and a
+client in the existing stdgfx fixture. The client mounts the intentionally
+exported installed-face service in its own composed name space, reads
+actual classic descriptor/k8/k1 files and compares both sizes and five
+ranges to independent FontTools metrics, including visible zero-advance
+combining marks and fraction slash; a separate 40×22 client-read capture
+proves this ink survives export. The capture is of the genuine
+client-read subfont bitmap using the native PNG writer, with separate PNG
+decode/pixel comparison. There is no animation, browser page, style or
+layout claim. This is a bounded test service, not general installed-font
+discovery, full libc/GUI support or the modern private font admission and
+shaping extension. The latter depends on the reviewed #299 authority and
+a full temporary allocation budget. RISC-V native user entry/syscalls
+remain tracked under #324; the portable protocol/codec itself cross-checks
+for all supported architectures.

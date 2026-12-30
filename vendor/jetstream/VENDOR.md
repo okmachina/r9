@@ -26,7 +26,10 @@ them to inherit from (the values are the vendor workspace's). This directory has
 with a lockfile reduced from upstream to the retained crates. r9's
 mount client (`port::devmnt`) links the `jetstream_9p` core with
 `default-features = false, features = ["alloc"]`; the transports and
-RPC runtime aren't vendored.
+RPC runtime aren't vendored. The two target-side manifests explicitly use an
+empty `[lints]` table so the standalone native Ladybird workspace does not
+imply inheritance of that unrelated workspace's lint policy. No Rust source
+or protocol behaviour changes.
 
 A future bare-metal consumer must use `default-features = false` and
 must not enable `std` elsewhere in the same target build. The carried

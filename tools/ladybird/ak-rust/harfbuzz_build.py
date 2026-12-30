@@ -24,7 +24,7 @@ LICENSES = ("COPYING", "test/shape/data/text-rendering-tests/COPYING",
             "test/shape/data/aots/COPYING")
 
 
-def compile_harfbuzz(cxx, base_flags, cache, scratch, ladybird_source, here, verified_download):
+def compile_harfbuzz(cxx, base_flags, cache, scratch, ladybird_source, here, verified_download, skia_source):
     manifest = json.loads((ladybird_source / "vcpkg.json").read_text())
     overrides = [item["version"] for item in manifest["overrides"] if item["name"] == "harfbuzz"]
     if manifest["builtin-baseline"] != VCPKG_BASELINE or overrides != [VERSION + "#0"]:
@@ -73,6 +73,14 @@ def compile_harfbuzz(cxx, base_flags, cache, scratch, ladybird_source, here, ver
         obj = scratch / f"hb-{file.name}.o"
         subprocess.run(cxx + flags + ["-c", str(file), "-o", str(obj)], check=True)
         objects.append(str(obj))
+    # The in-process installed-font raster fixture uses the same native
+    # Skia profile and never creates a client-visible font handle.
+    for file in ("font-raster-probe.cpp", "fontsrv-subfont.cpp"):
+        raster = scratch / (file + ".o")
+        subprocess.run(cxx + flags + ["-I" + str(skia_source), "-DSK_BUILD_FOR_R9=1",
+                       "-DSK_DISABLE_EFFECT_DESERIALIZATION", "-c",
+                       str(here / file), "-o", str(raster)], check=True)
+        objects.append(str(raster))
     # Separate, real library archive; dead file APIs cannot be retained by the
     # native link, and missing symbols are never implemented by stubs.
     output = cache / "harfbuzz.a"
@@ -81,7 +89,7 @@ def compile_harfbuzz(cxx, base_flags, cache, scratch, ladybird_source, here, ver
     subprocess.run(["ar", "rcsD", str(tmp)] + objects, check=True)
     symbols = subprocess.check_output(["nm", str(tmp)], text=True)
     for symbol in ("hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail",
-                   "r9_actual_harfbuzz_shape"):
+                   "r9_actual_harfbuzz_shape", "r9_font_raster_fixture", "r9_classic_face_info", "r9_classic_subfont"):
         if not any(line.endswith(" T " + symbol) for line in symbols.splitlines()):
             raise ValueError(f"missing actual HarfBuzz symbol: {symbol}")
     tmp.replace(output)
