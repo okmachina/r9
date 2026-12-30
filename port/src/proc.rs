@@ -324,6 +324,28 @@ fn child_env<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<crate::devenv::Eg
     }
 }
 
+/// Whether the current process may change its address space's layout:
+/// its mappings, its segments/vm regions/bss metadata, or copy them
+/// into a forked child.  While an RFMEM sibling shares the space
+/// (more than one strong reference to it; the only clones are
+/// siblings'), each process holds its own snapshot of that metadata,
+/// so a layout change by one would leave the others describing
+/// ranges that are unmapped, freed or differently owned.  Fail
+/// closed with EINUSE until the last sibling execs or exits, when
+/// the layout is the survivor's alone again.  Writing the memory
+/// itself, another RFMEM child, and exec (which detaches) are not
+/// layout changes and stay allowed.
+pub(crate) fn check_layout_mutable<A: ProcArch>() -> crate::Result<()> {
+    let up = A::up();
+    assert!(!up.is_null(), "check_layout_mutable: no current process");
+    // SAFETY: up is the running process, and only its own syscalls, one
+    // at a time, replace its address space.
+    if Arc::strong_count(unsafe { &(*up).pmmu }) > 1 {
+        return Err(EINUSE);
+    }
+    Ok(())
+}
+
 /// rfork(flags), as Plan 9's sysrfork: with RFPROC, start a child that
 /// returns from this call with 0, and return its pid; without, change the
 /// current process.  RFFDG gives the child a copy of the descriptors, sharing
@@ -344,15 +366,20 @@ fn child_env<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<crate::devenv::Eg
 /// RFNOTEG separate groups r9 doesn't have yet, so they're accepted.
 /// RFMEM shares the parent's address space itself — the same
 /// page-table root, reference-counted — so every mapping is common
-/// and a write by either process is the other's; the child's
+/// and a write by either process is the other's.  The child's
 /// segments, vm regions and bss are snapshots of the parent's
-/// metadata, so brk or vm-region changes by one thread appear to a
-/// sibling as mappings but not in its metadata, and conflicting
-/// growth fails rather than corrupting.  Without RFMEM the child's
-/// memory is a copy of the parent's, made now.  Either way its FP
-/// state and thread pointer are the parent's at the call, so a
-/// thread gives itself a distinct stack and thread pointer before
-/// doing anything that would disturb the parent's.
+/// metadata, so while the space is shared its layout is immutable:
+/// brk, vm-region reserve/commit/decommit/release and an ordinary
+/// copy-fork from any sibling fail with EINUSE (see
+/// `check_layout_mutable`), rather than leaving a sibling holding
+/// stale ranges over unmapped or freed pages.  Another RFMEM child
+/// is still allowed, as its snapshot is of that same immutable
+/// layout, and exec detaches the exec'ing process into a space of
+/// its own.  Without RFMEM the child's memory is a copy of the
+/// parent's, made now.  Either way its FP state and thread pointer
+/// are the parent's at the call, so a thread gives itself a
+/// distinct stack and thread pointer before doing anything that
+/// would disturb the parent's.
 pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     let both = |a, b| flags & (a | b) == a | b;
     if both(RFFDG, RFCFDG) || both(RFNAMEG, RFCNAMEG) || both(RFENVG, RFCENVG) {
@@ -387,6 +414,14 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
             parent.info.set_egrp(parent.egrp.clone());
         }
         return Ok(0);
+    }
+    // An ordinary copy-fork reads this process's segment metadata to
+    // copy its pages; while the space is shared that metadata is a
+    // snapshot a sibling's layout could have diverged from, so it
+    // fails closed like every other layout operation.  An RFMEM
+    // child copies no pages and snapshots the immutable layout.
+    if flags & RFMEM == 0 {
+        check_layout_mutable::<A>()?;
     }
     let mut regions = Vec::new();
     regions.try_reserve_exact(parent.vm_regions.len()).map_err(|_| ENOVMEM)?;
@@ -1538,6 +1573,120 @@ mod tests {
         assert!(!Arc::ptr_eq(&copy.pmmu, &p.pmmu), "its own address space");
         assert_eq!(held().0, 2);
         reap_all([copy, p]);
+        assert_eq!(held(), (0, 0), "the last reference releases each space");
+    }
+
+    /// While an RFMEM sibling shares the address space, its layout is
+    /// immutable from either process: brk, every vm-region operation
+    /// and an ordinary copy-fork fail with EINUSE, so no sibling is
+    /// left holding stale metadata over unmapped pages.  Another
+    /// RFMEM child is allowed, and once the sibling is gone the
+    /// survivor's layout is its own again.
+    #[test]
+    fn rfmem_layout_is_immutable_while_shared() {
+        use crate::mem::{PAGE_SIZE_4K, VirtRange};
+        let mut p = newproc::<Fake>(start).unwrap();
+        // A bss and a reservation with a committed run, as an exec'd
+        // program that reserved VM would hold.
+        let bss = VirtRange::new(0x20000, 0x20000 + PAGE_SIZE_4K);
+        let region = VirtRange::new(0x40000, 0x40000 + 2 * PAGE_SIZE_4K);
+        p.bss = Some(bss);
+        p.vm_regions = vec![region];
+        p.segments = vec![crate::dat::UserSegment {
+            range: VirtRange::new(region.start, region.start + PAGE_SIZE_4K),
+            perm: crate::dat::Perm::Data,
+        }];
+        rfork_from(&mut p, RFPROC | RFFDG | RFMEM).expect("rfork RFMEM");
+        let mut child = next().expect("the RFMEM child");
+
+        // Every layout change, from the parent and then the child.
+        for who in [&mut *p, &mut *child] {
+            Fake::set_up(who);
+            let brk = |addr: usize| {
+                crate::syscall::syscall::<Fake>(sys::BRK_, [addr as u64, 0, 0, 0, 0, 0])
+            };
+            assert_eq!(brk(bss.end + PAGE_SIZE_4K), u64::MAX, "brk grow while shared");
+            assert_eq!(brk(bss.start), u64::MAX, "brk shrink while shared");
+            assert_eq!(brk(0), bss.start as u64, "asking where the bss starts is no change");
+            assert_eq!(crate::vmregion::reserve::<Fake>(PAGE_SIZE_4K), Err(EINUSE), "reserve");
+            assert_eq!(
+                crate::vmregion::commit::<Fake>(region.start + PAGE_SIZE_4K, PAGE_SIZE_4K),
+                Err(EINUSE),
+                "commit"
+            );
+            assert_eq!(
+                crate::vmregion::decommit::<Fake>(region.start, PAGE_SIZE_4K),
+                Err(EINUSE),
+                "decommit"
+            );
+            assert_eq!(
+                crate::vmregion::release::<Fake>(region.start, 2 * PAGE_SIZE_4K),
+                Err(EINUSE),
+                "release"
+            );
+            Fake::set_up(ptr::null_mut());
+            assert_eq!(rfork_from(who, RFPROC | RFFDG), Err(EINUSE), "copy-fork while shared");
+            assert!(next().is_none(), "the rejected copy-fork made no child");
+        }
+        // Nothing moved: both snapshots still describe the layout.
+        assert_eq!(p.bss, Some(bss));
+        assert_eq!(child.bss, Some(bss));
+        assert_eq!(p.vm_regions, vec![region]);
+        assert_eq!(child.vm_regions, vec![region]);
+        assert_eq!(p.segments.len(), 1);
+        assert_eq!(child.segments.len(), 1);
+
+        // Another RFMEM thread is allowed: it snapshots the same
+        // immutable layout.
+        rfork_from(&mut p, RFPROC | RFMEM).expect("a second RFMEM child");
+        let second = next().expect("the second child");
+        assert!(Arc::ptr_eq(&second.pmmu, &p.pmmu));
+        // SAFETY: nothing runs in the fake child.
+        unsafe { reap(*second) };
+
+        // Child exits first: the parent's layout is mutable again.
+        // SAFETY: nothing runs in the fake child.
+        unsafe { reap(*child) };
+        Fake::set_up(&mut *p);
+        assert_eq!(
+            crate::vmregion::decommit::<Fake>(region.start, PAGE_SIZE_4K),
+            Ok(0),
+            "decommit once unshared"
+        );
+        assert_eq!(
+            crate::vmregion::release::<Fake>(region.start, 2 * PAGE_SIZE_4K),
+            Ok(0),
+            "release once unshared"
+        );
+        Fake::set_up(ptr::null_mut());
+        // The Fake maps no pages, so leave the bss empty for the copy.
+        p.bss = Some(VirtRange::new(bss.start, bss.start));
+        rfork_from(&mut p, RFPROC).expect("copy-fork once unshared");
+        let copy = next().expect("the copying child");
+        reap_all([copy, p]);
+        assert_eq!(held(), (0, 0));
+    }
+
+    /// Parent exits first: reaping it must not release the shared
+    /// space from under the RFMEM child, whose layout stays
+    /// immutable until it is the last reference, and is released
+    /// when it goes.
+    #[test]
+    fn rfmem_parent_exiting_first_keeps_the_childs_space() {
+        let mut p = newproc::<Fake>(start).unwrap();
+        rfork_from(&mut p, RFPROC | RFMEM).expect("rfork RFMEM");
+        let mut child = next().expect("the RFMEM child");
+        // SAFETY: nothing runs in the fake parent.
+        unsafe { reap(*p) };
+        assert_eq!(held().0, 1, "the child keeps the address space");
+        // Now the sole owner: its layout is mutable, and a copy-fork
+        // copies from metadata that is no longer a stale snapshot.
+        Fake::set_up(&mut *child);
+        assert_eq!(check_layout_mutable::<Fake>(), Ok(()));
+        Fake::set_up(ptr::null_mut());
+        rfork_from(&mut child, RFPROC).expect("copy-fork as sole owner");
+        let copy = next().expect("the copying child");
+        reap_all([copy, child]);
         assert_eq!(held(), (0, 0), "the last reference releases each space");
     }
 

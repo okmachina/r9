@@ -223,6 +223,12 @@ fn sysexits<A: ProcArch>(args: &[u64; 6]) -> ! {
 }
 
 fn sysbrk_<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    // Growing or shrinking the bss changes the layout, which is
+    // immutable while an RFMEM sibling shares the address space;
+    // asking where the bss starts (an address of 0) changes nothing.
+    if args[0] != 0 {
+        crate::proc::check_layout_mutable::<A>()?;
+    }
     let up = A::up();
     assert!(!up.is_null(), "sysbrk_: no current process");
     // SAFETY: up is the running process, and nothing else refers to its bss

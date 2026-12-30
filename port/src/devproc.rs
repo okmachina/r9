@@ -1416,7 +1416,9 @@ mod tests {
             range: VirtRange::new(base, base + n),
             perm: Perm::Data,
         }]);
-        info.set_address_space(<Fake as MMU>::proc_mem(&0));
+        // The Fake's handle ignores the pmmu field; its pages are the
+        // global user memory above.
+        info.set_address_space(<Fake as MMU>::proc_mem(&alloc::sync::Arc::new(0)));
         base
     }
 
@@ -1514,6 +1516,47 @@ mod tests {
         assert_eq!(&pages[0].0[..2], b"ok", "write reaches the live allocation");
         drop(mem);
         proctab::unregister(info.pid);
+        drop(info);
+    }
+
+    /// The same open mem channel across an exec and an exit: after
+    /// exec mirrors the new image's segments it reads the new image
+    /// and refuses the old one's addresses, and after exit (and
+    /// reaping, which unregisters) it refuses everything rather
+    /// than reaching freed or a sibling's memory.  That the handle
+    /// itself follows the replaced address space is dat's
+    /// mem_handle_tracks_exec_replacing_the_address_space; here the
+    /// exec is the segment mirror replace_pmmu and load make.
+    #[test]
+    fn mem_follows_exec_and_refuses_after_exit() {
+        let pid = next_pid();
+        let info = make_info(pid);
+        let mut pages = user_pages(2);
+        let base = with_mem(&info, &mut pages);
+        pages[0].0[..4].copy_from_slice(b"old!");
+        pages[1].0[..4].copy_from_slice(b"new!");
+        let mem = open_path(&format!("{pid}/mem"), OREAD).expect("mem");
+        assert_eq!(read(&mem, base as u64, 4).expect("before exec"), b"old!");
+
+        // Exec: the old segments are gone, the new image's are here.
+        info.set_segments(vec![UserSegment {
+            range: VirtRange::new(base + PAGE_SIZE_4K, base + 2 * PAGE_SIZE_4K),
+            perm: Perm::Data,
+        }]);
+        info.set_bss(None);
+        assert_eq!(read(&mem, base as u64, 4).err(), Some(EBADARG), "the old image is gone");
+        assert_eq!(
+            read(&mem, (base + PAGE_SIZE_4K) as u64, 4).expect("after exec"),
+            b"new!",
+            "the new image, through the same channel"
+        );
+
+        // Exit, then reap: no read reaches the freed space.
+        info.set_state(State::Exited);
+        assert_eq!(read(&mem, (base + PAGE_SIZE_4K) as u64, 4).err(), Some(EPROCDIED), "exited");
+        proctab::unregister(info.pid);
+        assert_eq!(read(&mem, (base + PAGE_SIZE_4K) as u64, 4).err(), Some(ENONEXIST), "reaped");
+        drop(mem);
         drop(info);
     }
 

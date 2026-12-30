@@ -87,12 +87,14 @@ where
     /// memory (its mem file) without switching to that process.
     fn translate(pmmu: &Self::Pmmu, va: usize) -> Option<PhysAddr>;
 
-    /// A handle to `pmmu`'s memory, as a device reaches another process's
-    /// address space.  The default is the generic `MemAccess`, which reads
-    /// and writes page by page through `translate` and `kmap`; an
-    /// architecture whose `kmap` can't reach another address space's pages
-    /// (the host test one) overrides it with a direct copy.
-    fn proc_mem(pmmu: &Self::Pmmu) -> alloc::sync::Arc<dyn ProcMem>
+    /// A handle to the memory of the address space in `pmmu`, a
+    /// process's `pmmu` field, as a device reaches another process's
+    /// address space.  The default is the generic `MemAccess`, which
+    /// reads and writes page by page through `translate` and `kmap`;
+    /// an architecture whose `kmap` can't reach another address
+    /// space's pages (the host test one) overrides it with a direct
+    /// copy.
+    fn proc_mem(pmmu: &alloc::sync::Arc<Self::Pmmu>) -> alloc::sync::Arc<dyn ProcMem>
     where
         Self: Sized,
     {
@@ -240,28 +242,33 @@ pub trait ProcMem: Send + Sync {
 /// A `ProcMem` for an MMU, reading and writing page by page through
 /// `translate` and `kmap`, as Plan 9's procctlmemio does through fixfault.
 ///
-/// It holds a pointer to the process's `pmmu` field, not a copy of the
-/// address space, so it tracks an exec (which replaces the `pmmu`) and a
-/// reap (which frees it).  That is safe only while the target process is
-/// alive and can't be reaped or exec'd: it is used within one non-blocking
-/// syscall, and on one CPU a syscall runs to completion before another
-/// process runs, so the target can't change mid-use.  It must never be
-/// held across a sleep, and it must never outlive the target.
+/// It holds a pointer to the process's `pmmu` field — the `Arc`
+/// itself, not the address space inside it — so it tracks an exec,
+/// which replaces the field's `Arc` and detaches an RFMEM sibling
+/// into keeping the old space: the handle then names the new image,
+/// never the freed allocation or the sibling's memory.  That is
+/// safe only while the target process is alive and can't be reaped:
+/// it is used within one non-blocking syscall, and on one CPU a
+/// syscall runs to completion before another process runs, so the
+/// target can't change mid-use, and devproc refuses a process that
+/// has exited or left the table before reaching it.  It must never
+/// be held across a sleep, and it must never outlive the target.
 pub struct MemAccess<M: MMU> {
-    pmmu: *const M::Pmmu,
+    pmmu: *const Arc<M::Pmmu>,
 }
 
 impl<M: MMU> MemAccess<M> {
-    /// A handle to the address space at `pmmu`.  See the struct's doc for
-    /// the safety rule.
-    pub fn new(pmmu: *const M::Pmmu) -> Self {
+    /// A handle to the address space in the field at `pmmu`.  See the
+    /// struct's doc for the safety rule.
+    pub fn new(pmmu: *const Arc<M::Pmmu>) -> Self {
         MemAccess { pmmu }
     }
 
     fn translate(&self, va: usize) -> Option<PhysAddr> {
-        // SAFETY: the caller upholds the struct's rule, so the address
-        // space is alive and can't be replaced while this runs.
-        M::translate(unsafe { &*self.pmmu }, va)
+        // SAFETY: the caller upholds the struct's rule, so the field
+        // is alive and can't be replaced while this runs; the Arc it
+        // holds now is the process's current address space.
+        M::translate(unsafe { &**self.pmmu }, va)
     }
 }
 
@@ -602,5 +609,94 @@ impl Default for QLock {
 impl Default for Rendez {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pagealloc::PageAllocError;
+
+    /// An MMU whose address spaces are one byte each: every page of
+    /// space `id` reads as `id`, so a handle naming the wrong space
+    /// (a freed one, or an RFMEM sibling's) is visible in the byte.
+    struct Spaces;
+
+    std::thread_local! {
+        static PAGE: core::cell::RefCell<[u8; crate::mem::PAGE_SIZE_4K]> =
+            const { core::cell::RefCell::new([0; crate::mem::PAGE_SIZE_4K]) };
+    }
+
+    impl MMU for Spaces {
+        type Pmmu = u8;
+
+        const UADDRTOP: usize = 0x1_0000_0000;
+        const UTZERO: usize = 0x10000;
+        const USTKTOP: usize = 0x1_0000_0000;
+        const USTKSIZE: usize = 64 * 1024;
+
+        fn newpmmu() -> Result<u8, PageAllocError> {
+            Ok(0)
+        }
+
+        fn user_page_ok(_va: usize, _access: Access) -> bool {
+            true
+        }
+
+        fn put(_va: usize, _pa: PhysAddr, _perm: Perm) -> Result<(), PutError> {
+            Ok(())
+        }
+
+        fn unput(_va: usize) -> Option<PhysAddr> {
+            None
+        }
+
+        fn translate(pmmu: &u8, _va: usize) -> Option<PhysAddr> {
+            Some(PhysAddr::new(u64::from(*pmmu)))
+        }
+
+        fn kmap<R>(pa: PhysAddr, f: impl FnOnce(*mut u8) -> R) -> R {
+            PAGE.with(|page| {
+                let mut page = page.borrow_mut();
+                page.fill(pa.addr() as u8);
+                f(page.as_mut_ptr())
+            })
+        }
+
+        fn flush() {}
+        fn flushva(_ptr: *const ()) {}
+
+        unsafe fn switch(_pmmu: &u8) {}
+
+        unsafe fn release(_pmmu: u8, _free_leaf: impl FnMut(PhysAddr)) {}
+    }
+
+    #[test]
+    fn mem_handle_tracks_exec_replacing_the_address_space() {
+        // A process's pmmu field, and the /proc mem handle made from
+        // it when the process was created.
+        let mut field = Arc::new(1u8);
+        let mem = Spaces::proc_mem(&field);
+        let mut buf = [0; 1];
+        assert!(mem.read_mem(0x10000, &mut buf));
+        assert_eq!(buf, [1], "the space it was made for");
+
+        // An RFMEM sibling shares the space; then the process execs,
+        // replacing the field's Arc and detaching.  The handle must
+        // name the new image, not the sibling's (still live) space.
+        let sibling = field.clone();
+        field = Arc::new(2u8);
+        assert_eq!(*field, 2);
+        assert!(mem.read_mem(0x10000, &mut buf));
+        assert_eq!(buf, [2], "after exec, the new space, not the sibling's");
+        drop(sibling);
+
+        // Exec again with no sibling: the old Arc is freed, and the
+        // handle must not dangle into its allocation.
+        field = Arc::new(3u8);
+        assert_eq!(*field, 3);
+        assert!(mem.read_mem(0x10000, &mut buf));
+        assert_eq!(buf, [3], "after exec freed the old space");
+        assert!(mem.write_mem(0x10000, b"x"));
     }
 }

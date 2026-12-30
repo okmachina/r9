@@ -555,7 +555,12 @@ limits, nothing stubbed silently:
 - **Kernel threads exist; `pthread_create` does not yet.** RFMEM
   (#143) shares the parent's reference-counted address space, and
   the exectest guest proof runs a thread on a distinct stack with a
-  distinct TPIDR_EL0 writing shared memory. `pthread_create` still
+  distinct TPIDR_EL0 writing shared memory. While the space is
+  shared its layout is immutable: brk, vm-region
+  reserve/commit/decommit/release and ordinary copy-fork fail
+  EINUSE from any sibling (per-proc segment metadata is a snapshot),
+  so heap growth must happen before threads start or after they
+  exec/exit; coherent shared metadata is future work. `pthread_create` still
   fails closed ENOSYS until the C ABI wires stack/TLS allocation
   and join/rendezvous on top; upstream `Thread::try_start()`
   therefore returns `Error(ENOSYS)` and the thread stays

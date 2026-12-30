@@ -2283,7 +2283,7 @@ impl SmokeStep {
                 }
                 println!("user thread pointer context guest smoke: ok (fork/yield/exec)");
                 println!(
-                    "rfmem shared-address-space thread guest smoke: ok (shared counter, distinct stack/TP)"
+                    "rfmem shared-address-space thread guest smoke: ok (asm trampoline, shared counter, distinct stack/TP, immutable layout, exec detach, parent-exit-first)"
                 );
                 println!("pipe readiness guest smoke: ok (data/cancel/timeout/EOF)");
                 println!("sleep deadline guest smoke: ok (overflow rejection and normal wake)");

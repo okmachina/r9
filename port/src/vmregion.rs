@@ -12,6 +12,7 @@ use crate::dat::{MMU, Perm, ProcArch, PutError, UserSegment};
 use crate::error::{EBADARG, ENOVMEM, ESOVERLAP};
 use crate::mem::{PAGE_SIZE_4K, VirtRange};
 use crate::pagealloc::usage_bytes;
+use crate::proc::check_layout_mutable;
 use crate::segment::{map_zeroed, unmap_and_free};
 
 // Bound kernel metadata, not the amount of virtual address space reserved.
@@ -161,6 +162,9 @@ fn current<A: ProcArch>() -> *mut crate::dat::Proc<A> {
 }
 
 pub(crate) fn reserve<A: ProcArch>(len: usize) -> crate::Result<u64> {
+    // The layout is immutable while an RFMEM sibling shares the
+    // address space; see check_layout_mutable.
+    check_layout_mutable::<A>()?;
     let up = current::<A>();
     // SAFETY: only this running process changes its VM metadata, in its
     // own syscalls. A new reservation touches no page tables.
@@ -178,6 +182,9 @@ pub(crate) fn reserve<A: ProcArch>(len: usize) -> crate::Result<u64> {
 }
 
 pub(crate) fn commit<A: ProcArch>(base: usize, len: usize) -> crate::Result<u64> {
+    // The layout is immutable while an RFMEM sibling shares the
+    // address space; see check_layout_mutable.
+    check_layout_mutable::<A>()?;
     let range = page_range(base, len)?;
     let up = current::<A>();
     // SAFETY: current process's metadata is its own. Prepare both copies
@@ -204,6 +211,9 @@ pub(crate) fn commit<A: ProcArch>(base: usize, len: usize) -> crate::Result<u64>
 }
 
 pub(crate) fn decommit<A: ProcArch>(base: usize, len: usize) -> crate::Result<u64> {
+    // The layout is immutable while an RFMEM sibling shares the
+    // address space; see check_layout_mutable.
+    check_layout_mutable::<A>()?;
     let range = page_range(base, len)?;
     let up = current::<A>();
     // SAFETY: the running process owns the reservation and mapped runs.
@@ -229,6 +239,9 @@ pub(crate) fn decommit<A: ProcArch>(base: usize, len: usize) -> crate::Result<u6
 }
 
 pub(crate) fn release<A: ProcArch>(base: usize, len: usize) -> crate::Result<u64> {
+    // The layout is immutable while an RFMEM sibling shares the
+    // address space; see check_layout_mutable.
+    check_layout_mutable::<A>()?;
     let range = page_range(base, len)?;
     let up = current::<A>();
     // SAFETY: current process, no other syscall changes its VM metadata.

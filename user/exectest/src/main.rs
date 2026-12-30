@@ -20,10 +20,10 @@ use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
 use core::ptr;
 use libc::{
-    OCEXEC, OWRITE, RFFDG, RFMEM, RFPROC, close, exec, exits, fork, open, rerrstr, rfork, sleep,
-    wait,
+    OCEXEC, OWRITE, RFFDG, RFMEM, RFPROC, brk_, close, exec, exits, fork, open, pipe, read,
+    rerrstr, rfork, sbrk, sleep, vmcommit, vmdecommit, vmrelease, vmreserve, wait, write,
 };
-use sys::EXEC;
+use sys::{EXEC, RFORK};
 
 mod clock_sleep;
 mod namespace;
@@ -196,8 +196,18 @@ fn the_child() {
     set_tp(0);
 }
 
-/// The RFMEM smoke's shared counter: one address, both processes.
+/// The RFMEM smoke's shared state: one address each, both processes.
 static SHARED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Set by the thread once it is running; the parent attempts its
+/// layout changes only while the thread is alive, then sets GO.
+static READY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static GO: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The reservation and break the parent made before rfork, for the
+/// layout changes both sides must see refused while shared.
+static REGION: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static BREAK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The pipe the parent-exit-first thread reports through.
+static REPORT_FD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
 /// The RFMEM thread's own stack, distinct from the parent's.
 #[repr(align(16))]
@@ -214,64 +224,187 @@ fn get_sp() -> usize {
     sp
 }
 
-/// The RFMEM thread, entered on THREAD_STACK: it must see the parent's
-/// memory (the counter the parent set), run on its own stack with its
-/// own thread pointer, and leave both behind when it exits.
-extern "C" fn rfmem_thread() -> ! {
+/// rfork(flags) for an RFMEM thread, in assembly: the child must not
+/// run compiled code on the parent's stack, or with the parent's
+/// thread pointer, for even one instruction — the compiler owes no
+/// such guarantee across a Rust rfork wrapper's return.  So the
+/// syscall is made here; in the child (x0 0) SP and TPIDR_EL0 are
+/// switched before anything else, and `entry` is branched to with
+/// the inherited TP in x0 and no return address.  The parent (or an
+/// error, x0 -1) returns the pid as rfork does.  The kernel
+/// preserves every register but x0 across the syscall, which is
+/// what carries the child's stack, TP and entry over it.
+///
+/// # Safety
+/// `child_sp` must be the 16-byte-aligned top of a stack in the
+/// shared address space that nothing else uses, `entry` must never
+/// return, and flags must include RFPROC|RFMEM.
+#[unsafe(naked)]
+unsafe extern "C" fn rfmem_rfork(
+    flags: u64,
+    child_sp: usize,
+    child_tp: u64,
+    entry: extern "C" fn(u64) -> !,
+) -> i64 {
+    core::arch::naked_asm!(
+        "stp x19, x20, [sp, #-32]!",
+        "str x21, [sp, #16]",
+        "mov x19, x1",
+        "mov x20, x2",
+        "mov x21, x3",
+        "mov x8, {rfork}",
+        "svc #0",
+        "cbnz x0, 1f",
+        // The child: switch stack and thread pointer before any
+        // compiled code runs, keeping the inherited TP as the
+        // entry's argument.
+        "mrs x0, tpidr_el0",
+        "mov sp, x19",
+        "msr tpidr_el0, x20",
+        "mov x30, xzr",
+        "br x21",
+        "1:",
+        "ldr x21, [sp, #16]",
+        "ldp x19, x20, [sp], #32",
+        "ret",
+        rfork = const RFORK,
+    );
+}
+
+/// Every layout change must fail while the address space is shared:
+/// brk grow and shrink, vm-region reserve/commit/decommit/release
+/// over the parent's live reservation, and an ordinary copy-fork.
+/// `who` names the caller in the failure exit.  Raw syscalls only:
+/// allocating would grow the heap through brk, which is the very
+/// thing being refused.
+fn layout_changes_refused(who: &'static str) {
+    use core::sync::atomic::Ordering;
+    let region = REGION.load(Ordering::SeqCst);
+    let brk = BREAK.load(Ordering::SeqCst);
+    // SAFETY: each call is expected to fail and change nothing; the
+    // ranges are the parent's reservation and break, and no live
+    // reference points into them.
+    let refused = brk_(brk + 4096) < 0
+        && brk_(brk - 4096) < 0
+        && vmreserve(4096) < 0
+        && vmcommit(region + 4096, 4096) < 0
+        && unsafe { vmdecommit(region, 4096) } < 0
+        && unsafe { vmrelease(region, 8192) } < 0
+        && rfork(RFPROC | RFFDG) < 0;
+    if !refused {
+        exits(who);
+    }
+}
+
+/// The RFMEM thread, entered by rfmem_rfork on THREAD_STACK with its
+/// own TP installed and the inherited TP as its argument: it must
+/// see the parent's memory, find the layout immutable, then exec —
+/// detaching into a space of its own and leaving the parent's
+/// image, counter and stack exactly as they were.
+extern "C" fn rfmem_thread(inherited_tp: u64) -> ! {
     use core::sync::atomic::Ordering;
     let base = (&raw const THREAD_STACK).addr();
     if !(base..base + 64 * 1024).contains(&get_sp()) {
         exits("exectest: RFMEM thread not on its own stack");
     }
-    if get_tp() != PARENT_TP {
+    if inherited_tp != PARENT_TP {
         exits("exectest: RFMEM thread lost the inherited thread pointer");
     }
-    set_tp(CHILD_TP);
+    if get_tp() != CHILD_TP {
+        exits("exectest: RFMEM trampoline did not install the thread pointer");
+    }
     if SHARED.load(Ordering::SeqCst) != 41 {
         exits("exectest: RFMEM thread cannot see the parent's memory");
     }
     SHARED.store(42, Ordering::SeqCst);
-    for _ in 0..4 {
+    READY.store(1, Ordering::SeqCst);
+    while GO.load(Ordering::SeqCst) == 0 {
         sleep(0);
         if get_tp() != CHILD_TP {
             exits("exectest: RFMEM thread pointer changed across yield");
         }
     }
+    layout_changes_refused("exectest: RFMEM thread changed the shared layout");
+    // Exec detaches: echo exits with success and a bare newline.
+    // The raw syscall, not libc's exec: that allocates its argv
+    // array, and heap growth is a brk the shared layout refuses.
+    let argv: [*const c_char; 2] = [c"echo".as_ptr(), ptr::null()];
+    let r: u64;
+    // SAFETY: the kernel reads the name and the null-terminated
+    // argv array on this thread's stack, and changes only x0.
+    unsafe {
+        core::arch::asm!(
+            "svc #0",
+            inlateout("x0") c"/bin/echo".as_ptr().addr() as u64 => r,
+            in("x1") argv.as_ptr().addr() as u64,
+            in("x8") EXEC,
+            options(nostack),
+        );
+    }
+    let _ = r;
+    exits("exectest: RFMEM thread exec");
+}
+
+/// The parent-exit-first thread: its parent exits and is reaped
+/// while it spins; the shared space must stay alive under it, and
+/// it reports through the pipe its parent inherited.
+extern "C" fn orphan_thread(_inherited_tp: u64) -> ! {
+    use core::sync::atomic::Ordering;
+    // Each yield lets the parent run; it needs one dispatch to exit
+    // and be reaped, so after these it is certainly gone and this
+    // thread is the shared space's last owner.
+    for _ in 0..100 {
+        sleep(0);
+    }
+    let ok = SHARED.load(Ordering::SeqCst) == 7 && get_tp() == CHILD_TP;
+    if write(REPORT_FD.load(Ordering::SeqCst), if ok { b"y" } else { b"n" }) != 1 {
+        exits("exectest: orphan thread report");
+    }
     exits("");
 }
 
 /// rfork(RFPROC|RFMEM): the child shares this address space, so its
-/// write to SHARED is ours once it exits; it runs on a stack and
-/// thread pointer of its own, and ours are untouched.
+/// write to SHARED is ours; it runs on a stack and thread pointer
+/// of its own, the layout is immutable from both sides while
+/// shared, and its exec detaches it, after which our layout is
+/// mutable again.  Then the parent-exit-first ordering: a forked
+/// parent RFMEM-threads and exits at once, and the thread must
+/// outlive it in the shared space.
 fn rfmem_smoke() {
     use core::sync::atomic::Ordering;
+    // A live reservation with a committed page, and the current
+    // break, made before sharing so both sides can try to move
+    // them.  sbrk(0) settles the break the heap reports.
+    let region = vmreserve(8192);
+    if region < 0 || vmcommit(region as usize, 4096) != 0 {
+        exits("exectest: vmreserve before RFMEM");
+    }
+    REGION.store(region as usize, Ordering::SeqCst);
+    let Some(brk) = sbrk(0) else {
+        exits("exectest: sbrk before RFMEM");
+    };
+    BREAK.store(brk.addr(), Ordering::SeqCst);
     SHARED.store(41, Ordering::SeqCst);
+    READY.store(0, Ordering::SeqCst);
+    GO.store(0, Ordering::SeqCst);
     set_tp(PARENT_TP);
-    let pid = rfork(RFPROC | RFFDG | RFMEM);
+    let top = (&raw const THREAD_STACK).addr() + 64 * 1024;
+    // SAFETY: top is the 16-byte-aligned top of the thread's own
+    // 64 KiB stack in the shared space, and rfmem_thread never
+    // returns.
+    let pid = unsafe { rfmem_rfork((RFPROC | RFFDG | RFMEM).into(), top, CHILD_TP, rfmem_thread) };
     if pid < 0 {
         exits("exectest: rfork RFMEM");
     }
-    if pid == 0 {
-        // Switch to the thread's own stack before touching anything
-        // the parent's stack holds: until here the child has only
-        // returned from the syscall, writing nothing of its own.
-        let top = (&raw const THREAD_STACK).addr() + 64 * 1024;
-        // SAFETY: top is the 16-byte-aligned top of a 64 KiB stack in
-        // the shared address space, and rfmem_thread never returns.
-        unsafe {
-            core::arch::asm!(
-                "mov sp, {top}",
-                "b {entry}",
-                top = in(reg) top,
-                entry = sym rfmem_thread,
-                options(noreturn),
-            );
-        }
+    while READY.load(Ordering::SeqCst) == 0 {
+        sleep(0);
     }
+    layout_changes_refused("exectest: parent changed the shared layout");
+    GO.store(1, Ordering::SeqCst);
     let Some(w) = wait() else {
         exits("exectest: RFMEM wait");
     };
-    if w.pid != pid || !w.msg().is_empty() {
+    if w.pid != pid as i32 || !w.msg().is_empty() {
         exits("exectest: RFMEM thread failed");
     }
     if SHARED.load(Ordering::SeqCst) != 42 {
@@ -281,6 +414,54 @@ fn rfmem_smoke() {
         exits("exectest: parent thread pointer changed by RFMEM thread");
     }
     set_tp(0);
+    // Detached and reaped: the layout is ours again.
+    // SAFETY: the reservation is ours alone now, and nothing refers
+    // into it.
+    if unsafe { vmdecommit(region as usize, 4096) } != 0
+        || unsafe { vmrelease(region as usize, 8192) } != 0
+    {
+        exits("exectest: layout still immutable after RFMEM thread exec");
+    }
+
+    // Parent exits first.  The pipe is made before the fork so the
+    // thread, which no one here can wait for, can report back.
+    let mut fds = [0; 2];
+    if pipe(&mut fds) != 0 {
+        exits("exectest: pipe before orphan RFMEM");
+    }
+    REPORT_FD.store(fds[1], Ordering::SeqCst);
+    SHARED.store(7, Ordering::SeqCst);
+    set_tp(PARENT_TP);
+    let parent = fork();
+    if parent < 0 {
+        exits("exectest: fork before orphan RFMEM");
+    }
+    if parent == 0 {
+        // SAFETY: as for rfmem_thread; orphan_thread never returns.
+        let pid =
+            unsafe { rfmem_rfork((RFPROC | RFFDG | RFMEM).into(), top, CHILD_TP, orphan_thread) };
+        if pid < 0 {
+            exits("exectest: orphan rfork RFMEM");
+        }
+        exits("");
+    }
+    set_tp(0);
+    if close(fds[1]) != 0 {
+        exits("exectest: close report pipe");
+    }
+    let Some(w) = wait() else {
+        exits("exectest: orphan parent wait");
+    };
+    if w.pid != parent || !w.msg().is_empty() {
+        exits("exectest: orphan parent failed");
+    }
+    let mut report = [0; 1];
+    if read(fds[0], &mut report) != 1 || &report != b"y" {
+        exits("exectest: RFMEM thread did not outlive its parent");
+    }
+    if close(fds[0]) != 0 {
+        exits("exectest: close report pipe read end");
+    }
     libc::fprint(1, format_args!("rfmem thread smoke: ok\n"));
 }
 
