@@ -649,5 +649,77 @@ pub(crate) fn run_cascade_fixture() {
         resolve_calculated_length_percentage_with_context(&computed, 200.0, &resolution).unwrap();
     assert_eq!(px, 60.0);
     crate::replay_probe::paint_css_fixture(px as i32, colors.try_into().unwrap());
+    // Computed box model (#349): actual cascaded margin/border/padding and
+    // content-size longhands, resolved through the same pinned length and
+    // calculation machinery, derive the painted geometry. Longhands only;
+    // no shorthand expansion, margin collapsing or auto sizing is claimed.
+    let box_css = "p {margin-left:2px; margin-top:3px; \
+        border-left-width:2px; border-right-width:3px; \
+        border-top-width:2px; border-bottom-width:4px; \
+        padding-left:5px; padding-right:6px; padding-top:4px; \
+        padding-bottom:7px; width:40px; height:18px; \
+        background-color:#25804b; border-top-color:#b91c1c; \
+        border-right-color:#1d4ed8; border-bottom-color:#6d28d9; \
+        border-left-color:#fcba03} \
+        #main {margin-left:9px; padding-left:calc(0.5em - 2px)} \
+        #absent {margin-left:99px!important; width:99px!important}";
+    let box_length = |name: &[u8]| -> i32 {
+        let property = property_id_from_name(name).unwrap();
+        let value = winner("main", &[(box_css, Author, 0)], property)
+            .unwrap_or_else(|| panic!("cascaded {}", String::from_utf8_lossy(name)));
+        let px = match &*value {
+            StyleValueData::Length { value, unit } => {
+                let resolved = absolutize_length(*value, usize::from(*unit), &resolution);
+                assert!(resolved.handled);
+                resolved.px
+            }
+            StyleValueData::Calculated(_) => {
+                let computed = absolutize_calculation_value(&value, &resolution, None, &[])
+                    .expect("actual upstream calculation");
+                let value = match &computed {
+                    AbsolutizedCalculation::Value(value) => value,
+                    _ => panic!("box fixture requires a dimensional calculation"),
+                };
+                resolve_calculated_length_percentage_with_context(value, 200.0, &resolution)
+                    .expect("resolved box length")
+            }
+            _ => panic!("unsupported box value"),
+        };
+        assert_eq!(px.fract(), 0.0, "integral box length");
+        px as i32
+    };
+    let geometry = [
+        box_length(b"margin-left"),
+        box_length(b"margin-top"),
+        box_length(b"border-left-width"),
+        box_length(b"border-right-width"),
+        box_length(b"border-top-width"),
+        box_length(b"border-bottom-width"),
+        box_length(b"padding-left"),
+        box_length(b"padding-right"),
+        box_length(b"padding-top"),
+        box_length(b"padding-bottom"),
+        box_length(b"width"),
+        box_length(b"height"),
+    ];
+    // Specificity wins margin-left (9, not 2); calc(0.5em - 2px) at the
+    // explicit 20px font metrics gives padding-left 8.
+    assert_eq!(geometry, [9, 3, 2, 3, 2, 4, 8, 6, 4, 7, 40, 18]);
+    let box_color = |name: &[u8]| -> [u8; 4] {
+        let property = property_id_from_name(name).unwrap();
+        let Rgba { r, g, b, a } =
+            resolve_color("main", box_css, property, &EMPTY_INPUT).expect("cascaded box color");
+        [r, g, b, a]
+    };
+    crate::replay_probe::paint_box_model_fixture(crate::replay_probe::BoxModelPaint {
+        geometry,
+        colors: [
+            box_color(b"background-color"),
+            box_color(b"border-top-color"),
+            box_color(b"border-right-color"),
+            box_color(b"border-bottom-color"),
+            box_color(b"border-left-color"),
+        ],
+    });
     assert!(parser.finish().0 > 4);
 }
