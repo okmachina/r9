@@ -13,7 +13,7 @@ if [ ! -f "$archive" ]; then
     mv "$archive.tmp" "$archive"
 fi
 verify
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -27,30 +27,25 @@ fi
 # The original upstream build.rs runs the actual static string generator
 # over the pinned manifest and complete sources. Do not substitute a table.
 cd "$source"
-# Even when reusing the scratch cache, require the actual unmodified
-# upstream encoder from the verified archive, never a local facsimile.
-tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/src/png_encoder.rs" | \
-    cmp - Libraries/LibGfx/Rust/src/png_encoder.rs
-tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/cbindgen.toml" | \
-    cmp - Libraries/LibGfx/Rust/cbindgen.toml
-# The matrix/SIMD and restored actual wire-derived numeric sources are
-# byte-identical. Only the explicit bounded filter/wire overlay changes
-# the upstream data codec and raw graph entry points.
-for file in matrix.rs matrix/columns.rs simd.rs trigonometry.rs geometry.rs color.rs corner_radii.rs paint_enums.rs path/arcs.rs path/curves.rs path/geometry.rs path/hit_test.rs path/measure.rs path/stroke.rs path/ffi.rs path/svg_text.rs; do
-    tar -xOf "$archive" "ladybird-$pin/Libraries/LibGfx/Rust/src/$file" |         cmp - "Libraries/LibGfx/Rust/src/$file"
-done
-for file in easing.rs filter_bytes.rs visual_context/ffi_types.rs animation_timing/mod.rs animation_timing/calculations.rs animation_timing/effect_timing.rs animation_timing/playback.rs animation_timing/time_value.rs css_pixels.rs fast_hash.rs display_list/chunks.rs display_list/nested_records.rs display_list/record_fields.rs display_list/tape.rs; do
-    tar -xOf "$archive" "ladybird-$pin/Libraries/LibCompositing/Rust/src/$file" | cmp - "Libraries/LibCompositing/Rust/src/$file"
-done
-# Verify visual_animation.rs against the archive modulo precisely the
-# one visibility change for the native probe's otherwise unused helper.
-tar -xOf "$archive" "ladybird-$pin/Libraries/LibCompositing/Rust/src/visual_animation.rs" | \
-    sed 's/pub(crate) fn values_padded_with_zeros(/pub fn values_padded_with_zeros(/' | \
-    cmp - Libraries/LibCompositing/Rust/src/visual_animation.rs
+# Reverify every selected source even when reusing extracted scratch
+# state. The archive checksum above is still mandatory; stream the
+# archive only once, comparing exact bytes or explicitly checked
+# visibility-only overlays, and run the verifier's negative fixtures.
+python3 "$here/verify-sources.py" "$archive" "$pin" "$source"
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.
 # Nightly 1.101 contains newer mappings that violate upstream's generator
 # assumptions. Use the exact original host toolchain here.
-env -u LD_LIBRARY_PATH -u RUSTC rustup toolchain install 1.98.0 --profile minimal --no-self-update
+# Reuse an already installed exact compiler without contacting rustup's
+# distribution server on every native lint/smoke invocation. A missing
+# toolchain is still installed using the upstream version pin.
+if ! host_version=$(env -u LD_LIBRARY_PATH -u RUSTC rustup run 1.98.0 rustc --version 2>/dev/null); then
+    env -u LD_LIBRARY_PATH -u RUSTC rustup toolchain install 1.98.0 --profile minimal --no-self-update
+    host_version=$(env -u LD_LIBRARY_PATH -u RUSTC rustup run 1.98.0 rustc --version)
+fi
+[ "$host_version" = "rustc 1.98.0 (88d9e12ae 2026-08-18)" ] || {
+    echo "unexpected case-table host compiler: $host_version" >&2
+    exit 1
+}
 export R9_AK_CASE_TABLES="$source/r9-generated/utf16_case_tables.rs"
 if [ ! -f "$R9_AK_CASE_TABLES" ]; then
     mkdir -p "$source/r9-generated"

@@ -34,6 +34,8 @@ mod parser_probe;
 mod png_probe;
 #[path = "unicode-identifier-r9.rs"]
 mod unicode_identifier;
+#[path = "visual-context-probe.rs"]
+mod visual_context_probe;
 
 fn main() {
     assert_eq!(address_space_size(), 1usize << 47);
@@ -181,6 +183,7 @@ fn main() {
     gfx_path_probe::path_fixture();
     display_list_probe::tape_fixture();
     animation_probe::animation_fixture();
+    visual_context_probe::tree_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
