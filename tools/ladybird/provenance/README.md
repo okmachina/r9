@@ -323,28 +323,27 @@ Byte-identical at the same pin (verified by `cmp` against
 
 Linked into `akhello`: upstream `Thread.cpp`, `ThreadPOSIX.cpp`,
 `ThreadQoS.cpp`, `AK/MutexPOSIX.cpp`, `AK/ConditionVariablePOSIX.cpp`.
-`ThreadPool.cpp` is vendored but **not linked**: its ctor `MUST`s
-starting 4 worker threads, and r9 has no user threads yet (#143).
+`ThreadPool.cpp` is **not linked** yet: its worker proof is a
+follow-up now that real threads exist (#309).
 
 r9-side surface, hand-written and labelled
-(`tools/ladybird/libthreading_shim/` + `cabi/include/pthread.h`):
-single-thread pthread mutex/cond/attr covering the one-thread
-subset for the one thread that exists (errorcheck/recursive,
-EBUSY/EDEADLK/EPERM, cond signal/broadcast, timedwait honouring
-its monotonic deadline; a default CLOCK_REALTIME cond's
-timedwait returns ENOSYS, mutex reacquired, since r9 cannot read
-that clock yet), `pthread_create`/`join`/`detach`/`setname_np`
-failing closed ENOSYS so upstream `Thread::try_start()` returns a
-real `AK::Error` and stays Startable, `LibCore/Export.h` standing
-in for CMake `generate_export_header` output (static LibCore;
-#191 has the same shim under `libcore_shim/` — deduplicate when it
-lands), and `core_set_current_thread_qos` returning ENOSYS (no QoS
-classes on r9). Guest proof in `akhello` covers Mutex/
-RecursiveMutex/MutexLocker/MutexProtected, ConditionVariable
-signal/broadcast/`wait_for` timeout, Queue, and Thread
-construct/name/state/formatter + `try_start` ENOSYS with the action
-never run — asserted in aarch64 smoke. **No thread was started**;
-limits in `GAPS.md`.
+(`cabi/include/pthread.h` + `user/cabi/src/pthread.rs` in the
+native archive, #309): real pthread create/join/detach/exit on
+RFMEM with preallocated pool stacks/TCBs (8 threads, 128 KiB;
+larger attr stacks heap-allocated before sharing), mutex/cond
+contention and monotonic timedwait on the kernel
+wordwait/wordwake pair (a default CLOCK_REALTIME cond's timedwait
+returns ENOSYS, mutex held, since r9 cannot read that clock yet),
+pthread keys, `pthread_once`, thread-safe `__cxa_guard_*`,
+per-thread errno, `LibCore/Export.h` standing in for CMake
+`generate_export_header` output, and `core_set_current_thread_qos`
+returning ENOSYS (no QoS classes on r9). Guest proof in `akhello`
+covers Mutex/RecursiveMutex/MutexLocker/MutexProtected,
+ConditionVariable signal/broadcast/`wait_for` timeout, Queue,
+Thread construct/name/state/formatter + `try_start` really
+starting and joining (8 MiB stack), and two raw pthreads (mutex
+counter, cond ping-pong, distinct TLS/errno, raced guard static,
+detached thread) — asserted in aarch64 smoke. Limits in `GAPS.md`.
 
 ## LibGfx groundwork (#233)
 

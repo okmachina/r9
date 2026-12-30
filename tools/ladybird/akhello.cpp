@@ -23,11 +23,10 @@
 #include <LibCore/ElapsedTimer.h>
 #include <LibCore/File.h>
 #include <LibCore/System.h>
-// LibThreading closure (#214): upstream Thread/ThreadPOSIX and AK
-// Mutex/ConditionVariable/Queue over the single-thread pthread
-// shim. No thread is started — try_start must fail closed ENOSYS
-// until kernel threads land (#143); asserted below so that cannot
-// change silently.
+// LibThreading closure (#214, #309): upstream Thread/ThreadPOSIX
+// and AK Mutex/ConditionVariable/Queue over the real pthread C ABI
+// (RFMEM threads, kernel wordwait/wordwake). Threads really start;
+// the proof below asserts mutex/cond/TLS/guard/join behaviour.
 #include <AK/ConditionVariable.h>
 #include <AK/Mutex.h>
 #include <AK/MutexProtected.h>
@@ -139,6 +138,7 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -165,6 +165,83 @@ void print_line(char const* line)
 {
     fputs(line, stdout);
     fputc('\n', stdout);
+}
+
+
+// --- Real-thread proof (#309) ---------------------------------------
+// Two pthreads share a mutex-protected counter, ping-pong on a
+// condition variable, keep distinct TLS (pthread key + errno), race
+// a function-local static's __cxa_guard, and return join values. A
+// third, detached thread reports through the same cond. Everything
+// is checked in main after the joins; threads never print (C stdio
+// is not thread-safe yet).
+struct ThreadProof {
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    pthread_key_t key = 0;
+    long counter = 0;
+    int turn = 0; // ping-pong: thread i waits for turn == i
+    int pings[2] = { 0, 0 };
+    int detached_done = 0;
+    pthread_t ids[2] = { 0, 0 };
+    int tls_seen[2] = { 0, 0 };
+    int errno_seen[2] = { 0, 0 };
+    int guard_seen[2] = { 0, 0 };
+};
+
+int guard_init_count = 0;
+int& guarded_value()
+{
+    static int value = (__atomic_add_fetch(&guard_init_count, 1, __ATOMIC_SEQ_CST), 42);
+    return value;
+}
+
+
+struct ProofArg {
+    ThreadProof* proof;
+    int index;
+};
+
+void* proof_worker(void* raw)
+{
+    auto* arg = static_cast<ProofArg*>(raw);
+    ThreadProof* proof = arg->proof;
+    int index = arg->index;
+    proof->ids[index] = pthread_self();
+    // Distinct TLS: same key, different value per thread.
+    pthread_setspecific(proof->key, reinterpret_cast<void*>(static_cast<uintptr_t>(index + 100)));
+    // Distinct errno.
+    errno = 1000 + index;
+    // Raced guard static: initialized exactly once.
+    proof->guard_seen[index] = guarded_value();
+    for (int i = 0; i < 10000; ++i) {
+        pthread_mutex_lock(&proof->mutex);
+        ++proof->counter;
+        pthread_mutex_unlock(&proof->mutex);
+    }
+    // Condvar ping-pong: 50 turns each, strictly alternating.
+    for (int i = 0; i < 50; ++i) {
+        pthread_mutex_lock(&proof->mutex);
+        while (proof->turn != index)
+            pthread_cond_wait(&proof->cond, &proof->mutex);
+        ++proof->pings[index];
+        proof->turn = 1 - index;
+        pthread_cond_broadcast(&proof->cond);
+        pthread_mutex_unlock(&proof->mutex);
+    }
+    proof->tls_seen[index] = static_cast<int>(reinterpret_cast<uintptr_t>(pthread_getspecific(proof->key)));
+    proof->errno_seen[index] = errno;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(index + 7));
+}
+
+void* proof_detached(void* raw)
+{
+    auto* proof = static_cast<ThreadProof*>(raw);
+    pthread_mutex_lock(&proof->mutex);
+    proof->detached_done = 1;
+    pthread_cond_broadcast(&proof->cond);
+    pthread_mutex_unlock(&proof->mutex);
+    return nullptr;
 }
 
 // Sum 1..=100 through a heap-grown AK::Vector, propagating
@@ -1498,13 +1575,15 @@ extern "C" void main(int, char const* const*)
         }
 
         // Threading::Thread: construct/name/state/formatter are
-        // upstream; try_start runs upstream ThreadPOSIX.cpp, whose
-        // pthread_create fails closed ENOSYS, so the thread stays
-        // Startable and the action never runs. No thread started.
-        bool action_ran = false;
+        // upstream; try_start runs upstream ThreadPOSIX.cpp over
+        // the real pthread_create (#309), so the action really
+        // runs on another thread and join returns its value. The
+        // 8 MiB stack size exercises the heap-allocated stack path
+        // (allocated before RFMEM sharing).
+        int action_ran = 0;
         auto thread = Threading::Thread::construct("akhello-probe"sv,
             [&action_ran]() -> intptr_t {
-                action_ran = true;
+                __atomic_store_n(&action_ran, 1, __ATOMIC_SEQ_CST);
                 return 7;
             });
         expect(thread->thread_name() == "akhello-probe", "Thread name wrong");
@@ -1517,13 +1596,70 @@ extern "C" void main(int, char const* const*)
         expect(!formatted.is_error(), "Thread formatter errored");
         thread->set_stack_size(8 * 1024 * 1024);
         auto started = thread->try_start();
-        expect(started.is_error() && started.error().code() == ENOSYS,
-            "Thread try_start did not fail closed ENOSYS");
-        expect(thread->state() == Threading::ThreadState::Startable,
-            "Thread not back to Startable after failed try_start");
-        expect(!action_ran, "Thread action ran without a thread");
+        expect(!started.is_error(), "Thread try_start failed");
+        auto joined = thread->join();
+        expect(!joined.is_error() && joined.value() == 7, "Thread join value wrong");
+        expect(__atomic_load_n(&action_ran, __ATOMIC_SEQ_CST) == 1, "Thread action did not run");
+
+        // Raw pthread proof (#309): two threads, mutex counter,
+        // condvar ping-pong, distinct TLS/errno, raced guard
+        // static, join values, plus a detached thread.
+        {
+            ThreadProof proof;
+            // Monotonic cond for the detached wait below is not
+            // needed (plain wait), but init explicitly so the
+            // initializer macro is also exercised on the mutex.
+            expect(pthread_key_create(&proof.key, nullptr) == 0, "key_create failed");
+            pthread_setspecific(proof.key, reinterpret_cast<void*>(static_cast<uintptr_t>(55)));
+            errno = 4242;
+            ProofArg args[2] = { { &proof, 0 }, { &proof, 1 } };
+            pthread_t threads[2] = { 0, 0 };
+            expect(pthread_create(&threads[0], nullptr, proof_worker, &args[0]) == 0,
+                "pthread_create 0 failed");
+            expect(pthread_create(&threads[1], nullptr, proof_worker, &args[1]) == 0,
+                "pthread_create 1 failed");
+            void* results[2] = { nullptr, nullptr };
+            expect(pthread_join(threads[0], &results[0]) == 0, "pthread_join 0 failed");
+            expect(pthread_join(threads[1], &results[1]) == 0, "pthread_join 1 failed");
+            expect(reinterpret_cast<uintptr_t>(results[0]) == 7
+                    && reinterpret_cast<uintptr_t>(results[1]) == 8,
+                "join values wrong");
+            expect(proof.counter == 20000, "mutex counter wrong");
+            expect(proof.pings[0] == 50 && proof.pings[1] == 50, "cond ping-pong wrong");
+            expect(proof.ids[0] != 0 && proof.ids[1] != 0 && proof.ids[0] != proof.ids[1]
+                    && proof.ids[0] != pthread_self() && proof.ids[1] != pthread_self(),
+                "thread ids not distinct");
+            expect(proof.tls_seen[0] == 100 && proof.tls_seen[1] == 101, "TLS values wrong");
+            expect(proof.errno_seen[0] == 1000 && proof.errno_seen[1] == 1001,
+                "per-thread errno wrong");
+            expect(proof.guard_seen[0] == 42 && proof.guard_seen[1] == 42
+                    && guard_init_count == 1,
+                "guard static not initialized exactly once");
+            expect(reinterpret_cast<uintptr_t>(pthread_getspecific(proof.key)) == 55,
+                "main TLS value disturbed by threads");
+            expect(errno == 4242, "main errno disturbed by threads");
+            // Detached thread: reports through the cond, no join.
+            pthread_attr_t attr;
+            expect(pthread_attr_init(&attr) == 0, "attr_init failed");
+            expect(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0,
+                "attr_setdetachstate failed");
+            pthread_t detached = 0;
+            expect(pthread_create(&detached, &attr, proof_detached, &proof) == 0,
+                "detached pthread_create failed");
+            expect(pthread_attr_destroy(&attr) == 0, "attr_destroy failed");
+            pthread_mutex_lock(&proof.mutex);
+            while (!proof.detached_done)
+                pthread_cond_wait(&proof.cond, &proof.mutex);
+            pthread_mutex_unlock(&proof.mutex);
+            int detached_join = pthread_join(detached, nullptr);
+            expect(detached_join == EINVAL || detached_join == ESRCH,
+                "join of detached not refused");
+            expect(pthread_key_delete(proof.key) == 0, "key_delete failed");
+            expect(pthread_mutex_destroy(&proof.mutex) == 0, "proof mutex_destroy failed");
+            expect(pthread_cond_destroy(&proof.cond) == 0, "proof cond_destroy failed");
+        }
     }
-    print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread try_start ENOSYS (no thread started)");
+    print_line("akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread started+joined, two pthreads mutex counter + cond ping-pong + distinct TLS/errno + guard once + detached ok");
 
     // LibGfx groundwork (#233): upstream Color value arithmetic
     // (header-only; Color.cpp/IPC codec not linkable yet, #216),

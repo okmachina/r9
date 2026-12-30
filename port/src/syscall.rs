@@ -34,7 +34,8 @@ use crate::vmregion;
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
     FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
-    SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WORDWAIT,
+    WORDWAKE, WSTAT,
 };
 
 /// One tick, as Plan 9's TK2MS(1): the shortest SLEEP can sleep.
@@ -74,6 +75,8 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         PIPE => syspipe::<A>(&args),
         WAITREAD => syswaitread::<A>(&args),
         FDCTL => sysfdctl::<A>(&args),
+        WORDWAIT => syswordwait::<A>(&args),
+        WORDWAKE => syswordwake::<A>(&args),
         VMRESERVE => vmregion::reserve::<A>(args[0] as usize).map_err(Error::from),
         VMCOMMIT => vmregion::commit::<A>(args[0] as usize, args[1] as usize).map_err(Error::from),
         VMDECOMMIT => {
@@ -975,6 +978,30 @@ fn syswaitread<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     }
 }
 
+/// wordwait(addr, expected, timeout_ms): sleep while the aligned
+/// u32 at `addr` equals `expected` (#309; sys::WORDWAIT). A
+/// misaligned address is a bad argument; an unreadable one kills
+/// the process, as validaddr does for every syscall.
+fn syswordwait<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let addr = args[0] as usize;
+    if !addr.is_multiple_of(4) {
+        return Err(EBADARG.into());
+    }
+    validate_user_range::<A>(addr, 4, Access::Read);
+    Ok(crate::wordwait::word_wait::<A>(addr, args[1] as u32, args[2] as i64)?)
+}
+
+/// wordwake(addr, n): wake at most `n` wordwait sleepers on `addr`
+/// in this address space, oldest first (#309; sys::WORDWAKE).
+fn syswordwake<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let addr = args[0] as usize;
+    if !addr.is_multiple_of(4) {
+        return Err(EBADARG.into());
+    }
+    validate_user_range::<A>(addr, 4, Access::Read);
+    Ok(crate::wordwait::word_wake::<A>(addr, args[1] as u32))
+}
+
 /// sleep(ms): yield if zero or negative, else sleep at least one tick, as
 /// Plan 9's syssleep. Only its timeout wakes it, and it returns 0.
 /// A delay outside the monotonic counter's range is a bad argument.
@@ -1076,6 +1103,38 @@ mod tests {
             // SAFETY: as_proc set up the current process.
             let open = unsafe { (*Fake::up()).fds().with(|fds| fds.iter().flatten().count()) };
             assert_eq!(open, 3, "the console's three");
+        });
+    }
+
+    #[test]
+    fn wordwait_checks_the_word_before_sleeping() {
+        // The fake cannot switch, so only the non-sleeping paths
+        // run here; the sleeping paths are the guest proof's.
+        as_proc(|| {
+            let mut mem = user_mem();
+            let base = mem.base();
+            mem.0[0..4].copy_from_slice(&7u32.to_ne_bytes());
+            let wait = |expected: u64, timeout: u64| {
+                syscall::<Fake>(WORDWAIT, [base as u64, expected, timeout, 0, 0, 0])
+            };
+            assert_eq!(wait(6, u64::MAX), 0, "value already changed: no sleep");
+            assert_eq!(wait(7, 0), 1, "poll on an equal word: timeout");
+            assert_eq!(wait(7, u64::MAX - 1), u64::MAX, "timeout below -1 refused");
+            assert_eq!(
+                syscall::<Fake>(WORDWAIT, [base as u64 + 2, 7, 0, 0, 0, 0]),
+                u64::MAX,
+                "misaligned word refused"
+            );
+            assert_eq!(
+                syscall::<Fake>(WORDWAKE, [base as u64, u32::MAX as u64, 0, 0, 0, 0]),
+                0,
+                "wake with no waiters wakes none"
+            );
+            assert_eq!(
+                syscall::<Fake>(WORDWAKE, [base as u64 + 1, 1, 0, 0, 0, 0]),
+                u64::MAX,
+                "misaligned wake refused"
+            );
         });
     }
 

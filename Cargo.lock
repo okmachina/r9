@@ -821,6 +821,7 @@ name = "r9-cabi"
 version = "0.1.0"
 dependencies = [
  "r9-libc",
+ "r9-sys",
 ]
 
 [[package]]

@@ -19,6 +19,11 @@ mod exit;
 mod fd;
 #[cfg(any(target_os = "none", target_os = "r9"))]
 mod native;
+// Real threads are aarch64-only for now: the trampolines install
+// SP/TPIDR_EL0 in assembly, as the RFMEM guest proof does. Other
+// architectures keep no pthread surface rather than a fake one.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+mod pthread;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod stdio;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]

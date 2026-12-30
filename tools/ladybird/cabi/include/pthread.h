@@ -1,24 +1,26 @@
 /* SPDX-License-Identifier: MIT
- * pthread.h subset (#170 for AK/Format.cpp, #214 for LibThreading):
- * r9 has no user threads yet (Dot #143/#156), so there is exactly
- * one thread. The mutex/condition-variable surface below is the
- * single-thread subset of POSIX that is meaningful here
- * (implemented in libthreading_shim.cpp): errorcheck/recursive
- * mutex types, EBUSY/EDEADLK/EPERM, cond signal/broadcast with
- * no waiters, and timedwait honouring its monotonic deadline.
- * The default cond clock is CLOCK_REALTIME, which r9 cannot read
- * yet, so a default cond's timedwait returns ENOSYS (mutex
- * reacquired) rather than ETIMEDOUT; MONOTONIC is not
- * substituted. Thread creation is
- * NOT theatre: pthread_create/join/detach/setname_np fail closed
- * with ENOSYS, which upstream Thread::try_start() already turns
- * into a real AK::Error. pthread_getname_np likewise ENOSYS, which
- * AK::Format handles. */
+ * pthread.h subset (#170 for AK/Format.cpp, #214 for LibThreading,
+ * #309 for real threads): a thread is an RFMEM process sharing the
+ * address space, with a preallocated stack/TCB (layout immutable
+ * while shared), blocking on the kernel wordwait/wordwake pair.
+ * Implemented in Rust in user/cabi/src/pthread.rs (r9 runtime glue,
+ * not upstream code), replacing the single-thread C++ shim.
+ *
+ * Honest limits: at most 8 created threads at once (pool stacks of
+ * 128 KiB; a larger attr stack size is heap-allocated before
+ * sharing and can fail EAGAIN while other threads live and the
+ * heap cannot grow), no cancellation (ENOSYS), no cleanup
+ * handlers, no ELF TLS (pthread keys + per-thread errno are the
+ * TLS surface), and the default cond clock CLOCK_REALTIME still
+ * cannot be read (no RTC), so a default cond's timedwait returns
+ * ENOSYS with the mutex held rather than ETIMEDOUT; MONOTONIC is
+ * not substituted. C stdio streams are not yet thread-safe. */
 #ifndef R9_CABI_PTHREAD_H
 #define R9_CABI_PTHREAD_H
 #include <stddef.h>
 #include <time.h>
 typedef unsigned long pthread_t;
+typedef unsigned long pthread_key_t;
 
 #define PTHREAD_MUTEX_NORMAL 0
 #define PTHREAD_MUTEX_RECURSIVE 1
@@ -30,18 +32,26 @@ typedef struct {
     int __type;
     unsigned long __owner;
     unsigned __count;
+    unsigned __wait;
 } pthread_mutex_t;
 typedef struct {
     int __type;
 } pthread_mutexattr_t;
+/* 0x72396d78 is the mutex magic ("r9mx") pthread.rs checks. */
+#define PTHREAD_MUTEX_INITIALIZER { 0x72396d78u, PTHREAD_MUTEX_NORMAL, 0, 0, 0 }
+#define PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP { 0x72396d78u, PTHREAD_MUTEX_RECURSIVE, 0, 0, 0 }
 
 typedef struct {
     unsigned __magic;
     clockid_t __clock;
+    unsigned __seq;
+    unsigned __pad;
 } pthread_cond_t;
 typedef struct {
     clockid_t __clock;
 } pthread_condattr_t;
+/* 0x72396376 is the cond magic ("r9cv"); default clock realtime. */
+#define PTHREAD_COND_INITIALIZER { 0x72396376u, CLOCK_REALTIME, 0, 0 }
 
 typedef struct {
     size_t __stack_size;
@@ -49,6 +59,11 @@ typedef struct {
 } pthread_attr_t;
 #define PTHREAD_CREATE_JOINABLE 0
 #define PTHREAD_CREATE_DETACHED 1
+
+typedef struct {
+    unsigned __state;
+} pthread_once_t;
+#define PTHREAD_ONCE_INIT { 0 }
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,10 +73,17 @@ int pthread_equal(pthread_t, pthread_t);
 int pthread_getname_np(pthread_t, char*, size_t);
 int pthread_setname_np(pthread_t, const char*);
 
-/* Fails closed ENOSYS until kernel threads/TLS land (#143/#156). */
 int pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
 int pthread_join(pthread_t, void**);
 int pthread_detach(pthread_t);
+void pthread_exit(void*);
+int pthread_cancel(pthread_t); /* ENOSYS: no cancellation */
+int pthread_once(pthread_once_t*, void (*)(void));
+
+int pthread_key_create(pthread_key_t*, void (*)(void*));
+int pthread_key_delete(pthread_key_t);
+int pthread_setspecific(pthread_key_t, const void*);
+void* pthread_getspecific(pthread_key_t);
 
 int pthread_attr_init(pthread_attr_t*);
 int pthread_attr_destroy(pthread_attr_t*);

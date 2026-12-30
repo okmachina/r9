@@ -1,0 +1,1242 @@
+//! Real pthread C ABI on RFMEM (#309), replacing the single-thread
+//! C++ shim (#214). This is r9 runtime glue, not upstream Ladybird
+//! code, so it is Rust: the C++→Rust preference assessment is that
+//! translating our own shim helps (one heap, one startup, atomics
+//! checked by the compiler) and no upstream file is touched.
+//!
+//! A thread is an RFMEM process sharing this address space. Its
+//! stack and thread control block (TCB, pointed to by TPIDR_EL0)
+//! are allocated before the rfork, because the shared layout is
+//! immutable while siblings live: a bounded static pool covers the
+//! common case with no allocation at all, and an explicit larger
+//! stack size is heap-allocated before sharing (which can fail
+//! EAGAIN while other threads live and the heap cannot grow —
+//! honestly, rather than by growing the shared layout). The child
+//! switches SP and installs its TCB in assembly before any
+//! compiled code runs, reusing the #301 trampoline pattern.
+//!
+//! Blocking is the kernel wordwait/wordwake pair: mutex and
+//! condition-variable words, the join state word, pthread_once and
+//! __cxa_guard_* all sleep on it, so no wake is lost between a
+//! check and a sleep. Cancellation is not implemented and fails
+//! closed ENOSYS; there are no cleanup handlers, no signals, and
+//! no ELF TLS — pthread keys are the TLS surface, plus the
+//! per-thread errno in the TCB.
+
+use core::alloc::Layout;
+use core::cell::UnsafeCell;
+use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
+use core::ptr;
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+const EPERM: c_int = 1;
+const ESRCH: c_int = 3;
+const EAGAIN: c_int = 11;
+const EBUSY: c_int = 16;
+const EINVAL: c_int = 22;
+const EDEADLK: c_int = 35;
+const ENOSYS: c_int = 38;
+const ETIMEDOUT: c_int = 110;
+const ERANGE: c_int = 34;
+
+const MUTEX_MAGIC: u32 = 0x7239_6d78; // "r9mx"
+const COND_MAGIC: u32 = 0x7239_6376; // "r9cv"
+const TCB_MAGIC: u64 = 0x7239_7463_6200_0001; // "r9tcb" + version
+
+const MAX_THREADS: usize = 8;
+const POOL_STACK: usize = 128 * 1024;
+const MAX_KEYS: usize = 32;
+const MAIN_ID: u64 = 1;
+
+unsafe extern "C" {
+    fn __errno_location() -> *mut c_int;
+}
+
+const STATE_FREE: u32 = 0;
+const STATE_RUNNING: u32 = 1;
+const STATE_EXITED: u32 = 2;
+
+/// Per-thread state, pointed to by TPIDR_EL0 in a created thread.
+/// The layout's first fields are also read by native.rs's
+/// __errno_location (magic at 0, errno at 16) without linking this
+/// module into programs that use no threads; keep them in step.
+#[repr(C)]
+struct Tcb {
+    magic: u64,
+    id: u64,
+    errno: c_int,
+    detached: AtomicU32,
+    start: AtomicUsize,
+    arg: AtomicUsize,
+    result: AtomicUsize,
+    heap_stack: AtomicUsize,
+    heap_stack_size: AtomicUsize,
+    keys: [AtomicUsize; MAX_KEYS],
+    name: [AtomicU8; 16],
+}
+
+impl Tcb {
+    const fn new() -> Tcb {
+        Tcb {
+            magic: TCB_MAGIC,
+            id: 0,
+            errno: 0,
+            detached: AtomicU32::new(0),
+            start: AtomicUsize::new(0),
+            arg: AtomicUsize::new(0),
+            result: AtomicUsize::new(0),
+            heap_stack: AtomicUsize::new(0),
+            heap_stack_size: AtomicUsize::new(0),
+            keys: [const { AtomicUsize::new(0) }; MAX_KEYS],
+            name: [const { AtomicU8::new(0) }; 16],
+        }
+    }
+}
+
+#[repr(C, align(16))]
+struct Slot {
+    state: AtomicU32,
+    generation: AtomicU32,
+    tcb: Tcb,
+    stack: UnsafeCell<[u8; POOL_STACK]>,
+}
+
+// SAFETY: the stack bytes are written only through the owning
+// thread's SP; every other field is atomic or set before the
+// thread starts and read after it exits.
+unsafe impl Sync for Slot {}
+
+impl Slot {
+    const fn new() -> Slot {
+        Slot {
+            state: AtomicU32::new(STATE_FREE),
+            generation: AtomicU32::new(0),
+            tcb: Tcb::new(),
+            stack: UnsafeCell::new([0; POOL_STACK]),
+        }
+    }
+}
+
+static SLOTS: [Slot; MAX_THREADS] = [const { Slot::new() }; MAX_THREADS];
+static MAIN_TCB: Tcb = Tcb::new();
+
+/// The stack an exiting thread switches to before publishing its
+/// final state, so its pool stack can be reused the moment the
+/// state is visible. The exit trampoline is register-only after
+/// the switch and never writes this stack, so one shared exit
+/// stack serves every exiting thread.
+#[repr(C, align(16))]
+struct ExitStack([u8; 4096]);
+static EXIT_STACK: ExitStack = ExitStack([0; 4096]);
+
+fn get_tp() -> u64 {
+    let value;
+    // SAFETY: EL0 may read its own thread pointer register.
+    unsafe {
+        core::arch::asm!("mrs {value}, tpidr_el0", value = out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+fn set_tp(value: u64) {
+    // SAFETY: the caller owns this thread's TP; see pthread_create
+    // for when the main thread's is installed.
+    unsafe {
+        core::arch::asm!("msr tpidr_el0, {value}", value = in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// This thread's TCB, or None for the main thread before its TCB
+/// is installed (and for foreign TP values, which are not ours to
+/// interpret).
+fn current_tcb() -> Option<&'static Tcb> {
+    let tp = get_tp();
+    if tp == 0 {
+        return None;
+    }
+    let tcb = tp as *const Tcb;
+    // SAFETY: a nonzero TP in a program using this ABI is either a
+    // TCB installed by pthread_create/the main-thread install, or
+    // a foreign value whose first word we only read to check the
+    // magic. Foreign TPs are documented as unsupported with
+    // threads (no ELF TLS yet).
+    if unsafe { (*tcb).magic } == TCB_MAGIC {
+        // SAFETY: magic matched, so this is one of our TCBs, which
+        // live in statics for the program's life.
+        Some(unsafe { &*tcb })
+    } else {
+        None
+    }
+}
+
+fn self_id() -> u64 {
+    current_tcb().map_or(MAIN_ID, |tcb| tcb.id)
+}
+
+/// The TCB for `id`, if it names a live or exited-but-unjoined
+/// created thread. The generation in the id stops a stale id from
+/// naming a reused slot.
+fn slot_for(id: u64) -> Option<&'static Slot> {
+    let index = (id & 0xff).checked_sub(2)? as usize;
+    let generation = (id >> 8) as u32;
+    let slot = SLOTS.get(index)?;
+    if slot.generation.load(Ordering::SeqCst) != generation
+        || slot.state.load(Ordering::SeqCst) == STATE_FREE
+    {
+        return None;
+    }
+    Some(slot)
+}
+
+fn wait_word(word: &AtomicU32, expected: u32, timeout_ms: i64) -> i64 {
+    // SAFETY: word is a live, aligned u32 in this address space.
+    unsafe { libc::word_wait(word.as_ptr(), expected, timeout_ms) }
+}
+
+fn wake_word(word: &AtomicU32, n: u32) {
+    // SAFETY: as wait_word.
+    unsafe { libc::word_wake(word.as_ptr(), n) };
+}
+
+/// Free a slot's heap stack, if it has one. Only called once the
+/// thread that ran on it has published its final state from the
+/// exit stack, or before it ever started.
+fn free_heap_stack(tcb: &Tcb) {
+    let ptr = tcb.heap_stack.swap(0, Ordering::SeqCst);
+    let size = tcb.heap_stack_size.swap(0, Ordering::SeqCst);
+    if ptr != 0 {
+        // SAFETY: allocated by pthread_create with this layout and
+        // no longer in use, as above.
+        unsafe {
+            libc::heap_release(
+                ptr::NonNull::new(ptr::with_exposed_provenance_mut(ptr)).expect("nonzero"),
+            );
+        }
+        let _ = size;
+    }
+}
+
+/// Reap exited detached slots (a detach that raced the exit can
+/// leave one): their stacks are safe to reuse and their heap
+/// stacks safe to free.
+fn reap_detached() {
+    for slot in &SLOTS {
+        if slot.state.load(Ordering::SeqCst) == STATE_EXITED
+            && slot.tcb.detached.load(Ordering::SeqCst) != 0
+            && slot
+                .state
+                .compare_exchange(STATE_EXITED, STATE_FREE, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            free_heap_stack(&slot.tcb);
+            wake_word(&slot.state, u32::MAX);
+        }
+    }
+}
+
+/// rfork(RFPROC|RFMEM) for a thread, in assembly: the child must
+/// not run compiled code on the parent's stack or with the
+/// parent's TP for even one instruction, so the syscall is made
+/// here and SP/TPIDR_EL0 are switched before branching to
+/// `entry` with `arg` in x0 and no return address. The parent
+/// returns the pid, or -1. Reuses the #301 trampoline pattern.
+///
+/// # Safety
+/// `child_sp` is the aligned top of a stack nothing else uses,
+/// `child_tp` points at the child's TCB, and `entry` never
+/// returns.
+#[unsafe(naked)]
+unsafe extern "C" fn thread_rfork(
+    child_sp: usize,
+    child_tp: u64,
+    entry: extern "C" fn(usize) -> !,
+    arg: usize,
+) -> i64 {
+    core::arch::naked_asm!(
+        "stp x19, x20, [sp, #-48]!",
+        "stp x21, x22, [sp, #16]",
+        "mov x19, x0",
+        "mov x20, x1",
+        "mov x21, x2",
+        "mov x22, x3",
+        "mov x0, {flags}",
+        "mov x8, {rfork}",
+        "svc #0",
+        "cbnz x0, 1f",
+        "mov sp, x19",
+        "msr tpidr_el0, x20",
+        "mov x0, x22",
+        "mov x30, xzr",
+        "br x21",
+        "1:",
+        "ldp x21, x22, [sp, #16]",
+        "ldp x19, x20, [sp], #48",
+        "ret",
+        flags = const (libc::RFPROC | libc::RFMEM) as u64,
+        rfork = const sys::RFORK,
+    );
+}
+
+/// Publish `final_state` on `state` and exit this process,
+/// register-only on the shared exit stack: once the state is
+/// visible the pool stack and TCB may be reused, so nothing here
+/// may touch them. Wakes every waiter on the state word (a
+/// joiner) before exiting.
+///
+/// # Safety
+/// `state` is a slot's state word; this never returns.
+#[unsafe(naked)]
+unsafe extern "C" fn publish_and_exit(
+    state: *const AtomicU32,
+    final_state: u32,
+    exit_sp: usize,
+) -> ! {
+    core::arch::naked_asm!(
+        "mov x19, x0",
+        "mov w20, w1",
+        "mov sp, x2",
+        "str w20, [x19]",
+        "dmb ish",
+        "mov x0, x19",
+        "mov w1, #-1",
+        "mov x8, {wordwake}",
+        "svc #0",
+        "mov x0, xzr",
+        "mov x8, {exits}",
+        "svc #0",
+        "2: b 2b",
+        wordwake = const sys::WORDWAKE,
+        exits = const sys::EXITS,
+    );
+}
+
+fn exit_stack_top() -> usize {
+    (&raw const EXIT_STACK).addr() + 4096
+}
+
+/// Run key destructors for this thread, as pthread_exit requires:
+/// repeat while destructors set new values, bounded.
+fn run_key_destructors(tcb: &Tcb) {
+    for _ in 0..4 {
+        let mut any = false;
+        for (key, value) in tcb.keys.iter().enumerate() {
+            let v = value.swap(0, Ordering::SeqCst);
+            if v != 0 {
+                any = true;
+                let dtor = KEY_DESTRUCTORS[key].load(Ordering::SeqCst);
+                if dtor != 0 {
+                    // SAFETY: stored by pthread_key_create as a
+                    // destructor function pointer.
+                    let f: extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(dtor) };
+                    f(ptr::with_exposed_provenance_mut(v));
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+}
+
+/// Exit this thread with `result`: destructors, then publish the
+/// final state from the exit stack and exit the process. The main
+/// thread exits its process; RFMEM siblings keep running in the
+/// shared space, as POSIX requires of pthread_exit in main.
+fn exit_thread(result: usize) -> ! {
+    let Some(tcb) = current_tcb() else {
+        // Main thread with no TCB installed: no keys were set
+        // through a TCB, so just exit the process.
+        libc::exits("");
+    };
+    if tcb.id == MAIN_ID {
+        run_key_destructors(tcb);
+        libc::exits("");
+    }
+    run_key_destructors(tcb);
+    tcb.result.store(result, Ordering::SeqCst);
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let slot = slot_for(tcb.id).expect("a created thread's slot");
+    let final_state =
+        if tcb.detached.load(Ordering::SeqCst) != 0 { STATE_FREE } else { STATE_EXITED };
+    // SAFETY: slot.state outlives the thread; the trampoline
+    // switches to the exit stack before publishing, so reuse of
+    // the pool stack/TCB after publication cannot race it.
+    unsafe { publish_and_exit(&slot.state, final_state, exit_stack_top()) }
+}
+
+/// A created thread's first compiled code, on its own stack with
+/// its TCB installed.
+extern "C" fn thread_start(slot_addr: usize) -> ! {
+    let slot = ptr::with_exposed_provenance::<Slot>(slot_addr);
+    // SAFETY: pthread_create stored start/arg in this slot before
+    // the rfork, and the slot is this thread's until it exits.
+    let (start, arg) = unsafe {
+        ((*slot).tcb.start.load(Ordering::SeqCst), (*slot).tcb.arg.load(Ordering::SeqCst))
+    };
+    // SAFETY: start was the caller's start routine.
+    let f: extern "C" fn(*mut c_void) -> *mut c_void = unsafe { core::mem::transmute(start) };
+    let result = f(ptr::with_exposed_provenance_mut(arg));
+    exit_thread(result.addr())
+}
+
+#[repr(C)]
+struct Attr {
+    stack_size: usize,
+    detached: c_int,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_self() -> c_ulong {
+    self_id() as c_ulong
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_equal(a: c_ulong, b: c_ulong) -> c_int {
+    c_int::from(a == b)
+}
+
+/// # Safety
+/// `thread` is writable or null-checked here; `start` is a valid
+/// start routine; `attr` is null or a valid attribute object.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_create(
+    thread: *mut c_ulong,
+    attr: *const Attr,
+    start: Option<extern "C" fn(*mut c_void) -> *mut c_void>,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(start) = start else { return EINVAL };
+    if thread.is_null() {
+        return EINVAL;
+    }
+    let (stack_size, detached) = if attr.is_null() {
+        (0, false)
+    } else {
+        // SAFETY: caller supplied a valid attr.
+        unsafe { ((*attr).stack_size, (*attr).detached != 0) }
+    };
+    if stack_size != 0 && stack_size < 16 * 1024 {
+        return EINVAL;
+    }
+    // Install the main thread's TCB on first use, so its errno and
+    // keys are its own from here on. A foreign nonzero TP is left
+    // alone (no ELF TLS yet; documented).
+    if get_tp() == 0 {
+        // Preserve the main thread's errno across the switch from
+        // the static storage to its TCB field.
+        // SAFETY: __errno_location names this thread's errno.
+        let saved_errno = unsafe { *__errno_location() };
+        MAIN_TCB.id_ensure();
+        set_tp((&raw const MAIN_TCB).addr() as u64);
+        // SAFETY: as above, now the TCB field.
+        unsafe { *__errno_location() = saved_errno };
+    }
+    reap_detached();
+    // Claim a free slot.
+    let mut claimed = None;
+    for (index, slot) in SLOTS.iter().enumerate() {
+        if slot
+            .state
+            .compare_exchange(STATE_FREE, STATE_RUNNING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            claimed = Some((index, slot));
+            break;
+        }
+    }
+    let Some((index, slot)) = claimed else { return EAGAIN };
+    // A previous detached thread's heap stack is freed by whoever
+    // reuses the slot; it published FREE from the exit stack.
+    free_heap_stack(&slot.tcb);
+    let generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let id = (u64::from(generation) << 8) | (index as u64 + 2);
+    // Stack: pool by default, heap before sharing if a larger one
+    // was asked for.
+    let stack_top = if stack_size > POOL_STACK {
+        let Ok(layout) = Layout::from_size_align(stack_size, 16) else {
+            slot.state.store(STATE_FREE, Ordering::SeqCst);
+            return EINVAL;
+        };
+        match libc::heap_allocate(layout) {
+            Some(p) => {
+                slot.tcb.heap_stack.store(p.as_ptr().addr(), Ordering::SeqCst);
+                slot.tcb.heap_stack_size.store(stack_size, Ordering::SeqCst);
+                p.as_ptr().addr() + stack_size
+            }
+            None => {
+                slot.state.store(STATE_FREE, Ordering::SeqCst);
+                return EAGAIN;
+            }
+        }
+    } else {
+        slot.stack.get().addr() + POOL_STACK
+    };
+    // Initialise the TCB before sharing.
+    slot.tcb.id_set(id);
+    slot.tcb.detached.store(u32::from(detached), Ordering::SeqCst);
+    slot.tcb.start.store(start as usize, Ordering::SeqCst);
+    slot.tcb.arg.store(arg.addr(), Ordering::SeqCst);
+    slot.tcb.result.store(0, Ordering::SeqCst);
+    for key in &slot.tcb.keys {
+        key.store(0, Ordering::SeqCst);
+    }
+    for b in &slot.tcb.name {
+        b.store(0, Ordering::SeqCst);
+    }
+    // SAFETY: thread is writable, checked above.
+    unsafe { *thread = id as c_ulong };
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: stack_top is this slot's stack top, the TCB is
+    // initialised, and thread_start never returns.
+    let pid = unsafe {
+        thread_rfork(
+            stack_top & !15,
+            (&raw const slot.tcb).addr() as u64,
+            thread_start,
+            (&raw const *slot).addr(),
+        )
+    };
+    if pid < 0 {
+        free_heap_stack(&slot.tcb);
+        slot.state.store(STATE_FREE, Ordering::SeqCst);
+        wake_word(&slot.state, u32::MAX);
+        return EAGAIN;
+    }
+    0
+}
+
+/// # Safety
+/// `retval` is null or writable.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> c_int {
+    if thread as u64 == self_id() {
+        return EDEADLK;
+    }
+    let Some(slot) = slot_for(thread as u64) else { return ESRCH };
+    if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
+        return EINVAL;
+    }
+    while slot.state.load(Ordering::SeqCst) == STATE_RUNNING {
+        wait_word(&slot.state, STATE_RUNNING, -1);
+    }
+    if slot.state.load(Ordering::SeqCst) != STATE_EXITED {
+        return ESRCH; // detached/reaped under us; double join
+    }
+    if !retval.is_null() {
+        // SAFETY: caller supplied writable retval.
+        unsafe {
+            *retval = ptr::with_exposed_provenance_mut(slot.tcb.result.load(Ordering::SeqCst));
+        }
+    }
+    free_heap_stack(&slot.tcb);
+    slot.state.store(STATE_FREE, Ordering::SeqCst);
+    wake_word(&slot.state, u32::MAX);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_detach(thread: c_ulong) -> c_int {
+    let Some(slot) = slot_for(thread as u64) else { return ESRCH };
+    if slot.tcb.detached.swap(1, Ordering::SeqCst) != 0 {
+        return EINVAL;
+    }
+    // If it already exited, reap it now; if the exit races us,
+    // reap_detached at the next create collects it.
+    reap_detached();
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_exit(result: *mut c_void) -> ! {
+    exit_thread(result.addr())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_cancel(_thread: c_ulong) -> c_int {
+    ENOSYS // no cancellation; fail closed, never pretend
+}
+
+/// # Safety
+/// `attr` is writable or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_init(attr: *mut Attr) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable attr.
+    unsafe {
+        (*attr).stack_size = 0;
+        (*attr).detached = 0;
+    }
+    0
+}
+
+/// # Safety
+/// `attr` is a valid attribute object or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_destroy(attr: *mut Attr) -> c_int {
+    if attr.is_null() { EINVAL } else { 0 }
+}
+
+/// # Safety
+/// `attr` is a valid attribute object or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut Attr, size: usize) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: as above.
+    unsafe { (*attr).stack_size = size };
+    0
+}
+
+/// # Safety
+/// `attr`/`size` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_getstacksize(attr: *const Attr, size: *mut usize) -> c_int {
+    if attr.is_null() || size.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied valid pointers.
+    unsafe { *size = (*attr).stack_size };
+    0
+}
+
+/// # Safety
+/// `attr` is a valid attribute object or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_setdetachstate(attr: *mut Attr, state: c_int) -> c_int {
+    if attr.is_null() || (state != 0 && state != 1) {
+        return EINVAL;
+    }
+    // SAFETY: as above.
+    unsafe { (*attr).detached = state };
+    0
+}
+
+/// # Safety
+/// `attr`/`state` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_attr_getdetachstate(attr: *const Attr, state: *mut c_int) -> c_int {
+    if attr.is_null() || state.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied valid pointers.
+    unsafe { *state = (*attr).detached };
+    0
+}
+
+fn tcb_for(id: u64) -> Option<&'static Tcb> {
+    if id == MAIN_ID {
+        return Some(&MAIN_TCB);
+    }
+    slot_for(id).map(|slot| &slot.tcb)
+}
+
+/// # Safety
+/// `name` is a valid C string or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_setname_np(thread: c_ulong, name: *const c_char) -> c_int {
+    if name.is_null() {
+        return EINVAL;
+    }
+    let Some(tcb) = tcb_for(thread as u64) else { return ESRCH };
+    for (i, slot) in tcb.name.iter().enumerate() {
+        // SAFETY: name is NUL-terminated; we stop at the NUL.
+        let b = unsafe { *name.add(i) } as u8;
+        slot.store(b, Ordering::SeqCst);
+        if b == 0 {
+            break;
+        }
+        if i == 15 {
+            slot.store(0, Ordering::SeqCst);
+        }
+    }
+    0
+}
+
+/// # Safety
+/// `buf` is writable for `len` bytes or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_getname_np(thread: c_ulong, buf: *mut c_char, len: usize) -> c_int {
+    if buf.is_null() || len == 0 {
+        return EINVAL;
+    }
+    let Some(tcb) = tcb_for(thread as u64) else { return ESRCH };
+    let name: [u8; 16] = core::array::from_fn(|i| tcb.name[i].load(Ordering::SeqCst));
+    let n = name.iter().position(|&b| b == 0).unwrap_or(16);
+    if len <= n {
+        return ERANGE;
+    }
+    for (i, &b) in name[..=n].iter().enumerate() {
+        // SAFETY: len > n, so buf has room through the NUL.
+        unsafe { *buf.add(i) = b as c_char };
+    }
+    0
+}
+
+// --- Keys (TLS) -----------------------------------------------------
+
+static KEY_ACTIVE: [AtomicU32; MAX_KEYS] = [const { AtomicU32::new(0) }; MAX_KEYS];
+static KEY_DESTRUCTORS: [AtomicUsize; MAX_KEYS] = [const { AtomicUsize::new(0) }; MAX_KEYS];
+
+/// # Safety
+/// `key` is writable or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_key_create(
+    key: *mut c_ulong,
+    destructor: Option<extern "C" fn(*mut c_void)>,
+) -> c_int {
+    if key.is_null() {
+        return EINVAL;
+    }
+    for (i, active) in KEY_ACTIVE.iter().enumerate() {
+        if active.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            KEY_DESTRUCTORS[i].store(destructor.map_or(0, |f| f as usize), Ordering::SeqCst);
+            // SAFETY: caller supplied writable key.
+            unsafe { *key = i as c_ulong };
+            return 0;
+        }
+    }
+    EAGAIN
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_key_delete(key: c_ulong) -> c_int {
+    let Some(active) = KEY_ACTIVE.get(key as usize) else { return EINVAL };
+    if active.swap(0, Ordering::SeqCst) == 0 {
+        return EINVAL;
+    }
+    // Values become NULL in every thread, as POSIX requires, so a
+    // reused key cannot observe a previous key's values.
+    MAIN_TCB.keys[key as usize].store(0, Ordering::SeqCst);
+    for slot in &SLOTS {
+        slot.tcb.keys[key as usize].store(0, Ordering::SeqCst);
+    }
+    KEY_DESTRUCTORS[key as usize].store(0, Ordering::SeqCst);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_setspecific(key: c_ulong, value: *const c_void) -> c_int {
+    if KEY_ACTIVE.get(key as usize).is_none_or(|a| a.load(Ordering::SeqCst) == 0) {
+        return EINVAL;
+    }
+    let tcb = current_tcb().unwrap_or(&MAIN_TCB);
+    tcb.keys[key as usize].store(value.addr(), Ordering::SeqCst);
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn pthread_getspecific(key: c_ulong) -> *mut c_void {
+    if KEY_ACTIVE.get(key as usize).is_none_or(|a| a.load(Ordering::SeqCst) == 0) {
+        return ptr::null_mut();
+    }
+    let tcb = current_tcb().unwrap_or(&MAIN_TCB);
+    ptr::with_exposed_provenance_mut(tcb.keys[key as usize].load(Ordering::SeqCst))
+}
+
+// --- Once -----------------------------------------------------------
+
+/// # Safety
+/// `once` points at a pthread_once_t (one u32 state word, zeroed
+/// by PTHREAD_ONCE_INIT); `init` is a valid routine.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_once(once: *mut AtomicU32, init: Option<extern "C" fn()>) -> c_int {
+    let (Some(once), Some(init)) = (unsafe { once.as_ref() }, init) else {
+        return EINVAL;
+    };
+    loop {
+        match once.load(Ordering::SeqCst) {
+            2 => return 0,
+            0 => {
+                if once.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                    init();
+                    once.store(2, Ordering::SeqCst);
+                    wake_word(once, u32::MAX);
+                    return 0;
+                }
+            }
+            _ => {
+                wait_word(once, 1, -1);
+            }
+        }
+    }
+}
+
+// --- Mutex ----------------------------------------------------------
+
+#[repr(C)]
+struct Mutex {
+    magic: u32,
+    kind: c_int,
+    owner: AtomicU64,
+    count: AtomicU32,
+    wait: AtomicU32,
+}
+
+#[repr(C)]
+struct MutexAttr {
+    kind: c_int,
+}
+
+const MUTEX_NORMAL: c_int = 0;
+const MUTEX_RECURSIVE: c_int = 1;
+const MUTEX_ERRORCHECK: c_int = 2;
+
+fn valid_mutex(m: *const Mutex) -> Option<&'static Mutex> {
+    // SAFETY: caller passes a pthread_mutex_t or null; the magic
+    // is read only after the null check, and the object outlives
+    // the call by the pthread contract.
+    let m = unsafe { m.as_ref() }?;
+    (m.magic == MUTEX_MAGIC).then_some(m)
+}
+
+/// # Safety
+/// `mutex` is writable; `attr` is null or valid.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutex_init(mutex: *mut Mutex, attr: *const MutexAttr) -> c_int {
+    if mutex.is_null() {
+        return EINVAL;
+    }
+    let kind = if attr.is_null() {
+        MUTEX_NORMAL
+    } else {
+        // SAFETY: caller supplied valid attr.
+        unsafe { (*attr).kind }
+    };
+    if !(MUTEX_NORMAL..=MUTEX_ERRORCHECK).contains(&kind) {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable mutex storage.
+    unsafe {
+        ptr::write(
+            mutex,
+            Mutex {
+                magic: MUTEX_MAGIC,
+                kind,
+                owner: AtomicU64::new(0),
+                count: AtomicU32::new(0),
+                wait: AtomicU32::new(0),
+            },
+        );
+    }
+    0
+}
+
+/// # Safety
+/// `mutex` is a valid mutex or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutex_destroy(mutex: *mut Mutex) -> c_int {
+    let Some(m) = valid_mutex(mutex) else { return EINVAL };
+    if m.owner.load(Ordering::SeqCst) != 0 {
+        return EBUSY;
+    }
+    // SAFETY: as above.
+    unsafe { (*mutex).magic = 0 };
+    0
+}
+
+fn mutex_lock_inner(m: &Mutex, try_only: bool) -> c_int {
+    let me = self_id();
+    loop {
+        // Snapshot the wait word before trying to acquire: an
+        // unlock after the snapshot bumps it, so the wait below
+        // returns at once instead of sleeping through the wake.
+        let seq = m.wait.load(Ordering::SeqCst);
+        if m.owner.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            m.count.store(1, Ordering::SeqCst);
+            return 0;
+        }
+        if m.owner.load(Ordering::SeqCst) == me {
+            if m.kind == MUTEX_RECURSIVE {
+                m.count.fetch_add(1, Ordering::SeqCst);
+                return 0;
+            }
+            // ERRORCHECK reports EDEADLK; NORMAL relock is
+            // undefined in POSIX and EDEADLK is the honest
+            // fail-closed answer, as the single-thread shim had.
+            // trylock of a held mutex is EBUSY either way.
+            return if try_only { EBUSY } else { EDEADLK };
+        }
+        if try_only {
+            return EBUSY;
+        }
+        wait_word(&m.wait, seq, -1);
+    }
+}
+
+/// # Safety
+/// `mutex` is a valid mutex or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutex_lock(mutex: *mut Mutex) -> c_int {
+    let Some(m) = valid_mutex(mutex) else { return EINVAL };
+    mutex_lock_inner(m, false)
+}
+
+/// # Safety
+/// `mutex` is a valid mutex or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutex_trylock(mutex: *mut Mutex) -> c_int {
+    let Some(m) = valid_mutex(mutex) else { return EINVAL };
+    mutex_lock_inner(m, true)
+}
+
+/// # Safety
+/// `mutex` is a valid mutex or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutex_unlock(mutex: *mut Mutex) -> c_int {
+    let Some(m) = valid_mutex(mutex) else { return EINVAL };
+    if m.owner.load(Ordering::SeqCst) != self_id() || m.count.load(Ordering::SeqCst) == 0 {
+        return EPERM;
+    }
+    if m.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+        m.owner.store(0, Ordering::SeqCst);
+        m.wait.fetch_add(1, Ordering::SeqCst);
+        wake_word(&m.wait, 1);
+    }
+    0
+}
+
+/// # Safety
+/// `attr` is writable or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutexattr_init(attr: *mut MutexAttr) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable attr.
+    unsafe { (*attr).kind = MUTEX_NORMAL };
+    0
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutexattr_destroy(attr: *mut MutexAttr) -> c_int {
+    if attr.is_null() { EINVAL } else { 0 }
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutexattr_settype(attr: *mut MutexAttr, kind: c_int) -> c_int {
+    if attr.is_null() || !(MUTEX_NORMAL..=MUTEX_ERRORCHECK).contains(&kind) {
+        return EINVAL;
+    }
+    // SAFETY: as above.
+    unsafe { (*attr).kind = kind };
+    0
+}
+
+/// # Safety
+/// `attr`/`kind` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_mutexattr_gettype(attr: *const MutexAttr, kind: *mut c_int) -> c_int {
+    if attr.is_null() || kind.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied valid pointers.
+    unsafe { *kind = (*attr).kind };
+    0
+}
+
+// --- Condition variables --------------------------------------------
+
+#[repr(C)]
+struct Cond {
+    magic: u32,
+    clock: c_int,
+    seq: AtomicU32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct CondAttr {
+    clock: c_int,
+}
+
+const CLOCK_REALTIME: c_int = 0;
+const CLOCK_MONOTONIC: c_int = 1;
+
+fn valid_cond(c: *const Cond) -> Option<&'static Cond> {
+    // SAFETY: as valid_mutex.
+    let c = unsafe { c.as_ref() }?;
+    (c.magic == COND_MAGIC).then_some(c)
+}
+
+/// # Safety
+/// `cond` is writable; `attr` is null or valid.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_init(cond: *mut Cond, attr: *const CondAttr) -> c_int {
+    if cond.is_null() {
+        return EINVAL;
+    }
+    let clock = if attr.is_null() {
+        CLOCK_REALTIME
+    } else {
+        // SAFETY: caller supplied valid attr.
+        unsafe { (*attr).clock }
+    };
+    if clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable cond storage.
+    unsafe {
+        ptr::write(cond, Cond { magic: COND_MAGIC, clock, seq: AtomicU32::new(0), pad: 0 });
+    }
+    0
+}
+
+/// # Safety
+/// `cond` is a valid cond or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_destroy(cond: *mut Cond) -> c_int {
+    if valid_cond(cond).is_none() {
+        return EINVAL;
+    }
+    // SAFETY: as above.
+    unsafe { (*cond).magic = 0 };
+    0
+}
+
+/// # Safety
+/// `cond` is a valid cond or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_signal(cond: *mut Cond) -> c_int {
+    let Some(c) = valid_cond(cond) else { return EINVAL };
+    c.seq.fetch_add(1, Ordering::SeqCst);
+    wake_word(&c.seq, 1);
+    0
+}
+
+/// # Safety
+/// `cond` is a valid cond or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Cond) -> c_int {
+    let Some(c) = valid_cond(cond) else { return EINVAL };
+    c.seq.fetch_add(1, Ordering::SeqCst);
+    wake_word(&c.seq, u32::MAX);
+    0
+}
+
+/// Wait on `c` with `m` held, releasing it fully (recursive count
+/// included) and reacquiring with the same count on every path.
+/// `timeout_ms` -1 waits indefinitely. Returns 0 signalled or
+/// ETIMEDOUT.
+fn cond_wait_inner(c: &Cond, m: &Mutex, timeout_ms: i64) -> c_int {
+    // Snapshot the sequence while holding the mutex: a signal
+    // after this point bumps it, so the kernel wait returns at
+    // once even if the signal lands before we sleep.
+    let seq = c.seq.load(Ordering::SeqCst);
+    let count = m.count.load(Ordering::SeqCst);
+    m.count.store(0, Ordering::SeqCst);
+    m.owner.store(0, Ordering::SeqCst);
+    m.wait.fetch_add(1, Ordering::SeqCst);
+    wake_word(&m.wait, 1);
+    let r = wait_word(&c.seq, seq, timeout_ms);
+    // Reacquire, restoring the recursive count.
+    let me = self_id();
+    loop {
+        let mseq = m.wait.load(Ordering::SeqCst);
+        if m.owner.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            break;
+        }
+        wait_word(&m.wait, mseq, -1);
+    }
+    m.count.store(count, Ordering::SeqCst);
+    if r == 1 && c.seq.load(Ordering::SeqCst) == seq { ETIMEDOUT } else { 0 }
+}
+
+/// # Safety
+/// `cond`/`mutex` are valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_wait(cond: *mut Cond, mutex: *mut Mutex) -> c_int {
+    let (Some(c), Some(m)) = (valid_cond(cond), valid_mutex(mutex)) else {
+        return EINVAL;
+    };
+    if m.owner.load(Ordering::SeqCst) != self_id() {
+        return EPERM;
+    }
+    cond_wait_inner(c, m, -1)
+}
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: c_long,
+    tv_nsec: c_long,
+}
+
+/// # Safety
+/// `cond`/`mutex`/`deadline` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_cond_timedwait(
+    cond: *mut Cond,
+    mutex: *mut Mutex,
+    deadline: *const Timespec,
+) -> c_int {
+    let (Some(c), Some(m)) = (valid_cond(cond), valid_mutex(mutex)) else {
+        return EINVAL;
+    };
+    if deadline.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied a valid timespec.
+    let deadline = unsafe { &*deadline };
+    if !(0..1_000_000_000).contains(&deadline.tv_nsec) {
+        return EINVAL;
+    }
+    if m.owner.load(Ordering::SeqCst) != self_id() {
+        return EPERM;
+    }
+    // The default cond clock is CLOCK_REALTIME, which r9 cannot
+    // read yet (no RTC): fail closed ENOSYS with the mutex still
+    // held at its full count, never ETIMEDOUT for a deadline that
+    // was never shown to elapse, and never substitute MONOTONIC.
+    if c.clock != CLOCK_MONOTONIC {
+        return ENOSYS;
+    }
+    let Ok((sec, nsec)) = libc::monotonic_clock() else {
+        return ENOSYS;
+    };
+    let remaining_ms = (deadline.tv_sec as i128 - sec as i128) * 1000
+        + (deadline.tv_nsec as i128 - nsec as i128) / 1_000_000;
+    let timeout_ms = remaining_ms.clamp(0, i64::MAX as i128) as i64;
+    cond_wait_inner(c, m, timeout_ms)
+}
+
+/// # Safety
+/// `attr` is writable or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_condattr_init(attr: *mut CondAttr) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable attr.
+    unsafe { (*attr).clock = CLOCK_REALTIME };
+    0
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_condattr_destroy(attr: *mut CondAttr) -> c_int {
+    if attr.is_null() { EINVAL } else { 0 }
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_condattr_setclock(attr: *mut CondAttr, clock: c_int) -> c_int {
+    if attr.is_null() || (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) {
+        return EINVAL;
+    }
+    // SAFETY: as above.
+    unsafe { (*attr).clock = clock };
+    0
+}
+
+/// # Safety
+/// `attr`/`clock` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_condattr_getclock(attr: *const CondAttr, clock: *mut c_int) -> c_int {
+    if attr.is_null() || clock.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied valid pointers.
+    unsafe { *clock = (*attr).clock };
+    0
+}
+
+// --- __cxa_guard_* (thread-safe function-local statics) -------------
+//
+// Itanium guard layout within the 8-byte guard: byte 0 is the
+// "initialized" flag the compiler checks before calling acquire
+// (so it must stay 0 while initialization is in progress), byte 1
+// is our in-progress flag, and the u32 at offset 4 is the wait
+// word. Moved here from cxx_runtime.cpp's single-thread flag.
+
+/// # Safety
+/// `guard` points at a zeroed, 8-byte-aligned guard object.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __cxa_guard_acquire(guard: *mut u64) -> c_int {
+    let base = guard.cast::<u8>();
+    // SAFETY: guard layout as above; the atomics are the guard's
+    // own bytes, accessed only through these operations.
+    let done = unsafe { &*base.cast::<AtomicU8>() };
+    let busy = unsafe { &*base.add(1).cast::<AtomicU8>() };
+    let wait = unsafe { &*base.add(4).cast::<AtomicU32>() };
+    loop {
+        if done.load(Ordering::SeqCst) != 0 {
+            return 0;
+        }
+        let seq = wait.load(Ordering::SeqCst);
+        if busy.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            // Re-check done under the busy flag: a release between
+            // the load above and this CAS must not re-initialize.
+            if done.load(Ordering::SeqCst) != 0 {
+                busy.store(0, Ordering::SeqCst);
+                wait.fetch_add(1, Ordering::SeqCst);
+                wake_word(wait, u32::MAX);
+                return 0;
+            }
+            return 1;
+        }
+        wait_word(wait, seq, -1);
+    }
+}
+
+/// # Safety
+/// As __cxa_guard_acquire; called by the initializing thread.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __cxa_guard_release(guard: *mut u64) {
+    let base = guard.cast::<u8>();
+    // SAFETY: as __cxa_guard_acquire.
+    let done = unsafe { &*base.cast::<AtomicU8>() };
+    let busy = unsafe { &*base.add(1).cast::<AtomicU8>() };
+    let wait = unsafe { &*base.add(4).cast::<AtomicU32>() };
+    done.store(1, Ordering::SeqCst);
+    busy.store(0, Ordering::SeqCst);
+    wait.fetch_add(1, Ordering::SeqCst);
+    wake_word(wait, u32::MAX);
+}
+
+/// # Safety
+/// As __cxa_guard_acquire; initialization failed, another thread
+/// may retry.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __cxa_guard_abort(guard: *mut u64) {
+    let base = guard.cast::<u8>();
+    // SAFETY: as __cxa_guard_acquire.
+    let busy = unsafe { &*base.add(1).cast::<AtomicU8>() };
+    let wait = unsafe { &*base.add(4).cast::<AtomicU32>() };
+    busy.store(0, Ordering::SeqCst);
+    wait.fetch_add(1, Ordering::SeqCst);
+    wake_word(wait, u32::MAX);
+}
+
+// LibCore QoS FFI (upstream ThreadQoS.cpp calls this; upstream
+// implements it in Rust). r9 has no QoS classes, so fail closed
+// ENOSYS; ThreadPOSIX.cpp already ignores the result. Moved from
+// the deleted C++ shim.
+#[unsafe(no_mangle)]
+extern "C" fn core_set_current_thread_qos(_qos: u8, _priority: c_int) -> c_int {
+    ENOSYS
+}
+
+impl Tcb {
+    /// Set the main TCB's id once. The id field is plain because
+    /// native.rs reads errno by offset; only the main thread
+    /// writes this, before installing the TCB.
+    fn id_ensure(&self) {
+        // SAFETY: called only from the main thread before its TCB
+        // is installed, when nothing else can name it.
+        unsafe { ptr::write((&raw const self.id).cast_mut(), MAIN_ID) };
+    }
+
+    fn id_set(&self, id: u64) {
+        // SAFETY: called by the creator before the thread starts,
+        // while the slot is claimed and unpublished.
+        unsafe { ptr::write((&raw const self.id).cast_mut(), id) };
+    }
+}

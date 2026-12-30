@@ -303,6 +303,19 @@ impl<P> PmmuSlot<P> {
         self.space.lock(&node).replace(space)
     }
 
+    /// An identity for the current space, for keying word waits
+    /// (#309): the inner allocation's address, read under the slot
+    /// lock without cloning the `Arc` (a clone would break the
+    /// exactly-one last-release rule and `is_shared`). The identity
+    /// cannot be reused while a waiter naming it exists, because
+    /// the waiter's own slot holds the space alive; a wake from a
+    /// different space therefore never matches, even at the same
+    /// virtual address after exec/reap. None once cleared.
+    pub fn space_id(&self) -> Option<usize> {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).as_ref().map(|space| Arc::as_ptr(space).addr())
+    }
+
     /// Empty the slot (reap), returning the space for the caller
     /// to relinquish with `relinquish_space`.  Handles made
     /// from this slot fail closed from here on.
@@ -508,6 +521,10 @@ pub struct Proc<A: ProcArch> {
     /// The Rendez its tsleep's timeout should wake, cleared when the timeout
     /// fires, as Plan 9's up->trend.
     pub(crate) trend: *const Rendez,
+    /// Why a wordwait (#309) last returned: 0 woken by wordwake,
+    /// 1 its timeout expired. Written by whoever removes the
+    /// waiter from the wait queue, before awakening it.
+    pub(crate) word_wake_reason: u64,
     /// Program name, NUL-terminated
     pub(crate) text: [u8; KNAMELEN],
     /// Its children's exits, which its children share.

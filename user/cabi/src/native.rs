@@ -19,23 +19,45 @@ pub(super) const EDOM: c_int = 33;
 pub(super) const ERANGE: c_int = 34;
 pub(super) const EOVERFLOW: c_int = 75;
 
-// r9 has processes, but no supported C thread/TLS ABI. This storage and
-// the unbuffered stream state are for the one-thread-per-process subset.
+// errno is per-thread (#309): a created thread's errno lives in
+// its TCB (pthread.rs: magic at offset 0, errno at offset 16),
+// reached through TPIDR_EL0. The layout is duplicated here by
+// offset rather than by symbol so programs that use errno but no
+// threads do not link the thread pool. The main thread uses the
+// static below until pthread_create installs its TCB, whose errno
+// field is then the main thread's.
 static mut ERRNO: c_int = 0;
-
-pub(super) fn errno_value() -> c_int {
-    // SAFETY: no concurrent C threads in this ABI.
-    unsafe { ERRNO }
-}
-
-pub(super) fn set_errno(error: c_int) {
-    // SAFETY: no concurrent C threads in this ABI.
-    unsafe { ERRNO = error };
-}
+const TCB_MAGIC: u64 = 0x7239_7463_6200_0001;
 
 #[unsafe(no_mangle)]
 extern "C" fn __errno_location() -> *mut c_int {
+    #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+    {
+        let tp: u64;
+        // SAFETY: EL0 may read its own thread pointer register.
+        unsafe {
+            core::arch::asm!("mrs {tp}, tpidr_el0", tp = out(reg) tp, options(nomem, nostack, preserves_flags));
+        }
+        if tp != 0 {
+            // SAFETY: a nonzero TP in this ABI is a TCB or a
+            // foreign value whose first word is only read for the
+            // magic check; on a match, offset 16 is its errno.
+            if unsafe { *(tp as *const u64) } == TCB_MAGIC {
+                return (tp as usize + 16) as *mut c_int;
+            }
+        }
+    }
     &raw mut ERRNO
+}
+
+pub(super) fn errno_value() -> c_int {
+    // SAFETY: __errno_location names this thread's errno.
+    unsafe { *__errno_location() }
+}
+
+pub(super) fn set_errno(error: c_int) {
+    // SAFETY: as errno_value.
+    unsafe { *__errno_location() = error };
 }
 
 /// Caller provides a valid, NUL-terminated C string.

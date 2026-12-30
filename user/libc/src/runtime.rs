@@ -14,7 +14,8 @@ use crate::heap::{ALIGN, Heap, align_up};
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
     FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
-    SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WSTAT,
+    SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WORDWAIT, WORDWAKE,
+    WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -389,6 +390,30 @@ pub fn wait() -> Option<Waitmsg> {
         werrstr("couldn't parse wait message");
     }
     w
+}
+
+/// Sleep while the aligned u32 at `addr` equals `expected`, as the
+/// WORDWAIT syscall (#309): the kernel re-checks the word under its
+/// wait-queue lock, so a word_wake between the caller's check and
+/// this call cannot be lost. `timeout_ms` -1 waits indefinitely, 0
+/// only checks. Return 0 when woken or the value already differs,
+/// 1 on timeout, -1 on error (see errstr).
+///
+/// # Safety
+/// `addr` must point at a readable, 4-byte-aligned u32 in this
+/// address space for the duration of the call.
+pub unsafe fn word_wait(addr: *const u32, expected: u32, timeout_ms: i64) -> i64 {
+    syscall(WORDWAIT, addr.addr() as u64, expected.into(), timeout_ms as u64, 0, 0, 0) as i64
+}
+
+/// Wake at most `n` word_wait sleepers on `addr` in this address
+/// space, oldest first (WORDWAKE, #309); n of u32::MAX wakes all.
+/// Return how many woke, or -1 on error.
+///
+/// # Safety
+/// As word_wait.
+pub unsafe fn word_wake(addr: *const u32, n: u32) -> i64 {
+    syscall(WORDWAKE, addr.addr() as u64, n.into(), 0, 0, 0, 0) as i64
 }
 
 /// Set the process's error string to `msg`, truncated to ERRMAX - 1 bytes, as

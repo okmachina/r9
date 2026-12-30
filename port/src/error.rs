@@ -142,8 +142,16 @@ mod tests {
         assert_eq!(text(&Error::Str(EPERM), 128), "permission denied");
         let missing = Error::Name("/dev/nope".into(), ENONEXIST);
         assert_eq!(text(&missing, 128), "'/dev/nope' file does not exist");
-        assert_eq!(text(&Error::Name("it's".into(), EPERM), 128), "'it''s' permission denied", "a quote doubled");
-        assert_eq!(text(&Error::Name("plain".into(), EPERM), 128), "'plain' permission denied", "always quoted");
+        assert_eq!(
+            text(&Error::Name("it's".into(), EPERM), 128),
+            "'it''s' permission denied",
+            "a quote doubled"
+        );
+        assert_eq!(
+            text(&Error::Name("plain".into(), EPERM), 128),
+            "'plain' permission denied",
+            "always quoted"
+        );
         assert_eq!(text(&missing, 7), "'/dev/n", "cut to fit");
         assert_eq!(text(&Error::Name("aé".into(), EPERM), 3), "'a", "on a character");
         assert_eq!(text(&Error::Name("é".into(), EPERM), 128).len(), "'é' permission denied".len());

@@ -53,5 +53,6 @@ mod tcpflow;
 pub mod timer;
 pub mod uaccess;
 mod vmregion;
+pub mod wordwait;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
