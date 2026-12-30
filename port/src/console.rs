@@ -300,6 +300,18 @@ fn kbd() -> &'static QLock {
     }
 }
 
+/// Whether a reader holds the console reader QLock, and whether another
+/// reader is queued on it, in that order.  This is the actual registration
+/// state the boot test orders by (#327): start/ready order does not imply
+/// QLock order, so a test that types input on a timer alone can race a
+/// delayed first reader.  Taken with ilock, as qlock/qunlock take the
+/// state, so it is safe to ask from a timer interrupt.
+pub fn reader_registration() -> (bool, bool) {
+    let node = LockNode::new();
+    let state = kbd().state.ilock(&node);
+    (state.locked, !state.head.is_null())
+}
+
 /// Put the bytes the UART has received, as Plan 9's kbdcr2nl: a return
 /// becomes a newline, and anything else is kept as it is, a delete included,
 /// which only a backspace erases.  Each byte kept is echoed, and a reader is
@@ -368,6 +380,19 @@ pub fn read(buf: &mut [u8]) -> crate::Result<usize> {
 mod tests {
     use super::*;
     use crate::fake::{cons_masked, cons_output, fake_cons};
+
+    #[test]
+    fn reader_registration_reports_lock_and_queue() {
+        // The #327 boot test orders by this state, so each transition it
+        // waits for must be reported exactly: free, held, held with a
+        // queued waiter.
+        assert_eq!(reader_registration(), (false, false));
+        let node = LockNode::new();
+        kbd().state.ilock(&node).locked = true;
+        assert_eq!(reader_registration(), (true, false));
+        kbd().state.ilock(&node).head = core::ptr::dangling_mut();
+        assert_eq!(reader_registration(), (true, true));
+    }
 
     #[test]
     fn iprint_without_printlock() {

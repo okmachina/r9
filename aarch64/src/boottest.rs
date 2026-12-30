@@ -12,9 +12,11 @@ use crate::proc::Aarch64;
 use crate::swtch::{self, Label};
 use crate::vm;
 use aarch64_cpu::registers::{CNTV_CTL_EL0, CNTV_CVAL_EL0, CNTVCT_EL0, Readable, Writeable};
+use alloc::boxed::Box;
 use core::cell::SyncUnsafeCell;
 use core::hint::black_box;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use port::dat::UserRegs;
 use port::dat::{MMU, Perm, ProcArch, PutError, UserSegment};
@@ -704,24 +706,51 @@ fn test_user_processes() {
 
 /// Two processes read the console, the second while the first waits for a
 /// line: it waits its turn on the reader's QLock, rather than failing, and
-/// each reads one of the lines a timer types, as the UART's interrupt would,
-/// in the order they started.  The timer is long enough for both to wait:
-/// schedule runs them as soon as it starts, and each waits within a syscall,
-/// microseconds, so by 20 ms the first sleeps for a line and the second
-/// waits for its QLock.
+/// each reads one of the lines typed, as the UART's interrupt would, in
+/// QLock registration order.
+///
+/// The ordering is by actual registration, not start order (#327): only
+/// the first reader is readied, a polling timer readies the second once
+/// the first is observed holding the reader QLock, and the lines are
+/// typed only once the second is observed queued on it.  However long
+/// either reader is delayed, the input cannot overtake its registration,
+/// so the FIFO assertion below is deterministic; the old form readied
+/// both and typed after 20 ms, assuming the first had registered first.
 fn test_console_readers() {
-    static TYPE: Timer = Timer::new(Mode::Relative(Duration::from_millis(20)), |_| {
-        port::console::put_input(b"first\rsecond\r")
+    /// 0: waiting for the first reader to hold the QLock; 1: second
+    /// readied, waiting for it to queue; 2: lines typed.
+    static STAGE: AtomicUsize = AtomicUsize::new(0);
+    static SECOND: AtomicPtr<port::dat::Proc<Aarch64>> = AtomicPtr::new(ptr::null_mut());
+    static STEP: Timer = Timer::new(Mode::Periodic(Duration::from_millis(1)), |_| {
+        let (locked, queued) = port::console::reader_registration();
+        match STAGE.load(Ordering::SeqCst) {
+            0 if locked => {
+                STAGE.store(1, Ordering::SeqCst);
+                let second = SECOND.swap(ptr::null_mut(), Ordering::SeqCst);
+                assert!(!second.is_null(), "console readers test: second reader lost");
+                // SAFETY: second is the Box::into_raw of the second
+                // reader, stored before the timer was armed and taken
+                // exactly once, here.
+                port::proc::ready(unsafe { Box::from_raw(second) });
+            }
+            1 if queued => {
+                STAGE.store(2, Ordering::SeqCst);
+                port::console::put_input(b"first\rsecond\r");
+            }
+            _ => {}
+        }
     });
     let (used_before, _) = port::pagealloc::usage_bytes();
     let reader = || run_user(usertext!(usertest_readcons, usertest_readcons_end));
     let a = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
     let b = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
     let want = [(a.pid, b"first".to_vec()), (b.pid, b"second".to_vec())];
+    SECOND.store(Box::into_raw(b), Ordering::SeqCst);
     port::proc::ready(a);
-    port::proc::ready(b);
-    timer::add(&TYPE);
+    timer::add(&STEP);
     let exits = port::proc::schedule::<Aarch64>(None);
+    timer::remove(&STEP);
+    assert_eq!(STAGE.load(Ordering::SeqCst), 2, "console readers test: input never typed");
     assert_eq!(exits, want, "console readers test");
     assert_eq!(port::pagealloc::usage_bytes().0, used_before, "console readers test: leaked");
     println!("console readers test: ok");
