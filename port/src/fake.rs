@@ -128,8 +128,8 @@ pub(crate) fn user_mem() -> Box<Mem> {
 /// A `ProcMem` for the Fake, copying directly between the host memory at
 /// the VA and the buffer: the Fake's user memory is host memory whose
 /// address is the VA, and its kmap is unreachable, so the default
-/// `MemAccess` (translate + kmap) would panic in host tests.  The `pmmu`
-/// field holds a `u32` id for the Fake, ignored here: the Fake's PAGES map is
+/// `MemAccess` (translate + kmap) would panic in host tests.  The slot
+/// holds a `u32` id for the Fake, ignored here: the Fake's PAGES map is
 /// global, not per-pmmu, so this reaches the same pages whatever process
 /// the id names.
 struct FakeProcMem;
@@ -223,7 +223,9 @@ impl MMU for Fake {
         MAPPED.with(|m| m.borrow().iter().find(|&&(v, _, _)| v == base).map(|&(_, pa, _)| pa))
     }
 
-    fn proc_mem(_pmmu: &alloc::sync::Arc<u32>) -> alloc::sync::Arc<dyn ProcMem> {
+    fn proc_mem(
+        _pmmu: &alloc::sync::Arc<crate::dat::PmmuSlot<u32>>,
+    ) -> alloc::sync::Arc<dyn ProcMem> {
         alloc::sync::Arc::new(FakeProcMem)
     }
 
@@ -432,7 +434,7 @@ mod tests {
         // Three pages: read-write, read-only, then unmapped.
         let mem = user_mem();
         let base = mem.base();
-        let pmmu = alloc::sync::Arc::new(1u32);
+        let pmmu = alloc::sync::Arc::new(crate::dat::PmmuSlot::new(alloc::sync::Arc::new(1u32)));
         let pm = Fake::proc_mem(&pmmu);
 
         assert!(pm.write_mem(base, b"hello"));

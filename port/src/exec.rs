@@ -156,14 +156,16 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     // time, change its address space and segments.  Nothing refers to memory
     // through the old address space: what exec needs from it is copied in.
     unsafe {
-        let old = core::mem::replace(&mut (*up).pmmu, Arc::new(pmmu));
+        let old = (*up).pmmu.replace(Arc::new(pmmu));
         (*up).segments.clear();
         (*up).vm_regions.clear();
         (*up).bss = None;
         (*up).info.set_segments(Vec::new());
         (*up).info.set_bss(None);
-        A::switch(&(*up).pmmu);
-        if let Ok(old) = Arc::try_unwrap(old) {
+        (*up).pmmu.with(|space| A::switch(space)).expect("the new space");
+        if let Some(old) = old
+            && let Ok(old) = Arc::try_unwrap(old)
+        {
             A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
         }
     }
@@ -732,14 +734,14 @@ mod tests {
         Fake::set_up(core::ptr::null_mut());
         let node = crate::mcslock::LockNode::new();
         let mut child = Fake::run_queue().ilock(&node).pop().expect("the RFMEM child");
-        assert!(Arc::ptr_eq(&child.pmmu, &parent.pmmu), "shared before exec");
+        assert!(child.pmmu.same_space(&parent.pmmu), "shared before exec");
         assert_eq!(held().0, 1);
         assert!(child.info.address_space().is_some(), "a mem handle before exec");
 
         Fake::set_up(&mut *child);
         replace_pmmu::<Fake>(Fake::newpmmu().expect("a new address space"));
         Fake::set_up(core::ptr::null_mut());
-        assert!(!Arc::ptr_eq(&child.pmmu, &parent.pmmu), "detached by exec");
+        assert!(!child.pmmu.same_space(&parent.pmmu), "detached by exec");
         assert_eq!(held().0, 2, "the sibling keeps the old space");
         assert!(child.segments.is_empty() && child.vm_regions.is_empty() && child.bss.is_none());
         assert_eq!(parent.segments.len(), 1, "the sibling's metadata is untouched");

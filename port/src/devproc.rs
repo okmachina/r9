@@ -1416,9 +1416,11 @@ mod tests {
             range: VirtRange::new(base, base + n),
             perm: Perm::Data,
         }]);
-        // The Fake's handle ignores the pmmu field; its pages are the
+        // The Fake's handle ignores the slot; its pages are the
         // global user memory above.
-        info.set_address_space(<Fake as MMU>::proc_mem(&alloc::sync::Arc::new(0)));
+        info.set_address_space(<Fake as MMU>::proc_mem(&alloc::sync::Arc::new(
+            crate::dat::PmmuSlot::new(alloc::sync::Arc::new(0)),
+        )));
         base
     }
 

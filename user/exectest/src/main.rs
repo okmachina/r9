@@ -208,6 +208,9 @@ static REGION: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize
 static BREAK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// The pipe the parent-exit-first thread reports through.
 static REPORT_FD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
+/// The read end of the release pipe the grandparent writes only
+/// after wait() has reaped the orphan's parent.
+static RELEASE_FD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(-1);
 
 /// The RFMEM thread's own stack, distinct from the parent's.
 #[repr(align(16))]
@@ -281,16 +284,26 @@ fn layout_changes_refused(who: &'static str) {
     use core::sync::atomic::Ordering;
     let region = REGION.load(Ordering::SeqCst);
     let brk = BREAK.load(Ordering::SeqCst);
+    // Each call must fail with EINUSE exactly, not merely fail:
+    // a wrong error would mean the refusal came from somewhere
+    // else.  rerrstr reads the error without disturbing it, and
+    // allocates nothing.
+    fn einuse(result: impl Into<i64>) -> bool {
+        let mut err = [0; 64];
+        rerrstr(&mut err);
+        let n = err.iter().position(|&b| b == 0).unwrap_or(0);
+        result.into() < 0 && &err[..n] == b"device or object already in use"
+    }
     // SAFETY: each call is expected to fail and change nothing; the
     // ranges are the parent's reservation and break, and no live
     // reference points into them.
-    let refused = brk_(brk + 4096) < 0
-        && brk_(brk - 4096) < 0
-        && vmreserve(4096) < 0
-        && vmcommit(region + 4096, 4096) < 0
-        && unsafe { vmdecommit(region, 4096) } < 0
-        && unsafe { vmrelease(region, 8192) } < 0
-        && rfork(RFPROC | RFFDG) < 0;
+    let refused = einuse(brk_(brk + 4096) as i64)
+        && einuse(brk_(brk - 4096) as i64)
+        && einuse(vmreserve(4096) as i64)
+        && einuse(vmcommit(region + 4096, 4096))
+        && einuse(unsafe { vmdecommit(region, 4096) })
+        && einuse(unsafe { vmrelease(region, 8192) })
+        && einuse(rfork(RFPROC | RFFDG));
     if !refused {
         exits(who);
     }
@@ -345,18 +358,25 @@ extern "C" fn rfmem_thread(inherited_tp: u64) -> ! {
     exits("exectest: RFMEM thread exec");
 }
 
-/// The parent-exit-first thread: its parent exits and is reaped
-/// while it spins; the shared space must stay alive under it, and
+/// The parent-exit-first thread: it waits on the release pipe,
+/// which the grandparent writes only after wait() has reaped its
+/// parent, so by construction the parent is gone and reaped —
+/// not merely outrun — before it touches the shared space.  As
+/// the space's last owner its layout must be mutable again, and
 /// it reports through the pipe its parent inherited.
 extern "C" fn orphan_thread(_inherited_tp: u64) -> ! {
     use core::sync::atomic::Ordering;
-    // Each yield lets the parent run; it needs one dispatch to exit
-    // and be reaped, so after these it is certainly gone and this
-    // thread is the shared space's last owner.
-    for _ in 0..100 {
-        sleep(0);
+    let mut release = [0; 1];
+    if read(RELEASE_FD.load(Ordering::SeqCst), &mut release) != 1 || &release != b"g" {
+        exits("exectest: orphan thread release");
     }
-    let ok = SHARED.load(Ordering::SeqCst) == 7 && get_tp() == CHILD_TP;
+    // Sole owner now: a valid layout operation succeeds, where
+    // every one was refused EINUSE while the parent shared it.
+    let region = vmreserve(4096);
+    // SAFETY: the reservation was just made by this thread and
+    // nothing refers into it.
+    let mutable = region >= 0 && unsafe { vmrelease(region as usize, 4096) } == 0;
+    let ok = mutable && SHARED.load(Ordering::SeqCst) == 7 && get_tp() == CHILD_TP;
     if write(REPORT_FD.load(Ordering::SeqCst), if ok { b"y" } else { b"n" }) != 1 {
         exits("exectest: orphan thread report");
     }
@@ -423,13 +443,17 @@ fn rfmem_smoke() {
         exits("exectest: layout still immutable after RFMEM thread exec");
     }
 
-    // Parent exits first.  The pipe is made before the fork so the
-    // thread, which no one here can wait for, can report back.
+    // Parent exits first.  Both pipes are made before the fork:
+    // the report pipe so the thread, which no one here can wait
+    // for, can report back, and the release pipe so it cannot
+    // touch the shared space until we have reaped its parent.
     let mut fds = [0; 2];
-    if pipe(&mut fds) != 0 {
+    let mut release = [0; 2];
+    if pipe(&mut fds) != 0 || pipe(&mut release) != 0 {
         exits("exectest: pipe before orphan RFMEM");
     }
     REPORT_FD.store(fds[1], Ordering::SeqCst);
+    RELEASE_FD.store(release[0], Ordering::SeqCst);
     SHARED.store(7, Ordering::SeqCst);
     set_tp(PARENT_TP);
     let parent = fork();
@@ -446,7 +470,7 @@ fn rfmem_smoke() {
         exits("");
     }
     set_tp(0);
-    if close(fds[1]) != 0 {
+    if close(fds[1]) != 0 || close(release[0]) != 0 {
         exits("exectest: close report pipe");
     }
     let Some(w) = wait() else {
@@ -454,6 +478,10 @@ fn rfmem_smoke() {
     };
     if w.pid != parent || !w.msg().is_empty() {
         exits("exectest: orphan parent failed");
+    }
+    // The parent is reaped; only now may the orphan proceed.
+    if write(release[1], b"g") != 1 || close(release[1]) != 0 {
+        exits("exectest: orphan release");
     }
     let mut report = [0; 1];
     if read(fds[0], &mut report) != 1 || &report != b"y" {

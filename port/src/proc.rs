@@ -215,8 +215,8 @@ fn alloc<A: ProcArch>(
     egrp: Arc<crate::devenv::Egrp>,
     context: impl FnOnce(&A::KStack) -> A::Label,
 ) -> Result<Box<Proc<A>>, NewprocError> {
-    let pmmu = match pmmu {
-        Some(pmmu) => pmmu,
+    let space = match pmmu {
+        Some(space) => space,
         None => Arc::new(A::newpmmu().map_err(NewprocError::AddressSpace)?),
     };
     let kstack = match A::kstack_alloc() {
@@ -225,9 +225,9 @@ fn alloc<A: ProcArch>(
             // Release the address space only if this was its last
             // reference: a shared one still belongs to its other
             // processes.  Nothing has used a new one.
-            if let Ok(pmmu) = Arc::try_unwrap(pmmu) {
+            if let Ok(space) = Arc::try_unwrap(space) {
                 // SAFETY: nothing has used the new address space.
-                unsafe { A::release(pmmu, |_| {}) };
+                unsafe { A::release(space, |_| {}) };
             }
             return Err(NewprocError::KernelStack(err));
         }
@@ -244,7 +244,7 @@ fn alloc<A: ProcArch>(
     let p = Box::new(Proc {
         pid,
         start,
-        pmmu,
+        pmmu: Arc::new(crate::dat::PmmuSlot::new(space)),
         kstack,
         label,
         segments: Vec::new(),
@@ -272,7 +272,8 @@ fn alloc<A: ProcArch>(
     });
     // Its memory handle, for a device reaching it (its mem file), as
     // Plan 9's proc gives devproc the process's address space.  It
-    // points at the process's pmmu field, so it tracks an exec.
+    // holds the process's own slot, so it tracks an exec and fails
+    // closed once reaped, without owning the space itself.
     p.info.set_address_space(A::proc_mem(&p.pmmu));
     Ok(p)
 }
@@ -340,7 +341,7 @@ pub(crate) fn check_layout_mutable<A: ProcArch>() -> crate::Result<()> {
     assert!(!up.is_null(), "check_layout_mutable: no current process");
     // SAFETY: up is the running process, and only its own syscalls, one
     // at a time, replace its address space.
-    if Arc::strong_count(unsafe { &(*up).pmmu }) > 1 {
+    if unsafe { &(*up).pmmu }.is_shared() {
         return Err(EINUSE);
     }
     Ok(())
@@ -434,13 +435,21 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     mirror.extend_from_slice(&segments);
     let pgrp = child_namespace(parent, flags);
     let egrp = child_env(parent, flags);
-    let shared = (flags & RFMEM != 0).then(|| parent.pmmu.clone());
+    let shared =
+        (flags & RFMEM != 0).then(|| parent.pmmu.share().expect("a living parent's space"));
     let mut child =
         alloc::<A>(None, shared, fds, pgrp, egrp, |kstack| A::fork_context(&parent.kstack, kstack))
             .map_err(|_| ENOVMEM)?;
     if flags & RFMEM == 0
-        && let Err(err) =
-            copy_segments::<A>(&parent.segments, parent.bss, &parent.pmmu, &child.pmmu)
+        && let Err(err) = parent
+            .pmmu
+            .with(|parent_space| {
+                child.pmmu.with(|child_space| {
+                    copy_segments::<A>(&parent.segments, parent.bss, parent_space, child_space)
+                })
+            })
+            .flatten()
+            .expect("living processes' spaces")
     {
         // SAFETY: the child has never run, and its address space isn't
         // switched in.
@@ -525,7 +534,7 @@ fn dispatch<A: ProcArch>(mut p: Box<Proc<A>>) -> Option<Box<Proc<A>>> {
     p.quantum_end = timer::ticks() + QUANTUM;
     // SAFETY: nothing here refers to memory through the address space being
     // replaced.
-    unsafe { A::switch(&p.pmmu) };
+    p.pmmu.with(|space| unsafe { A::switch(space) }).expect("a living process's space");
     // The kernel doesn't use the FP/SIMD registers, so they hold a process's
     // own until the scheduler loads the next one's.
     A::fp_restore(&p.fp);
@@ -1107,11 +1116,17 @@ extern "C" fn proc_start<A: ProcArch>() -> ! {
 pub(crate) unsafe fn reap<A: ProcArch>(p: Proc<A>) -> Vec<u8> {
     let Proc { pid, pmmu, kstack, exit_status, .. } = p;
     crate::proctab::unregister(pid);
+    // Clear the slot first: any mem handle still naming this
+    // process fails closed from here, never reaching the space
+    // being released or a sibling's.
+    let space = pmmu.clear();
     // SAFETY: the caller guarantees nothing uses the address space or the
     // stack.
     unsafe {
-        if let Ok(pmmu) = Arc::try_unwrap(pmmu) {
-            A::release(pmmu, |pa| free_physpage(pa).expect("reap: couldn't free a process page"));
+        if let Some(space) = space
+            && let Ok(space) = Arc::try_unwrap(space)
+        {
+            A::release(space, |pa| free_physpage(pa).expect("reap: couldn't free a process page"));
         }
         A::kstack_free(kstack);
     }
@@ -1560,7 +1575,7 @@ mod tests {
         let pid = rfork_from(&mut p, RFPROC | RFFDG | RFMEM).expect("rfork RFMEM");
         let child = next().expect("the child, ready");
         assert_eq!(child.pid, pid);
-        assert!(Arc::ptr_eq(&child.pmmu, &p.pmmu), "the same address space");
+        assert!(child.pmmu.same_space(&p.pmmu), "the same address space");
         assert_eq!(held().0, 1, "one address space for both");
         // Reaping the child must not release the shared space: the
         // parent still runs in it.
@@ -1570,7 +1585,7 @@ mod tests {
         // Without RFMEM the child gets its own space, as before.
         rfork_from(&mut p, RFPROC).expect("rfork copy");
         let copy = next().expect("the copying child");
-        assert!(!Arc::ptr_eq(&copy.pmmu, &p.pmmu), "its own address space");
+        assert!(!copy.pmmu.same_space(&p.pmmu), "its own address space");
         assert_eq!(held().0, 2);
         reap_all([copy, p]);
         assert_eq!(held(), (0, 0), "the last reference releases each space");
@@ -1640,7 +1655,7 @@ mod tests {
         // immutable layout.
         rfork_from(&mut p, RFPROC | RFMEM).expect("a second RFMEM child");
         let second = next().expect("the second child");
-        assert!(Arc::ptr_eq(&second.pmmu, &p.pmmu));
+        assert!(second.pmmu.same_space(&p.pmmu));
         // SAFETY: nothing runs in the fake child.
         unsafe { reap(*second) };
 

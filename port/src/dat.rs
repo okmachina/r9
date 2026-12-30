@@ -88,13 +88,13 @@ where
     fn translate(pmmu: &Self::Pmmu, va: usize) -> Option<PhysAddr>;
 
     /// A handle to the memory of the address space in `pmmu`, a
-    /// process's `pmmu` field, as a device reaches another process's
-    /// address space.  The default is the generic `MemAccess`, which
-    /// reads and writes page by page through `translate` and `kmap`;
-    /// an architecture whose `kmap` can't reach another address
-    /// space's pages (the host test one) overrides it with a direct
-    /// copy.
-    fn proc_mem(pmmu: &alloc::sync::Arc<Self::Pmmu>) -> alloc::sync::Arc<dyn ProcMem>
+    /// process's own `PmmuSlot`, as a device reaches another
+    /// process's address space.  The default is the generic
+    /// `MemAccess`, which reads and writes page by page through
+    /// `translate` and `kmap`; an architecture whose `kmap` can't
+    /// reach another address space's pages (the host test one)
+    /// overrides it with a direct copy.
+    fn proc_mem(pmmu: &alloc::sync::Arc<PmmuSlot<Self::Pmmu>>) -> alloc::sync::Arc<dyn ProcMem>
     where
         Self: Sized,
     {
@@ -225,6 +225,77 @@ pub enum State {
     Exited,
 }
 
+/// One process's current address space, behind a lock: the slot is
+/// the process's own even when the space inside it is shared with
+/// RFMEM siblings (each sibling has its own slot holding a clone of
+/// the same `Arc`), so an exec replaces only this process's slot
+/// contents and detaches it, and reaping clears the slot.  A
+/// `MemAccess` handle clones the slot's `Arc` — never the inner
+/// space's, so holding a handle adds no address-space ownership —
+/// and reads the current space under the lock on each use, so it
+/// tracks an exec and fails closed once the process is reaped.
+/// Holding a raw pointer to a process's `Arc` field instead would
+/// be unsound: replacing the field invalidates a pointer derived
+/// from a shared reference to it (Miri, both borrow models), even
+/// though the field's address is stable.
+pub struct PmmuSlot<P> {
+    space: Lock<Option<Arc<P>>>,
+}
+
+impl<P> PmmuSlot<P> {
+    pub fn new(space: Arc<P>) -> Self {
+        PmmuSlot { space: Lock::new("pmmu", Some(space)) }
+    }
+
+    /// Run `f` on the current space, or None once the slot is
+    /// cleared (the process reaped).  The lock is held throughout,
+    /// so an exec or reap can't swap the space mid-use, and no
+    /// inner `Arc` clone is made.
+    pub fn with<R>(&self, f: impl FnOnce(&P) -> R) -> Option<R> {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).as_ref().map(|space| f(space))
+    }
+
+    /// A clone of the inner space's `Arc`, for an RFMEM child to
+    /// put in a slot of its own.  None once cleared.
+    pub fn share(&self) -> Option<Arc<P>> {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).clone()
+    }
+
+    /// Whether another slot (an RFMEM sibling's) holds the same
+    /// space.
+    pub fn same_space(&self, other: &Self) -> bool {
+        match (self.share(), other.share()) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b),
+            _ => false,
+        }
+    }
+
+    /// Whether the space is shared with an RFMEM sibling: more
+    /// than one strong reference, and the only clones are
+    /// siblings' slots (handles clone the slot, not the space).
+    pub fn is_shared(&self) -> bool {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).as_ref().is_some_and(|space| Arc::strong_count(space) > 1)
+    }
+
+    /// Put `space` in the slot (exec), returning the old space for
+    /// the caller to release if it was the last reference.
+    pub fn replace(&self, space: Arc<P>) -> Option<Arc<P>> {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).replace(space)
+    }
+
+    /// Empty the slot (reap), returning the space for the caller
+    /// to release if it was the last reference.  Handles made
+    /// from this slot fail closed from here on.
+    pub fn clear(&self) -> Option<Arc<P>> {
+        let node = crate::mcslock::LockNode::new();
+        self.space.lock(&node).take()
+    }
+}
+
 /// A process's memory, as a device reaches another process's address space
 /// (its mem file), without switching to that process.  Reading or writing
 /// outside the process's segments is the caller's to refuse.
@@ -242,38 +313,27 @@ pub trait ProcMem: Send + Sync {
 /// A `ProcMem` for an MMU, reading and writing page by page through
 /// `translate` and `kmap`, as Plan 9's procctlmemio does through fixfault.
 ///
-/// It holds a pointer to the process's `pmmu` field — the `Arc`
-/// itself, not the address space inside it — so it tracks an exec,
-/// which replaces the field's `Arc` and detaches an RFMEM sibling
-/// into keeping the old space: the handle then names the new image,
-/// never the freed allocation or the sibling's memory.  That is
-/// safe only while the target process is alive and can't be reaped:
-/// it is used within one non-blocking syscall, and on one CPU a
-/// syscall runs to completion before another process runs, so the
-/// target can't change mid-use, and devproc refuses a process that
-/// has exited or left the table before reaching it.  It must never
-/// be held across a sleep, and it must never outlive the target.
+/// It holds the process's own `PmmuSlot`, so it tracks an exec,
+/// which replaces the slot's contents and detaches an RFMEM
+/// sibling into keeping the old space: the handle then names the
+/// new image, never the freed allocation or the sibling's memory,
+/// and once the process is reaped and the slot cleared it fails
+/// closed.  See `PmmuSlot` for why the slot, not a pointer to a
+/// process field.
 pub struct MemAccess<M: MMU> {
-    pmmu: *const Arc<M::Pmmu>,
+    pmmu: Arc<PmmuSlot<M::Pmmu>>,
 }
 
 impl<M: MMU> MemAccess<M> {
-    /// A handle to the address space in the field at `pmmu`.  See the
-    /// struct's doc for the safety rule.
-    pub fn new(pmmu: *const Arc<M::Pmmu>) -> Self {
-        MemAccess { pmmu }
+    /// A handle to the address space in `pmmu`, a process's slot.
+    pub fn new(pmmu: &Arc<PmmuSlot<M::Pmmu>>) -> Self {
+        MemAccess { pmmu: pmmu.clone() }
     }
 
     fn translate(&self, va: usize) -> Option<PhysAddr> {
-        // SAFETY: the caller upholds the struct's rule, so the field
-        // is alive and can't be replaced while this runs; the Arc it
-        // holds now is the process's current address space.
-        M::translate(unsafe { &**self.pmmu }, va)
+        self.pmmu.with(|space| M::translate(space, va)).flatten()
     }
 }
-
-unsafe impl<M: MMU> Send for MemAccess<M> {}
-unsafe impl<M: MMU> Sync for MemAccess<M> {}
 
 impl<M: MMU> ProcMem for MemAccess<M> {
     fn read_mem(&self, addr: usize, buf: &mut [u8]) -> bool {
@@ -332,10 +392,12 @@ pub struct Proc<A: ProcArch> {
     /// None for a forked process, which starts in its parent's rfork, as
     /// Plan 9's kpfun is only a kernel process's.
     pub(crate) start: Option<fn()>,
-    /// Its address space, reference-counted: an RFMEM child shares the
-    /// parent's exact page-table root, so the root and its leaf pages are
-    /// released only when the last process sharing them reaps or execs.
-    pub(crate) pmmu: Arc<A::Pmmu>,
+    /// Its address space, in a slot of its own: an RFMEM child
+    /// shares the parent's exact page-table root (the same inner
+    /// `Arc` in a new slot), so the root and its leaf pages are
+    /// released only when the last process sharing them reaps or
+    /// execs.  See `PmmuSlot`.
+    pub(crate) pmmu: Arc<PmmuSlot<A::Pmmu>>,
     pub(crate) kstack: A::KStack,
     pub(crate) label: A::Label,
     /// Its text, rodata, data and stack, as Plan 9's seg[]: every page of
@@ -673,30 +735,43 @@ mod tests {
 
     #[test]
     fn mem_handle_tracks_exec_replacing_the_address_space() {
-        // A process's pmmu field, and the /proc mem handle made from
-        // it when the process was created.
-        let mut field = Arc::new(1u8);
-        let mem = Spaces::proc_mem(&field);
+        // A process's slot, and the /proc mem handle made from it
+        // when the process was created.  The handle clones the
+        // slot, not the space, so it adds no ownership: the
+        // space's strong count is the slot's alone.
+        let slot = Arc::new(PmmuSlot::new(Arc::new(1u8)));
+        let mem = Spaces::proc_mem(&slot);
+        assert!(!slot.is_shared(), "a handle is not an owner");
         let mut buf = [0; 1];
         assert!(mem.read_mem(0x10000, &mut buf));
         assert_eq!(buf, [1], "the space it was made for");
 
-        // An RFMEM sibling shares the space; then the process execs,
-        // replacing the field's Arc and detaching.  The handle must
-        // name the new image, not the sibling's (still live) space.
-        let sibling = field.clone();
-        field = Arc::new(2u8);
-        assert_eq!(*field, 2);
+        // An RFMEM sibling shares the space through a slot of its
+        // own; then the process execs, replacing its slot's
+        // contents and detaching.  The handle must name the new
+        // image, not the sibling's (still live) space, and the
+        // sibling's slot still names the old one.
+        let sibling = PmmuSlot::new(slot.share().expect("a space to share"));
+        assert!(slot.same_space(&sibling) && slot.is_shared());
+        let old = slot.replace(Arc::new(2u8)).expect("the old space");
+        assert_eq!(*old, 1);
+        assert!(!slot.same_space(&sibling) && !slot.is_shared());
         assert!(mem.read_mem(0x10000, &mut buf));
         assert_eq!(buf, [2], "after exec, the new space, not the sibling's");
+        drop(old);
         drop(sibling);
 
-        // Exec again with no sibling: the old Arc is freed, and the
-        // handle must not dangle into its allocation.
-        field = Arc::new(3u8);
-        assert_eq!(*field, 3);
+        // Exec again with no sibling: the old space is freed, and
+        // the handle must not dangle into its allocation.
+        drop(slot.replace(Arc::new(3u8)));
         assert!(mem.read_mem(0x10000, &mut buf));
         assert_eq!(buf, [3], "after exec freed the old space");
         assert!(mem.write_mem(0x10000, b"x"));
+
+        // Reaped: the slot is cleared and the handle fails closed
+        // rather than naming freed or reused memory.
+        drop(slot.clear());
+        assert!(!mem.read_mem(0x10000, &mut buf), "reaped: no space");
+        assert!(!mem.write_mem(0x10000, b"x"), "reaped: no space");
     }
 }
