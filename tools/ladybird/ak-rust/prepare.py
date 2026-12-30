@@ -48,12 +48,12 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibIPC/Rust", "Libraries/LibIPC/Rust/macros", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibIPC/Rust", "Libraries/LibIPC/Rust/macros", "Libraries/LibCompositing/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -81,6 +81,7 @@ libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", featur
 libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
 # Upstream LibGfx numeric/filter/PNG native closure and separate decode path.
 libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
+libcompositing_rust = {{ path = "../Libraries/LibCompositing/Rust" }}
 libipc_rust = {{ path = "../Libraries/LibIPC/Rust", default-features = false, features = ["r9-data-only"] }}
 png = "=0.18.1"
 icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
@@ -491,6 +492,134 @@ original_build = (gfx / "build.rs").read_text()
 assert original_build.count('ladybird_build_support::generate_crate_ffi_header("RustFFI.h");') == 1
 (gfx / "build.rs").write_text(original_build.split("use std::env;")[0] +
     'fn main() {\n    ladybird_build_support::generate_crate_ffi_header("RustFFI.h");\n}\n')
+
+# Genuine LibCompositing tape/data-only slice. Keep the actual builder,
+# command records, chunks and validation algorithms; omit the compositor
+# runtime, fonts, media, host IPC, WebGL, and generated C++ API until those
+# prerequisites are real. The root manifest explicitly disables build.rs:
+# its WebGL/FFI generators are not needed by the pure Rust data proof.
+compositing = source / "Libraries/LibCompositing/Rust"
+compositing_manifest = (compositing / "Cargo.toml").read_text()
+assert 'name = "libcompositing_rust"' in compositing_manifest and 'foldhash = "0.2"' in compositing_manifest
+(compositing / "Cargo.toml").write_text(compositing_manifest.split("[lib]")[0] + """build = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+ak = { path = "../../../AK/Rust" }
+foldhash = { version = "0.2", default-features = false }
+libgfx_rust = { path = "../../LibGfx/Rust", default-features = false }
+libipc_rust = { path = "../../LibIPC/Rust", default-features = false, features = ["r9-data-only"] }
+zerocopy = { version = "0.8", features = ["derive"] }
+
+[lints]
+workspace = true
+""")
+comp_root = compositing / "src/lib.rs"
+comp_original = comp_root.read_text()
+assert comp_original.count("pub mod display_list;") == 1
+comp_root.write_text(comp_original.split("// The unit tests")[0] +
+    '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
+    + "pub mod css_pixels;\npub mod display_list;\npub mod fast_hash;\n")
+display_root = compositing / "src/display_list/mod.rs"
+display_original = display_root.read_text()
+assert display_original.count("pub mod validate;") == 1
+display_root.write_text(display_original.split("pub mod animated_transform_spaces;")[0] +
+    ''.join(f"pub mod {module};\n" for module in ("builder", "chunks", "commands", "nested_records", "placement", "record_fields", "tape", "validate")) +
+    "pub use zerocopy::{Immutable, IntoBytes};\n")
+# The real builder uses only this original placement extent helper.
+# Extract precisely checked original bodies, not a stand-in placement
+# engine or fake visual context. The other placement modules stay absent.
+placement = compositing / "src/display_list/placement.rs"
+placement_source = placement.read_text()
+extent_start = "const LARGEST_DEVICE_PIXEL_RATIO_EXTENTS_COVER_PAGES_AT: f32"
+extent_end = "/// What the anchor of a space is"
+helper_start = "pub(crate) fn enclosing_int_rect_within_extent_limit(rect: FloatRect) -> IntRect {"
+helper_end = "// The space anchored at `anchor`"
+for boundary in (extent_start, extent_end, helper_start, helper_end):
+    assert placement_source.count(boundary) == 1, boundary
+placement.write_text(placement_source.split("//! Where the content")[0] +
+    "use libgfx_rust::{FloatRect, IntRect, enclosing_int_rect};\n" +
+    placement_source[placement_source.index(extent_start):placement_source.index(extent_end)] +
+    placement_source[placement_source.index(helper_start):placement_source.index(helper_end)])
+# The record's glyph wire layout remains genuine; exclude only the
+# conversion from the unported shaped-text runtime, which is not needed
+# to build/validate a non-text tape.
+commands = compositing / "src/display_list/commands.rs"
+commands_text = commands.read_text()
+glyph_conversion = """impl From<text_layout::PlacedGlyph> for DisplayListGlyph {
+    fn from(placed: text_layout::PlacedGlyph) -> Self {
+        Self {
+            position: FloatPoint {
+                x: placed.x,
+                y: placed.y,
+            },
+            glyph_id: u32::from(placed.glyph.glyph_id),
+        }
+    }
+}
+
+"""
+replace(commands, glyph_conversion, "")
+# The pinned source predates this native nightly's
+# clippy::unnecessary_as_slice lint. Retain upstream clone semantics
+# (no algorithm change) with the direct Vec to_vec spelling.
+replace(compositing / "src/display_list/builder.rs",
+        "Chunk::named(self.bytes.as_slice().to_vec(), self.runs.as_slice().to_vec())",
+        "Chunk::named(self.bytes.to_vec(), self.runs.to_vec())")
+validator = compositing / "src/display_list/validate.rs"
+replace(validator, "use libgfx_rust::filter::Filter;", "use libgfx_rust::filter::Filter;\nuse libgfx_rust::path::Path;")
+replace(validator, "const RUN_SIZE: usize = size_of::<DisplayListCommandRun>();", """const RUN_SIZE: usize = size_of::<DisplayListCommandRun>();
+// Native admission limits before allocation, not a raster work budget.
+const R9_TAPE_BYTES: usize = 256 * 1024;
+const R9_RUN_BYTES: usize = 64 * 1024;
+const R9_COMMANDS: usize = 4096;
+const R9_PENDING_STREAMS: usize = 1024;""")
+replace(validator, "    // A span that is empty or holds a serialized filter graph", """    // Native path spans use the strict decoder, not the legacy
+    // malformed-to-empty path fallback in the renderer.
+    fn path(self, span: DisplayListDataSpan) -> Result<(), ValidationError> {
+        let bytes = self.span(span)?;
+        if !bytes.is_empty() && Path::try_from_serialized_bytes(bytes).is_none() {
+            return Err("Display list command has a malformed path");
+        }
+        Ok(())
+    }
+
+    // A span that is empty or holds a serialized filter graph""")
+# The real validator previously checked only that serialized path
+# spans lay within the payload; explicitly validate data before use.
+validator_text = validator.read_text()
+for field, count in (("path_data", 6), ("shape_path_data", 1), ("spread_shadow_shape_path_data", 1)):
+    old_call = f"p.span(command.{field})?"
+    assert validator_text.count(old_call) == count, (field, validator_text.count(old_call))
+    validator_text = validator_text.replace(old_call, f"p.path(command.{field})?")
+validator.write_text(validator_text)
+replace(validator, "p.span(read_command::<Canvas2DClipPath>(p.bytes).path_data)?;",
+        "p.path(read_command::<Canvas2DClipPath>(p.bytes).path_data)?;")
+replace(validator, "payload.span(clip.path_data)?;", "payload.path(clip.path_data)?;")
+replace(validator, "    mut summary: Option<&mut RunSummary>,", "    mut summary: Option<&mut RunSummary>,\n    commands_left: &mut usize,")
+replace(validator, "    while offset < records.len() {", """    while offset < records.len() {
+        if *commands_left == 0 {
+            return Err("Display list native command budget exceeded");
+        }
+        *commands_left -= 1;""")
+replace(validator, "            pending.push(&payload.bytes[start..start + size]);", """            if pending.len() >= R9_PENDING_STREAMS {
+                return Err("Display list native nested stream budget exceeded");
+            }
+            pending.push(&payload.bytes[start..start + size]);""")
+validator_text = validator.read_text()
+old_tape = "    if !tape.len().is_multiple_of(COMMAND_ALIGNMENT) || u32::try_from(tape.len()).is_err() {"
+assert validator_text.count(old_tape) == 2
+validator.write_text(validator_text.replace(old_tape, "    if tape.len() > R9_TAPE_BYTES || !tape.len().is_multiple_of(COMMAND_ALIGNMENT) || u32::try_from(tape.len()).is_err() {"))
+replace(validator, "    if !run_bytes.len().is_multiple_of(RUN_SIZE) {",
+        "    if run_bytes.len() > R9_RUN_BYTES || !run_bytes.len().is_multiple_of(RUN_SIZE) {")
+replace(validator, "    let mut next_offset = 0;", "    let mut next_offset = 0;\n    let mut commands_left = R9_COMMANDS;")
+replace(validator, "            Some(&mut summary),", "            Some(&mut summary),\n            &mut commands_left,")
+replace(validator, "validate_records(records, TapeKind::RecordsNestedInDisplayListRecord, &mut pending, None)?;",
+        "validate_records(records, TapeKind::RecordsNestedInDisplayListRecord, &mut pending, None, &mut commands_left)?;")
+replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending, None)?;",
+        "    let mut commands_left = R9_COMMANDS;\n    validate_records(tape, TapeKind::Canvas2D, &mut pending, None, &mut commands_left)?;")
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)

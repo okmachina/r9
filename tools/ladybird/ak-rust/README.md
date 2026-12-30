@@ -613,3 +613,44 @@ before stdipc exits. No new IPC transport, layout, painting, or rendered
 screen claim; native services continue to use JetStream-backed 9P files
 and private namespaces. The existing native guest PNG baseline remains
 the CI artifact.
+
+## Actual LibCompositing display-list tape builder and validator (#274)
+
+The native Rust scratch manifest selects the pinned actual
+`LibCompositing/Rust` data-only modules: CSSPixels arithmetic,
+fast_hash, display-list builder, commands, tape, chunks, nested
+records, record-fields and validation. Real foldhash 0.2 uses its
+no-std configuration (not a substitute hasher); the other upstream
+runtime/host transport, WebGL/FFI generator, fonts and media are not
+built. The placement extent helper is isolated by checked extraction
+of the exact pinned constant and function bodies. The commands
+overlay removes only the unported shaped glyph conversion method;
+the glyph command data layouts remain genuine and no text rendering
+is implemented. The builder changes only a redundant as_slice spelling
+for the newer native Clippy; clone semantics unchanged. Other selected tape algorithm sources are compared
+byte-for-byte with the verified archive.
+
+The native data admission overlay retains the upstream structural
+validator and limits tape bytes (256 KiB), run table bytes (64 KiB),
+record work (4096 total across nested streams), and pending nested
+streams (1024). Strict native Path decoding validates each nonempty
+serialized path span rather than accepting malformed data through
+the legacy empty-path rendering fallback. The original filter validator
+passes the bounded filter span itself to actual Filter::deserialize,
+not the complete enclosing decoder. Actual command/record layout,
+builder, run summary and chunk hash logic remain upstream. Chunk hashes
+are noncryptographic cache identifiers, not authorization, integrity
+proofs, or a substitute for 9P names.
+
+Native std smoke proves independent FillRect record and run table
+goldens, actual builder/validator valid Path and isolated group/filter
+data, malformed header/tag/bool, truncated tape/run, run-summary
+mismatch, bad path/filter bytes, overlapping nested spans, and
+oversized tape/run/command budget rejection. This is a data-structure
+validation and builder prerequisite, not full untrusted raster work
+validation. Resource ownership/reference semantics, stroke/curve
+work limits, actual replay, font shaping, visual context, Skia
+rasterizer and native 9P compositor are separate requirements.
+No new transport or fabricated rendered images; guest Bitmap PNG
+baseline stays a CI artifact. Both native lanes assert the exact tape
+marker before stdak exits.

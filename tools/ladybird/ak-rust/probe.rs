@@ -10,6 +10,8 @@ use r9_native as _;
 mod compress_probe;
 #[path = "css-probe.rs"]
 mod css_probe;
+#[path = "display-list-probe.rs"]
+mod display_list_probe;
 #[path = "gc-probe.rs"]
 mod gc_probe;
 #[path = "getrandom-r9.rs"]
@@ -175,6 +177,7 @@ fn main() {
     gfx_geometry_probe::geometry_fixture();
     gfx_filter_probe::filter_fixture();
     gfx_path_probe::path_fixture();
+    display_list_probe::tape_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
