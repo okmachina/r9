@@ -1019,5 +1019,110 @@ pub(crate) fn run_cascade_fixture() {
         }
         drop(later);
     }
+    {
+        // Real parsed DOM identities and retained computed CSS values form
+        // fixture rows, while allocation/publication is the original CowColumn.
+        use crate::cow_column::CowColumn;
+        use crate::css::computed_value_types::ComputedSize;
+        use libcompositing_rust::node_slot_id::NodeSlotId;
+        use libweb_css_parser::css::{css_pixels::CssPixels, style_value::RetainedStyleValueData};
+
+        #[derive(Clone, PartialEq)]
+        struct Row {
+            slot: NodeSlotId,
+            dom_node: usize,
+            width: ComputedSize,
+        }
+
+        let retained = |id: &str, index: u32, generation: u8| {
+            let source = RetainedStyleValueData::from_arc(winner(id, &basic, width).unwrap());
+            Row {
+                slot: NodeSlotId::new(index, generation),
+                dom_node: node_for(id),
+                width: ComputedSize::from_data(&source),
+            }
+        };
+        let px = CssPixels::from_integer;
+        let first = retained("main", 3, 1);
+        let far = retained("other", 257, 1);
+        assert_ne!(first.dom_node, far.dom_node);
+        assert_eq!(first.slot.slot_index(), 3);
+        assert_eq!(far.slot.slot_index(), 257);
+        assert_eq!(first.slot.generation(), 1);
+        assert!(NodeSlotId::default().is_invalid());
+
+        // Cross a 64-chunk group boundary with just two stored chunks.
+        let mut column = CowColumn::<Option<Row>, 4>::default();
+        column.grow_to(258);
+        assert_eq!(column.len(), 260);
+        assert_eq!(column.stored_chunk_count(), 0);
+        assert!(column.get(256).unwrap().is_none());
+        assert!(column.get(260).is_none());
+        assert_eq!(column.set(3, Some(first.clone())), Some(()));
+        assert_eq!(column.set(257, Some(far.clone())), Some(()));
+        assert_eq!(column.stored_chunk_count(), 2);
+        let published = column.publish();
+        let clone = published.clone();
+        assert_eq!(published.slot_capacity(), 260);
+        assert!(published.is_same_generation_as(&clone));
+        assert_eq!(published.get(3).unwrap().as_ref().unwrap().width.to_px(px(200)), px(31));
+        assert_eq!(published.get(257).unwrap().as_ref().unwrap().width.to_px(px(200)), px(20));
+
+        // An equal write and a read-only guard must not copy a shared chunk.
+        let version = column.version();
+        assert_eq!(column.set(3, Some(first.clone())), Some(()));
+        assert!(column.row_mut(3).unwrap().as_ref().unwrap() == &first);
+        assert_eq!(column.version(), version);
+        assert!(column.publish().is_same_generation_as(&published));
+
+        // A fork and a publication stay independent after updates to each.
+        let mut fork = column.clone();
+        let reused = retained("other", 3, 2);
+        *column.row_mut(3).unwrap() = Some(reused.clone());
+        assert!(column.version() > version);
+        let next = column.publish();
+        assert!(!next.is_same_generation_as(&published));
+        let valid =
+            |row: &Option<Row>, slot: NodeSlotId| row.as_ref().is_some_and(|row| row.slot == slot);
+        assert!(valid(published.get(3).unwrap(), first.slot));
+        assert!(!valid(next.get(3).unwrap(), first.slot));
+        assert!(valid(next.get(3).unwrap(), reused.slot));
+        assert_eq!(next.get(3).unwrap().as_ref().unwrap().dom_node, far.dom_node);
+        assert_eq!(next.get(3).unwrap().as_ref().unwrap().width.to_px(px(200)), px(20));
+        assert!(valid(fork.get(3).unwrap(), first.slot));
+
+        // Reset and release the old far chunk in just the fork. A writer
+        // crossing a group grows independently, including default rows.
+        assert_eq!(fork.set(257, None), Some(()));
+        fork.release_chunk_if_default(64);
+        assert_eq!(fork.stored_chunk_count(), 1);
+        {
+            let mut writer = fork.writer();
+            writer.set(516, Some(retained("other", 516, 1)));
+            assert!(writer.get(515).unwrap().is_none());
+        }
+        let forked = fork.publish();
+        assert_eq!(forked.slot_capacity(), 520);
+        assert!(forked.get(257).unwrap().is_none());
+        assert!(valid(forked.get(516).unwrap(), NodeSlotId::new(516, 1)));
+        assert!(next.get(516).is_none());
+        assert!(valid(next.get(257).unwrap(), far.slot));
+
+        // Upstream HeapSizer counts identical shared storage only once.
+        let mut sizer = crate::heap_size::HeapSizer::default();
+        assert!(published.heap_size(&mut sizer, |_, _| 0) > 0);
+        assert_eq!(clone.heap_size(&mut sizer, |_, _| 0), 0);
+        assert!(next.heap_size(&mut sizer, |_, _| 0) > 0);
+        drop(column);
+        drop(fork);
+        drop(first);
+        drop(far);
+        drop(reused);
+        assert_eq!(published.get(3).unwrap().as_ref().unwrap().width.to_px(px(200)), px(31));
+        assert_eq!(next.get(3).unwrap().as_ref().unwrap().width.to_px(px(200)), px(20));
+        println!(
+            "r9 actual layout column: slot generations, retained sizing and snapshot isolation ok"
+        );
+    }
     assert!(parser.finish().0 > 4);
 }

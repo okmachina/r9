@@ -1656,3 +1656,17 @@ are dropped. No complete StyleGroups set, group value cache/untold
 typed-value publication, anonymous or inherited style logic, full DOM
 tree, or formatting context is claimed. This slice is nonvisual; the
 preceding real CSS-paint and layout images remain mandatory and unchanged.
+
+### Retained layout-column generations (#351)
+
+The actual pinned LibWeb `cow_column.rs` is staged byte-for-byte
+and compiled with the existing upstream LibWeb CSS parser heap-size
+implementation and LibCompositing `NodeSlotId`. Native seeded guest
+rows carry actual parsed DOM identities and retained computed CSS
+sizing values. The regression asserts sparse/default chunks,
+multi-group growth, unchanged writes, published and forked generation
+isolation, generation-tagged slot reuse, default-chunk release and
+heap-accounting deduplication; retained values remain readable after
+the live columns and source references are dropped. Slot placement
+and reuse are fixture inputs, not a full arena or document layout.
+No IPC or visual changes; the existing screenshot suite is preserved.
