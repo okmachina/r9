@@ -1999,6 +1999,13 @@ impl SmokeStep {
             Some("actual LibWeb HTML tokenizer guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual LibWeb HTML tree construction: upstream foster/text/sibling cases, insertion modes, adoption agency, active formatting, quirks, template/shadow, foreign content ok (native DOM host fixture, no script/layout)",
+                "stdak: exited",
+            )
+        {
+            Some("actual LibWeb HTML tree construction guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual LibWeb CSS lexer: preprocessing, escaped identifiers, dimensions, percentages, hash, string, URL, malformed tokens and Infra whitespace ok",
                 "stdak: exited",
             )
@@ -2296,6 +2303,9 @@ impl SmokeStep {
                     );
                     println!(
                         "actual LibWeb HTML tokenizer guest smoke: ok (standalone names, no DOM)"
+                    );
+                    println!(
+                        "actual LibWeb HTML tree construction guest smoke: ok (native DOM host fixture; no script, style or layout)"
                     );
                     println!(
                         "actual LibWeb CSS lexer guest smoke: ok (tokens, preprocessing, real Infra helpers; no style computation)"

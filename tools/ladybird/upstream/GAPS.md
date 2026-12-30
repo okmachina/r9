@@ -1252,3 +1252,38 @@ original; external descriptor transfer is excluded, and the painter
 does not admit images, text, layers or filters. Full page layout,
 arbitrary display-list replay, native 9P frame resource/authority
 and interactive browser still outstanding.
+
+## Actual LibWeb HTML tree construction + native DOM host fixture (#317)
+
+The pinned upstream Rust tree builder
+(`Libraries/LibWeb/HTML/Parser/Rust/src/parser.rs`, already compiled in
+the native std lane since #227 but never driven) now runs in the
+aarch64 guest: incremental UTF-16 through the real tokenizer into the
+real tree builder, against a native DOM host fixture implementing the
+actual `TreeHost` contract. The fixture owns every node in an arena
+with explicit lifetime (boxed nodes, address-validated on each host
+call, freed at teardown after the parser drops), and records parent/
+children/sibling order, element namespace and attributes (including
+attribute namespaces), text/comment/doctype nodes, template contents
+and declarative shadow roots. Expectations for the foster-parenting,
+flat-sibling and text-merging cases are upstream `parser/tests.rs` at
+the pin for the same inputs (all four upstream tests are run, adapted
+to the fixture; none omitted); insertion modes, adoption agency,
+active formatting reconstruction, quirks/limited-quirks, template,
+shadow-root and foreign-content shapes are the HTML standard's
+results for their inputs. One counted scratch overlay: the parser's
+insertion-target redirection map keys only internal `TreeNode`
+identities, so it uses `BTreeMap` instead of std `HashMap`, whose
+`RandomState` correctly fails closed on an unseeded boot (the visual
+context FastMap precedent); algorithms unchanged. Upstream is already
+Rust, so there is no translate-vs-vendor question for this slice; the
+C++ `HTMLParser.cpp` shell is not ported.
+
+The fixture is not production WebContent and not a DOM: nodes are
+arena records, not LibGC cells, and there are no IDL bindings, no
+script execution (pending script/meta stops are recorded and parsing
+resumes), no custom-element reactions (queueing is recorded), no
+form submission, document lifecycle/navigation, CSS/style/layout
+(Dot's parser closure) or display-list generation from a real
+document. Screenshot evidence is not applicable: there is no
+rendering yet, only asserted tree shapes.

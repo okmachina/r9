@@ -28,6 +28,8 @@ mod gfx_path_probe;
 mod gfx_process_state;
 #[path = "html-probe.rs"]
 mod html_probe;
+#[path = "html-tree-probe.rs"]
+mod html_tree_probe;
 #[path = "parser-probe.rs"]
 mod parser_probe;
 #[path = "png-probe.rs"]
@@ -176,6 +178,7 @@ fn main() {
     gc_probe::gc_region_probe();
     compress_probe::compress_fixture();
     html_probe::html_fixture();
+    html_tree_probe::html_tree_fixture();
     css_probe::css_fixture();
     png_probe::png_fixture();
     gfx_geometry_probe::geometry_fixture();
