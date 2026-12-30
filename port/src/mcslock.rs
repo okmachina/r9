@@ -78,11 +78,14 @@ impl MCSLock {
     pub fn unlock(&self, node: &LockNode) {
         if node.next.load(Ordering::Acquire).is_null() {
             let p = node as *const _ as *mut _;
-            if self
-                .queue
-                .compare_exchange_weak(p, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
+            if release_tail(p, || {
+                self.queue.compare_exchange_weak(
+                    p,
+                    ptr::null_mut(),
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+            }) {
                 return;
             }
             while node.next.load(Ordering::Acquire).is_null() {
@@ -92,6 +95,24 @@ impl MCSLock {
         let next = node.next.load(Ordering::Acquire);
         let next = unsafe { &*next };
         next.locked.store(false, Ordering::Release);
+    }
+}
+
+/// A failed weak CAS is only evidence of a queued successor when
+/// the observed tail has changed. On LL/SC architectures an interrupt
+/// can clear the exclusive monitor between the load and store even
+/// when the tail is still ours (#302). Waiting for node.next in that
+/// case deadlocks: no other node will publish a next pointer.
+fn release_tail(
+    owner: *mut LockNode,
+    mut cas: impl FnMut() -> Result<*mut LockNode, *mut LockNode>,
+) -> bool {
+    loop {
+        match cas() {
+            Ok(_) => return true,
+            Err(observed) if observed == owner => continue,
+            Err(_) => return false,
+        }
     }
 }
 
@@ -165,6 +186,47 @@ impl<T: ?Sized> Drop for LockGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_tail_retries_spurious_failure_without_waiter() {
+        let lock = MCSLock::new("test");
+        let (owner, next) = (LockNode::new(), LockNode::new());
+        lock.lock(&owner);
+        let p = (&raw const owner).cast_mut();
+        let mut attempts = 0;
+        // Deterministically model LL/SC failure after an IRQ, with no
+        // successor enqueued. The real queue remains at the owner's
+        // pointer during both failures. The actual CAS then releases it.
+        assert!(release_tail(p, || {
+            attempts += 1;
+            if attempts <= 2 {
+                assert_eq!(lock.queue.load(Ordering::Acquire), p);
+                return Err(p);
+            }
+            lock.queue.compare_exchange(p, ptr::null_mut(), Ordering::AcqRel, Ordering::Relaxed)
+        }));
+        assert_eq!(attempts, 3);
+        assert!(owner.next.load(Ordering::Acquire).is_null());
+        let held = lock.try_lock(&next).expect("tail must be free after retry");
+        lock.unlock(held);
+    }
+
+    #[test]
+    fn release_tail_detects_a_real_successor_after_spurious_failure() {
+        let (owner, next) = (LockNode::new(), LockNode::new());
+        let p = (&raw const owner).cast_mut();
+        let successor = (&raw const next).cast_mut();
+        let mut attempts = 0;
+        assert!(!release_tail(p, || {
+            attempts += 1;
+            match attempts {
+                1 => Err(p),
+                2 => Err(successor),
+                _ => panic!("a genuinely changed tail must be handed off"),
+            }
+        }));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn try_lock_takes_only_a_free_lock() {
