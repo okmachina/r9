@@ -2056,6 +2056,13 @@ impl SmokeStep {
             Some("actual LibGfx Path FFI guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual Skia runtime: immediate executor, semaphore fast path and unsupported child aborts ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual Skia restricted runtime guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual Skia CPU raster: native solid fill, source-over, odd-width tail, padding and PNG readback ok",
                 "stdgfx: exited",
             )

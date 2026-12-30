@@ -739,3 +739,22 @@ archive and extracted source, the former repeated tar comparisons took
 74.258 s versus 2.652 s for one streaming pass; the guest smoke and
 artifact gates are unchanged. This is local timing, not a claimed CI
 runtime reduction.
+
+### Restricted native Skia executor and semaphore (#305)
+
+The genuine pinned SkExecutor immediate/default executor and SkSemaphore
+atomic counter run in the native no-thread profile. The source overlay
+preserves their real implementations and the separate original thread-pool
+implementation for other targets. Unsupported R9 thread-pool factories or
+OS semaphore blocking/wakeup paths terminate through the native C abort
+instead of pretending that a thread exists or that blocking succeeded.
+The real libc++ header's documented verbose-abort customization retains
+fatal termination via native abort without requiring the unavailable full
+diagnostic runtime. There is no cross-process shared memory or IPC added.
+
+The stdgfx guest exercises immediate work and semaphore counts, then forks
+six disposable children to check blocking wait, each pool constructor and
+an empty std::function terminate with the exact C-abort status. The stdgfx
+marker requires every child status before exit. This is a restricted native
+runtime prerequisite, not general synchronization; #143 remains responsible
+for actual thread lifecycle, and SkCanvas/SkSurface remain #297.
