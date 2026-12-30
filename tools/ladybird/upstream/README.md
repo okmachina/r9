@@ -648,3 +648,40 @@ rejected), `string_from_keyword`, `utf16_fly_string_from_keyword`
 and the `is_css_wide_keyword` overloads over the 780-keyword table,
 in the aarch64 smoke. No CSS parser, CSSOM, style computation or
 layout runs — see GAPS.md (#276).
+
+## LibWeb CSS PseudoElement generation (#281)
+
+Two more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, blob hashes verified
+against the pin: `332e9d35` PseudoElements.json, `79e7e0de`
+generator), BSD-2-Clause with their upstream copyright headers
+intact:
+
+    LibWeb/CSS/PseudoElements.json
+    Meta/Generators/generate_libweb_css_pseudo_element.py
+
+(`Meta/Utils/utils.py`, the generator's only helper, was already
+vendored byte-identical by #235, blob `7ee567d3`.) These are the
+recorded generation inputs for the pseudo-element tables, which do
+not exist in the upstream tree: upstream runs the generator twice —
+LibWebCommon's CMakeLists.txt runs
+`invoke_py_header_generator("PseudoElement.h",
+"generate_libweb_css_pseudo_element.py", LibWeb/CSS/PseudoElements.json,
+"CSS/PseudoElement.h", arguments --enum-only -j
+LibWeb/CSS/PseudoElements.json, dependencies Meta/Utils/utils.py)`
+for the LibWebCommon enum header, and `generate_css_implementation()`
+(`Meta/CMake/libweb_generators.cmake`) runs
+`invoke_py_generator("PseudoElement.cpp",
+"generate_libweb_css_pseudo_element.py", CSS/PseudoElements.json,
+"CSS/PseudoElement.h", "CSS/PseudoElement.cpp", arguments -j
+CSS/PseudoElements.json)`. The akhello build now runs both steps
+into `generated/LibWebCommon/CSS/` and `generated/LibWeb/CSS/`; the
+generated headers/TU are never checked in or hand-edited. The
+generated TU links into akhello (closure: AK `Types`/`StringView` +
+generated `LibWeb/Export.h`, all already native) and the guest proof
+asserts the 27 known pseudo-elements (35 JSON entries minus 8
+aliases), `pseudo_element_name` across the synthetic/
+element-reference/functional categories, the category range helpers
+and `is_highlight_pseudo_element`, in the aarch64 smoke. No CSS
+parser, CSSOM, style computation or layout runs — see GAPS.md
+(#281).

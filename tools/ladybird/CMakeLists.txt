@@ -265,6 +265,50 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.h
     VERBATIM)
 target_sources(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp)
+# LibWeb CSS PseudoElement generation (#281): upstream runs the pinned
+# generator twice over CSS/PseudoElements.json — LibWebCommon's
+# CMakeLists.txt invoke_py_header_generator("PseudoElement.h",
+# "generate_libweb_css_pseudo_element.py", ..., "CSS/PseudoElement.h",
+# arguments --enum-only -j ..., dependencies Meta/Utils/utils.py) for
+# the LibWebCommon enum header, and generate_css_implementation()
+# invoke_py_generator("PseudoElement.cpp", same generator, ...,
+# "CSS/PseudoElement.h", "CSS/PseudoElement.cpp", arguments -j ...)
+# for the LibWeb header/TU. Same two recorded steps here with the
+# pinned generator + PseudoElements.json vendored byte-identical
+# (upstream/README.md; utils.py already vendored by #235), into
+# generated/LibWebCommon/CSS/ and generated/LibWeb/CSS/ — never
+# checked in or hand-edited. The generated TU (pseudo_element_name /
+# is_highlight_pseudo_element over the full PseudoElements.json
+# table) links into akhello; its closure is AK Types/StringView plus
+# the generated LibWeb/Export.h below, all already native. No CSS
+# parser/CSSOM/style/layout — upstream/GAPS.md.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
+        --enum-only
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.h
+        ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.h
+        -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+        ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
+    VERBATIM)
+target_sources(akhello PRIVATE
+    ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
