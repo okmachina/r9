@@ -239,6 +239,11 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts(cascade == 1
         ? "r9 actual CSS math: composed lengths and deferred percentage basis ok"
         : "r9 actual CSS math: unseeded rejected before parsing");
+    puts(cascade == 1
+        ? "r9 actual CSS colors: parsed winners, color functions and contextual color ok"
+        : "r9 actual CSS colors: unseeded rejected before parsing");
+    if (cascade == 0)
+        puts("r9 actual CSS cascade paint: unseeded rejected before parsing");
 
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");

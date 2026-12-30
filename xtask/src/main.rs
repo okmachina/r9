@@ -1509,7 +1509,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 8] = [
+const GUEST_PNG_NAMES: [&str; 9] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1518,7 +1518,12 @@ const GUEST_PNG_NAMES: [&str; 8] = [
     "font-glyph-raster",
     "fontsrv-client",
     "fontsrv-zero-advance",
+    "css-cascade-paint",
 ];
+
+fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
+    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || *name != "css-cascade-paint")
+}
 
 /// Read only the named guest captures emitted by stdgfx before exit.
 /// These are actual PNG bytes from the previously decoded and asserted
@@ -2203,6 +2208,29 @@ impl SmokeStep {
             Some("actual native CSS math guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual CSS colors: parsed winners, color functions and contextual color ok"
+                } else {
+                    "r9 actual CSS colors: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native CSS colors guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual CSS cascade paint: computed values, native replay and PNG pixel readback ok"
+                } else {
+                    "r9 actual CSS cascade paint: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-cascade-paint "))))
+        {
+            Some("actual native CSS cascade paint guest smoke did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )
@@ -2358,12 +2386,12 @@ impl SmokeStep {
         match failure {
             None => {
                 if self.std_smoke {
-                    let captures = GUEST_PNG_NAMES
-                        .iter()
+                    let captures = required_guest_png_names(self.entropy_smoke)
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
                     std::fs::create_dir_all(&screenshot_dir)?;
-                    for (name, bytes) in GUEST_PNG_NAMES.iter().zip(captures) {
+                    for (name, bytes) in required_guest_png_names(self.entropy_smoke).zip(captures)
+                    {
                         let path = screenshot_dir.join(format!("{name}.png"));
                         std::fs::write(&path, bytes)?;
                         println!("guest PNG artifact: {}", path.display());
@@ -3129,6 +3157,14 @@ mod external_smoke_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_paint_capture_is_required_only_with_entropy() {
+        assert_eq!(required_guest_png_names(false).count(), 8);
+        assert_eq!(required_guest_png_names(true).count(), 9);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-cascade-paint"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-cascade-paint"));
+    }
 
     #[test]
     fn guest_png_capture_requires_unique_bounded_complete_record_before_exit() {

@@ -1563,3 +1563,21 @@ bases, min/max/clamp, container-context failure and success, and parser
 refusal of incompatible units. The percentage basis and font/viewport
 metrics are fixture inputs rather than layout-derived values. A
 distinct mandatory native smoke marker covers both entropy lanes.
+
+### Native color resolution from actual cascade winners (#337)
+
+The actual pinned CSS parser's original `color_resolution::to_color`
+now consumes selected declaration values produced by real DOM matching
+and cascade, including distinct element winners and the actual
+foreground value as the context for `currentColor`. Seventeen seeded
+guest assertions cover opaque and alpha colors, named and hex colors,
+RGB/HSL/color(srgb), color-mix, transparency, light/dark system colors
+and light-dark(), malformed declaration refusal, and separate
+foreground/background resolution. The native fixture requires secure
+entropy before parsing, and both entropy lanes have an explicit smoke
+marker.
+
+The scheme is an explicit test input; style inheritance and retained
+computed groups have not been implemented by this fixture. The next
+fixture below asserts actual native paint, but placement is supplied
+explicitly; no document layout is claimed.
