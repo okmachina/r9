@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import filecmp
 import subprocess
+from source_pin import checked_source
 
 root = Path(__file__).resolve().parents[3]
 here = root / "tools/ladybird"
@@ -11,6 +12,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 for name in ("mixed-archive", "mixed-generated", "source", "cxx-cache", "ak-headers", "output"):
     parser.add_argument("--" + name, type=Path, required=True)
 args = parser.parse_args()
+checked_source(root)
 
 def require(path):
     if not path.is_file():

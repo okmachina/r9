@@ -28,6 +28,7 @@ import filecmp
 import json
 import shutil
 import subprocess
+from source_pin import checked_source
 
 root = Path(__file__).resolve().parents[3]
 here = root / "tools/ladybird"
@@ -35,6 +36,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 for name in ("mixed-archive", "mixed-generated", "native-build-json", "cxx-cache", "ak-headers", "output"):
     parser.add_argument("--" + name, type=Path, required=True)
 args = parser.parse_args()
+checked_source(root)
 
 
 def require_file(path, stage):

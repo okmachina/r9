@@ -3,27 +3,27 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../.." && pwd)
-# Ladybird sources are the okmachina/ladybird submodule (#329); the
-# gitlink is the pin. No tarball download: the submodule checkout is
-# the pristine source, copied to scratch for the recorded overlays.
+# The Gitlink is authoritative. Verify the actual committed source checkout
+# before either consuming or reusing its sources.
+export PYTHONDONTWRITEBYTECODE=1
 submodule="$root/tools/ladybird/ladybird"
-if [ ! -f "$submodule/AK/Forward.h" ]; then
-    echo "ladybird submodule not checked out; run: git submodule update --init tools/ladybird/ladybird" >&2
-    exit 1
-fi
-pin=$(git -C "$root" ls-files -s tools/ladybird/ladybird | awk '{print $2}')
-[ -n "$pin" ] || pin=$(git -C "$root" rev-parse HEAD:tools/ladybird/ladybird)
+pin=$(python3 "$here/source_pin.py")
 cache="$root/target/r9-std-probe"
 mkdir -p "$cache"
-key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+key=$(cat "$here/source_pin.py" "$here/verify-sources.py" "$here/build.sh" "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-    (cd "$submodule" && tar --exclude='./.git' -cf - .) | (cd "$tmp" && tar -xf -)
-    python3 "$here/prepare.py" "$tmp" "$root/user/libc"
-    cp "$here/Cargo.lock" "$tmp/Cargo.lock"
-    mv "$tmp" "$source"
+    # Use Git object bytes, not an uncontrolled working-tree tar.
+    python3 "$here/source_pin.py" --archive "$tmp/pristine.tar" >/dev/null
+    mkdir "$tmp/tree"
+    tar -xf "$tmp/pristine.tar" -C "$tmp/tree"
+    python3 "$here/source_pin.py" --extracted "$tmp/tree" >/dev/null
+    python3 "$here/prepare.py" "$tmp/tree" "$root/user/libc"
+    cp "$here/Cargo.lock" "$tmp/tree/Cargo.lock"
+    mv "$tmp/tree" "$source"
+    rm -rf "$tmp"
     trap - EXIT HUP INT TERM
 fi
 # The original upstream build.rs runs the actual static string generator

@@ -12,9 +12,20 @@ if(NOT DEFINED R9_CABI_ARCHIVE)
     message(FATAL_ERROR "R9_CABI_ARCHIVE not set; use tools/ladybird/build-hello.sh")
 endif()
 # Ladybird sources are the okmachina/ladybird submodule (#329).
-if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/AK/Forward.h)
-    message(FATAL_ERROR "ladybird submodule not checked out; run: git submodule update --init tools/ladybird/ladybird")
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(R9_SOURCE_PIN_CHECK
+    "${CMAKE_CURRENT_SOURCE_DIR}/ak-rust/source_pin.py")
+execute_process(
+    COMMAND "${Python3_EXECUTABLE}" "${R9_SOURCE_PIN_CHECK}"
+    RESULT_VARIABLE R9_SOURCE_PIN_STATUS
+    OUTPUT_QUIET)
+if(NOT R9_SOURCE_PIN_STATUS EQUAL 0)
+    message(FATAL_ERROR "Ladybird source pin verification failed")
 endif()
+add_custom_target(ladybird_source_pin_check ALL
+    COMMAND "${Python3_EXECUTABLE}" "${R9_SOURCE_PIN_CHECK}"
+    VERBATIM)
+
 
 # Freestanding C++ subset headers (#125): hand-written for r9, not
 # libc++. -nostdinc++ so only these are visible; what works is listed
@@ -133,7 +144,6 @@ generate_export_header(libmediacodecs_cicp EXPORT_MACRO_NAME MEDIACODECS_API
 # Meta/CMake/code_generators.cmake; generate into the build tree.
 # The ordinary guest consumes the real declarations, while stdipc
 # links the generated compatibility codec TUs over the real wire.
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # Upstream ladybird_lib(LibGfx gfx) has no EXPLICIT_SYMBOL_EXPORT,
 # so compile_ipc receives an empty LADYBIRD_EXPORT_MACRO at this pin.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibGfx)
@@ -489,3 +499,11 @@ target_compile_options(libwebcommon_preferred_color_scheme PRIVATE -nostdinc -no
 target_link_libraries(akhello PRIVATE libweb_mutation_type
     libwebcommon_preferred_color_scheme ${R9_CABI_ARCHIVE})
 
+
+# Every native build and direct generator target must pass source verification.
+add_dependencies(akhello ladybird_source_pin_check)
+add_dependencies(libgfx_codecs ladybird_source_pin_check)
+add_dependencies(libhttp_cookie_codecs ladybird_source_pin_check)
+add_dependencies(libwebcommon_pixel_units_codecs ladybird_source_pin_check)
+add_dependencies(libweb_css_transform_functions ladybird_source_pin_check)
+add_dependencies(libweb_css_pseudo_class ladybird_source_pin_check)

@@ -20,6 +20,7 @@ Header/HeaderList (#250), which need isomorphic_encode.
 from pathlib import Path
 import argparse
 import subprocess
+from source_pin import checked_source
 
 root = Path(__file__).resolve().parents[3]
 here = root / "tools/ladybird"
@@ -27,6 +28,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 for name in ("mixed-archive", "mixed-generated", "cxx-cache", "ak-headers", "output"):
     parser.add_argument("--" + name, type=Path, required=True)
 args = parser.parse_args()
+checked_source(root)
 
 
 def require_file(path, stage):

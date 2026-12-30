@@ -53,6 +53,8 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends clang lld cmake
+      - name: Verify Ladybird source provenance contract
+        run: python3 -B tools/ladybird/ak-rust/test_source_pin.py
       - name: Run tests
         run: cargo xtask test --verbose
       - name: Test the smoke runner
