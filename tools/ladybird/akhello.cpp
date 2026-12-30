@@ -151,6 +151,7 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -2791,6 +2792,60 @@ extern "C" void main(int, char const* const*)
             "wake saturation lost queued callbacks");
     }
     {
+        // Multi-producer wake/read (#357 re-review): several
+        // threads queue deferred invocations through the weak
+        // reference at once, each waking the loop; every
+        // callback must run. A nonblocking wake must queue
+        // whenever the pipe has room — EAGAIN only when it is
+        // actually full — or a producer racing another's wake
+        // write can lose its wake into an empty pipe.
+        struct MultiProof {
+            int ran { 0 };
+            int queued { 0 };
+        };
+        MultiProof proof;
+        Core::EventLoop loop;
+        auto weak_loop = Core::EventLoop::current_weak();
+        struct Producer {
+            RefPtr<Core::WeakEventLoopReference> weak;
+            MultiProof* proof { nullptr };
+            Core::EventLoop* loop { nullptr };
+            static void* run(void* raw)
+            {
+                auto* producer = static_cast<Producer*>(raw);
+                for (int i = 0; i < 250; ++i) {
+                    auto* proof = producer->proof;
+                    auto* loop = producer->loop;
+                    if (producer->weak->deferred_invoke([proof, loop] {
+                            if (__atomic_add_fetch(&proof->ran, 1, __ATOMIC_SEQ_CST) == 1000)
+                                loop->quit(13);
+                        }))
+                        __atomic_add_fetch(&proof->queued, 1, __ATOMIC_SEQ_CST);
+                }
+                return nullptr;
+            }
+        };
+        Producer producers[4];
+        pthread_t threads[4] {};
+        for (int i = 0; i < 4; ++i) {
+            producers[i].weak = weak_loop;
+            producers[i].proof = &proof;
+            producers[i].loop = &loop;
+            expect(pthread_create(&threads[i], nullptr, Producer::run, &producers[i]) == 0,
+                "multi-producer create failed");
+        }
+        auto watchdog = Core::Timer::create_single_shot(
+            AK::Duration::from_milliseconds(30000),
+            [] { fail("multi-producer watchdog fired"); });
+        watchdog->start();
+        int exit_code = loop.exec();
+        watchdog->stop();
+        for (int i = 0; i < 4; ++i)
+            expect(pthread_join(threads[i], nullptr) == 0, "multi-producer join failed");
+        expect(exit_code == 13 && proof.queued == 1000 && proof.ran == 1000,
+            "multi-producer wake lost callbacks");
+    }
+    {
         // Cross-thread wake racing loop teardown: destruction
         // revokes the weak reference (write lock) while the
         // producer may hold the read lock inside a wake; the
@@ -2801,6 +2856,7 @@ extern "C" void main(int, char const* const*)
             int ran { 0 };
             int queued { 0 };
             int rejected { 0 };
+            int producer_started { 0 };
         };
         TeardownProof proof;
         RefPtr<Core::WeakEventLoopReference> weak_loop;
@@ -2816,6 +2872,8 @@ extern "C" void main(int, char const* const*)
                         ++producer->proof->queued;
                     else
                         ++producer->proof->rejected;
+                    if (i == 0)
+                        __atomic_store_n(&proof->producer_started, 1, __ATOMIC_SEQ_CST);
                 }
                 return nullptr;
             }
@@ -2827,13 +2885,34 @@ extern "C" void main(int, char const* const*)
             Core::EventLoop loop;
             weak_loop = Core::EventLoop::current_weak();
             producer.weak = weak_loop;
+            // Seed a known successful pre-revoke enqueue, so
+            // this fixture cannot pass with nothing queued, and
+            // saturate the wake pipe so teardown races a full
+            // pipe, not an idle one.
+            expect(weak_loop->deferred_invoke([&proof] { ++proof.ran; }),
+                "teardown seed enqueue rejected");
+            ++proof.queued;
+            for (int wake = 0; wake < 9000; ++wake)
+                loop.wake();
             expect(pthread_create(&producer_thread, nullptr, Producer::run, &producer) == 0,
                 "teardown producer create failed");
+            // Handshake: the producer's first attempt lands
+            // before revoke (the pre-revoke side, with the
+            // seed); destruction then races its remaining
+            // attempts, and the post-join attempt below is the
+            // deterministic post-revoke side.
+            for (int attempt = 0; attempt < 1000000
+                 && !__atomic_load_n(&proof.producer_started, __ATOMIC_SEQ_CST);
+                 ++attempt)
+                sched_yield();
+            expect(__atomic_load_n(&proof.producer_started, __ATOMIC_SEQ_CST) == 1,
+                "teardown producer never started");
         } // Loop destroyed here, racing the producer.
         auto start = AK::MonotonicTime::now();
         expect(pthread_join(producer_thread, nullptr) == 0, "teardown producer join failed");
         auto elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
-        expect(proof.queued + proof.rejected == 9000 && elapsed_ms < 20000,
+        expect(proof.queued >= 2 && proof.queued + proof.rejected == 9001
+                && elapsed_ms < 20000,
             "teardown wake/revoke not bounded");
         expect(!weak_loop->deferred_invoke([] { }),
             "revoked weak reference still queues");
