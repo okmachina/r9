@@ -1111,3 +1111,39 @@ outstanding (#240/#285). Screenshot evidence is not applicable to
 the numeric prerequisite; existing native PNG baselines remain mandatory.
 
 The #286 pending-stream budget review follow-up also exercises 511/512 actual isolated groups (1022/1024 distinct nested streams) and exact rejection at 513, below the other native caps.
+
+## LibWeb CSS TransformFunctions generation (#288)
+
+The fourth CSS generator table is generated, not hand-faked: pinned
+`TransformFunctions.json` (21 transform functions) +
+`generate_libweb_css_transform_functions.py` (self-contained, no
+`Meta/Utils` helper) run in the akhello build exactly as upstream
+`generate_css_implementation()` runs them
+(`invoke_py_header_generator`, arguments `-j
+CSS/TransformFunctions.json`), producing
+`generated/LibWeb/CSS/TransformFunctions.h` in the build tree. The
+generated header is header-only upstream — the `TransformFunction`
+enum with no includes and no TU — and runs in the aarch64 guest:
+every enumerator asserted at its ordinal in JSON order
+(`Matrix`=0 .. `SkewY`=20). Chosen as the smallest remaining CSS
+generator closure: PseudoClass is also a header-only enum but larger
+(75 JSON entries, 72 non-alias) and its generator imports
+`Meta/Utils/utils.py`; DescriptorID is a real TU but its generated
+header includes `LibWeb/Forward.h`, whose closure reaches
+`LibWeb/Bindings/Forward.h` — absent from the pinned tree because it
+is generated IDL-bindings output — so that closure is not feasible
+without the IDL generation step and was not hand-faked. Honest
+limits, nothing stubbed silently:
+
+- This is an enum table only: no CSS parser, CSSOM, style
+  computation, cascade, layout or transform application consumes
+  `TransformFunction` on r9 yet, so no page behaviour changes.
+- The JSON's per-function parameter metadata (types/required) is
+  not generated into C++ upstream at this pin; nothing here
+  supplies parameter validation or serialization.
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID
+  (#278, Dot)/DescriptorID (blocked on generated
+  `LibWeb/Bindings/Forward.h` via `LibWeb/Forward.h`)/PseudoClass
+  tables and their generators, the cbindgen `*RustFFI.h` headers,
+  and the IDL bindings. Data prerequisite with no visual output;
+  screenshot evidence is not applicable.

@@ -1159,7 +1159,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 153] = [
+const SERVE_OUTPUT: [&str; 154] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1292,6 +1292,11 @@ const SERVE_OUTPUT: [&str; 153] = [
     // PseudoElements.json; name/category table only, no CSS
     // parser/CSSOM/layout.
     "akhello: LibWeb CSS PseudoElement ok (generated PseudoElement.h/cpp, no parser/CSSOM/layout)",
+    // LibWeb CSS TransformFunctions (#288): generated header-only
+    // TransformFunction.h enum from the pinned generator +
+    // TransformFunctions.json; enum table only, no CSS
+    // parser/CSSOM/layout/transform application.
+    "akhello: LibWeb CSS TransformFunctions ok (generated TransformFunctions.h, no parser/CSSOM/layout)",
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).

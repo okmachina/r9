@@ -685,3 +685,31 @@ element-reference/functional categories, the category range helpers
 and `is_highlight_pseudo_element`, in the aarch64 smoke. No CSS
 parser, CSSOM, style computation or layout runs — see GAPS.md
 (#281).
+
+## LibWeb CSS TransformFunctions generation (#288)
+
+Two more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, verified by `cmp`
+against the checksum-verified pin tarball; blob hashes `48595d62`
+TransformFunctions.json, `f528626d` generator), BSD-2-Clause with
+their upstream copyright headers intact:
+
+    LibWeb/CSS/TransformFunctions.json
+    Meta/Generators/generate_libweb_css_transform_functions.py
+
+The generator is self-contained (no `Meta/Utils` helper). These are
+the recorded generation inputs for `LibWeb/CSS/TransformFunctions.h`,
+which does not exist in the upstream tree: upstream
+`generate_css_implementation()` (`Meta/CMake/libweb_generators.cmake`)
+runs `invoke_py_header_generator("TransformFunctions.h",
+"generate_libweb_css_transform_functions.py",
+CSS/TransformFunctions.json, "CSS/TransformFunctions.h", arguments -j
+CSS/TransformFunctions.json)`. The akhello build now runs that same
+step into `generated/LibWeb/CSS/`; the generated header is never
+checked in or hand-edited. It is header-only upstream — the 21-entry
+`TransformFunction` enum, no includes, no TU — and the guest proof
+asserts every enumerator at its ordinal in JSON order (including the
+camelCase title-casing `Matrix3d`/`TranslateX`/`Rotate3d`), in the
+aarch64 smoke. The JSON parameter metadata is not generated into C++
+upstream. No CSS parser, CSSOM, style computation, layout or
+transform application runs — see GAPS.md (#288).

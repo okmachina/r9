@@ -309,6 +309,34 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement
     VERBATIM)
 target_sources(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp)
+# LibWeb CSS TransformFunctions generation (#288): upstream
+# generate_css_implementation() runs invoke_py_header_generator(
+# "TransformFunctions.h", "generate_libweb_css_transform_functions.py",
+# CSS/TransformFunctions.json, "CSS/TransformFunctions.h", arguments
+# -j CSS/TransformFunctions.json). Same recorded step here with the
+# pinned generator + TransformFunctions.json vendored byte-identical
+# (upstream/README.md; the generator is self-contained, no
+# Meta/Utils helper), into generated/LibWeb/CSS/ — never checked in
+# or hand-edited. Header-only upstream: the generated header is the
+# 21-entry TransformFunction enum with no includes and no TU exists;
+# the JSON parameter metadata is not generated into C++ upstream.
+# Chosen ahead of PseudoClass (72-entry header-only enum needing
+# utils.py) as the smallest closure, and DescriptorID, whose
+# generated header includes LibWeb/Forward.h and thus the generated
+# LibWeb/Bindings/Forward.h absent from the pinned tree. No CSS
+# parser/CSSOM/style/layout/transform application — upstream/GAPS.md.
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_transform_functions.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/TransformFunctions.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/TransformFunctions.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_transform_functions.py
+    VERBATIM)
+add_custom_target(libweb_css_transform_functions DEPENDS
+    ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h)
+add_dependencies(akhello libweb_css_transform_functions)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
