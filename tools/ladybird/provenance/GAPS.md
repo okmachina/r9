@@ -574,7 +574,11 @@ limits, nothing stubbed silently:
   coexistence first. `__cxa_guard_*` is thread-safe in both.
 - Limits: at most 8 created threads at once; no cancellation
   (ENOSYS), no cleanup handlers, no ELF TLS (keys + per-thread
-  errno are the TLS surface), no priority inheritance. A default
+  errno are the TLS surface; `pthread_create` from a thread with
+  a foreign nonzero TP — static ELF TLS — fails ENOSYS and its
+  errno falls back to static storage, the TP never being
+  dereferenced), no priority inheritance. Threads are RFNOWAIT,
+  so their exits never enter the creator's AWAIT queue. A default
   cond's timedwait still returns ENOSYS (CLOCK_REALTIME unreadable,
   no RTC; MONOTONIC not substituted); monotonic timedwait sleeps
   in the kernel now, no polling. C stdio streams and the fly-string

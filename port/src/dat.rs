@@ -525,6 +525,13 @@ pub struct Proc<A: ProcArch> {
     /// 1 its timeout expired. Written by whoever removes the
     /// waiter from the wait queue, before awakening it.
     pub(crate) word_wake_reason: u64,
+    /// A wordwait timeout that fired before its waiter was
+    /// published on the wait queue, latched by the timer callback
+    /// under the queue lock (as trend latches a tsleep timeout):
+    /// the waiter checks it under the same lock before enqueueing,
+    /// so an early expiry is never discarded. Reset by word_wait
+    /// before it arms the timer.
+    pub(crate) word_timeout_expired: bool,
     /// Program name, NUL-terminated
     pub(crate) text: [u8; KNAMELEN],
     /// Its children's exits, which its children share.

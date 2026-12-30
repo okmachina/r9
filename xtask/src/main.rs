@@ -1314,7 +1314,7 @@ const SERVE_OUTPUT: [&str; 157] = [
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).
-    "akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread started+joined, two pthreads mutex counter + cond ping-pong + distinct TLS/errno + guard once + detached ok",
+    "akhello: LibThreading Mutex/ConditionVariable/Queue ok, default cond timedwait ENOSYS (mutex reacquired), Thread started+joined, two pthreads mutex counter + cond ping-pong + distinct TLS/errno + guard once + detached + slot-reuse errno/key reset + key delete/recreate + signalled monotonic timedwait ok",
     // LibGfx groundwork (#233): Color header closure + first LibGfx
     // TU (RasterizerData.cpp) in the guest; no Bitmap/Font/rendering.
     "akhello: LibGfx Color/AffineTransform/Matrix4x4/FourCC + RasterizerData TU ok (no Bitmap/Font/rendering yet)",
@@ -2307,6 +2307,11 @@ impl SmokeStep {
             || !before("cabi: static TLS fork and exec ok", "cabi: shared Rust/C/C++ heap ok")
         {
             Some("static ELF TLS guest smoke did not complete".to_string())
+        } else if !before(
+            "cabi: foreign TP refused, pthread exits leave wait queue to real children ok",
+            "cabi: shared Rust/C/C++ heap ok",
+        ) {
+            Some("the pthread wait-queue guest smoke did not complete".to_string())
         } else if !before(
             "cabi: shared Rust/C/C++ heap ok",
             "cabi: C++ string, stdio, math and native monotonic clock ok",

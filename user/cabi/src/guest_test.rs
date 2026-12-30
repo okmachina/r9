@@ -41,6 +41,15 @@ extern "C" fn r9_tls_test_wait(pid: i32) -> bool {
     libc::wait().is_some_and(|w| w.pid == pid && w.msg().is_empty())
 }
 
+/// Whether no child exit is queued or awaited: after joining
+/// pthreads (RFNOWAIT, so their exits never enter this queue) and
+/// waiting the one real child, a further wait must find nothing
+/// rather than a pthread's pid/status (#309).
+#[unsafe(no_mangle)]
+extern "C" fn r9_tls_test_wait_none() -> bool {
+    libc::wait().is_none()
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn r9_tls_test_exec(valid: bool) -> i32 {
     let name = if valid { c"/bin/cabismoke" } else { c"/bin/tls-no-such-program" };

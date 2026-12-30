@@ -17,7 +17,14 @@
 //! Rendez owns its sleeper. Whoever removes the entry — wordwake,
 //! or the timeout timer in interrupt context — records the reason
 //! in the process and awakens it; exactly one of them can remove
-//! it, so exactly one awakens it. Teardown needs no special case:
+//! it, so exactly one awakens it. The timer is armed before the
+//! entry is published (so an unrepresentable deadline is refused
+//! with nothing queued), and an expiry in that window is latched
+//! in the process under the queue lock, as tsleep's trend latches
+//! its timeout: the waiter checks the latch under the same lock
+//! before enqueueing, so the expiry is never discarded and the
+//! waiter never sleeps past its deadline, whatever the caller's
+//! IRQ state. Teardown needs no special case:
 //! a sleeping waiter holds its own address space alive through its
 //! slot, siblings execing away or exiting merely stop sharing it,
 //! and the waiter stays keyed to the space it waited in. There is
@@ -102,7 +109,17 @@ pub fn word_wait<A: ProcArch>(addr: usize, expected: u32, timeout_ms: i64) -> cr
     // unrepresentable deadline is refused with nothing queued.
     // The timer is the process's own; trend stays null, so a
     // tsleep timeout can never be confused with this one, and the
-    // callback removes this waiter from the queue itself.
+    // callback removes this waiter from the queue itself — or, if
+    // it fires before the waiter is published, latches the expiry
+    // in word_timeout_expired for sleep_on_word to observe under
+    // the queue lock. Reset the latch before arming, so a stale
+    // latch from a previous wait (a timer that fired after a
+    // wordwake, before removal) cannot leak into this one.
+    // SAFETY: up is the running process, as below.
+    unsafe {
+        (*up).word_timeout_expired = false;
+        (*up).word_wake_reason = 0;
+    }
     if timeout_ms > 0 {
         // SAFETY: up is the running process; it cannot exit before
         // the timer is removed below, on every return path.
@@ -150,6 +167,19 @@ fn sleep_on_word<A: ProcArch>(
         if timeout_ms == 0 {
             return Ok(1);
         }
+        // The timer may already have fired, before this waiter
+        // was published: its callback latched the expiry under
+        // this same queue lock, so observing it here (and only
+        // enqueueing when it is clear) is one protected
+        // transition — either the callback ran first and we
+        // return the timeout now, or we enqueue first and the
+        // callback removes the entry itself.
+        // SAFETY: up is the running process; the latch is written
+        // only by its own timer callback under the queue lock we
+        // hold, and by word_wait before arming.
+        if unsafe { (*up).word_timeout_expired } {
+            return Ok(1);
+        }
         queue.entries.try_reserve(1).map_err(|_| ENOVMEM)?;
         // SAFETY: up is the running process, marked asleep before
         // it is published on the queue, so a wake never sees it
@@ -190,13 +220,26 @@ pub fn word_wake<A: ProcArch>(addr: usize, n: u32) -> u64 {
 }
 
 /// A wordwait timeout, in interrupt context: if the waiter is
-/// still queued, take it off and awaken it with reason 1; if a
-/// wordwake took it first, do nothing. Allocates nothing.
+/// still queued, take it off and awaken it with reason 1. If it
+/// is not queued, latch the expiry under the queue lock instead
+/// of discarding it: either the waiter has not been published
+/// yet (sleep_on_word observes the latch under the same lock and
+/// returns the timeout without sleeping) or a wordwake took it
+/// first (the latch is stale and the next word_wait resets it
+/// before arming). Allocates nothing.
 fn word_timeout<A: ProcArch>(arg: *mut ()) {
     let node = LockNode::new();
-    if !QUEUE.ilock(&node).take_proc(arg) {
+    let mut queue = QUEUE.ilock(&node);
+    if !queue.take_proc(arg) {
+        // SAFETY: arg is the process whose own timer this is; it
+        // cannot exit before removing the timer, which it does
+        // only after word_wait returns, so it is alive here. The
+        // latch is written under the queue lock, as
+        // sleep_on_word reads it.
+        unsafe { (*arg.cast::<Proc<A>>()).word_timeout_expired = true };
         return;
     }
+    drop(queue);
     let proc = arg.cast::<Proc<A>>();
     // SAFETY: the queue owned proc and has just given it up, as in
     // word_wake; the process cannot have exited, since it removes
@@ -255,5 +298,43 @@ mod tests {
         assert!(q.take_proc(ptr::with_exposed_provenance_mut(22)));
         assert!(!q.take_proc(ptr::with_exposed_provenance_mut(22)));
         assert!(q.entries.is_empty());
+    }
+
+    #[test]
+    fn timeout_before_enqueue_is_latched_not_discarded() {
+        use crate::dat::ProcArch;
+        use crate::fake::{Fake, user_mem};
+        use crate::proc::{newproc, reap};
+        // The timer is armed before the waiter is published, so
+        // it can fire in between: the callback must latch the
+        // expiry, and the waiter must observe it under the queue
+        // lock and return the timeout without ever enqueueing
+        // (the fake cannot switch, so a sleep here would not
+        // return). The word still equals the expected value, so
+        // only the latch can produce the timeout.
+        let mut mem = user_mem();
+        let base = mem.base();
+        mem.0[0..4].copy_from_slice(&7u32.to_ne_bytes());
+        let mut p = newproc::<Fake>(|| {}).expect("newproc failed");
+        Fake::set_up(&mut *p);
+        let up = Fake::up();
+        // SAFETY: up is the fake current process just set up.
+        unsafe { (*up).word_timeout_expired = false };
+        word_timeout::<Fake>(up.cast());
+        // SAFETY: as above; the callback latched, not discarded.
+        assert!(unsafe { (*up).word_timeout_expired }, "early expiry latched");
+        assert_eq!(
+            sleep_on_word::<Fake>(up, 1, base, 7, 1000),
+            Ok(1),
+            "latched expiry returns the timeout without sleeping"
+        );
+        let node = LockNode::new();
+        assert!(
+            QUEUE.ilock(&node).entries.iter().all(|e| e.proc != up.cast()),
+            "the timed-out waiter never enqueued"
+        );
+        Fake::set_up(ptr::null_mut());
+        // SAFETY: nothing runs in the fake process.
+        unsafe { reap(*p) };
     }
 }

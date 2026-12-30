@@ -26,6 +26,10 @@ mod native;
 mod guard;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 mod pthread;
+// The slot/key state machines pthread.rs runs, extracted so their
+// interleavings host-test (pthread.rs is guest-only assembly).
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+mod pthread_state;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod stdio;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]

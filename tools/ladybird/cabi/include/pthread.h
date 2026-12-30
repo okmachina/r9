@@ -11,7 +11,11 @@
  * sharing and can fail EAGAIN while other threads live and the
  * heap cannot grow), no cancellation (ENOSYS), no cleanup
  * handlers, no ELF TLS (pthread keys + per-thread errno are the
- * TLS surface), and the default cond clock CLOCK_REALTIME still
+ * TLS surface; pthread_create from a thread with a foreign
+ * nonzero TP — static ELF TLS — fails ENOSYS, and errno there
+ * falls back to static storage, the TP never being dereferenced),
+ * threads are RFNOWAIT so their exits never enter the creator's
+ * AWAIT queue, and the default cond clock CLOCK_REALTIME still
  * cannot be read (no RTC), so a default cond's timedwait returns
  * ENOSYS with the mutex held rather than ETIMEDOUT; MONOTONIC is
  * not substituted. C stdio streams and the atexit registry are

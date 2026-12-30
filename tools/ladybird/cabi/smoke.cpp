@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@ extern "C" void* r9_heap_test_rust_alloc(size_t);
 extern "C" void r9_heap_test_rust_free(void*, size_t);
 extern "C" int r9_tls_test_fork();
 extern "C" bool r9_tls_test_wait(int);
+extern "C" bool r9_tls_test_wait_none();
 extern "C" int r9_tls_test_exec(bool);
 extern "C" [[noreturn]] void r9_tls_test_exit();
 extern "C" int r9_fd_test_fork();
@@ -891,6 +893,86 @@ void tls_test() {
     check(puts("cabi: static TLS fork and exec ok") >= 0, "static TLS marker");
 }
 
+// Pthread/wait-queue regression (#309 review). This program's main
+// TP is its static ELF TLS block — a foreign TP for the pthread
+// ABI — so it can prove both halves: a foreign (here deliberately
+// unmapped) TP is never dereferenced for errno and pthread_create
+// from it fails ENOSYS, and once TP is cleared so the main TCB
+// installs, joined/detached pthreads (RFNOWAIT) leave the ordinary
+// fork/await queue to the real child: wait gets that child, and a
+// further wait finds nothing instead of a pthread pid/status.
+// Nothing in here may touch thread_local storage while TP is not
+// the ELF TLS block.
+volatile int thread_wait_detached_done = 0;
+
+void* thread_wait_worker(void*)
+{
+    return reinterpret_cast<void*>(static_cast<__UINTPTR_TYPE__>(7));
+}
+
+void* thread_wait_detached(void*)
+{
+    thread_wait_detached_done = 1;
+    return nullptr;
+}
+
+void thread_wait_test()
+{
+    __UINTPTR_TYPE__ elf_tp = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(elf_tp));
+    check(elf_tp != 0, "ELF TLS TP not installed");
+    // Foreign, unmapped TP: errno must fall back without probing
+    // the pointer (a dereference would fault), and creating a
+    // thread from here is unsupported, not main-thread identity.
+    __asm__ volatile("msr tpidr_el0, %0" ::"r"(static_cast<__UINTPTR_TYPE__>(0xdead0000)) : "memory");
+    errno = 1234;
+    check(errno == 1234, "foreign TP errno fallback");
+    pthread_t thread = 0;
+    check(pthread_create(&thread, nullptr, thread_wait_worker, nullptr) == ENOSYS,
+        "pthread_create from foreign TP not ENOSYS");
+    // Clear TP so pthread_create installs the main TCB, preserving
+    // the errno set through the static fallback.
+    __asm__ volatile("msr tpidr_el0, %0" ::"r"(static_cast<__UINTPTR_TYPE__>(0)) : "memory");
+    for (int i = 0; i < 4; ++i) {
+        check(pthread_create(&thread, nullptr, thread_wait_worker, nullptr) == 0,
+            "pthread_create for wait-queue test failed");
+        void* result = nullptr;
+        check(pthread_join(thread, &result) == 0
+                && reinterpret_cast<__UINTPTR_TYPE__>(result) == 7,
+            "pthread_join for wait-queue test failed");
+    }
+    check(errno == 1234, "main errno not preserved across TCB install");
+    pthread_attr_t attr;
+    check(pthread_attr_init(&attr) == 0, "wait-queue attr_init failed");
+    check(pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0,
+        "wait-queue setdetachstate failed");
+    check(pthread_create(&thread, &attr, thread_wait_detached, nullptr) == 0,
+        "detached pthread_create for wait-queue test failed");
+    check(pthread_attr_destroy(&attr) == 0, "wait-queue attr_destroy failed");
+    for (int attempt = 0; attempt < 200 && !thread_wait_detached_done; ++attempt)
+        usleep(1000);
+    check(thread_wait_detached_done, "detached thread did not run");
+    // An ordinary fork/await after the joins/detach gets the real
+    // child. Copy-fork may fail EINUSE while a thread sibling
+    // still shares the address space; retry briefly.
+    int pid = -1;
+    for (int attempt = 0; attempt < 200 && pid < 0; ++attempt) {
+        pid = r9_tls_test_fork();
+        if (pid < 0)
+            usleep(1000);
+    }
+    check(pid >= 0, "fork after pthread joins failed");
+    if (pid == 0)
+        r9_tls_test_exit();
+    check(r9_tls_test_wait(pid), "wait after pthread joins did not get the real child");
+    check(r9_tls_test_wait_none(), "pthread exit leaked into the wait queue");
+    // Restore the ELF TLS TP for the rest of the smoke.
+    __asm__ volatile("msr tpidr_el0, %0" ::"r"(elf_tp) : "memory");
+    errno = 0;
+    check(puts("cabi: foreign TP refused, pthread exits leave wait queue to real children ok") >= 0,
+        "pthread wait-queue marker");
+}
+
 int order[8] = {};
 int order_n = 0;
 int dso_a, dso_b;
@@ -1041,6 +1123,7 @@ extern "C" void main(int argc, const char* const* argv) {
         r9_tls_test_exit();
     }
     tls_test();
+    thread_wait_test();
     heap_test();
     file_stdio_test();
     fd_flags_test();

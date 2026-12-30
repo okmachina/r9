@@ -21,8 +21,23 @@
 //! check and a sleep. Cancellation is not implemented and fails
 //! closed ENOSYS; there are no cleanup handlers, no signals, and
 //! no ELF TLS — pthread keys are the TLS surface, plus the
-//! per-thread errno in the TCB.
+//! per-thread errno in the TCB. A thread is rfork'd RFNOWAIT, so
+//! its exit never enters the creator's Plan 9 AWAIT queue:
+//! pthread_join reads TCB state, and an ordinary fork/await after
+//! joins still gets the real child. A foreign nonzero TP (static
+//! ELF TLS, manually set) is never dereferenced: errno falls back
+//! to the static storage and pthread_create from such a thread
+//! fails ENOSYS, since its TCB cannot be installed without
+//! breaking the foreign TLS. Slot/key cleanup holds an exclusive
+//! CLAIMED state through the whole cleanup (pthread_state.rs,
+//! host-tested there); FREE is published only once the old heap
+//! stack / key values are retired.
 
+use crate::pthread_state::{
+    KEY_ACTIVE, KEY_FREE, STATE_CLAIMED, STATE_EXITED, STATE_FREE, STATE_RUNNING, claim_exited,
+    claim_free, claim_key_delete, claim_key_free, cond_wait_outcome, key_is_active, publish_free,
+    publish_key, publish_running,
+};
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_ulong, c_void};
@@ -52,19 +67,20 @@ unsafe extern "C" {
     fn __errno_location() -> *mut c_int;
 }
 
-const STATE_FREE: u32 = 0;
-const STATE_RUNNING: u32 = 1;
-const STATE_EXITED: u32 = 2;
-
 /// Per-thread state, pointed to by TPIDR_EL0 in a created thread.
-/// The layout's first fields are also read by native.rs's
-/// __errno_location (magic at 0, errno at 16) without linking this
-/// module into programs that use no threads; keep them in step.
+/// native.rs's __errno_location reaches errno by offset (16)
+/// without linking this module into programs that use no threads,
+/// after validating the TP against the registered TCB addresses
+/// (never by dereferencing it); the asserts below pin the layout
+/// both sides rely on. `id` is atomic and `errno` an UnsafeCell:
+/// both are written through shared references (creator before the
+/// thread starts, the owning thread for errno), so neither may be
+/// a plain field behind `&self`.
 #[repr(C)]
 struct Tcb {
     magic: u64,
-    id: u64,
-    errno: c_int,
+    id: AtomicU64,
+    errno: UnsafeCell<c_int>,
     detached: AtomicU32,
     start: AtomicUsize,
     arg: AtomicUsize,
@@ -79,8 +95,8 @@ impl Tcb {
     const fn new() -> Tcb {
         Tcb {
             magic: TCB_MAGIC,
-            id: 0,
-            errno: 0,
+            id: AtomicU64::new(0),
+            errno: UnsafeCell::new(0),
             detached: AtomicU32::new(0),
             start: AtomicUsize::new(0),
             arg: AtomicUsize::new(0),
@@ -91,7 +107,27 @@ impl Tcb {
             name: [const { AtomicU8::new(0) }; 16],
         }
     }
+
+    fn id(&self) -> u64 {
+        self.id.load(Ordering::SeqCst)
+    }
 }
+
+// SAFETY: every field is atomic except magic (written only by
+// the const initializer, read thereafter) and errno, whose cell
+// is touched only by the owning thread through its TP — or by a
+// creator resetting it while the slot is CLAIMED and the thread
+// has not started, which excludes the owner by construction.
+unsafe impl Sync for Tcb {}
+
+// The TCB layout native.rs relies on by offset: magic at 0, the
+// AtomicU64 id at 8 (one 8-byte word), errno at 16 (one c_int).
+const _: () = assert!(core::mem::offset_of!(Tcb, magic) == 0);
+const _: () = assert!(core::mem::offset_of!(Tcb, id) == 8);
+const _: () = assert!(core::mem::size_of::<AtomicU64>() == 8);
+const _: () = assert!(core::mem::offset_of!(Tcb, errno) == 16);
+const _: () = assert!(core::mem::size_of::<UnsafeCell<c_int>>() == 4);
+const _: () = assert!(core::mem::align_of::<Tcb>() >= 8);
 
 #[repr(C, align(16))]
 struct Slot {
@@ -146,31 +182,43 @@ fn set_tp(value: u64) {
     }
 }
 
+/// Whether `tp` names one of our TCBs, by address equality
+/// against the main TCB and the slot pool only. A foreign TP is
+/// never dereferenced: static ELF TLS or a manually set value
+/// need not point at mapped TCB storage.
+fn known_tcb(tp: u64) -> Option<&'static Tcb> {
+    if tp == (&raw const MAIN_TCB).addr() as u64 {
+        return Some(&MAIN_TCB);
+    }
+    SLOTS.iter().find(|slot| (&raw const slot.tcb).addr() as u64 == tp).map(|slot| &slot.tcb)
+}
+
 /// This thread's TCB, or None for the main thread before its TCB
-/// is installed (and for foreign TP values, which are not ours to
-/// interpret).
+/// is installed (TP 0) and for foreign TP values, which are not
+/// ours to interpret.
 fn current_tcb() -> Option<&'static Tcb> {
     let tp = get_tp();
     if tp == 0 {
         return None;
     }
-    let tcb = tp as *const Tcb;
-    // SAFETY: a nonzero TP in a program using this ABI is either a
-    // TCB installed by pthread_create/the main-thread install, or
-    // a foreign value whose first word we only read to check the
-    // magic. Foreign TPs are documented as unsupported with
-    // threads (no ELF TLS yet).
-    if unsafe { (*tcb).magic } == TCB_MAGIC {
-        // SAFETY: magic matched, so this is one of our TCBs, which
-        // live in statics for the program's life.
-        Some(unsafe { &*tcb })
-    } else {
-        None
-    }
+    let tcb = known_tcb(tp)?;
+    // The address is one of our statics, so reading the magic is
+    // safe; it stays as a layout/version check, not as the
+    // validation itself.
+    debug_assert_eq!(tcb.magic, TCB_MAGIC);
+    Some(tcb)
+}
+
+/// A nonzero TP that is not one of our TCBs: static ELF TLS or a
+/// manually set value. Such a thread has no TCB we may install
+/// over its TP, so pthread_create from it fails ENOSYS.
+fn foreign_tp() -> bool {
+    let tp = get_tp();
+    tp != 0 && known_tcb(tp).is_none()
 }
 
 fn self_id() -> u64 {
-    current_tcb().map_or(MAIN_ID, |tcb| tcb.id)
+    current_tcb().map_or(MAIN_ID, |tcb| tcb.id())
 }
 
 /// The TCB for `id`, if it names a live or exited-but-unjoined
@@ -180,8 +228,15 @@ fn slot_for(id: u64) -> Option<&'static Slot> {
     let index = (id & 0xff).checked_sub(2)? as usize;
     let generation = (id >> 8) as u32;
     let slot = SLOTS.get(index)?;
+    // FREE names nobody; CLAIMED is exclusively owned by a
+    // creator initialising it or a joiner/reaper cleaning it up,
+    // and is not nameable until it publishes RUNNING (a stale id
+    // must not observe a slot mid-initialisation, before its
+    // generation/id are the new thread's).
+    let state = slot.state.load(Ordering::SeqCst);
     if slot.generation.load(Ordering::SeqCst) != generation
-        || slot.state.load(Ordering::SeqCst) == STATE_FREE
+        || state == STATE_FREE
+        || state == STATE_CLAIMED
     {
         return None;
     }
@@ -217,29 +272,36 @@ fn free_heap_stack(tcb: &Tcb) {
 }
 
 /// Reap exited detached slots (a detach that raced the exit can
-/// leave one): their stacks are safe to reuse and their heap
-/// stacks safe to free.
+/// leave one): claim the slot exclusively (EXITED -> CLAIMED),
+/// retire its heap stack under the claim, and only then publish
+/// FREE. Publishing FREE first would let a creator claim the
+/// slot and install a new heap stack that this reaper, resumed
+/// after a preemption, would then free from under the new thread
+/// (pthread_state.rs host-tests the interleaving).
 fn reap_detached() {
     for slot in &SLOTS {
         if slot.state.load(Ordering::SeqCst) == STATE_EXITED
             && slot.tcb.detached.load(Ordering::SeqCst) != 0
-            && slot
-                .state
-                .compare_exchange(STATE_EXITED, STATE_FREE, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
+            && claim_exited(&slot.state)
         {
             free_heap_stack(&slot.tcb);
+            publish_free(&slot.state);
             wake_word(&slot.state, u32::MAX);
         }
     }
 }
 
-/// rfork(RFPROC|RFMEM) for a thread, in assembly: the child must
-/// not run compiled code on the parent's stack or with the
-/// parent's TP for even one instruction, so the syscall is made
-/// here and SP/TPIDR_EL0 are switched before branching to
-/// `entry` with `arg` in x0 and no return address. The parent
+/// rfork(RFPROC|RFMEM|RFNOWAIT) for a thread, in assembly: the
+/// child must not run compiled code on the parent's stack or
+/// with the parent's TP for even one instruction, so the syscall
+/// is made here and SP/TPIDR_EL0 are switched before branching
+/// to `entry` with `arg` in x0 and no return address. The parent
 /// returns the pid, or -1. Reuses the #301 trampoline pattern.
+/// RFNOWAIT is load-bearing: without it the kernel queues every
+/// thread's exit in the creator's ordinary Plan 9 AWAIT queue,
+/// which pthread_join never consumes — a later fork/await would
+/// return a pthread's pid/status, and repeated threads could
+/// fill MAXWAIT and lose real process exits.
 ///
 /// # Safety
 /// `child_sp` is the aligned top of a stack nothing else uses,
@@ -272,7 +334,7 @@ unsafe extern "C" fn thread_rfork(
         "ldp x21, x22, [sp, #16]",
         "ldp x19, x20, [sp], #48",
         "ret",
-        flags = const (libc::RFPROC | libc::RFMEM) as u64,
+        flags = const (libc::RFPROC | libc::RFMEM | libc::RFNOWAIT) as u64,
         rfork = const sys::RFORK,
     );
 }
@@ -348,14 +410,14 @@ fn exit_thread(result: usize) -> ! {
         // through a TCB, so just exit the process.
         libc::exits("");
     };
-    if tcb.id == MAIN_ID {
+    if tcb.id() == MAIN_ID {
         run_key_destructors(tcb);
         libc::exits("");
     }
     run_key_destructors(tcb);
     tcb.result.store(result, Ordering::SeqCst);
     core::sync::atomic::fence(Ordering::SeqCst);
-    let slot = slot_for(tcb.id).expect("a created thread's slot");
+    let slot = slot_for(tcb.id()).expect("a created thread's slot");
     let final_state =
         if tcb.detached.load(Ordering::SeqCst) != 0 { STATE_FREE } else { STATE_EXITED };
     // SAFETY: slot.state outlives the thread; the trampoline
@@ -418,35 +480,46 @@ unsafe extern "C" fn pthread_create(
     if stack_size != 0 && stack_size < 16 * 1024 {
         return EINVAL;
     }
+    // A foreign nonzero TP (static ELF TLS, manually set) cannot
+    // have a TCB installed over it without breaking that TLS, and
+    // this thread would have no identity of its own: fail closed
+    // ENOSYS rather than pretending it is the main thread. The TP
+    // is compared by address only, never dereferenced.
+    if foreign_tp() {
+        return ENOSYS;
+    }
     // Install the main thread's TCB on first use, so its errno and
-    // keys are its own from here on. A foreign nonzero TP is left
-    // alone (no ELF TLS yet; documented).
+    // keys are its own from here on.
     if get_tp() == 0 {
         // Preserve the main thread's errno across the switch from
         // the static storage to its TCB field.
         // SAFETY: __errno_location names this thread's errno.
         let saved_errno = unsafe { *__errno_location() };
-        MAIN_TCB.id_ensure();
+        MAIN_TCB.id.store(MAIN_ID, Ordering::SeqCst);
+        // Register before installing, so __errno_location finds
+        // the TCB known the moment the TP names it.
+        crate::native::register_known_tcb((&raw const MAIN_TCB).addr());
         set_tp((&raw const MAIN_TCB).addr() as u64);
         // SAFETY: as above, now the TCB field.
         unsafe { *__errno_location() = saved_errno };
     }
     reap_detached();
-    // Claim a free slot.
+    // Claim a free slot exclusively (FREE -> CLAIMED) for the
+    // whole initialisation; it publishes RUNNING only once the
+    // TCB is the new thread's, just before the rfork.
     let mut claimed = None;
     for (index, slot) in SLOTS.iter().enumerate() {
-        if slot
-            .state
-            .compare_exchange(STATE_FREE, STATE_RUNNING, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
+        if claim_free(&slot.state) {
             claimed = Some((index, slot));
             break;
         }
     }
     let Some((index, slot)) = claimed else { return EAGAIN };
     // A previous detached thread's heap stack is freed by whoever
-    // reuses the slot; it published FREE from the exit stack.
+    // reuses the slot, under this claim; it published FREE from
+    // the exit stack, register-only, so nothing of it can race
+    // the free, and no second creator can claim the slot until
+    // this one publishes RUNNING or FREE.
     free_heap_stack(&slot.tcb);
     let generation = slot.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let id = (u64::from(generation) << 8) | (index as u64 + 2);
@@ -454,7 +527,8 @@ unsafe extern "C" fn pthread_create(
     // was asked for.
     let stack_top = if stack_size > POOL_STACK {
         let Ok(layout) = Layout::from_size_align(stack_size, 16) else {
-            slot.state.store(STATE_FREE, Ordering::SeqCst);
+            publish_free(&slot.state);
+            wake_word(&slot.state, u32::MAX);
             return EINVAL;
         };
         match libc::heap_allocate(layout) {
@@ -464,15 +538,21 @@ unsafe extern "C" fn pthread_create(
                 p.as_ptr().addr() + stack_size
             }
             None => {
-                slot.state.store(STATE_FREE, Ordering::SeqCst);
+                publish_free(&slot.state);
+                wake_word(&slot.state, u32::MAX);
                 return EAGAIN;
             }
         }
     } else {
         slot.stack.get().addr() + POOL_STACK
     };
-    // Initialise the TCB before sharing.
-    slot.tcb.id_set(id);
+    // Initialise the TCB before sharing, under the claim. Errno
+    // resets on slot reuse: a new thread starts with errno 0, not
+    // its predecessor's.
+    slot.tcb.id.store(id, Ordering::SeqCst);
+    // SAFETY: the slot is CLAIMED and the thread has not started,
+    // so no owner can touch this errno cell concurrently.
+    unsafe { *slot.tcb.errno.get() = 0 };
     slot.tcb.detached.store(u32::from(detached), Ordering::SeqCst);
     slot.tcb.start.store(start as usize, Ordering::SeqCst);
     slot.tcb.arg.store(arg.addr(), Ordering::SeqCst);
@@ -485,7 +565,12 @@ unsafe extern "C" fn pthread_create(
     }
     // SAFETY: thread is writable, checked above.
     unsafe { *thread = id };
+    // Register the TCB before any TP can name it, then publish
+    // RUNNING: from here the id names the slot and the thread may
+    // exit (publishing EXITED/FREE) as soon as it is rfork'd.
+    crate::native::register_known_tcb((&raw const slot.tcb).addr());
     core::sync::atomic::fence(Ordering::SeqCst);
+    publish_running(&slot.state);
     // SAFETY: stack_top is this slot's stack top, the TCB is
     // initialised, and thread_start never returns.
     let pid = unsafe {
@@ -497,9 +582,20 @@ unsafe extern "C" fn pthread_create(
         )
     };
     if pid < 0 {
-        free_heap_stack(&slot.tcb);
-        slot.state.store(STATE_FREE, Ordering::SeqCst);
-        wake_word(&slot.state, u32::MAX);
+        // No thread started; reclaim the slot exclusively before
+        // retiring its heap stack and publishing FREE. (A joiner
+        // racing the failed create may claim EXITED only, never
+        // RUNNING, so this claim cannot lose to one; a detach may
+        // have set the flag, which the next create overwrites.)
+        if slot
+            .state
+            .compare_exchange(STATE_RUNNING, STATE_CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            free_heap_stack(&slot.tcb);
+            publish_free(&slot.state);
+            wake_word(&slot.state, u32::MAX);
+        }
         return EAGAIN;
     }
     0
@@ -519,8 +615,14 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
     while slot.state.load(Ordering::SeqCst) == STATE_RUNNING {
         wait_word(&slot.state, STATE_RUNNING, -1);
     }
-    if slot.state.load(Ordering::SeqCst) != STATE_EXITED {
-        return ESRCH; // detached/reaped under us; double join
+    // Claim the exited slot exclusively (EXITED -> CLAIMED)
+    // before reading its result or retiring its heap stack: a
+    // second joiner, a detach reaper, or a creator reusing the
+    // slot cannot interleave, and FREE is published only after
+    // cleanup. Losing the claim means detached/reaped/double
+    // join.
+    if !claim_exited(&slot.state) {
+        return ESRCH;
     }
     if !retval.is_null() {
         // SAFETY: caller supplied writable retval.
@@ -529,7 +631,7 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
         }
     }
     free_heap_stack(&slot.tcb);
-    slot.state.store(STATE_FREE, Ordering::SeqCst);
+    publish_free(&slot.state);
     wake_word(&slot.state, u32::MAX);
     0
 }
@@ -677,7 +779,8 @@ unsafe extern "C" fn pthread_getname_np(thread: c_ulong, buf: *mut c_char, len: 
 
 // --- Keys (TLS) -----------------------------------------------------
 
-static KEY_ACTIVE: [AtomicU32; MAX_KEYS] = [const { AtomicU32::new(0) }; MAX_KEYS];
+/// Per-key state (KEY_FREE/KEY_ACTIVE/KEY_CLAIMED, pthread_state.rs).
+static KEY_STATES: [AtomicU32; MAX_KEYS] = [const { AtomicU32::new(KEY_FREE) }; MAX_KEYS];
 static KEY_DESTRUCTORS: [AtomicUsize; MAX_KEYS] = [const { AtomicUsize::new(0) }; MAX_KEYS];
 
 /// # Safety
@@ -690,9 +793,15 @@ unsafe extern "C" fn pthread_key_create(
     if key.is_null() {
         return EINVAL;
     }
-    for (i, active) in KEY_ACTIVE.iter().enumerate() {
-        if active.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+    for (i, state) in KEY_STATES.iter().enumerate() {
+        // Claim the index (FREE -> CLAIMED) while the destructor
+        // is stored, then publish ACTIVE: the key is never usable
+        // with a stale destructor, and a deleting key (also
+        // CLAIMED) cannot be reused until its cleanup publishes
+        // FREE.
+        if claim_key_free(state) {
             KEY_DESTRUCTORS[i].store(destructor.map_or(0, |f| f as usize), Ordering::SeqCst);
+            publish_key(state, KEY_ACTIVE);
             // SAFETY: caller supplied writable key.
             unsafe { *key = i as c_ulong };
             return 0;
@@ -703,8 +812,13 @@ unsafe extern "C" fn pthread_key_create(
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_key_delete(key: c_ulong) -> c_int {
-    let Some(active) = KEY_ACTIVE.get(key as usize) else { return EINVAL };
-    if active.swap(0, Ordering::SeqCst) == 0 {
+    let Some(state) = KEY_STATES.get(key as usize) else { return EINVAL };
+    // Claim the key exclusively (ACTIVE -> CLAIMED) for the whole
+    // cleanup; publish FREE only after values and destructor are
+    // cleared. Freeing first would let a concurrent key_create
+    // reuse the index and install new values/destructor that this
+    // delete then clears from under it.
+    if !claim_key_delete(state) {
         return EINVAL;
     }
     // Values become NULL in every thread, as POSIX requires, so a
@@ -714,13 +828,17 @@ extern "C" fn pthread_key_delete(key: c_ulong) -> c_int {
         slot.tcb.keys[key as usize].store(0, Ordering::SeqCst);
     }
     KEY_DESTRUCTORS[key as usize].store(0, Ordering::SeqCst);
+    publish_key(state, KEY_FREE);
     0
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_setspecific(key: c_ulong, value: *const c_void) -> c_int {
-    if KEY_ACTIVE.get(key as usize).is_none_or(|a| a.load(Ordering::SeqCst) == 0) {
+    if KEY_STATES.get(key as usize).is_none_or(|s| !key_is_active(s)) {
         return EINVAL;
+    }
+    if foreign_tp() {
+        return EINVAL; // no TCB of its own; not the main thread's
     }
     let tcb = current_tcb().unwrap_or(&MAIN_TCB);
     tcb.keys[key as usize].store(value.addr(), Ordering::SeqCst);
@@ -729,7 +847,7 @@ extern "C" fn pthread_setspecific(key: c_ulong, value: *const c_void) -> c_int {
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_getspecific(key: c_ulong) -> *mut c_void {
-    if KEY_ACTIVE.get(key as usize).is_none_or(|a| a.load(Ordering::SeqCst) == 0) {
+    if KEY_STATES.get(key as usize).is_none_or(|s| !key_is_active(s)) || foreign_tp() {
         return ptr::null_mut();
     }
     let tcb = current_tcb().unwrap_or(&MAIN_TCB);
@@ -1021,9 +1139,10 @@ unsafe extern "C" fn pthread_cond_broadcast(cond: *mut Cond) -> c_int {
 }
 
 /// Wait on `c` with `m` held, releasing it fully (recursive count
-/// included) and reacquiring with the same count on every path.
-/// `timeout_ms` -1 waits indefinitely. Returns 0 signalled or
-/// ETIMEDOUT.
+/// included) and reacquiring with the same count on every path,
+/// error included. `timeout_ms` -1 waits indefinitely. Returns 0
+/// signalled, ETIMEDOUT, or EIO when the kernel wait itself
+/// failed — a wordwait error is never reported as a wake.
 fn cond_wait_inner(c: &Cond, m: &Mutex, timeout_ms: i64) -> c_int {
     // Snapshot the sequence while holding the mutex: a signal
     // after this point bumps it, so the kernel wait returns at
@@ -1045,7 +1164,7 @@ fn cond_wait_inner(c: &Cond, m: &Mutex, timeout_ms: i64) -> c_int {
         wait_word(&m.wait, mseq, -1);
     }
     m.count.store(count, Ordering::SeqCst);
-    if r == 1 && c.seq.load(Ordering::SeqCst) == seq { ETIMEDOUT } else { 0 }
+    cond_wait_outcome(r, c.seq.load(Ordering::SeqCst) != seq)
 }
 
 /// # Safety
@@ -1112,8 +1231,11 @@ unsafe extern "C" fn pthread_cond_timedwait(
         }
         let timeout_ms = ((remaining_ns + 999_999) / 1_000_000).min(i64::MAX as i128) as i64;
         let r = cond_wait_inner(c, m, timeout_ms);
-        if r == 0 {
-            return 0;
+        // Signalled (0) or a kernel-wait error (EIO) returns at
+        // once; only ETIMEDOUT loops, to re-check the absolute
+        // deadline before reporting it.
+        if r != ETIMEDOUT {
+            return r;
         }
     }
 }
@@ -1168,21 +1290,4 @@ unsafe extern "C" fn pthread_condattr_getclock(attr: *const CondAttr, clock: *mu
 #[unsafe(no_mangle)]
 extern "C" fn core_set_current_thread_qos(_qos: u8, _priority: c_int) -> c_int {
     ENOSYS
-}
-
-impl Tcb {
-    /// Set the main TCB's id once. The id field is plain because
-    /// native.rs reads errno by offset; only the main thread
-    /// writes this, before installing the TCB.
-    fn id_ensure(&self) {
-        // SAFETY: called only from the main thread before its TCB
-        // is installed, when nothing else can name it.
-        unsafe { ptr::write((&raw const self.id).cast_mut(), MAIN_ID) };
-    }
-
-    fn id_set(&self, id: u64) {
-        // SAFETY: called by the creator before the thread starts,
-        // while the slot is claimed and unpublished.
-        unsafe { ptr::write((&raw const self.id).cast_mut(), id) };
-    }
 }

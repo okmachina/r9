@@ -269,6 +269,7 @@ fn alloc<A: ProcArch>(
         timer: Timer::new(Mode::Relative(Duration::from_millis(1)), |_| {}),
         trend: ptr::null(),
         word_wake_reason: 0,
+        word_timeout_expired: false,
         text: [0; KNAMELEN],
         waitq,
         parent: None,
