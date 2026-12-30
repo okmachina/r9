@@ -311,7 +311,7 @@ std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListLIFOThreadPool(int, int, bo
         hb_flags = [flag for flag in flags if flag not in (
             "-I" + str(source), "-I" + str(llvm / "libc"),
             "-DSK_BUILD_FOR_R9=1", "-DSK_DISABLE_EFFECT_DESERIALIZATION")]
-        compile_harfbuzz(cxx, hb_flags, cache, scratch, ladybird_source, here, verified_download)
+        compile_harfbuzz(cxx, hb_flags, cache, scratch, ladybird_source, here, verified_download, source)
 
 
 if __name__ == "__main__":

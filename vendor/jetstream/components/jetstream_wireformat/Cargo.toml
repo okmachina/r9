@@ -61,3 +61,7 @@ getrandom = { version = "0.2.15", features = ["js"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3.70"
+
+# Explicitly retain the upstream lint policy when consumed from the
+# separately prepared Ladybird workspace; do not inherit its lints.
+[lints]

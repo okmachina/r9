@@ -386,6 +386,8 @@ static BOOT: &[BootFile] = &[
     BootFile { name: "exportfs", data: EXPORTFS },
     BootFile { name: "factor", data: FACTOR },
     BootFile { name: "fixture", data: FIXTURE },
+    #[cfg(feature = "std-smoke")]
+    BootFile { name: "fontsrv", data: FONTSRV },
     BootFile { name: "ladybird", data: LADYBIRD },
     BootFile { name: "ls", data: LS },
     BootFile { name: "mount", data: MOUNT },
@@ -631,6 +633,9 @@ fn stdtextcodec_start() {
 
 #[cfg(feature = "std-smoke")]
 static STDGFX: &[u8] = include_bytes!(env!("R9_GFX_PROBE"));
+
+#[cfg(feature = "std-smoke")]
+static FONTSRV: &[u8] = include_bytes!(env!("R9_FONTSRV_PROBE"));
 #[cfg(feature = "std-smoke")]
 fn stdgfx_start() {
     exec(STDGFX, &[b"stdgfx"]);

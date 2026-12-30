@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern "C" bool r9_png_check_readback(u8 const*, size_t);
 extern "C" int r9_gfx_probe_open_fd();
@@ -21,6 +22,11 @@ extern "C" bool r9_actual_replay_fixture(u32*, size_t);
 extern "C" bool r9_actual_replay_reject_fixture(u32*, size_t);
 extern "C" bool r9_skia_sksl_numeric_check();
 extern "C" bool r9_actual_harfbuzz_shape();
+extern "C" bool r9_actual_font_unpack();
+extern "C" bool r9_classic_font_client(u32*, size_t);
+extern "C" bool r9_fontsrv_png_check(u8 const*, size_t, u32 const*, size_t);
+extern "C" bool r9_actual_font_raster(u32*, size_t);
+extern "C" bool r9_font_raster_png_check(u8 const*, size_t, u32 const*, size_t);
 extern "C" void r9_skia_unsupported_format(u32);
 
 static void expect(bool test, char const* message)
@@ -36,7 +42,7 @@ static void expect(bool test, char const* message)
 // decoder validates every pixel in the guest before the CI capture.
 static void emit_png(char const* capture_name, u8 const* data, size_t size)
 {
-    expect(size <= 4096, "PNG screenshot bound");
+    expect(size <= (strcmp(capture_name, "fontsrv-client") == 0 ? 16384 : 4096), "PNG screenshot bound");
     fputs("r9 guest-png ", stdout);
     fputs(capture_name, stdout);
     fputc(' ', stdout);
@@ -111,6 +117,44 @@ static void check_replay()
     puts("r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok");
 }
 
+static void check_font_raster()
+{
+    constexpr int width = 96, height = 44;
+    alignas(64) static u32 pixels[width * height];
+    expect(!r9_actual_font_raster(nullptr, width * height), "font raster null rejection");
+    expect(!r9_actual_font_raster(pixels, width * height - 1), "font raster short rejection");
+    expect(r9_actual_font_raster(pixels, width * height), "actual font glyph metrics and raster bounds");
+    auto bitmap = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888,
+        Gfx::AlphaType::Premultiplied, { width, height }, width * sizeof(u32),
+        reinterpret_cast<u8*>(pixels));
+    expect(!bitmap.is_error(), "font raster bitmap wrapping");
+    Gfx::PNGWriterOptions options;
+    auto png = Gfx::PNGWriter::encode(*bitmap.value(), options);
+    expect(!png.is_error(), "font raster PNG encoding");
+    expect(r9_font_raster_png_check(png.value().data(), png.value().size(), pixels, width * height),
+        "font raster independent decoded pixel check");
+    emit_png("font-glyph-raster", png.value().data(), png.value().size());
+    puts("r9 actual HarfBuzz glyph outlines + Skia font raster: metrics, antialias coverage and PNG readback ok");
+}
+
+static void check_classic_font_service()
+{
+    constexpr int width = 272, height = 22;
+    alignas(64) static u32 pixels[width * height];
+    expect(r9_classic_font_client(pixels, width * height), "actual separate fontsrv/client mounted 9P");
+    auto bitmap = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888,
+        Gfx::AlphaType::Premultiplied, { width, height }, width * sizeof(u32),
+        reinterpret_cast<u8*>(pixels));
+    expect(!bitmap.is_error(), "fontsrv client bitmap wrapping");
+    Gfx::PNGWriterOptions options;
+    auto png = Gfx::PNGWriter::encode(*bitmap.value(), options);
+    expect(!png.is_error(), "fontsrv client PNG encoding");
+    expect(r9_fontsrv_png_check(png.value().data(), png.value().size(), pixels, width * height),
+        "fontsrv client independent PNG readback");
+    emit_png("fontsrv-client", png.value().data(), png.value().size());
+    puts("r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok");
+}
+
 static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompression compression, char const* capture_name, u8* bytes)
 {
     // The original Bitmap wrapper consumes 2 rows of 12 bytes with padding.
@@ -167,6 +211,10 @@ extern "C" int r9_mixed_main(int, char const* const*)
     check_replay();
     expect(r9_actual_harfbuzz_shape(), "actual HarfBuzz OpenType glyph shaping");
     puts("r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok");
+    expect(r9_actual_font_unpack(), "actual Rust SFNT WOFF and WOFF2 decoding");
+    puts("r9 actual LibGfx font containers: WOFF/WOFF2 decoded SFNT and bounded owned output ok");
+    check_font_raster();
+    check_classic_font_service();
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

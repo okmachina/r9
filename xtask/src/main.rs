@@ -490,6 +490,7 @@ impl BuildStep {
             cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
             cmd.env("R9_TEXTCODEC_CPP_PROBE", build_textcodec_probe(&probe, self.verbose)?);
             cmd.env("R9_GFX_PROBE", probe.with_file_name("stdgfx"));
+            cmd.env("R9_FONTSRV_PROBE", probe.with_file_name("fontsrv"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }
@@ -1508,8 +1509,15 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 5] =
-    ["bitmap-rgba", "bitmap-bgra", "skia-raster", "skia-canvas", "skia-replay"];
+const GUEST_PNG_NAMES: [&str; 7] = [
+    "bitmap-rgba",
+    "bitmap-bgra",
+    "skia-raster",
+    "skia-canvas",
+    "skia-replay",
+    "font-glyph-raster",
+    "fontsrv-client",
+];
 
 /// Read only the named guest captures emitted by stdgfx before exit.
 /// These are actual PNG bytes from the previously decoded and asserted
@@ -1520,7 +1528,8 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     let prefix = format!("r9 guest-png {name} ");
     let mut records = lines[..end].iter().filter_map(|line| line.strip_prefix(&prefix));
     let encoded = records.next().ok_or("missing guest PNG capture")?;
-    if records.next().is_some() || encoded.len() > 8192 || encoded.len() % 2 != 0 {
+    let max_hex = if name == "fontsrv-client" { 32768 } else { 8192 };
+    if records.next().is_some() || encoded.len() > max_hex || encoded.len() % 2 != 0 {
         return Err("ambiguous or oversized guest PNG capture".into());
     }
     let bytes = encoded
@@ -1783,6 +1792,8 @@ impl SmokeStep {
                 .position(|&line| line == "unmount")
                 .expect("boot directory listing");
             bind_output.insert(at, "stdhttp");
+            let at = bind_output.iter().position(|&line| line == "fixture").expect("boot listing");
+            bind_output.insert(at + 1, "fontsrv");
         }
         let bind_at = shell_at.and_then(|s| {
             let t = s + SHELL_OUTPUT.len();
@@ -1811,6 +1822,11 @@ impl SmokeStep {
                 .position(|&line| line == "unmount")
                 .expect("mounted boot directory listing");
             serve_output.insert(at, "stdhttp");
+            let at = serve_output
+                .iter()
+                .position(|&line| line == "fixture")
+                .expect("mounted boot listing");
+            serve_output.insert(at + 1, "fontsrv");
             let at = serve_output
                 .iter()
                 .position(|&line| line == "% mount -a '#s/dns' /net")
@@ -2105,6 +2121,27 @@ impl SmokeStep {
             )
         {
             Some("actual native HarfBuzz OpenType guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual LibGfx font containers: WOFF/WOFF2 decoded SFNT and bounded owned output ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native font container guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual HarfBuzz glyph outlines + Skia font raster: metrics, antialias coverage and PNG readback ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native font raster guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("classic native fontsrv guest service/client did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
@@ -2687,6 +2724,7 @@ impl ClippyStep {
             cmd.env("R9_HTTP_PROBE", build_http_probe(&probe, self.verbose)?);
             cmd.env("R9_TEXTCODEC_CPP_PROBE", build_textcodec_probe(&probe, self.verbose)?);
             cmd.env("R9_GFX_PROBE", probe.with_file_name("stdgfx"));
+            cmd.env("R9_FONTSRV_PROBE", probe.with_file_name("fontsrv"));
             cmd.env("R9_STD_PROBE", probe);
             cmd.arg("--features").arg("aarch64/std-smoke");
         }

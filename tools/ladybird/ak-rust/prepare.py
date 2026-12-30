@@ -379,6 +379,7 @@ assert 'name = "libgfx_rust"' in original_manifest and 'png = "0.18"' in origina
 (gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[dependencies]
 ak = { path = "../../../AK/Rust" }
 liballocator = { path = "../../LibAllocator" }
+libcompress_rust = { path = "../../LibCompress/Rust" }
 libipc_rust = { path = "../../LibIPC/Rust", default-features = false, features = ["r9-data-only"] }
 png = "0.18"
 zerocopy = { version = "0.8", features = ["derive"] }
@@ -391,10 +392,18 @@ original_lib = (gfx / "src/lib.rs").read_text()
 assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + ''.join(f'pub mod {name};\n' for name in ('bsp_tree', 'color', 'corner_radii', 'filter', 'geometry', 'image_frame', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry'))
+    + ''.join(f'pub mod {name};\n' for name in ('bsp_tree', 'color', 'corner_radii', 'filter', 'geometry', 'image_frame', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry', 'sfnt', 'woff', 'woff2'))
     + 'mod ipc;\n'
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
+# Original OpenType container decoders: visibility and a mechanical loop
+# lint update only, no changed decoding or platform font service.
+replace(gfx / "src/woff.rs", "pub(crate) fn unpack<", "pub fn unpack<")
+# x_mins was resized to exactly num_glyphs just before this original loop.
+replace(gfx / "src/woff2.rs", "for glyph_index in 0..usize::from(num_glyphs) {",
+        "for (glyph_index, x_min) in info.x_mins.iter_mut().enumerate() {")
+replace(gfx / "src/woff2.rs", "info.x_mins[glyph_index] = i16::from_be_bytes([high, low]);",
+        "*x_min = i16::from_be_bytes([high, low]);")
 # Restore the upstream derives unchanged now that the genuine data-only codec
 # is present. Native r9 has a 64 KiB stack, unlike upstream's thread stacks.
 # Limit external graph bytes/nodes/depth before any bounds traversal.
@@ -684,9 +693,15 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\n")
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
+(mixed / "src/font_unpack_probe.rs").write_bytes((here / "font-unpack-probe.rs").read_bytes())
+for file in ("fontsrv-codec", "fontsrv-native-face", "fontsrv-classic-server",
+             "fontsrv-runner", "fontsrv-client", "fontsrv-service"):
+    (mixed / "src" / (file.replace("-", "_") + ".rs")).write_bytes((here / (file + ".rs")).read_bytes())
+jetstream = native.parent.parent / "vendor/jetstream/components"
+
 (mixed / "Cargo.toml").write_text(f'''[package]
 name = "r9_ak_textcodec"
 version = "0.1.0"
@@ -702,6 +717,8 @@ libcompositing_rust = {{ path = "../Libraries/LibCompositing/Rust" }}
 png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
+jetstream_9p = {{ path = "{(jetstream / 'jetstream_9p').as_posix()}", default-features = false, features = ["alloc"] }}
+jetstream_wireformat = {{ path = "{(jetstream / 'jetstream_wireformat').as_posix()}", default-features = false, features = ["alloc"] }}
 ak = {{ path = "../AK/Rust" }}
 [lints]
 workspace = true

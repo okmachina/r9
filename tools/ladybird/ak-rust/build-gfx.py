@@ -84,10 +84,29 @@ for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_r
                "r9_skia_canvas_render", "r9_actual_replay_fixture", "r9_actual_replay_reject_fixture",
                "libcompositing_rust::display_list::replay::play_record_resolving_frame_state",
                "r9_cpu_canvas_finish", "vfprintf", "vsnprintf",
-               "r9_actual_harfbuzz_shape", "hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail"):
+               "r9_actual_font_unpack", "r9_actual_font_raster", "r9_font_raster_fixture",
+               "r9_font_raster_png_check", "hb_font_draw_glyph", "SkCanvas::drawPath(", "r9_actual_harfbuzz_shape", "hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
 assert "hb_blob_create_from_file" not in symbols, "unsupported host file API retained"
 temporary.replace(output)
 print("actual upstream C++ PNGWriter + generated FFI: ET_EXEC AArch64")
+server_obj = objects / "fontsrv-main.o"
+subprocess.run(cxx + flags + ["-c", str(here / "ak-rust/fontsrv-main.cpp"), "-o", str(server_obj)], check=True)
+server = output.with_name("fontsrv")
+server_tmp = server.with_name("fontsrv.tmp")
+# Exclude gfx-probe.cpp (it defines the separate client entry). The
+# linker prunes all unused fixture TUs, preserving only true engines.
+subprocess.run(cxx + ["--target=aarch64-unknown-none", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,-m,aarch64elf",
+    "-Wl,-zmax-page-size=4096", "-Wl,--gc-sections", "-Wl,-u,_start", "-Wl,--strip-debug", "-T" + str(root / "user/lib/user.ld")]
+    + [str(server_obj)] + compiled[1:] + [str(skia.with_name("harfbuzz.a")), str(skia), str(archive), "-o", str(server_tmp)], check=True)
+headers = subprocess.check_output(["readelf", "-h", "-l", str(server_tmp)], text=True)
+assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
+assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(server_tmp)], text=True)
+symbols = subprocess.check_output(["nm", "-C", str(server_tmp)], text=True)
+for symbol in ("r9_fontsrv_main", "r9_classic_subfont", "r9_classic_face_info", "hb_font_draw_glyph", "SkCanvas::drawPath(", "jetstream_9p::core::decode_tframe"):
+    assert symbol in symbols, f"missing native fontsrv symbol: {symbol}"
+assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
+server_tmp.replace(server)
+print("native installed fontsrv JetStream 9P service: ET_EXEC AArch64")
