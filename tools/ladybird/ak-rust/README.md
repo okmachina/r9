@@ -2,8 +2,8 @@
 
 This is a **standalone guest probe**, not the finished AK/C++ FFI or
 browser. It builds the entire pinned upstream Rust `ak` crate at
-Ladybird commit `0c23a87c218d70221dbcd3380a990470c8609e74` (BSD-2-Clause)
-from a checksum-verified archive, in the scratch target directory.
+the okmachina/ladybird submodule pin (BSD-2-Clause; gitlink in
+`tools/ladybird/ladybird`), copied to the scratch target directory.
 The original sources, manifests and generator input are not modified
 in the upstream tree. `prepare.py` checks exact source context before
 adding the r9 target backend and adapting the scratch workspace; the
@@ -884,7 +884,7 @@ not remain in the linked ELF.
 
 The exact Apache-2.0 Unicode `TestGSUBOne.otf` and Adobe
 `gsub4_1_simple_f1.otf` test fonts are extracted from the pinned archive;
-see ../upstream/harfbuzz for their license notices and the HarfBuzz
+see ../third-party/harfbuzz for their license notices and the HarfBuzz
 software license. The guest checks actual contextual substitution,
 ligature formation, feature-disabled control, glyph IDs, clusters and
 horizontal advances against the upstream tests and same-version host

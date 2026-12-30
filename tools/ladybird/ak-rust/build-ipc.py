@@ -34,7 +34,7 @@ objects = out / "obj"
 for directory in [generated / "LibIPC", generated / "LibURL", objects]:
     directory.mkdir(parents=True, exist_ok=True)
 
-# The exact std build already verified the pinned archive's SHA and
+# The exact std build already verified the pinned submodule checkout and
 # generated the real upstream Rust URL ABI header with cbindgen.
 builds = [
     item for line in native_build.read_text().splitlines()
@@ -45,7 +45,7 @@ assert len(builds) == 1, "exact LibURL build required; rerun tools/rust-std/buil
 build = builds[0]
 rust_url = Path(unquote(urlparse(build["package_id"].removeprefix("path+").split("#")[0]).path))
 source = rust_url.parents[2]
-assert source.parent == cache and source.name.startswith("ladybird-0c23a87c218d70221dbcd3380a990470c8609e74-")
+assert source.parent == cache and source.name.startswith("ladybird-") and len(source.name.split("-")[1]) == 40
 assert rust_url == source / "Libraries/LibURL/Rust"
 shutil.copyfile(require_file(Path(build["out_dir"]) / "RustFFI.h", "tools/rust-std/build-probe.sh"), generated / "LibURL/RustFFI.h")
 
@@ -90,13 +90,13 @@ flags = [
 for include in [
     generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
     source, source / "Libraries", here / "include", here / "cabi/include",
-    here / "upstream/simdutf", here / "upstream/zmij", here / "upstream",
+    here / "third-party", here / "third-party/simdutf", here / "third-party/zmij", here / "ladybird", here / "ladybird/Libraries",
 ]:
     flags.extend(["-I" + str(include)])
 
 # The ordinary CMake build ran the pinned compile_ipc Python generator
 # with its original inputs. Verify those vendored sources against the
-# checksum-verified archive, then compile its genuine generated TUs.
+# pinned submodule checkout, then compile its genuine generated TUs.
 for relative in [
     "Meta/Generators/generate_ipc_definitions.py",
     "Meta/Utils/lexer.py", "Meta/Utils/utils.py",
@@ -107,7 +107,7 @@ for relative in [
     "Libraries/LibWebCommon/PixelUnits.cpp",
     "Libraries/LibWebCommon/PixelUnits.ipc",
 ]:
-    vendored = here / "upstream" / relative.removeprefix("Libraries/")
+    vendored = here / "ladybird/Libraries" / relative.removeprefix("Libraries/")
     assert filecmp.cmp(vendored, source / relative, shallow=False), relative
 geometry_codecs = [
     require_file(ak_headers / f"LibGfx/{name}Codecs.cpp", "tools/ladybird/build-hello.sh")
@@ -120,8 +120,8 @@ pixel_codecs = require_file(
 
 sources = [
     here / "ak-rust/ipc-probe.cpp", out / "MessageWire.cpp",
-    here / "upstream/LibGfx/Color.cpp", *geometry_codecs,
-    here / "upstream/LibWebCommon/PixelUnits.cpp", pixel_codecs,
+    here / "ladybird/Libraries/LibGfx/Color.cpp", *geometry_codecs,
+    here / "ladybird/Libraries/LibWebCommon/PixelUnits.cpp", pixel_codecs,
     source / "Libraries/LibIPC/Encoder.cpp", source / "Libraries/LibIPC/Decoder.cpp",
     source / "Libraries/LibIPC/Attachment.cpp", source / "AK/MemoryStream.cpp",
     source / "AK/Stream.cpp", here / "libcore_shim/libcore_shim.cpp",
@@ -130,13 +130,13 @@ sources = [
     here / "libthreading_shim/libthreading_shim.cpp",
     here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp",
 ]
-sources.extend(here / f"upstream/AK/{name}.cpp" for name in [
+sources.extend(here / f"ladybird/AK/{name}.cpp" for name in [
     "Error", "kmalloc", "String", "StringBase", "StringBuilder", "ByteString",
     "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString",
     "Format", "LexicalPath", "ThreadID", "Time", "StringConversions",
 ])
-sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+sources.extend([here / "third-party/zmij/zmij.cc", here / "third-party/simdutf/simdutf.cpp"])
 compiled = []
 for i, filename in enumerate(sources):
     obj = objects / f"{i}-{filename.name}.o"

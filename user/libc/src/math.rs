@@ -28,7 +28,7 @@
 //! 1 ulp, not correctly rounded); the host tests below assert
 //! bounds against `std` over deterministic sweeps including
 //! large arguments, plus the exact edge cases review raised,
-//! and `tools/ladybird/upstream/GAPS.md` records the limits.
+//! and `tools/ladybird/provenance/GAPS.md` records the limits.
 
 macro_rules! unary {
     ($($name:ident),* $(,)?) => {$(

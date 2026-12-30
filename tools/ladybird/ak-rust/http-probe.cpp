@@ -2,7 +2,7 @@
 // and Header/HeaderList closure (#250). This file is hand-written r9
 // test code, not upstream. Everything it asserts runs in vendored
 // upstream HTTP.cpp/Method.cpp/StructuredFields.cpp/Header.cpp/
-// HeaderList.cpp (tools/ladybird/upstream/LibHTTP, byte-identical at
+// HeaderList.cpp (tools/ladybird/ladybird/LibHTTP, byte-identical at
 // the Ladybird pin) linked against the genuine libhttp_rust crate
 // (#204) through the real cbindgen RustFFI.h, the pinned LibTextCodec
 // C++ wrappers (#257) for isomorphic_encode, and the genuine LibIPC

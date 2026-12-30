@@ -131,16 +131,19 @@ against this runtime surface is the next phase-2 step.
 
 ## Real upstream AK (#166)
 
-`upstream/` vendors a pinned, unmodified subset of real Ladybird AK
-(BSD-2-Clause; commit, file list and licence in
-`upstream/README.md`). `akhello.cpp` runs upstream `AK::Vector`,
+`ladybird/` is the okmachina/ladybird submodule (Sevki fork of
+LadybirdBrowser/ladybird, branch `r9`), pinned by gitlink;
+provenance and gaps in `provenance/`. Check it out with
+`git submodule update --init tools/ladybird/ladybird`. Third-party
+friends not yet forked (simdutf, zmij, fast_float, harfbuzz
+licences) live in `third-party/`. `akhello.cpp` runs upstream `AK::Vector`,
 `AK::ErrorOr`/`TRY`, `AK::Optional`, `AK::StringView`, `AK::Checked`
 and `AK::Variant` in the aarch64 guest smoke as `/bin/akhello`,
 allocating through upstream `AK/kmalloc.cpp` onto the shared heap.
 The hand-written r9 hook surface is `ak_shim.cpp`; `<compare>`,
 `<initializer_list>`, `<iterator>` and `std::construct_at`/
 `destroy_at` joined the freestanding subset for this. Exact
-remaining blockers are categorized in `upstream/GAPS.md`.
+remaining blockers are categorized in `provenance/GAPS.md`.
 
 ## Gap list toward real AK/Lagom (#131)
 

@@ -4,7 +4,7 @@
 // (0c23a87c218d70221dbcd3380a990470c8609e74), which are not
 // vendored yet because they link LibCore::System
 // reserve_address_space, AK::Mutex and libgc_rust (RustFFI).
-// See upstream/GAPS.md for the full list.
+// See provenance/GAPS.md for the full list.
 //
 // What is implemented here is exactly the state upstream itself
 // has before the heap region is reserved:

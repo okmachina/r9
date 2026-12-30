@@ -2,7 +2,7 @@
 """Build the pinned upstream LibHTTP C++ core + Header/HeaderList guest.
 
 Compiles the vendored, byte-identical LibHTTP TUs
-(tools/ladybird/upstream/LibHTTP: HTTP.cpp, Method.cpp,
+(tools/ladybird/ladybird/Libraries/LibHTTP: HTTP.cpp, Method.cpp,
 StructuredFields.cpp, Header.cpp, HeaderList.cpp; #193/#250) plus the
 AK closure they need, and links them against the mixed native-std
 archive from ak-rust/build.sh, which contains the genuine
@@ -12,7 +12,7 @@ from that exact Cargo build; Header::isomorphic_encode calls the
 pinned LibTextCodec C++ wrappers (#257) over genuine
 libtextcodec_rust. Header.cpp's IPC encode/decode specializations
 link the genuine LibIPC Encoder/Decoder data wire from the
-checksum-verified pinned archive, exactly as the stdipc guest
+pinned submodule checkout, exactly as the stdipc guest
 (build-ipc.py, #216) compiles it: codec compatibility only, no
 transport, connection or descriptor passing (r9 IPC is 9P). No upstream
 header rule, FFI declaration or IPC codec is hand-written. The r9-side
@@ -71,7 +71,7 @@ objects = out / "obj"
 for directory in [generated / "LibIPC", generated / "LibURL", objects]:
     directory.mkdir(parents=True, exist_ok=True)
 
-# The exact std build already verified the pinned archive's SHA and
+# The exact std build already verified the pinned submodule checkout and
 # generated the real upstream Rust URL ABI header with cbindgen.
 # Locate that verified source tree the same way build-ipc.py does;
 # the LibIPC Encoder/Decoder closure is compiled from it, never
@@ -86,12 +86,12 @@ assert len(builds) == 1, "exact LibURL build required; rerun tools/rust-std/buil
 build = builds[0]
 rust_url = Path(unquote(urlparse(build["package_id"].removeprefix("path+").split("#")[0]).path))
 source = rust_url.parents[2]
-assert source.parent == cache and source.name.startswith("ladybird-0c23a87c218d70221dbcd3380a990470c8609e74-")
+assert source.parent == cache and source.name.startswith("ladybird-") and len(source.name.split("-")[1]) == 40
 assert rust_url == source / "Libraries/LibURL/Rust"
 shutil.copyfile(require_file(Path(build["out_dir"]) / "RustFFI.h", "tools/rust-std/build-probe.sh"), generated / "LibURL/RustFFI.h")
 
 # Every vendored LibHTTP/LibTextCodec file this guest compiles must be
-# byte-identical to the checksum-verified pinned archive.
+# byte-identical to the pinned submodule checkout.
 for relative in [
     "Libraries/LibHTTP/Forward.h", "Libraries/LibHTTP/HTTP.h", "Libraries/LibHTTP/HTTP.cpp",
     "Libraries/LibHTTP/Method.h", "Libraries/LibHTTP/Method.cpp", "Libraries/LibHTTP/Status.h",
@@ -103,7 +103,7 @@ for relative in [
     "Libraries/LibTextCodec/Decoder.cpp", "Libraries/LibTextCodec/Encoder.h",
     "Libraries/LibTextCodec/Encoder.cpp",
 ]:
-    vendored = here / "upstream" / relative.removeprefix("Libraries/")
+    vendored = here / "ladybird/Libraries" / relative.removeprefix("Libraries/")
     assert filecmp.cmp(vendored, source / relative, shallow=False), relative
 
 # No second message type, no socket definitions. The upstream
@@ -149,7 +149,7 @@ flags = [
 for include in [
     mixed_generated, generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
     source, source / "Libraries", here / "include", here / "cabi/include",
-    here / "upstream/simdutf", here / "upstream/zmij", here / "upstream",
+    here / "third-party", here / "third-party/simdutf", here / "third-party/zmij", here / "ladybird", here / "ladybird/Libraries",
 ]:
     flags.extend(["-I" + str(include)])
 
@@ -157,13 +157,13 @@ sources = [
     here / "ak-rust/http-probe.cpp",
     here / "ak-rust/http-net.cpp",
     here / "ak-rust/http-net-probe.cpp",
-    here / "upstream/LibHTTP/HTTP.cpp",
-    here / "upstream/LibHTTP/Method.cpp",
-    here / "upstream/LibHTTP/StructuredFields.cpp",
-    here / "upstream/LibHTTP/Header.cpp",
-    here / "upstream/LibHTTP/HeaderList.cpp",
-    here / "upstream/LibTextCodec/Decoder.cpp",
-    here / "upstream/LibTextCodec/Encoder.cpp",
+    here / "ladybird/Libraries/LibHTTP/HTTP.cpp",
+    here / "ladybird/Libraries/LibHTTP/Method.cpp",
+    here / "ladybird/Libraries/LibHTTP/StructuredFields.cpp",
+    here / "ladybird/Libraries/LibHTTP/Header.cpp",
+    here / "ladybird/Libraries/LibHTTP/HeaderList.cpp",
+    here / "ladybird/Libraries/LibTextCodec/Decoder.cpp",
+    here / "ladybird/Libraries/LibTextCodec/Encoder.cpp",
     out / "MessageWire.cpp",
     source / "Libraries/LibIPC/Encoder.cpp", source / "Libraries/LibIPC/Decoder.cpp",
     source / "Libraries/LibIPC/Attachment.cpp", source / "AK/MemoryStream.cpp",
@@ -174,13 +174,13 @@ sources = [
     here / "libthreading_shim/libthreading_shim.cpp",
     here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp",
 ]
-sources.extend(here / f"upstream/AK/{name}.cpp" for name in [
+sources.extend(here / f"ladybird/AK/{name}.cpp" for name in [
     "Base64", "Error", "kmalloc", "String", "StringBase", "StringBuilder", "ByteString",
     "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString",
     "Format", "LexicalPath", "ThreadID", "Time", "StringConversions",
 ])
-sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+sources.extend([here / "third-party/zmij/zmij.cc", here / "third-party/simdutf/simdutf.cpp"])
 compiled = []
 for i, filename in enumerate(sources):
     obj = objects / f"{i}-{filename.name}.o"

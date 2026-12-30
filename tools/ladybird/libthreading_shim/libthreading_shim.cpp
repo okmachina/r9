@@ -21,7 +21,7 @@
 //    timedwait fails closed ENOSYS instead of pretending its
 //    deadline elapsed, and MONOTONIC is never substituted for it.
 //    There is no sleep primitive in the C ABI yet, so the wait
-//    polls clock_gettime; recorded in upstream/GAPS.md.
+//    polls clock_gettime; recorded in provenance/GAPS.md.
 //  - pthread_cond_wait with no deadline can never be signalled
 //    single-threaded: that is a certain deadlock, so it fails
 //    closed (message + abort) instead of hanging the guest.

@@ -3,22 +3,24 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../../.." && pwd)
-pin=0c23a87c218d70221dbcd3380a990470c8609e74
-sha=2a8f7f380c3ab785a564b6e2a8f6d600f1cf6a2641186f6b1ab69967ac8d007e
-cache="$root/target/r9-std-probe"
-archive="$cache/ladybird-$pin.tar.gz"
-verify() { printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -; }
-if [ ! -f "$archive" ]; then
-    curl --fail --location --retry 3 "https://codeload.github.com/LadybirdBrowser/ladybird/tar.gz/$pin" -o "$archive.tmp"
-    mv "$archive.tmp" "$archive"
+# Ladybird sources are the okmachina/ladybird submodule (#329); the
+# gitlink is the pin. No tarball download: the submodule checkout is
+# the pristine source, copied to scratch for the recorded overlays.
+submodule="$root/tools/ladybird/ladybird"
+if [ ! -f "$submodule/AK/Forward.h" ]; then
+    echo "ladybird submodule not checked out; run: git submodule update --init tools/ladybird/ladybird" >&2
+    exit 1
 fi
-verify
+pin=$(git -C "$root" ls-files -s tools/ladybird/ladybird | awk '{print $2}')
+[ -n "$pin" ] || pin=$(git -C "$root" rev-parse HEAD:tools/ladybird/ladybird)
+cache="$root/target/r9-std-probe"
+mkdir -p "$cache"
 key=$(cat "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-    tar -xzf "$archive" -C "$tmp" --strip-components=1
+    (cd "$submodule" && tar --exclude='./.git' -cf - .) | (cd "$tmp" && tar -xf -)
     python3 "$here/prepare.py" "$tmp" "$root/user/libc"
     cp "$here/Cargo.lock" "$tmp/Cargo.lock"
     mv "$tmp" "$source"
@@ -27,11 +29,11 @@ fi
 # The original upstream build.rs runs the actual static string generator
 # over the pinned manifest and complete sources. Do not substitute a table.
 cd "$source"
-# Reverify every selected source even when reusing extracted scratch
-# state. The archive checksum above is still mandatory; stream the
-# archive only once, comparing exact bytes or explicitly checked
-# visibility-only overlays, and run the verifier's negative fixtures.
-python3 "$here/verify-sources.py" "$archive" "$pin" "$source"
+# Reverify every selected source even when reusing scratch state,
+# comparing exact bytes against the pristine submodule checkout or
+# explicitly checked visibility-only overlays, and run the
+# verifier's negative fixtures.
+python3 "$here/verify-sources.py" "$submodule" "$source"
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.
 # Nightly 1.101 contains newer mappings that violate upstream's generator
 # assumptions. Use the exact original host toolchain here.

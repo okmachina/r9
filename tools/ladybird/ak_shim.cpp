@@ -3,7 +3,7 @@
 // it implements the extern "C" hook surface AK/Assertions.h declares
 // (upstream implements these in AK/Assertions.cpp, which needs
 // AK/Format, AK/Demangle and a generated AK/Backtrace.h — see
-// upstream/GAPS.md) plus posix_memalign, which upstream AK/kmalloc.cpp
+// provenance/GAPS.md) plus posix_memalign, which upstream AK/kmalloc.cpp
 // calls on non-Windows. Everything else AK needs comes from the
 // native C ABI archive (malloc family over the one shared heap).
 #include <errno.h>

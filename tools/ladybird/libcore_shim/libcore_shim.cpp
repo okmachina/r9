@@ -7,7 +7,7 @@
 // signals, none of which r9 has in POSIX shape (networking is /net
 // files, DNS is ndb/dns, readiness is waitread — epic #88), so it
 // is not vendored. The rest of System.h's declarations are not
-// linkable yet; see upstream/GAPS.md. Nothing here is upstream code.
+// linkable yet; see provenance/GAPS.md. Nothing here is upstream code.
 #include <AK/ByteString.h>
 #include <AK/Random.h>
 #include <AK/StringView.h>
