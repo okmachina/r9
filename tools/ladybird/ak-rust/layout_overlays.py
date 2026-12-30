@@ -40,7 +40,15 @@ def select(source):
     paint = between("painting/host/paint.rs", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(C)]\npub struct FfiNaturalSize", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(u8)]\n#[expect(dead_code, reason = \"C++ constructs the variants\")]\npub enum FfiVideoRepresentation")
     header = geometry.split("use super::*;", 1)[0]
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\n",
+        "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
+// The computed sizing fixture explicitly refuses unresolved anchor input.
+pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
+    _: *const std::ffi::c_void, _: super::CssPixels,
+) -> f64 {
+    panic!("native sizing profile does not admit anchor positioning")
+}
+""",
         "layout/geometry.rs": geometry[:geometry.index(end)],
         "layout/replaced_sizing.rs": originals["layout/replaced_sizing.rs"],
         "layout/used_values.rs": header + "use super::*;\n\n" + used,

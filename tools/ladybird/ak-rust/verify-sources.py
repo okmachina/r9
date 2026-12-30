@@ -13,6 +13,7 @@ from source_pin import checked_source
 from css_overlays import transform as css_transform, verify_foldhash
 from selector_overlays import DIGESTS, ROOT, verify as verify_selector, self_test as selector_self_test
 from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT
+from sizing_overlays import DIGESTS as SIZING_DIGESTS, ROOT as SIZING_ROOT
 from layout_overlays import DIGESTS as LAYOUT_DIGESTS, ROOT as LAYOUT_ROOT, verify as verify_layout, self_test as layout_self_test
 
 
@@ -81,6 +82,8 @@ def expected_files():
         paths[str(CASCADE_ROOT / name)] = ()
     for name in LAYOUT_DIGESTS:
         paths[str(LAYOUT_ROOT / name)] = ()
+    for name in SIZING_DIGESTS:
+        paths[str(SIZING_ROOT / name)] = ()
     return paths
 
 

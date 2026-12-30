@@ -857,14 +857,20 @@ pub(crate) fn run_cascade_fixture() {
         else {
             panic!("fixture expects computed length");
         };
-        let StyleValueData::Length { value, unit } = value else {
-            panic!("fixture expects computed absolute length");
-        };
-        let width =
-            absolutize_length(value, usize::from(unit), &FfiLengthResolutionContext::default());
-        assert!(width.handled);
+        use crate::css::computed_value_types::ComputedSize;
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let computed_width = RetainedStyleValueData::from_owned(value);
+        assert!(crate::css::sizing_profile::admitted(computed_width.data()));
+        let width = ComputedSize::from_data(&computed_width);
+        drop(computed_width);
+        assert!(width.is_length());
+        let computed_height = RetainedStyleValueData::from_arc(property(id, b"height"));
+        assert!(crate::css::sizing_profile::admitted(computed_height.data()));
+        let height = ComputedSize::from_data(&computed_height);
+        drop(computed_height);
+        assert!(height.is_auto());
         let size = run_default_sizing_algorithm(
-            Some(CssPixels::nearest_value_for(width.px)),
+            Some(width.to_px(containing.width)),
             None,
             &natural,
             default,
@@ -906,5 +912,113 @@ pub(crate) fn run_cascade_fixture() {
         ));
     }
     crate::replay_probe::paint_layout_fixture(&actual[..3]);
+    {
+        // Retain the original layout-side sizing payload after the source
+        // stylesheets/declarations and computed values have gone out of scope.
+        // No external context is synthesized; unsupported styles refuse admission.
+        use crate::css::computed_value_types::{ComputedSize, ComputedSizeKind, SizingValues};
+        use crate::css::computed_value_views::InlineLengthPercentage;
+        use libweb_css_parser::css::{
+            calc::{AbsolutizedCalculation, absolutize_calculation_value},
+            css_pixels::CssPixels,
+            style_value::RetainedStyleValueData,
+        };
+        let px = CssPixels::from_integer;
+        let css = "p {width:99px} #main {width:31px; min-width:25%; max-width:calc(50% - 2em); height:auto; min-height:fit-content(30px); max-height:none}";
+        let sources = [(css, Author, 0)];
+        let source = |name: &[u8]| {
+            RetainedStyleValueData::from_arc(
+                winner("main", &sources, property_id_from_name(name).unwrap()).unwrap(),
+            )
+        };
+        let retained_size = |value: &RetainedStyleValueData| {
+            assert!(crate::css::sizing_profile::admitted(value.data()));
+            ComputedSize::from_data(value)
+        };
+        let (sizes, wanted_pointer) = {
+            let width = source(b"width");
+            let min_width = source(b"min-width");
+            let max_width = source(b"max-width");
+            let AbsolutizedCalculation::Value(max_width) =
+                absolutize_calculation_value(max_width.data(), &resolution, None, &[]).unwrap()
+            else {
+                panic!("mixed calculation lost its deferred percentage")
+            };
+            let max_width = RetainedStyleValueData::from_owned(max_width);
+            let height = source(b"height");
+            let min_height = source(b"min-height");
+            let max_height = source(b"max-height");
+            let wanted_pointer = width.pointer();
+            (
+                SizingValues {
+                    width: retained_size(&width),
+                    min_width: retained_size(&min_width),
+                    max_width: retained_size(&max_width),
+                    height: retained_size(&height),
+                    min_height: retained_size(&min_height),
+                    max_height: retained_size(&max_height),
+                },
+                wanted_pointer,
+            )
+        };
+        assert_eq!(sizes.width.value.pointer.cast(), wanted_pointer);
+        assert_eq!(
+            sizes.width.inline_length_percentage(),
+            Some(InlineLengthPercentage::Length(px(31)))
+        );
+        assert_eq!(
+            sizes.min_width.inline_length_percentage(),
+            Some(InlineLengthPercentage::Percentage(25.0))
+        );
+        assert!(sizes.max_width.inline_length_percentage().is_none());
+        let later = sizes.clone();
+        assert!(sizes == later);
+        assert_eq!(later.width.value.pointer, sizes.width.value.pointer);
+        assert_eq!(later.max_width.value.pointer, sizes.max_width.value.pointer);
+        drop(sizes);
+        assert_eq!(later.width.to_px(px(600)), px(31));
+        assert_eq!(later.min_width.to_px(px(200)), px(50));
+        assert_eq!(later.min_width.to_px(px(400)), px(100));
+        assert_eq!(later.max_width.to_px(px(200)), px(60));
+        assert_eq!(later.max_width.to_px(px(400)), px(160));
+        assert!(later.max_width.contains_percentage());
+        assert!(!later.width.contains_percentage());
+        assert!(later.height.is_auto());
+        assert!(later.height.value.pointer.is_null());
+        assert!(later.min_height.is_fit_content());
+        assert_eq!(later.min_height.to_px(px(200)), px(30));
+        assert!(later.max_height.is_none());
+        assert!(later.max_height.value.pointer.is_null());
+        let different = retained_size(&RetainedStyleValueData::from_arc(
+            winner("main", &[("p {width:32px}", Author, 0)], width).unwrap(),
+        ));
+        assert_ne!(different, later.width);
+        let equivalent = retained_size(&RetainedStyleValueData::from_arc(
+            winner("main", &[("p {width:31px}", Author, 0)], width).unwrap(),
+        ));
+        assert_eq!(equivalent, later.width);
+        let percentage = retained_size(&RetainedStyleValueData::from_arc(
+            winner("main", &[("p {width:33.333333%}", Author, 0)], width).unwrap(),
+        ));
+        assert_eq!(percentage.kind, ComputedSizeKind::Percentage);
+        assert!(percentage.inline_length_percentage().is_none());
+        assert_eq!(percentage.to_px(px(300)), CssPixels::truncated_value_for(99.999999));
+        assert_eq!(later.width.serialize(), "31px");
+        assert_eq!(later.height.serialize(), "auto");
+        for rule in [
+            "p {width:10cqw}",
+            "p {width:2em}",
+            "p {width:calc(25% + 2em)}",
+            "p {width:fit-content(10cqw)}",
+            "p {width:anchor-size(width)}",
+        ] {
+            if let Some(value) = winner("main", &[(rule, Author, 0)], width) {
+                assert!(!crate::css::sizing_profile::admitted(&value), "{rule}");
+            } else {
+                assert_eq!(rule, "p {width:anchor-size(width)}");
+            }
+        }
+        drop(later);
+    }
     assert!(parser.finish().0 > 4);
 }
