@@ -1670,3 +1670,20 @@ heap-accounting deduplication; retained values remain readable after
 the live columns and source references are dropped. Slot placement
 and reuse are fixture inputs, not a full arena or document layout.
 No IPC or visual changes; the existing screenshot suite is preserved.
+
+### Forked layout rows and dirty shape chunks (#353)
+
+Stage the byte-identical pinned LibWeb `fork_vec.rs`, which uses
+the genuine LibCompositing FastMap reexport and AK allocation helper,
+and the exact independent `ShapeCell`/`ShapeWrites` range from
+`layout/tree_shape.rs` (three private methods made crate-visible
+only so the nested profile can test them without the full ShapeWriter).
+Actual native fork log generations preserve prior copied segments and
+rows with retained computed CSS sizing; the fixture crosses a
+256-row segment, truncates, regrows, forks a fork, and releases the
+owner while a fork remains readable. The original dirty chunk bitmap
+tracking spans multiple words, drains each marked chunk exactly once,
+preserves forked generations, and distinguishes identity/style/other
+writes. Single-thread fixture exercises the original ownership protocol;
+does not prove parallel layout passes, full arena or formatting context.
+No visual changes; existing screenshot suite is preserved.

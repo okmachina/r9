@@ -2292,6 +2292,17 @@ impl SmokeStep {
             Some("actual native layout column guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual layout shape writes: forked rows, retained values and dirty chunk generations ok"
+                } else {
+                    "r9 actual layout shape writes: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native layout shape writes guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )
