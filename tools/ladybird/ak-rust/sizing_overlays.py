@@ -33,7 +33,7 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::RetainedUtf16FlyStringList;\n"
         "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData};\n"
@@ -44,6 +44,7 @@ def select(source):
         + between(ownership, "impl Clone for ComputedLengthPercentageOrAuto {", "macro_rules! impl_computed_payload_clone_and_eq")
         + between(ownership, "impl Clone for SurroundValues {", "retained_list!(RetainedTextDecorationLineList")
         + between(ownership, "impl ComputedAspectRatio {", "impl SVGResetValues {")
+        + between(ownership, "/// The codes of one word of bits a style holds beside its groups, by field.", "/// Where one longhand's computed value lives:")
     )
     views = (
         header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, ComputedLengthPercentageOrAuto};\n"
@@ -54,7 +55,7 @@ def select(source):
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// A computed flex-basis value.")] + between("computed_value_types.rs", "/// A computed length-percentage-or-auto value.", "/// The first group index of the rare group set")).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// A computed flex-basis value.")] + between("computed_value_types.rs", "/// A computed length-percentage-or-auto value.", "/// A computed color as a group holds it:")).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }

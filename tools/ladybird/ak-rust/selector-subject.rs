@@ -830,6 +830,102 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual retained box style group: display, column width and trailing slots ok");
     }
 
+    // Actual parsed/cascaded longhands feed original StyleBits storage.
+    // These keyword winners are the admitted computed-value inputs; parent
+    // inheritance and cross-property computed-value resolution are separate.
+    {
+        use crate::css::computed_value_types::StyleBits;
+        use libweb_css_parser::css::{
+            computed_values::{BitWord, StyleBitField},
+            css_enums::{direction, keyword, writing_mode},
+            style_value::RetainedStyleValueData,
+        };
+        use StyleBitField as Field;
+        let css = "p {writing-mode:horizontal-tb; direction:ltr; position:static; overflow-x:visible} #main {writing-mode:vertical-rl; direction:rtl; visibility:hidden; text-orientation:upright; pointer-events:none; list-style-position:inside; border-collapse:collapse; caption-side:bottom; empty-cells:hide; text-align:center; white-space-collapse:preserve; text-wrap-mode:nowrap; word-break:break-all; text-align-last:right; hyphens:auto; text-combine-upright:all; position:relative; float:left; clear:both; overflow-x:hidden; overflow-y:scroll; box-sizing:border-box; unicode-bidi:isolate; table-layout:fixed}";
+        let expected = [
+            (Field::WritingMode, keyword::VERTICAL_RL),
+            (Field::Direction, keyword::RTL),
+            (Field::Visibility, keyword::HIDDEN),
+            (Field::TextOrientation, keyword::UPRIGHT),
+            (Field::PointerEvents, keyword::NONE),
+            (Field::ListStylePosition, keyword::INSIDE),
+            (Field::BorderCollapse, keyword::COLLAPSE),
+            (Field::CaptionSide, keyword::BOTTOM),
+            (Field::EmptyCells, keyword::HIDE),
+            (Field::TextAlign, keyword::CENTER),
+            (Field::WhiteSpaceCollapse, keyword::PRESERVE),
+            (Field::TextWrapMode, keyword::NOWRAP),
+            (Field::WordBreak, keyword::BREAK_ALL),
+            (Field::TextAlignLast, keyword::RIGHT),
+            (Field::Hyphens, keyword::AUTO),
+            (Field::TextCombineUpright, keyword::ALL),
+            (Field::Position, keyword::RELATIVE),
+            (Field::Float, keyword::LEFT),
+            (Field::Clear, keyword::BOTH),
+            (Field::OverflowX, keyword::HIDDEN),
+            (Field::OverflowY, keyword::SCROLL),
+            (Field::BoxSizing, keyword::BORDER_BOX),
+            (Field::UnicodeBidi, keyword::ISOLATE),
+            (Field::TableLayout, keyword::FIXED),
+        ];
+        assert_eq!(Field::ALL.len(), expected.len());
+        let values: Vec<_> = expected.iter().map(|&(field, expected_keyword)| {
+            let retained = RetainedStyleValueData::from_arc(
+                winner("main", &[(css, Author, 0)], field.property()).unwrap()
+            );
+            assert!(matches!(retained.optional_data(), Some(StyleValueData::Keyword { keyword }) if *keyword == expected_keyword));
+            (field.property(), retained)
+        }).collect();
+        let value_of = |property: u16| &values.iter().find(|(id, _)| *id == property).unwrap().1;
+        let bits = StyleBits::of_values(value_of, 1.25);
+        assert_eq!(bits.inherited.effective_zoom(), 1.25);
+        assert_eq!(bits.inherited.bits.flow(), (writing_mode::VERTICAL_RL, direction::RTL));
+        assert_eq!(StyleBits::INITIAL.inherited.effective_zoom(), 1.0);
+        assert_eq!(StyleBits::INITIAL.inherited.bits.flow(), (writing_mode::HORIZONTAL_TB, direction::LTR));
+
+        // The original metadata supplies the independent code and bit mask
+        // oracle. Every packed field must match, including all initial codes.
+        let mut occupied = 0_u64;
+        let raw = |bits: StyleBits| u64::from(bits.inherited.bits.0) | (u64::from(bits.reset.0) << 32);
+        let mut expected_raw = 0_u64;
+        for (field, expected_keyword) in expected {
+            assert_eq!(Field::of(field.property()), Some(field));
+            let mask = field.mask();
+            assert_eq!(occupied & mask, 0);
+            occupied |= mask;
+            let wanted = field.code_of(expected_keyword).unwrap();
+            let shift = field.shift() + if matches!(field.word(), BitWord::Reset) { 32 } else { 0 };
+            expected_raw |= u64::from(wanted) << shift;
+            assert_eq!(bits.get(field), wanted);
+            assert!(matches!(bits.value(field).optional_data(), Some(StyleValueData::Keyword { keyword }) if *keyword == expected_keyword));
+            assert_eq!(StyleBits::INITIAL.get(field), field.initial());
+            // Exhaust every admitted generated enum code. An update must
+            // not modify any other field, either word or effective zoom.
+            for (code, &kw) in field.keywords().iter().enumerate() {
+                let code = u8::try_from(code).unwrap();
+                let changed = bits.with_value(field, RetainedStyleValueData::shared_keyword(kw));
+                assert_eq!(changed, bits.with(field, code));
+                assert_eq!(changed.get(field), code);
+                assert_eq!(raw(changed) & !mask, raw(bits) & !mask);
+                assert_eq!(changed.inherited.effective_zoom(), 1.25);
+                assert!(matches!(changed.value(field).optional_data(), Some(StyleValueData::Keyword { keyword }) if *keyword == kw));
+            }
+        }
+        assert_eq!(raw(bits), expected_raw);
+        // Missing values leave the initial words unchanged except for the
+        // supplied computed direction. No inherited cascade is simulated.
+        let none = RetainedStyleValueData::none();
+        let sparse = StyleBits::of_values(
+            |property| if property == Field::Direction.property() { value_of(property) } else { &none },
+            1.0,
+        );
+        assert_eq!(sparse, StyleBits::INITIAL.with(Field::Direction, direction::RTL));
+        assert_eq!(sparse.reset, StyleBits::INITIAL.reset);
+        drop(values);
+        assert_eq!(bits.inherited.bits.flow(), (writing_mode::VERTICAL_RL, direction::RTL));
+        println!("r9 actual style bit words: 24 cascade fields, enum roundtrip and flow ok");
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

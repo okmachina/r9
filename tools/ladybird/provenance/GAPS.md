@@ -1796,3 +1796,18 @@ width, parent/default sharing, an independent clone, full slot allocation and
 retained trailing column-width value clone/release after source values drop.
 No full StyleGroups/NodeData, tree arena, formatting context or new visual
 output; existing guest screenshots remain required. No new IPC.
+
+### Inherited and reset style bit words (#368)
+
+Original pinned InheritedBits, ResetBits, InheritedSetValues and StyleBits
+and the upstream impl_bit_word, initial words, flow/zoom readers, with/value,
+and of_values logic run natively using the actual parser StyleBitField metadata.
+The fixture supplies 24 admitted keyword winners from a real parsed-DOM
+cascade; the values are suitable for packing, not a general computed-value
+or parent inheritance engine. It asserts the raw two-word bit layout and
+generated codes for all fields, every admitted enum code's update/readback
+and unrelated-field/word preservation, initial fallback for missing inputs,
+and flow/zoom with retained input dropped. Inheritance down the DOM (#366)
+and cross-property computed-value resolution remain separate. No complete
+StyleGroups/NodeData/formatting context, IPC change or new visual output.
+Existing real guest screenshots remain required.
