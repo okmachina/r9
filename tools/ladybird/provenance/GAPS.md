@@ -1748,3 +1748,17 @@ there, data told from EOF by reading. What does not work, exactly:
   lifetime, so its two descriptors are held until thread exit.
   `quit()` from another thread still needs `wake()` beside it,
   exactly as upstream.
+### Principal box generation and tree-plan display facts (#358)
+
+This profile selects the original pinned NodeKind/NodeFlag declarations,
+ElementBoxKind and element construction facts, original CSS display_of,
+tree builder box-kind and used-display rules, node classification and
+construction flags, and original tree-plan box facts. Native regression
+feeds actual parsed DOM and cascaded retained display values (including
+multi-keyword display); checks box suppression, inline/block/flow-root,
+flex/grid, list/table classifications, and original fieldset, legend,
+replaced-element, native-control appearance, and line-break adjustments.
+The DOM element's kind and construction facts are supplied by the
+bounded fixture, not the full style mirror; no tree mutation or layout
+arena is claimed. No formatting-context algorithm runs here. No new IPC
+or visual result; the real prior guest PNG baselines remain mandatory.
