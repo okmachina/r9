@@ -17,6 +17,9 @@ int strcmp(const char*, const char*);
 int strncmp(const char*, const char*, size_t);
 char* strchr(const char*, int);
 char* strrchr(const char*, int);
+char* strcpy(char*, const char*);
+size_t strspn(const char*, const char*);
+size_t strcspn(const char*, const char*);
 char* strerror(int);
 #ifdef __cplusplus
 }

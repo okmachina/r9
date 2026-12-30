@@ -21,6 +21,8 @@ mod fd;
 mod native;
 #[cfg(any(test, target_os = "none", target_os = "r9"))]
 mod stdio;
+#[cfg(any(test, target_os = "none", target_os = "r9"))]
+mod unsigned;
 
 // Linked only into the guest fixture archive, not the normal C ABI.
 #[cfg(all(target_os = "none", feature = "guest-test"))]

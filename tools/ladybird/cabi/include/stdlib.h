@@ -24,6 +24,7 @@ div_t div(int, int);
 ldiv_t ldiv(long, long);
 lldiv_t lldiv(long long, long long);
 /* #239, for LibGfx/Bitmap.cpp diff(): C abs family. */
+unsigned long long strtoull(const char*, char**, int);
 int abs(int);
 long labs(long);
 long long llabs(long long);

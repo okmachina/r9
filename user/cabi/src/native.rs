@@ -3,7 +3,7 @@
 //! (memcpy, memmove, memset, memcmp) come from Rust compiler-builtins.
 
 use core::alloc::Layout;
-use core::ffi::{c_char, c_int, c_long, c_longlong, c_void};
+use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulonglong, c_void};
 use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
@@ -16,6 +16,7 @@ pub(super) const EMFILE: c_int = 24;
 pub(super) const ENOSYS: c_int = 38;
 pub(super) const EFBIG: c_int = 27;
 pub(super) const EDOM: c_int = 33;
+pub(super) const ERANGE: c_int = 34;
 pub(super) const EOVERFLOW: c_int = 75;
 
 // r9 has processes, but no supported C thread/TLS ABI. This storage and
@@ -117,6 +118,68 @@ unsafe extern "C" fn strrchr(s: *const c_char, c: c_int) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char {
+    // SAFETY: src is NUL-terminated and the caller provides a disjoint
+    // destination large enough for the entire string including NUL.
+    unsafe { ptr::copy_nonoverlapping(src, dst, strlen(src) + 1) };
+    dst
+}
+
+/// Count the prefix of s whose bytes are (or are not) members of set.
+unsafe fn byte_span(s: *const c_char, set: *const c_char, accept: bool) -> usize {
+    // SAFETY: both inputs are NUL-terminated; membership never includes NUL.
+    let set = unsafe { slice::from_raw_parts(set.cast::<u8>(), strlen(set)) };
+    let mut offset = 0;
+    loop {
+        // SAFETY: read sequentially, stopping at or before the first NUL.
+        let byte = unsafe { s.cast::<u8>().add(offset).read() };
+        if byte == 0 || set.contains(&byte) != accept {
+            return offset;
+        }
+        offset += 1;
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strspn(s: *const c_char, accept: *const c_char) -> usize {
+    // SAFETY: caller provides two NUL-terminated strings.
+    unsafe { byte_span(s, accept, true) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strcspn(s: *const c_char, reject: *const c_char) -> usize {
+    // SAFETY: caller provides two NUL-terminated strings.
+    unsafe { byte_span(s, reject, false) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strtoull(s: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulonglong {
+    use super::unsigned::Conversion;
+    // SAFETY: caller supplies a NUL-terminated C string. The parser only
+    // reads bytes up to and including NUL, and reads none for an invalid base.
+    let parsed = super::unsigned::parse(|i| unsafe { s.cast::<u8>().add(i).read() }, base);
+    let (value, offset) = match parsed {
+        Conversion::InvalidBase => {
+            set_errno(EINVAL);
+            (0, 0)
+        }
+        Conversion::NoDigits => (0, 0),
+        Conversion::Value { value, end, overflow } => {
+            if overflow {
+                set_errno(ERANGE);
+            }
+            (value, end)
+        }
+    };
+    if !end.is_null() {
+        // SAFETY: caller supplies a writable endptr when non-null; offset
+        // always lies in s (including the terminator).
+        unsafe { end.write(s.add(offset).cast_mut()) };
+    }
+    value
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn strerror(error: c_int) -> *mut c_char {
     let s = match error {
         0 => c"Success",
@@ -128,6 +191,7 @@ extern "C" fn strerror(error: c_int) -> *mut c_char {
         ENOSYS => c"Function not implemented",
         EFBIG => c"File too large",
         EDOM => c"Domain error",
+        ERANGE => c"Range error",
         EOVERFLOW => c"Value too large",
         _ => c"Unknown error",
     };

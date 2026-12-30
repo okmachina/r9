@@ -1064,6 +1064,47 @@ extern "C" void main(int argc, const char* const* argv) {
           "memmove overlap");
     check(memmove(buffer, buffer + 1, 6) == buffer && memcmp(buffer, "abcabc", 6) == 0,
           "memmove reverse overlap");
+    // Native C string and integer conversion prerequisite for Skia/SkSL.
+    char copy[8];
+    memset(copy, 0xA5, sizeof copy);
+    check(strcpy(copy, "abc") == copy && strcmp(copy, "abc") == 0
+              && static_cast<unsigned char>(copy[4]) == 0xA5,
+          "strcpy terminator and untouched tail");
+    check(strcpy(copy, "") == copy && copy[0] == 0 && copy[1] == 'b',
+          "strcpy empty string");
+    check(strspn("abcabc!", "abc") == 6 && strspn("abc", "") == 0
+              && strspn("\xff\x80!", "\x80\xff") == 2 && strspn("", "abc") == 0,
+          "strspn C byte membership");
+    check(strcspn("abcabc!", "!") == 6 && strcspn("abc", "") == 3
+              && strcspn("a\xff", "\xff") == 1 && strcspn("", "abc") == 0,
+          "strcspn C byte membership");
+    char* end = nullptr;
+    const char prefixed[] = " \v\t-0XfF!";
+    errno = EIO;
+    check(strtoull(prefixed, &end, 0) == 0ULL - 255
+              && end == prefixed + sizeof prefixed - 2 && *end == '!' && errno == EIO,
+          "strtoull C whitespace sign and hex prefix");
+    const char octal[] = "0778";
+    check(strtoull(octal, &end, 0) == 63 && end == octal + 3 && *end == '8',
+          "strtoull base zero octal");
+    const char incomplete[] = "0x";
+    check(strtoull(incomplete, &end, 16) == 0 && end == incomplete + 1,
+          "strtoull incomplete prefix");
+    const char no_digits[] = "  -z";
+    check(strtoull(no_digits, &end, 10) == 0 && end == no_digits && errno == EIO,
+          "strtoull no conversion keeps end and errno");
+    check(strtoull("zZ", nullptr, 36) == 1295 && errno == EIO,
+          "strtoull upper radix null end");
+    const char max[] = "18446744073709551615";
+    errno = 0;
+    check(strtoull(max, &end, 10) == ~0ULL && *end == 0 && errno == 0,
+          "strtoull exact maximum");
+    const char overflow[] = "-18446744073709551616000!";
+    check(strtoull(overflow, &end, 10) == ~0ULL && *end == '!' && errno == ERANGE
+              && strcmp(strerror(errno), "Range error") == 0,
+          "strtoull overflow consumes full subject and saturates");
+    check(strtoull(max, &end, 1) == 0 && end == max && errno == EINVAL,
+          "strtoull unsupported base");
     // Genuine native C ABI calls; volatile inputs prevent constant folding.
     volatile double dx = 1.0 + 0x1p-27, dy = 1.0 - 0x1p-27;
     volatile float fx = 1.0f + 0x1p-13f, fy = 1.0f - 0x1p-13f;
