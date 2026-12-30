@@ -25,6 +25,22 @@ Ladybird sources on r9.
   zmij, fast_float, harfbuzz licences) live in
   `tools/ladybird/third-party/` until their own forks (#311).
 
+## Build-time source verification (#334)
+
+All native C++/Rust source consumers share
+`tools/ladybird/ak-rust/source_pin.py`. The committed superproject
+gitlink is authoritative: the index must agree, the submodule must
+be a real checkout at that exact commit, and tracked, untracked or
+ignored source changes are rejected. Replacement objects are disabled for all reads and archive creation.
+Every committed blob is hashed against its Git object ID rather than
+trusting index stat metadata.
+Native Rust scratch sources are extracted from a Git-object archive,
+checked again before overlays, and the selected source checks remain
+mandatory on cached builds. Update the fork and commit its reviewed
+gitlink before building a different pin; do not edit the consumed
+checkout in place. The isolated positive and negative fixture runs
+in CI without any network requirement.
+
 ## Licence
 
 BSD-2-Clause. `LICENSE` in the submodule root is upstream's licence

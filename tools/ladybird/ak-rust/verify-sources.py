@@ -7,6 +7,7 @@ import argparse
 import tempfile
 from pathlib import Path
 from replay_overlays import OVERLAYS
+from source_pin import checked_source
 
 
 def expected_files():
@@ -104,6 +105,9 @@ def main():
     parser.add_argument("pristine", type=Path, help="okmachina/ladybird submodule checkout")
     parser.add_argument("source", type=Path, help="scratch tree with recorded overlays")
     args = parser.parse_args()
+    _, checkout = checked_source()
+    if args.pristine.resolve() != checkout:
+        parser.error("pristine input is not the verified Ladybird gitlink checkout")
     self_test()
     count = verify_sources(args.pristine, args.source, expected_files())
     print(f"Verified {count} pinned upstream sources against the submodule checkout")
