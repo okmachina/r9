@@ -754,10 +754,16 @@ fn test_console_readers() {
             _ => {}
         }
     });
-    // One run, with `first` registered before `second` by construction:
-    // it must exit with the first line, `second` with the second.
-    let run = |first: Box<port::dat::Proc<Aarch64>>, second: Box<port::dat::Proc<Aarch64>>| {
+    // One run, with the first reader registered before the second by
+    // construction: it must exit with the first line, the second with
+    // the second.  The leak baseline is taken before either reader is
+    // created, as the original test took it.
+    let run = |swap: bool| {
+        let reader = || run_user(usertext!(usertest_readcons, usertest_readcons_end));
         let (used_before, _) = port::pagealloc::usage_bytes();
+        let a = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
+        let b = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
+        let (first, second) = if swap { (b, a) } else { (a, b) };
         let want = [(first.pid, b"first".to_vec()), (second.pid, b"second".to_vec())];
         STAGE.store(0, Ordering::SeqCst);
         POLLS.store(0, Ordering::SeqCst);
@@ -770,13 +776,8 @@ fn test_console_readers() {
         assert_eq!(exits, want, "console readers test");
         assert_eq!(port::pagealloc::usage_bytes().0, used_before, "console readers test: leaked");
     };
-    let reader = || run_user(usertext!(usertest_readcons, usertest_readcons_end));
-    let a = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
-    let b = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
-    run(a, b);
-    let a = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
-    let b = port::proc::newproc::<Aarch64>(reader).expect("couldn't create process");
-    run(b, a);
+    run(false);
+    run(true);
     println!("console readers test: ok");
 }
 
