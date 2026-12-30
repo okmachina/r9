@@ -34,10 +34,10 @@
 //! stack / key values are retired.
 
 use crate::pthread_state::{
-    KEY_ACTIVE, KEY_FREE, ReapOutcome, STATE_CLAIMED, STATE_EXITED, STATE_FREE, STATE_RUNNING,
-    claim_exited, claim_free, claim_key_delete, claim_key_free, cond_wait_outcome, key_is_active,
-    load_thread_name, publish_free, publish_key, publish_running, reap_if_detached,
-    store_thread_name,
+    DetachOutcome, JoinOutcome, KEY_ACTIVE, KEY_FREE, ReapOutcome, STATE_CLAIMED, STATE_EXITED,
+    STATE_FREE, STATE_RUNNING, claim_free, claim_key_delete, claim_key_free, cond_wait_outcome,
+    detach_slot, join_claim, key_is_active, load_thread_name, publish_free, publish_key,
+    publish_running, reap_if_detached, store_thread_name,
 };
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
@@ -242,6 +242,19 @@ fn slot_for(id: u64) -> Option<&'static Slot> {
         return None;
     }
     Some(slot)
+}
+
+/// The slot an id's index names, whatever its state: join and
+/// detach resolve through this and let the state machine
+/// (join_claim/detach_slot) wait out transient CLAIMED states —
+/// a reaper inspecting an exited joinable slot — instead of
+/// treating the inspection as disappearance. Generation is
+/// validated inside those loops, under the claim where it
+/// matters; slot_for above remains for name lookup, where a
+/// transient ESRCH is acceptable.
+fn slot_by_id(id: u64) -> Option<&'static Slot> {
+    let index = (id & 0xff).checked_sub(2)? as usize;
+    SLOTS.get(index)
 }
 
 fn wait_word(word: &AtomicU32, expected: u32, timeout_ms: i64) -> i64 {
@@ -583,6 +596,10 @@ unsafe extern "C" fn pthread_create(
     crate::native::register_known_tcb((&raw const slot.tcb).addr());
     core::sync::atomic::fence(Ordering::SeqCst);
     publish_running(&slot.state);
+    // A join/detach may be waiting out this slot's CLAIMED
+    // initialisation; wake it to re-observe (and reject the
+    // replacement generation) rather than sleep through.
+    wake_word(&slot.state, u32::MAX);
     // SAFETY: stack_top is this slot's stack top, the TCB is
     // initialised, and thread_start never returns.
     let pid = unsafe {
@@ -620,38 +637,32 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
     if thread == self_id() {
         return EDEADLK;
     }
-    let Some(slot) = slot_for(thread) else { return ESRCH };
-    if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
-        return EINVAL;
-    }
-    // Wait out RUNNING, and also CLAIMED: a detached reaper now
-    // claims an EXITED slot before validating detached under the
-    // claim, so a joinable slot can be transiently CLAIMED and
-    // then restored to EXITED (reap_if_detached wakes us). A
-    // creator/joiner claim resolves to RUNNING/FREE instead; the
-    // generation re-check below keeps a stale id from joining a
-    // replacement thread that reused the slot meanwhile.
-    loop {
-        let state = slot.state.load(Ordering::SeqCst);
-        if state != STATE_RUNNING && state != STATE_CLAIMED {
-            break;
+    let Some(slot) = slot_by_id(thread) else { return ESRCH };
+    // One retry loop over lookup/wait/claim (join_claim): a
+    // reaper transiently claiming this exited joinable slot
+    // during an unrelated create, or winning the claim CAS and
+    // restoring EXITED, retries instead of returning ESRCH for
+    // a perfectly valid join. Generation and detached are
+    // rechecked under the successful claim.
+    match join_claim(
+        &slot.state,
+        &slot.generation,
+        (thread >> 8) as u32,
+        &slot.tcb.detached,
+        |state| {
+            wait_word(&slot.state, state, -1);
+        },
+        || {},
+    ) {
+        JoinOutcome::Claimed => {}
+        JoinOutcome::NoSuchThread => {
+            wake_word(&slot.state, u32::MAX);
+            return ESRCH;
         }
-        wait_word(&slot.state, state, -1);
-    }
-    if slot.generation.load(Ordering::SeqCst) != (thread >> 8) as u32 {
-        return ESRCH;
-    }
-    if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
-        return EINVAL;
-    }
-    // Claim the exited slot exclusively (EXITED -> CLAIMED)
-    // before reading its result or retiring its heap stack: a
-    // second joiner, a detach reaper, or a creator reusing the
-    // slot cannot interleave, and FREE is published only after
-    // cleanup. Losing the claim means detached/reaped/double
-    // join.
-    if !claim_exited(&slot.state) {
-        return ESRCH;
+        JoinOutcome::Detached => {
+            wake_word(&slot.state, u32::MAX);
+            return EINVAL;
+        }
     }
     if !retval.is_null() {
         // SAFETY: caller supplied writable retval.
@@ -667,14 +678,31 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
 
 #[unsafe(no_mangle)]
 extern "C" fn pthread_detach(thread: c_ulong) -> c_int {
-    let Some(slot) = slot_for(thread) else { return ESRCH };
-    if slot.tcb.detached.swap(1, Ordering::SeqCst) != 0 {
-        return EINVAL;
+    let Some(slot) = slot_by_id(thread) else { return ESRCH };
+    // As join: a reaper's transient CLAIMED inspection of an
+    // exited joinable slot is waited out, not reported ESRCH.
+    let outcome = detach_slot(
+        &slot.state,
+        &slot.generation,
+        (thread >> 8) as u32,
+        &slot.tcb.detached,
+        |state| {
+            wait_word(&slot.state, state, -1);
+        },
+        || {},
+    );
+    wake_word(&slot.state, u32::MAX);
+    match outcome {
+        DetachOutcome::Detached => {
+            // If it already exited, reap it now; if the exit
+            // races us, reap_detached at the next create
+            // collects it.
+            reap_detached();
+            0
+        }
+        DetachOutcome::NoSuchThread => ESRCH,
+        DetachOutcome::AlreadyDetached => EINVAL,
     }
-    // If it already exited, reap it now; if the exit races us,
-    // reap_detached at the next create collects it.
-    reap_detached();
-    0
 }
 
 #[unsafe(no_mangle)]

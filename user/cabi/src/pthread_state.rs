@@ -83,6 +83,145 @@ pub(crate) fn reap_if_detached(
     ReapOutcome::Reaped
 }
 
+/// What a join attempt concluded. `Claimed` leaves the slot in
+/// STATE_CLAIMED for the joiner to read the result, retire the
+/// heap stack and publish FREE.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinOutcome {
+    Claimed,
+    /// No such (still unjoined) thread: FREE, or a replacement
+    /// generation reused the slot.
+    NoSuchThread,
+    /// The thread is detached and cannot be joined.
+    Detached,
+}
+
+/// Drive a join of generation `wanted` to its exclusive claim,
+/// waiting out RUNNING and transient CLAIMED states through
+/// `wait(state)` (the kernel wordwait in pthread.rs; every
+/// CLAIMED owner publishes and wakes, so the wait resolves).
+///
+/// CLAIMED is not disappearance: a detached reaper claims every
+/// EXITED slot before validating detached under the claim, so a
+/// joinable slot is transiently CLAIMED during an unrelated
+/// pthread_create's reap scan, and a join arriving then — or
+/// losing its EXITED->CLAIMED CAS to that reaper, which then
+/// restores EXITED — must retry, not return ESRCH. Generation
+/// and detached are rechecked under the successful claim; a
+/// detached flag set between the wait and the claim restores
+/// EXITED for the reaper and reports Detached. `before_claim`
+/// is a test hook for the lost-CAS interleaving; production
+/// passes a no-op.
+pub(crate) fn join_claim(
+    state: &AtomicU32,
+    generation: &AtomicU32,
+    wanted: u32,
+    detached: &AtomicU32,
+    mut wait: impl FnMut(u32),
+    mut before_claim: impl FnMut(),
+) -> JoinOutcome {
+    loop {
+        match state.load(Ordering::SeqCst) {
+            STATE_CLAIMED => wait(STATE_CLAIMED),
+            STATE_RUNNING => {
+                if generation.load(Ordering::SeqCst) != wanted {
+                    return JoinOutcome::NoSuchThread;
+                }
+                if detached.load(Ordering::SeqCst) != 0 {
+                    return JoinOutcome::Detached;
+                }
+                wait(STATE_RUNNING);
+            }
+            STATE_EXITED => {
+                if generation.load(Ordering::SeqCst) != wanted {
+                    return JoinOutcome::NoSuchThread;
+                }
+                if detached.load(Ordering::SeqCst) != 0 {
+                    return JoinOutcome::Detached;
+                }
+                before_claim();
+                if !claim_exited(state) {
+                    // Lost the CAS to a reaper (which restores a
+                    // joinable slot to EXITED) or another joiner:
+                    // re-observe rather than report disappearance.
+                    continue;
+                }
+                if generation.load(Ordering::SeqCst) != wanted {
+                    state.store(STATE_EXITED, Ordering::SeqCst);
+                    return JoinOutcome::NoSuchThread;
+                }
+                if detached.load(Ordering::SeqCst) != 0 {
+                    state.store(STATE_EXITED, Ordering::SeqCst);
+                    return JoinOutcome::Detached;
+                }
+                return JoinOutcome::Claimed;
+            }
+            _ => return JoinOutcome::NoSuchThread,
+        }
+    }
+}
+
+/// What a detach attempt concluded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachOutcome {
+    Detached,
+    NoSuchThread,
+    AlreadyDetached,
+}
+
+/// Detach generation `wanted`, waiting out transient CLAIMED
+/// states like join_claim: a reaper's temporary inspection of
+/// an exited joinable slot must not make a valid detach return
+/// ESRCH. An EXITED slot is claimed exclusively while the flag
+/// is set and then restored to EXITED for the caller's reap
+/// scan; losing that CAS retries. A RUNNING slot just takes
+/// the flag — its exit publishes FREE if it observes it, or
+/// EXITED for the reap scan if the flag lands after the exit
+/// read. Hooks as in join_claim.
+pub(crate) fn detach_slot(
+    state: &AtomicU32,
+    generation: &AtomicU32,
+    wanted: u32,
+    detached: &AtomicU32,
+    mut wait: impl FnMut(u32),
+    mut before_claim: impl FnMut(),
+) -> DetachOutcome {
+    loop {
+        match state.load(Ordering::SeqCst) {
+            STATE_CLAIMED => wait(STATE_CLAIMED),
+            STATE_RUNNING => {
+                if generation.load(Ordering::SeqCst) != wanted {
+                    return DetachOutcome::NoSuchThread;
+                }
+                return if detached.swap(1, Ordering::SeqCst) != 0 {
+                    DetachOutcome::AlreadyDetached
+                } else {
+                    DetachOutcome::Detached
+                };
+            }
+            STATE_EXITED => {
+                if generation.load(Ordering::SeqCst) != wanted {
+                    return DetachOutcome::NoSuchThread;
+                }
+                before_claim();
+                if !claim_exited(state) {
+                    continue;
+                }
+                let outcome = if generation.load(Ordering::SeqCst) != wanted {
+                    DetachOutcome::NoSuchThread
+                } else if detached.swap(1, Ordering::SeqCst) != 0 {
+                    DetachOutcome::AlreadyDetached
+                } else {
+                    DetachOutcome::Detached
+                };
+                state.store(STATE_EXITED, Ordering::SeqCst);
+                return outcome;
+            }
+            _ => return DetachOutcome::NoSuchThread,
+        }
+    }
+}
+
 /// Publish a claimed slot as running, just before the rfork that
 /// starts its thread: from here the id names it and its exit may
 /// publish EXITED/FREE at any moment.
@@ -250,6 +389,118 @@ mod tests {
         publish_running(&state);
         assert!(!claim_free(&state), "running slot is not claimable");
         assert!(!claim_exited(&state), "running slot is not exited");
+    }
+
+    #[test]
+    fn join_arriving_during_reaper_claim_retries_not_esrch() {
+        // An exited joinable thread; an unrelated create's reap
+        // scan has transiently claimed it to validate detached.
+        let state = AtomicU32::new(STATE_EXITED);
+        let generation = AtomicU32::new(7);
+        let detached = AtomicU32::new(0);
+        assert!(claim_exited(&state), "reaper claims for inspection");
+        // The join waits out CLAIMED; the reaper finds it
+        // joinable and restores EXITED (waking waiters).
+        let outcome = join_claim(
+            &state,
+            &generation,
+            7,
+            &detached,
+            |waited| {
+                assert_eq!(waited, STATE_CLAIMED);
+                state.store(STATE_EXITED, Ordering::SeqCst);
+            },
+            || {},
+        );
+        assert_eq!(outcome, JoinOutcome::Claimed, "valid join must not see ESRCH");
+        assert_eq!(state.load(Ordering::SeqCst), STATE_CLAIMED, "joiner holds the claim");
+    }
+
+    #[test]
+    fn join_losing_claim_cas_to_reaper_retries() {
+        // The join observes EXITED, but the reaper wins the
+        // EXITED->CLAIMED CAS first and later restores EXITED.
+        let state = AtomicU32::new(STATE_EXITED);
+        let generation = AtomicU32::new(3);
+        let detached = AtomicU32::new(0);
+        let mut raced = false;
+        let outcome = join_claim(
+            &state,
+            &generation,
+            3,
+            &detached,
+            |waited| {
+                assert_eq!(waited, STATE_CLAIMED);
+                state.store(STATE_EXITED, Ordering::SeqCst);
+            },
+            || {
+                if !raced {
+                    raced = true;
+                    assert!(claim_exited(&state), "reaper wins the CAS");
+                }
+            },
+        );
+        assert!(raced);
+        assert_eq!(outcome, JoinOutcome::Claimed, "lost CAS is not disappearance");
+    }
+
+    #[test]
+    fn join_still_rejects_detached_replacement_and_free() {
+        let generation = AtomicU32::new(5);
+        let detached = AtomicU32::new(1);
+        let state = AtomicU32::new(STATE_EXITED);
+        assert_eq!(
+            join_claim(&state, &generation, 5, &detached, |_| panic!("no wait"), || {}),
+            JoinOutcome::Detached
+        );
+        detached.store(0, Ordering::SeqCst);
+        state.store(STATE_RUNNING, Ordering::SeqCst);
+        assert_eq!(
+            join_claim(&state, &generation, 4, &detached, |_| panic!("no wait"), || {}),
+            JoinOutcome::NoSuchThread,
+            "replacement generation is not the wanted thread"
+        );
+        state.store(STATE_FREE, Ordering::SeqCst);
+        assert_eq!(
+            join_claim(&state, &generation, 5, &detached, |_| panic!("no wait"), || {}),
+            JoinOutcome::NoSuchThread,
+            "already joined/reaped"
+        );
+    }
+
+    #[test]
+    fn detach_arriving_during_reaper_claim_retries_not_esrch() {
+        let state = AtomicU32::new(STATE_EXITED);
+        let generation = AtomicU32::new(9);
+        let detached = AtomicU32::new(0);
+        assert!(claim_exited(&state), "reaper claims for inspection");
+        let outcome = detach_slot(
+            &state,
+            &generation,
+            9,
+            &detached,
+            |waited| {
+                assert_eq!(waited, STATE_CLAIMED);
+                state.store(STATE_EXITED, Ordering::SeqCst);
+            },
+            || {},
+        );
+        assert_eq!(outcome, DetachOutcome::Detached);
+        assert_eq!(detached.load(Ordering::SeqCst), 1);
+        assert_eq!(state.load(Ordering::SeqCst), STATE_EXITED, "restored for reap scan");
+        // And the reap scan now collects it.
+        assert_eq!(reap_if_detached(&state, &detached, || {}), ReapOutcome::Reaped);
+        // Double detach and stale generation still fail.
+        let state = AtomicU32::new(STATE_RUNNING);
+        assert_eq!(
+            detach_slot(&state, &generation, 9, &detached, |_| panic!("no wait"), || {}),
+            DetachOutcome::AlreadyDetached
+        );
+        detached.store(0, Ordering::SeqCst);
+        assert_eq!(
+            detach_slot(&state, &generation, 8, &detached, |_| panic!("no wait"), || {}),
+            DetachOutcome::NoSuchThread
+        );
     }
 
     #[test]
