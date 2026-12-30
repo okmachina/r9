@@ -656,6 +656,8 @@ pub(crate) fn run_cascade_fixture() {
     let box_css = "p {margin-left:2px; margin-top:3px; \
         border-left-width:2px; border-right-width:3px; \
         border-top-width:2px; border-bottom-width:4px; \
+        border-left-style:solid; border-right-style:solid; \
+        border-top-style:solid; border-bottom-style:solid; \
         padding-left:5px; padding-right:6px; padding-top:4px; \
         padding-bottom:7px; width:40px; height:18px; \
         background-color:#25804b; border-top-color:#b91c1c; \
@@ -663,6 +665,39 @@ pub(crate) fn run_cascade_fixture() {
         border-left-color:#fcba03} \
         #main {margin-left:9px; padding-left:calc(0.5em - 2px)} \
         #absent {margin-left:99px!important; width:99px!important}";
+    // Independently assert the cascaded border styles before painting:
+    // the initial style is `none`, which would make every effective
+    // border width zero regardless of the declared widths.
+    use libweb_css_parser::css::css_enums::keyword_from_ascii_case_insensitive;
+    let keyword = |name: &str| {
+        keyword_from_ascii_case_insensitive(&name.encode_utf16().collect::<Vec<_>>())
+            .expect("known CSS keyword")
+    };
+    let box_style = |name: &[u8], css: &str| -> u16 {
+        let property = property_id_from_name(name).unwrap();
+        let value = winner("main", &[(css, Author, 0)], property)
+            .unwrap_or_else(|| panic!("cascaded {}", String::from_utf8_lossy(name)));
+        let StyleValueData::Keyword { keyword } = &*value else {
+            panic!("cascaded border style is a keyword");
+        };
+        *keyword
+    };
+    for side in [b"left".as_slice(), b"right", b"top", b"bottom"] {
+        let mut name = b"border-".to_vec();
+        name.extend_from_slice(side);
+        name.extend_from_slice(b"-style");
+        assert_eq!(box_style(&name, box_css), keyword("solid"), "solid border style");
+    }
+    // Negative case: `none`/`hidden` styles zero the effective width even
+    // though a width is declared.
+    let hidden_css = "p {border-left-width:2px; border-left-style:none; \
+        border-right-width:3px; border-right-style:hidden}";
+    let effective_width = |width: i32, style: u16| {
+        if style == keyword("none") || style == keyword("hidden") { 0 } else { width }
+    };
+    assert_eq!(effective_width(2, box_style(b"border-left-style", hidden_css)), 0);
+    assert_eq!(effective_width(3, box_style(b"border-right-style", hidden_css)), 0);
+    assert_eq!(effective_width(2, box_style(b"border-left-style", box_css)), 2);
     let box_length = |name: &[u8]| -> i32 {
         let property = property_id_from_name(name).unwrap();
         let value = winner("main", &[(box_css, Author, 0)], property)
@@ -676,12 +711,24 @@ pub(crate) fn run_cascade_fixture() {
             StyleValueData::Calculated(_) => {
                 let computed = absolutize_calculation_value(&value, &resolution, None, &[])
                     .expect("actual upstream calculation");
-                let value = match &computed {
-                    AbsolutizedCalculation::Value(value) => value,
-                    _ => panic!("box fixture requires a dimensional calculation"),
+                let AbsolutizedCalculation::Value(value) = &computed else {
+                    panic!("box fixture requires a dimensional calculation");
                 };
-                resolve_calculated_length_percentage_with_context(value, 200.0, &resolution)
-                    .expect("resolved box length")
+                // The simplifier may fold the calculation to a plain
+                // length; only a still-calculated value goes through
+                // deferred percentage resolution.
+                match value {
+                    StyleValueData::Length { value, unit } => {
+                        let resolved = absolutize_length(*value, usize::from(*unit), &resolution);
+                        assert!(resolved.handled);
+                        resolved.px
+                    }
+                    StyleValueData::Calculated(_) => {
+                        resolve_calculated_length_percentage_with_context(value, 200.0, &resolution)
+                            .expect("resolved box length")
+                    }
+                    _ => panic!("unsupported box calculation result"),
+                }
             }
             _ => panic!("unsupported box value"),
         };
@@ -691,10 +738,16 @@ pub(crate) fn run_cascade_fixture() {
     let geometry = [
         box_length(b"margin-left"),
         box_length(b"margin-top"),
-        box_length(b"border-left-width"),
-        box_length(b"border-right-width"),
-        box_length(b"border-top-width"),
-        box_length(b"border-bottom-width"),
+        effective_width(box_length(b"border-left-width"), box_style(b"border-left-style", box_css)),
+        effective_width(
+            box_length(b"border-right-width"),
+            box_style(b"border-right-style", box_css),
+        ),
+        effective_width(box_length(b"border-top-width"), box_style(b"border-top-style", box_css)),
+        effective_width(
+            box_length(b"border-bottom-width"),
+            box_style(b"border-bottom-style", box_css),
+        ),
         box_length(b"padding-left"),
         box_length(b"padding-right"),
         box_length(b"padding-top"),
