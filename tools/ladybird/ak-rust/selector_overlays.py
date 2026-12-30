@@ -56,6 +56,7 @@ def select(source):
     files["bridge.rs"] = (
         header + "use super::compiler::ImplicitScopeRoot;\n\n"
         + between("bridge.rs", "pub const FIRST_ELEMENT_REFERENCE_PSEUDO_ELEMENT_KIND", "/// The element facts the style computation")
+        + between("bridge.rs", "/// What a layout row records about the element", "/// The unit of an entry in the parsed")
         + between("bridge.rs", "#[derive(Clone, Default)]\npub(crate) struct BoundScopeChain", "// NB: The arenas of the levels")
     )
     files["mod.rs"] = """pub(crate) use libweb_css_parser::css::style::{index,atoms::process_atoms,index::StyleAtomID};

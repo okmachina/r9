@@ -346,7 +346,7 @@ pub(crate) fn run_cascade_fixture() {
         style_value::StyleValueData,
     };
     let parser = parse(&[
-        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e">"#,
+        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
     ]);
     let dom = &parser.dom;
     let node_for = |id: &str| {
@@ -1250,6 +1250,194 @@ pub(crate) fn run_cascade_fixture() {
         assert!(forked.take_written_chunks().next().is_none());
         println!(
             "r9 actual layout shape writes: forked rows, retained values and dirty chunk generations ok"
+        );
+    }
+    {
+        // Actual DOM and cascaded display values enter the original
+        // principal-box and tree-plan rules. Element kind/facts are
+        // bounded fixture inputs, not the full element style mirror.
+        use crate::css::style::bridge::{ElementBoxKind, element_construction_fact};
+        use crate::layout::{
+            node_data::{NodeFlag, NodeKind},
+            node_facts::{construction_flags, kind_is_box, kind_is_replaced_box},
+            tree_builder::{
+                display_of, node_kind_for_display, node_kind_for_element_box_kind,
+                used_display_of_box,
+            },
+            tree_plan::{anonymous_wrapper_facts, box_fact as fact, box_facts_of_display},
+        };
+        use libweb_css_parser::css::{
+            css_enums::{appearance, keyword},
+            display::FfiDisplay,
+            style_value::RetainedStyleValueData,
+        };
+        let display_property = property_id_from_name(b"display").unwrap();
+        let appearance_property = property_id_from_name(b"appearance").unwrap();
+        let actual_display = |id: &str, value: &str| {
+            let rule = format!("#{id} {{ display: {value}; }}");
+            let retained = RetainedStyleValueData::from_arc(
+                winner(id, &[(&rule, Author, 0)], display_property).unwrap(),
+            );
+            display_of(&retained)
+        };
+        let cases = [
+            ("none", None, 0),
+            ("contents", None, 0),
+            ("block", Some(NodeKind::BlockContainer), fact::FLOW_INSIDE),
+            (
+                "inline",
+                Some(NodeKind::InlineNode),
+                fact::INLINE_OUTSIDE | fact::FLOW_INSIDE,
+            ),
+            (
+                "inline-block",
+                Some(NodeKind::BlockContainer),
+                fact::INLINE_OUTSIDE,
+            ),
+            ("flow-root", Some(NodeKind::BlockContainer), 0),
+            ("flex", Some(NodeKind::Box), fact::FLEX_OR_GRID_INSIDE),
+            (
+                "inline grid",
+                Some(NodeKind::Box),
+                fact::INLINE_OUTSIDE | fact::FLEX_OR_GRID_INSIDE,
+            ),
+            ("list-item", Some(NodeKind::ListItemBox), fact::FLOW_INSIDE),
+            (
+                "table",
+                Some(NodeKind::Box),
+                fact::TABLE_INSIDE | fact::TABULAR_CONTAINER,
+            ),
+            (
+                "table-row",
+                Some(NodeKind::Box),
+                fact::TABULAR_CONTAINER | fact::TABLE_NON_ROOT,
+            ),
+            (
+                "table-cell",
+                Some(NodeKind::BlockContainer),
+                fact::TABLE_NON_ROOT,
+            ),
+            (
+                "table-caption",
+                Some(NodeKind::BlockContainer),
+                fact::TABLE_NON_ROOT,
+            ),
+        ];
+        for (value, expected_kind, expected_facts) in cases {
+            let display = actual_display("main", value);
+            assert_eq!(FfiDisplay::from_raw(display.encoded()), display);
+            assert_eq!(node_kind_for_display(display), expected_kind, "{value}");
+            assert_eq!(box_facts_of_display(display), expected_facts, "{value}");
+        }
+        assert_eq!(
+            anonymous_wrapper_facts(),
+            fact::FLOW_INSIDE | fact::HAS_STYLE
+        );
+        let cascade = [(
+            "p {display:inline} #main {display: grid} #other {display: none}",
+            Author,
+            0,
+        )];
+        for (id, expected) in [("main", Some(NodeKind::Box)), ("other", None)] {
+            let retained =
+                RetainedStyleValueData::from_arc(winner(id, &cascade, display_property).unwrap());
+            assert_eq!(node_kind_for_display(display_of(&retained)), expected);
+        }
+
+        let tag_is = |id: &str, expected: &str| {
+            let (tag, _) = html_parts(dom, node_for(id)).unwrap();
+            assert!(tag.iter().copied().eq(expected.encode_utf16()));
+        };
+        tag_is("layout-a", "img");
+        let display = actual_display("layout-a", "inline-table");
+        let kind = node_kind_for_element_box_kind(ElementBoxKind::Image, display, appearance::AUTO)
+            .unwrap();
+        assert_eq!(kind, NodeKind::ImageBox);
+        let flags = construction_flags(
+            kind,
+            false,
+            element_construction_fact::IS_HTML_IMAGE_ELEMENT,
+        );
+        assert!(kind_is_replaced_box(kind));
+        assert!(kind_is_box(kind));
+        assert_eq!(
+            flags,
+            NodeFlag::HasStyle as u32 | NodeFlag::IsReplacedElement as u32
+        );
+        assert_eq!(
+            used_display_of_box(kind, flags, display),
+            FfiDisplay::inline()
+        );
+        let table_cell = actual_display("layout-a", "table-cell");
+        assert_eq!(
+            used_display_of_box(kind, flags, table_cell),
+            FfiDisplay::inline()
+        );
+
+        tag_is("field", "fieldset");
+        let field_display = actual_display("field", "inline");
+        let field_kind = node_kind_for_element_box_kind(
+            ElementBoxKind::FieldSet,
+            field_display,
+            appearance::AUTO,
+        )
+        .unwrap();
+        assert_eq!(field_kind, NodeKind::FieldSetBox);
+        assert_eq!(
+            used_display_of_box(field_kind, 0, field_display),
+            FfiDisplay::inline_block()
+        );
+        let flex = actual_display("field", "flex");
+        assert_eq!(used_display_of_box(field_kind, 0, flex), flex);
+        tag_is("legend", "legend");
+        let legend_display = actual_display("legend", "block");
+        assert_eq!(
+            node_kind_for_element_box_kind(
+                ElementBoxKind::Legend,
+                legend_display,
+                appearance::AUTO
+            ),
+            Some(NodeKind::LegendBox)
+        );
+
+        tag_is("control", "input");
+        let display = actual_display("control", "block");
+        let appearance_rule = [("#control {appearance: none}", Author, 0)];
+        let value = winner("control", &appearance_rule, appearance_property).unwrap();
+        assert!(matches!(&*value, StyleValueData::Keyword { keyword: k } if *k == keyword::NONE));
+        let native = node_kind_for_element_box_kind(
+            ElementBoxKind::InputCheckBox,
+            display,
+            appearance::AUTO,
+        );
+        let suppressed = node_kind_for_element_box_kind(
+            ElementBoxKind::InputCheckBox,
+            display,
+            appearance::NONE,
+        );
+        assert_eq!(native, Some(NodeKind::CheckBox));
+        assert_eq!(suppressed, Some(NodeKind::BlockContainer));
+        let flags = construction_flags(
+            suppressed.unwrap(),
+            false,
+            element_construction_fact::IS_HTML_INPUT_ELEMENT,
+        );
+        assert!(flags & NodeFlag::IsReplacedElement as u32 != 0);
+        assert!(flags & NodeFlag::IsHtmlInputElement as u32 != 0);
+        tag_is("break", "wbr");
+        let display = actual_display("break", "table");
+        let kind = node_kind_for_element_box_kind(
+            ElementBoxKind::WordBreakOpportunity,
+            display,
+            appearance::AUTO,
+        )
+        .unwrap();
+        assert_eq!(kind, NodeKind::WordBreakOpportunityNode);
+        assert!(!kind_is_box(kind));
+        assert_eq!(used_display_of_box(kind, 0, display), FfiDisplay::inline());
+
+        println!(
+            "r9 actual layout box generation: cascaded display, principal kinds and insertion facts ok"
         );
     }
     assert!(parser.finish().0 > 4);
