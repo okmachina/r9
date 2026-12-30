@@ -58,6 +58,12 @@
 // Keywords.json (CMakeLists.txt); keyword table + name mapping
 // only, no CSS parser, CSSOM or style computation yet.
 #include <LibWeb/CSS/Keyword.h>
+// LibWeb CSS PseudoElement (#281): generated LibWebCommon enum header
+// + generated/LibWeb/CSS/PseudoElement.h are build products of the
+// pinned upstream generator over vendored PseudoElements.json
+// (CMakeLists.txt); pseudo-element name/category table only, no CSS
+// parser, CSSOM or style computation yet.
+#include <LibWeb/CSS/PseudoElement.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -1042,6 +1048,68 @@ extern "C" void main(int, char const* const*)
             "Keyword is_css_wide_keyword Keyword wrong");
     }
     print_line("akhello: LibWeb CSS Keyword ok (generated Keyword.h/cpp, no parser/CSSOM/layout)");
+    // LibWeb CSS PseudoElement (#281): generated PseudoElement.cpp
+    // plus the generated LibWebCommon enum header, from the pinned
+    // generator + PseudoElements.json (35 entries at the pin, 8 of
+    // them aliases the generator skips, leaving 27 known
+    // pseudo-elements). Names round-trip across the synthetic,
+    // element-reference and functional categories the generator
+    // orders the enum by; the category range helpers and
+    // is_highlight_pseudo_element are asserted on both sides. This
+    // is not style computation: no CSS parser, CSSOM or layout
+    // runs, and pseudo_element_name(KnownPseudoElementCount /
+    // UnknownWebKit) is upstream VERIFY_NOT_REACHED, not exercised.
+    {
+        using Web::CSS::PseudoElement;
+        expect(static_cast<int>(PseudoElement::KnownPseudoElementCount) == 27,
+            "PseudoElement known count wrong");
+        expect(Web::CSS::first_synthetic_pseudo_element == PseudoElement::After
+                && Web::CSS::last_synthetic_pseudo_element == PseudoElement::ViewTransition
+                && Web::CSS::first_element_reference_pseudo_element == PseudoElement::WebkitColorSwatchWrapper
+                && Web::CSS::last_element_reference_pseudo_element == PseudoElement::SliderTrack,
+            "PseudoElement category bounds wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::After) == "after"sv,
+            "PseudoElement name after wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::FirstLetter) == "first-letter"sv,
+            "PseudoElement name first-letter wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::Selection) == "selection"sv,
+            "PseudoElement name selection wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::WebkitSearchCancelButton) == "-webkit-search-cancel-button"sv,
+            "PseudoElement name -webkit-search-cancel-button wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::Placeholder) == "placeholder"sv,
+            "PseudoElement name placeholder wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::SliderThumb) == "slider-thumb"sv,
+            "PseudoElement name slider-thumb wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::Highlight) == "highlight"sv,
+            "PseudoElement name highlight wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::Part) == "part"sv,
+            "PseudoElement name part wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::Slotted) == "slotted"sv,
+            "PseudoElement name slotted wrong");
+        expect(Web::CSS::pseudo_element_name(PseudoElement::ViewTransitionOld) == "view-transition-old"sv,
+            "PseudoElement name view-transition-old wrong");
+        expect(Web::CSS::is_synthetic_pseudo_element(PseudoElement::After)
+                && Web::CSS::is_synthetic_pseudo_element(PseudoElement::ViewTransition)
+                && !Web::CSS::is_synthetic_pseudo_element(PseudoElement::Placeholder)
+                && !Web::CSS::is_synthetic_pseudo_element(PseudoElement::Highlight),
+            "PseudoElement is_synthetic wrong");
+        expect(Web::CSS::is_element_reference_pseudo_element(PseudoElement::WebkitColorSwatchWrapper)
+                && Web::CSS::is_element_reference_pseudo_element(PseudoElement::Placeholder)
+                && Web::CSS::is_element_reference_pseudo_element(PseudoElement::SliderTrack)
+                && !Web::CSS::is_element_reference_pseudo_element(PseudoElement::After)
+                && !Web::CSS::is_element_reference_pseudo_element(PseudoElement::Part)
+                && !Web::CSS::is_element_reference_pseudo_element(PseudoElement::Slotted),
+            "PseudoElement is_element_reference wrong");
+        expect(Web::CSS::is_highlight_pseudo_element(PseudoElement::Highlight)
+                && Web::CSS::is_highlight_pseudo_element(PseudoElement::Selection)
+                && Web::CSS::is_highlight_pseudo_element(PseudoElement::SpellingError)
+                && Web::CSS::is_highlight_pseudo_element(PseudoElement::SearchText)
+                && !Web::CSS::is_highlight_pseudo_element(PseudoElement::After)
+                && !Web::CSS::is_highlight_pseudo_element(PseudoElement::Placeholder)
+                && !Web::CSS::is_highlight_pseudo_element(PseudoElement::Part),
+            "PseudoElement is_highlight wrong");
+    }
+    print_line("akhello: LibWeb CSS PseudoElement ok (generated PseudoElement.h/cpp, no parser/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —

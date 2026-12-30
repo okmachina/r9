@@ -1057,3 +1057,40 @@ nothing stubbed silently:
   tables and their generators, the cbindgen `*RustFFI.h` headers,
   and the IDL bindings. Data prerequisite with no visual output;
   screenshot evidence is not applicable.
+
+## LibWeb CSS PseudoElement generation (#281)
+
+The third CSS generator table is generated, not hand-faked: pinned
+`PseudoElements.json` (35 entries, 8 of them `alias-for` entries the
+generator skips, leaving 27 known pseudo-elements) +
+`generate_libweb_css_pseudo_element.py` (utils.py already vendored,
+#235) run in the akhello build exactly as upstream runs them —
+`--enum-only` for the LibWebCommon enum header
+(`generated/LibWebCommon/CSS/PseudoElement.h`) and the full
+`generate_css_implementation()` step for
+`generated/LibWeb/CSS/PseudoElement.{h,cpp}`. The generated TU links
+and runs in the aarch64 guest: `pseudo_element_name` across the
+synthetic/element-reference/functional categories the generator
+orders the enum by, `is_synthetic_pseudo_element`/
+`is_element_reference_pseudo_element` range helpers, and
+`is_highlight_pseudo_element`. Chosen ahead of DescriptorID because
+its generated header includes `LibWeb/Forward.h` (not vendored;
+LibCompositing/Bindings/StyleEngineIdentifiers closure), and ahead
+of PseudoClass/TransformFunctions because those are header-only
+enums with no TU. Honest limits, nothing stubbed silently:
+
+- This is a name/category table only: no CSS parser, CSSOM, style
+  computation, cascade or layout consumes `PseudoElement` on r9
+  yet, so no page behaviour changes; the JSON's
+  property-whitelist/spec metadata is not generated into any
+  consumer.
+- `pseudo_element_name(KnownPseudoElementCount)` and
+  `pseudo_element_name(UnknownWebKit)` are upstream
+  `VERIFY_NOT_REACHED` (abort); the guest proof does not exercise
+  the abort path, and alias names (e.g. `-webkit-input-placeholder`)
+  have no enum entry of their own, exactly as upstream.
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID
+  (#278, Dot)/DescriptorID/PseudoClass/TransformFunctions tables
+  and their generators, the cbindgen `*RustFFI.h` headers, and the
+  IDL bindings. Data prerequisite with no visual output; screenshot
+  evidence is not applicable.
