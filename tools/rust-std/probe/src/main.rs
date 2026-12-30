@@ -46,6 +46,21 @@ fn main() {
         return;
     }
     assert_eq!(args, ["stdprobe", "native"]);
+    // Native #c/time is monotonic and independent of wall-clock policy.
+    let first = std::time::Instant::now();
+    let second = std::time::Instant::now();
+    assert!(second >= first);
+    assert_eq!(libc::sleep(5), 0);
+    let third = std::time::Instant::now();
+    let elapsed = third.checked_duration_since(second).expect("monotonic clock");
+    assert!(elapsed >= std::time::Duration::from_millis(5));
+    assert_eq!(second.checked_duration_since(third), None);
+    assert_eq!(second.checked_add(elapsed), Some(third));
+    assert_eq!(third.checked_sub(elapsed), Some(second));
+    assert!(third.checked_add(std::time::Duration::MAX).is_none());
+    assert!(first.checked_sub(std::time::Duration::MAX).is_none());
+    println!("r9 std monotonic Instant: native clock and checked arithmetic ok");
+
     let mut v = Vec::new();
     for i in 1..=16 {
         v.push(i);

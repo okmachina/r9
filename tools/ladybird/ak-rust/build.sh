@@ -16,7 +16,27 @@ python3 "$here/source_pin.py" --archive "$archive_tmp/source.tar.gz" \
 mv "$archive_tmp/source.tar.gz" "$archive"
 rm -rf "$archive_tmp"
 trap - EXIT HUP INT TERM
-key=$(cat "$here/source_pin.py" "$here/verify-sources.py" "$here/build.sh" "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/font-unpack-probe.rs" "$here/fontsrv-codec.rs" "$here/fontsrv-native-face.rs" "$here/fontsrv-classic-server.rs" "$here/fontsrv-runner.rs" "$here/fontsrv-client.rs" "$here/fontsrv-service.rs" "$here/replay_overlays.py" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
+# Exact Cargo registry source used by the native parse-only seed adapter.
+foldhash_archive="$cache/foldhash-0.2.0.crate"
+foldhash_sha=77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb
+if [ ! -f "$foldhash_archive" ]; then
+    found=
+    for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/foldhash-0.2.0.crate; do
+        if [ -f "$candidate" ]; then
+            cp "$candidate" "$foldhash_archive.tmp"
+            found=1
+            break
+        fi
+    done
+    if [ -z "$found" ]; then
+        curl --fail --location --retry 3 https://static.crates.io/crates/foldhash/foldhash-0.2.0.crate -o "$foldhash_archive.tmp"
+    fi
+    printf '%s  %s\n' "$foldhash_sha" "$foldhash_archive.tmp" | sha256sum -c -
+    mv "$foldhash_archive.tmp" "$foldhash_archive"
+fi
+printf '%s  %s\n' "$foldhash_sha" "$foldhash_archive" | sha256sum -c -
+export R9_FOLDHASH_ARCHIVE="$foldhash_archive"
+key=$(cat "$here/source_pin.py" "$here/verify-sources.py" "$here/build.sh" "$here/prepare.py" "$here/region-r9.rs" "$here/clock-r9.rs" "$here/probe.rs" "$here/textcodec-probe.rs" "$here/textcodec.cpp" "$here/gc-ffi.cpp" "$here/Cargo.lock" "$root/tools/rust-std/getrandom-r9.rs" "$here/unicode-identifier-r9.rs" "$here/parser-probe.rs" "$here/parity-reference.rs" "$here/gc-os-r9.rs" "$here/gc-probe.rs" "$here/compress-probe.rs" "$here/html-probe.rs" "$here/html-tree-probe.rs" "$here/css-probe.rs" "$here/png-probe.rs" "$here/gfx-geometry-probe.rs" "$here/gfx-filter-probe.rs" "$here/gfx-path-probe.rs" "$here/gfx-process-state.rs" "$here/display-list-probe.rs" "$here/animation-probe.rs" "$here/visual-context-probe.rs" "$here/replay-probe.rs" "$here/font-unpack-probe.rs" "$here/fontsrv-codec.rs" "$here/fontsrv-native-face.rs" "$here/fontsrv-classic-server.rs" "$here/fontsrv-runner.rs" "$here/fontsrv-client.rs" "$here/fontsrv-service.rs" "$here/replay_overlays.py" "$here/css_overlays.py" "$here/css-parse-probe.rs" "$here/selector_overlays.py" "$here/selector-subject.rs" "$here/selector-entry.rs" "$here/native-rustc-wrapper.sh" | sha256sum | cut -d ' ' -f 1)
 source="$cache/ladybird-$pin-$key"
 if [ ! -d "$source" ]; then
     tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
@@ -31,11 +51,11 @@ fi
 # The original upstream build.rs runs the actual static string generator
 # over the pinned manifest and complete sources. Do not substitute a table.
 cd "$source"
-# Reverify every selected source even when reusing scratch state,
-# comparing exact bytes against the verified Git-object archive or
-# explicitly checked visibility-only overlays, and run the
-# verifier's negative fixtures.
-python3 "$here/verify-sources.py" "$archive" "$pin" "$source"
+# Reverify every selected source even when reusing extracted scratch
+# state. Stream the pinned Git-object archive once, comparing exact
+# bytes or explicitly checked
+# visibility-only overlays, and run the verifier's negative fixtures.
+python3 "$here/verify-sources.py" "$archive" "$pin" "$source" --foldhash "$foldhash_archive"
 # Upstream deliberately derives its case tables from Rust 1.98 Unicode 17.
 # Nightly 1.101 contains newer mappings that violate upstream's generator
 # assumptions. Use the exact original host toolchain here.
@@ -168,12 +188,27 @@ python3 - "$cache/textcodec-build.json" "$header_dir" <<'PYTHON'
 import json, shutil, sys
 from pathlib import Path
 items = {"libtextcodec_rust": [], "libgc_rust": [], "libhttp_rust": [], "libgfx_rust": []}
+features = {}
 for line in Path(sys.argv[1]).read_text().splitlines():
     entry = json.loads(line)
+    if entry.get("reason") == "compiler-artifact":
+        name = entry["target"]["name"]
+        assert name != "libcore_rust", name
+        if name in ("libweb_css_parser", "libwebcommon_rust", "libweb_css_syntax", "liburl_rust", "libipc_rust", "libweb_html_tokenizer"):
+            features[name] = entry["features"]
     if entry.get("reason") == "build-script-executed":
         for name in items:
             if name in entry.get("package_id", ""):
                 items[name].append(Path(entry["out_dir"]) / "RustFFI.h")
+assert features == {
+    "libweb_css_parser": ["r9-parse-only"],
+    "libweb_html_tokenizer": ["r9-standalone-names"],
+    "libwebcommon_rust": ["r9-mime-type"],
+    "libweb_css_syntax": [],
+    "liburl_rust": ["r9-no-blob-entry"],
+    "libipc_rust": ["r9-data-only"],
+}, features
+print("Native CSS parse-only: real parser, bounded authority profile, no alternate IPC")
 for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/RustFFI.h", "libhttp_rust": "LibHTTP/RustFFI.h", "libgfx_rust": "LibGfx/RustFFI.h"}.items():
     headers = items[name]
     assert len(headers) == 1 and headers[0].is_file(), (name, headers)
@@ -187,7 +222,7 @@ for name, relative in {"libtextcodec_rust": "RustFFI.h", "libgc_rust": "LibGC/Ru
 PYTHON
 if [ "${1:-}" = --lint ]; then
     "$cargo_bin" clippy -Zjson-target-spec -Zbuild-std=std,panic_abort \
-        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p libhttp_rust -p libgfx_rust -p r9_ak_textcodec \
+        -Zbuild-std-features=compiler-builtins-mem --locked -p libtextcodec_rust -p libgc_rust -p libhttp_rust -p libgfx_rust -p libweb_css_parser -p r9_ak_textcodec \
         --target "$root/tools/rust-std/aarch64-unknown-r9.json" -- -Dwarnings
 fi
 cxx=

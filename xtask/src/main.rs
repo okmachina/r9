@@ -1927,7 +1927,10 @@ impl SmokeStep {
                 "the serve round-trip isn't right".to_string()
             })
         } else if self.std_smoke
-            && (!before("r9 std proof: native 16", "r9 std io error: ok")
+            && (!before(
+                "r9 std monotonic Instant: native clock and checked arithmetic ok",
+                "r9 std proof: native 16",
+            ) || !before("r9 std proof: native 16", "r9 std io error: ok")
                 || !before("r9 std io error: ok", "stdprobe: exited")
                 || if self.entropy_smoke {
                     !before(
@@ -2143,6 +2146,28 @@ impl SmokeStep {
             )
         {
             Some("classic native fontsrv guest service/client did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual CSS parser: typed properties, selector specificity and recovery ok"
+                } else {
+                    "r9 actual CSS parser: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native CSS parser guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual selector evaluator: parsed DOM and CSS, ordinary matches and unsupported refusal ok"
+                } else {
+                    "r9 actual selector evaluator: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native selector evaluator guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",

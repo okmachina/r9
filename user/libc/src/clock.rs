@@ -46,6 +46,32 @@ pub fn monotonic_clock() -> Result<(i64, i64), ClockError> {
     monotonic_time(&buf[..78]).ok_or(ClockError::InvalidRecord)
 }
 
+// Restricted Rust std Instant uses the same verified native clock, without
+// exporting the boot-relative counter as UTC.
+#[cfg(target_os = "r9")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_std_monotonic_clock(seconds: *mut u64, nanos: *mut u32) -> bool {
+    if seconds.is_null() || nanos.is_null() {
+        return false;
+    }
+    let Ok((sec, ns)) = monotonic_clock() else {
+        return false;
+    };
+    let (Ok(sec), Ok(ns)) = (u64::try_from(sec), u32::try_from(ns)) else {
+        return false;
+    };
+    if ns >= 1_000_000_000 {
+        return false;
+    }
+    // SAFETY: the std PAL passes two distinct, properly aligned, live
+    // writable variables. No output is written on failure.
+    unsafe {
+        seconds.write(sec);
+        nanos.write(ns);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

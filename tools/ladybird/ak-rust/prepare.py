@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Apply a small checked r9 overlay to a scratch copy of pinned upstream."""
 import pathlib
+import os
 import sys
 from replay_overlays import apply_replay_overlays
+from css_overlays import apply_css_overlays, prepare_foldhash
+from selector_overlays import stage as stage_selector
 
 source = pathlib.Path(sys.argv[1])
 native = pathlib.Path(sys.argv[2]).resolve()
@@ -49,7 +52,10 @@ manifest = source / "Cargo.toml"
 original = manifest.read_text()
 lints = original[original.index("[workspace.lints.rust]"):]
 lints = lints.replace('check-cfg = [', 'check-cfg = ["cfg(target_os, values(\\\"r9\\\"))", ', 1)
-manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibIPC/Rust", "Libraries/LibIPC/Rust/macros", "Libraries/LibCompositing/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+manifest.write_text('[workspace]\nmembers = ["AK/Rust", "Meta/RustBuildSupport", "r9-probe", "Libraries/LibTextCodec/Rust", "Libraries/LibJS/ABI", "Libraries/LibJS/Parser/Rust", "Libraries/LibGC/Rust", "Libraries/LibGfx/Rust", "Libraries/LibIPC/Rust", "Libraries/LibIPC/Rust/macros", "Libraries/LibCompositing/Rust", "Libraries/LibCompress/Rust", "Libraries/LibWeb/HTML/Parser/Rust", "Libraries/LibWebCommon/Rust", "Libraries/LibWeb/CSS/Syntax/Rust", "Libraries/LibWeb/CSS/Parser/Rust", "r9-unicode-id-parity", "r9-mixed", "Libraries/LibHTTP/Rust", "Libraries/LibCrypto/Rust", "Libraries/LibUnicode/Rust", "Libraries/LibURL/Rust", "Libraries/LibRegex/Compiler/Rust", "Libraries/LibRegex/Rust"]\nresolver = "2"\n\n[profile.dev]\npanic = "abort"\nopt-level = 1\ndebug = false\n\n' + lints)
+with manifest.open("a") as file:
+    file.write('\n[patch.crates-io]\nfoldhash = { path = "r9-deps/foldhash-0.2.0" }\n')
+prepare_foldhash(source, pathlib.Path(os.environ["R9_FOLDHASH_ARCHIVE"]))
 probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
@@ -693,10 +699,25 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\n")
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
 (mixed / "src/font_unpack_probe.rs").write_bytes((here / "font-unpack-probe.rs").read_bytes())
+(mixed / "src/css_parse_probe.rs").write_bytes((here / "css-parse-probe.rs").read_bytes())
+# Retain the whole generic evaluator; only the ordinary-selector fixture
+# uses it. Unused broader upstream APIs are deliberately out of profile.
+with (mixed / "src/lib.rs").open("ab") as out:
+    out.write(b"\n#[allow(dead_code)]\nmod css;\n#[allow(dead_code)]\nmod html_tree_probe;\nmod selector_entry;\n")
+stage_selector(source, mixed / "src/css")
+# Use the already-reviewed HTML host fixture unchanged, adding the new
+# subject module only to the mixed crate. The original stdak fixture and
+# its complete tests remain independent.
+(mixed / "src/html_tree_probe.rs").write_bytes(
+    (here / "html-tree-probe.rs").read_bytes()
+    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::run_selector_fixture;\n"
+)
+(mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
+(mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())
 for file in ("fontsrv-codec", "fontsrv-native-face", "fontsrv-classic-server",
              "fontsrv-runner", "fontsrv-client", "fontsrv-service"):
     (mixed / "src" / (file.replace("-", "_") + ".rs")).write_bytes((here / (file + ".rs")).read_bytes())
@@ -709,6 +730,10 @@ edition = "2024"
 [lib]
 crate-type = ["staticlib"]
 [dependencies]
+smallvec = "=1.16.5"
+libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
+libweb_css_parser = {{ path = "../Libraries/LibWeb/CSS/Parser/Rust", features = ["r9-parse-only"] }}
+libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}
 r9-cabi = {{ path = "{(native.parent / "cabi").as_posix()}" }}
 libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
@@ -723,3 +748,6 @@ ak = {{ path = "../AK/Rust" }}
 [lints]
 workspace = true
 ''')
+
+# Checked platform-only CSS parser adaptations, after the older lexer/URL overlays.
+apply_css_overlays(source)

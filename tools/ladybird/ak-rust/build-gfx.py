@@ -48,7 +48,8 @@ sources = [here / "ak-rust/gfx-probe.cpp", here / "ladybird/Libraries/LibGfx/Ima
            here / "ladybird/Libraries/LibGfx/Bitmap.cpp", here / "ladybird/Libraries/LibGfx/Point.cpp", here / "ladybird/Libraries/LibGfx/Rect.cpp",
            here / "ladybird/Libraries/LibGfx/Size.cpp", here / "ladybird/Libraries/LibCore/AnonymousBuffer.cpp", here / "ladybird/Libraries/LibCore/Handle.cpp",
            here / "libcore_shim/libcore_shim.cpp", here / "libthreading_shim/libthreading_shim.cpp",
-           here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp"]
+           here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp",
+           here / "ak-rust/css-string-ffi.cpp"]
 sources.extend(here / f"ladybird/AK/{name}.cpp" for name in ["Error", "kmalloc", "String", "StringBase",
     "StringBuilder", "ByteString", "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString", "Format", "LexicalPath", "ThreadID", "Time", "StringConversions"])
@@ -84,7 +85,7 @@ for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_r
                "r9_skia_canvas_render", "r9_actual_replay_fixture", "r9_actual_replay_reject_fixture",
                "libcompositing_rust::display_list::replay::play_record_resolving_frame_state",
                "r9_cpu_canvas_finish", "vfprintf", "vsnprintf",
-               "r9_actual_font_unpack", "r9_actual_font_raster", "r9_font_raster_fixture",
+               "r9_actual_font_unpack", "r9_css_parse_probe", "libweb_css_parser::css::parser::syntax_parser::parse_shared_stylesheet", "r9_actual_font_raster", "r9_font_raster_fixture",
                "r9_font_raster_png_check", "hb_font_draw_glyph", "SkCanvas::drawPath(", "r9_actual_harfbuzz_shape", "hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1

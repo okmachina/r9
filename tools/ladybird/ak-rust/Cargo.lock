@@ -470,8 +470,6 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 [[package]]
 name = "foldhash"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "futures-core"
@@ -547,6 +545,17 @@ name = "hashbrown"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "heck"
@@ -1094,6 +1103,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "libweb_css_parser"
+version = "0.1.0"
+dependencies = [
+ "ak",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
+ "ladybird_test_links",
+ "libcompositing_rust",
+ "libcompress_rust",
+ "libgfx_rust",
+ "liburl_rust",
+ "libweb_css_syntax",
+ "libweb_test_allocations",
+ "libwebcommon_rust",
+ "serde_json",
+ "smallvec",
+]
+
+[[package]]
 name = "libweb_css_syntax"
 version = "0.1.0"
 dependencies = [
@@ -1109,6 +1137,10 @@ dependencies = [
  "ak",
  "liballocator",
 ]
+
+[[package]]
+name = "libweb_test_allocations"
+version = "0.1.0"
 
 [[package]]
 name = "libwebcommon_rust"
@@ -1332,9 +1364,13 @@ dependencies = [
  "libgfx_rust",
  "libhttp_rust",
  "libtextcodec_rust",
+ "libweb_css_parser",
+ "libweb_css_syntax",
+ "libweb_html_tokenizer",
  "png",
  "r9-cabi",
  "r9-libc",
+ "smallvec",
 ]
 
 [[package]]
@@ -1450,6 +1486,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",
