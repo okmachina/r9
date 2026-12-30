@@ -325,7 +325,10 @@ pub struct Proc<A: ProcArch> {
     /// None for a forked process, which starts in its parent's rfork, as
     /// Plan 9's kpfun is only a kernel process's.
     pub(crate) start: Option<fn()>,
-    pub(crate) pmmu: A::Pmmu,
+    /// Its address space, reference-counted: an RFMEM child shares the
+    /// parent's exact page-table root, so the root and its leaf pages are
+    /// released only when the last process sharing them reaps or execs.
+    pub(crate) pmmu: Arc<A::Pmmu>,
     pub(crate) kstack: A::KStack,
     pub(crate) label: A::Label,
     /// Its text, rodata, data and stack, as Plan 9's seg[]: every page of

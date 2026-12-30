@@ -1853,6 +1853,8 @@ impl SmokeStep {
             ))
         } else if !has("user thread pointer context: ok") {
             Some("the guest thread pointer fork/yield/exec regression did not pass".to_string())
+        } else if !has("rfmem thread smoke: ok") {
+            Some("the guest RFMEM shared-address-space thread regression did not pass".to_string())
         } else if !has("sleep deadline: ok") {
             Some("the guest sleep deadline regression did not pass".to_string())
         } else if !has("pipe readiness: ok") {
@@ -2280,6 +2282,9 @@ impl SmokeStep {
                     );
                 }
                 println!("user thread pointer context guest smoke: ok (fork/yield/exec)");
+                println!(
+                    "rfmem shared-address-space thread guest smoke: ok (shared counter, distinct stack/TP)"
+                );
                 println!("pipe readiness guest smoke: ok (data/cancel/timeout/EOF)");
                 println!("sleep deadline guest smoke: ok (overflow rejection and normal wake)");
                 println!(

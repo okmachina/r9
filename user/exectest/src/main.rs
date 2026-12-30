@@ -19,7 +19,10 @@ extern crate alloc;
 use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
 use core::ptr;
-use libc::{OCEXEC, OWRITE, close, exec, exits, fork, open, rerrstr, sleep, wait};
+use libc::{
+    OCEXEC, OWRITE, RFFDG, RFMEM, RFPROC, close, exec, exits, fork, open, rerrstr, rfork, sleep,
+    wait,
+};
 use sys::EXEC;
 
 mod clock_sleep;
@@ -91,9 +94,10 @@ fn fp_zero() -> bool {
     q.iter().all(|&r| r == 0) && fpcr == 0 && fpsr == 0
 }
 
-// r9 currently has no ELF TLS allocator or shared-memory threads. Test
-// only the architectural thread pointer: zero on fresh/exec entry, the
-// actual register inherited by fork, isolated across scheduler switches.
+// The architectural thread pointer: zero on fresh/exec entry, the
+// actual register inherited by fork and by an RFMEM thread, isolated
+// across scheduler switches.  There is no ELF TLS allocator yet, so a
+// thread installs its own pointer, as the RFMEM smoke below does.
 const PARENT_TP: u64 = 0x1234_5678_9abc_def0;
 const CHILD_TP: u64 = 0xfedc_ba98_7654_3210;
 
@@ -192,6 +196,94 @@ fn the_child() {
     set_tp(0);
 }
 
+/// The RFMEM smoke's shared counter: one address, both processes.
+static SHARED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The RFMEM thread's own stack, distinct from the parent's.
+#[repr(align(16))]
+#[expect(dead_code, reason = "the bytes are the thread's stack, written through SP")]
+struct ThreadStack([u8; 64 * 1024]);
+static mut THREAD_STACK: ThreadStack = ThreadStack([0; 64 * 1024]);
+
+fn get_sp() -> usize {
+    let sp: usize;
+    // SAFETY: reading the stack pointer changes nothing.
+    unsafe {
+        core::arch::asm!("mov {sp}, sp", sp = out(reg) sp, options(nomem, nostack, preserves_flags));
+    }
+    sp
+}
+
+/// The RFMEM thread, entered on THREAD_STACK: it must see the parent's
+/// memory (the counter the parent set), run on its own stack with its
+/// own thread pointer, and leave both behind when it exits.
+extern "C" fn rfmem_thread() -> ! {
+    use core::sync::atomic::Ordering;
+    let base = (&raw const THREAD_STACK).addr();
+    if !(base..base + 64 * 1024).contains(&get_sp()) {
+        exits("exectest: RFMEM thread not on its own stack");
+    }
+    if get_tp() != PARENT_TP {
+        exits("exectest: RFMEM thread lost the inherited thread pointer");
+    }
+    set_tp(CHILD_TP);
+    if SHARED.load(Ordering::SeqCst) != 41 {
+        exits("exectest: RFMEM thread cannot see the parent's memory");
+    }
+    SHARED.store(42, Ordering::SeqCst);
+    for _ in 0..4 {
+        sleep(0);
+        if get_tp() != CHILD_TP {
+            exits("exectest: RFMEM thread pointer changed across yield");
+        }
+    }
+    exits("");
+}
+
+/// rfork(RFPROC|RFMEM): the child shares this address space, so its
+/// write to SHARED is ours once it exits; it runs on a stack and
+/// thread pointer of its own, and ours are untouched.
+fn rfmem_smoke() {
+    use core::sync::atomic::Ordering;
+    SHARED.store(41, Ordering::SeqCst);
+    set_tp(PARENT_TP);
+    let pid = rfork(RFPROC | RFFDG | RFMEM);
+    if pid < 0 {
+        exits("exectest: rfork RFMEM");
+    }
+    if pid == 0 {
+        // Switch to the thread's own stack before touching anything
+        // the parent's stack holds: until here the child has only
+        // returned from the syscall, writing nothing of its own.
+        let top = (&raw const THREAD_STACK).addr() + 64 * 1024;
+        // SAFETY: top is the 16-byte-aligned top of a 64 KiB stack in
+        // the shared address space, and rfmem_thread never returns.
+        unsafe {
+            core::arch::asm!(
+                "mov sp, {top}",
+                "b {entry}",
+                top = in(reg) top,
+                entry = sym rfmem_thread,
+                options(noreturn),
+            );
+        }
+    }
+    let Some(w) = wait() else {
+        exits("exectest: RFMEM wait");
+    };
+    if w.pid != pid || !w.msg().is_empty() {
+        exits("exectest: RFMEM thread failed");
+    }
+    if SHARED.load(Ordering::SeqCst) != 42 {
+        exits("exectest: RFMEM write not shared with the parent");
+    }
+    if get_tp() != PARENT_TP {
+        exits("exectest: parent thread pointer changed by RFMEM thread");
+    }
+    set_tp(0);
+    libc::fprint(1, format_args!("rfmem thread smoke: ok\n"));
+}
+
 /// Whether this is the child: its one argument is "child".
 fn is_child(argc: usize, argv: *const *const u8) -> bool {
     // SAFETY: the kernel pushed argc pointers to NUL-terminated strings.
@@ -219,6 +311,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
         exits("exectest: failed exec cleared thread pointer");
     }
     the_child();
+    rfmem_smoke();
     clock_sleep::smoke();
     pipe::smoke();
     namespace::smoke();

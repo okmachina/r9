@@ -193,6 +193,7 @@ pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
     // new egrp.
     alloc::<A>(
         Some(start),
+        None,
         Arc::new(Fds::new(fds)),
         pgrp,
         Arc::new(crate::devenv::Egrp::new()),
@@ -200,24 +201,34 @@ pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
     )
 }
 
-/// A new process, with an empty address space and a kernel stack, the
+/// A new process, with the address space `pmmu` (a new empty one if
+/// None; an RFMEM child's is its parent's, shared), a kernel stack, the
 /// descriptors `fds`, the name space `pgrp`, the environment
 /// `egrp`, and the start function
 /// `start`, if any.  Its first context is the one `context` makes on
 /// its kernel stack.
 fn alloc<A: ProcArch>(
     start: Option<fn()>,
+    pmmu: Option<Arc<A::Pmmu>>,
     fds: Arc<Fds>,
     pgrp: Arc<Pgrp>,
     egrp: Arc<crate::devenv::Egrp>,
     context: impl FnOnce(&A::KStack) -> A::Label,
 ) -> Result<Box<Proc<A>>, NewprocError> {
-    let pmmu = A::newpmmu().map_err(NewprocError::AddressSpace)?;
+    let pmmu = match pmmu {
+        Some(pmmu) => pmmu,
+        None => Arc::new(A::newpmmu().map_err(NewprocError::AddressSpace)?),
+    };
     let kstack = match A::kstack_alloc() {
         Ok(kstack) => kstack,
         Err(err) => {
-            // SAFETY: nothing has used the new address space.
-            unsafe { A::release(pmmu, |_| {}) };
+            // Release the address space only if this was its last
+            // reference: a shared one still belongs to its other
+            // processes.  Nothing has used a new one.
+            if let Ok(pmmu) = Arc::try_unwrap(pmmu) {
+                // SAFETY: nothing has used the new address space.
+                unsafe { A::release(pmmu, |_| {}) };
+            }
             return Err(NewprocError::KernelStack(err));
         }
     };
@@ -330,20 +341,24 @@ fn child_env<A: ProcArch>(parent: &Proc<A>, flags: u32) -> Arc<crate::devenv::Eg
 /// inherits a clone of the parent's current directory, as Plan 9's
 /// rfork copies up->dot, and the two are independent from then on;
 /// without RFPROC the current directory is unchanged.  RFREND and
-/// RFNOTEG separate groups r9 doesn't have yet, so they're accepted;
-/// RFMEM needs segments shared between address spaces, which r9
-/// doesn't have yet, so it's Ebadarg.  The child's memory is a copy
-/// of the parent's, made
-/// now, and its FP state and thread pointer are the parent's at the call.
+/// RFNOTEG separate groups r9 doesn't have yet, so they're accepted.
+/// RFMEM shares the parent's address space itself — the same
+/// page-table root, reference-counted — so every mapping is common
+/// and a write by either process is the other's; the child's
+/// segments, vm regions and bss are snapshots of the parent's
+/// metadata, so brk or vm-region changes by one thread appear to a
+/// sibling as mappings but not in its metadata, and conflicting
+/// growth fails rather than corrupting.  Without RFMEM the child's
+/// memory is a copy of the parent's, made now.  Either way its FP
+/// state and thread pointer are the parent's at the call, so a
+/// thread gives itself a distinct stack and thread pointer before
+/// doing anything that would disturb the parent's.
 pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     let both = |a, b| flags & (a | b) == a | b;
     if both(RFFDG, RFCFDG) || both(RFNAMEG, RFCNAMEG) || both(RFENVG, RFCENVG) {
         return Err(EBADARG);
     }
     if flags & RFPROC == 0 && flags & (RFMEM | RFNOWAIT) != 0 {
-        return Err(EBADARG);
-    }
-    if flags & RFMEM != 0 {
         return Err(EBADARG);
     }
     let up = A::up();
@@ -384,10 +399,14 @@ pub fn rfork<A: ProcArch>(flags: u32) -> crate::Result<u64> {
     mirror.extend_from_slice(&segments);
     let pgrp = child_namespace(parent, flags);
     let egrp = child_env(parent, flags);
+    let shared = (flags & RFMEM != 0).then(|| parent.pmmu.clone());
     let mut child =
-        alloc::<A>(None, fds, pgrp, egrp, |kstack| A::fork_context(&parent.kstack, kstack))
+        alloc::<A>(None, shared, fds, pgrp, egrp, |kstack| A::fork_context(&parent.kstack, kstack))
             .map_err(|_| ENOVMEM)?;
-    if let Err(err) = copy_segments::<A>(&parent.segments, parent.bss, &parent.pmmu, &child.pmmu) {
+    if flags & RFMEM == 0
+        && let Err(err) =
+            copy_segments::<A>(&parent.segments, parent.bss, &parent.pmmu, &child.pmmu)
+    {
         // SAFETY: the child has never run, and its address space isn't
         // switched in.
         unsafe { reap(*child) };
@@ -1041,9 +1060,9 @@ extern "C" fn proc_start<A: ProcArch>() -> ! {
     pexit::<A>(b"start returned")
 }
 
-/// Free everything an exited process holds, and return its exit status.  A
-/// process owns every page mapped in its address space, as nothing shares a
-/// segment yet, so they're all freed.  It leaves the process table, so its
+/// Free everything an exited process holds, and return its exit status.
+/// Its address space and every page in it are freed only if no RFMEM
+/// sibling still shares them.  It leaves the process table, so its
 /// pid names nothing from here on.
 ///
 /// # Safety
@@ -1056,7 +1075,9 @@ pub(crate) unsafe fn reap<A: ProcArch>(p: Proc<A>) -> Vec<u8> {
     // SAFETY: the caller guarantees nothing uses the address space or the
     // stack.
     unsafe {
-        A::release(pmmu, |pa| free_physpage(pa).expect("reap: couldn't free a process page"));
+        if let Ok(pmmu) = Arc::try_unwrap(pmmu) {
+            A::release(pmmu, |pa| free_physpage(pa).expect("reap: couldn't free a process page"));
+        }
         A::kstack_free(kstack);
     }
     exit_status
@@ -1428,7 +1449,6 @@ mod tests {
             (RFENVG | RFCENVG, "both ENVGs"),
             (RFMEM, "RFMEM without RFPROC"),
             (RFNOWAIT, "RFNOWAIT without RFPROC"),
-            (RFPROC | RFMEM, "RFMEM, which isn't built"),
         ] {
             assert_eq!(rfork_from(&mut p, flags), Err(EBADARG), "{why}");
         }
@@ -1497,6 +1517,28 @@ mod tests {
         Fake::user_tp_write(0);
         reap_all([child, parent]);
         assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn rfork_rfmem_shares_the_address_space() {
+        let mut p = newproc::<Fake>(start).unwrap();
+        let pid = rfork_from(&mut p, RFPROC | RFFDG | RFMEM).expect("rfork RFMEM");
+        let child = next().expect("the child, ready");
+        assert_eq!(child.pid, pid);
+        assert!(Arc::ptr_eq(&child.pmmu, &p.pmmu), "the same address space");
+        assert_eq!(held().0, 1, "one address space for both");
+        // Reaping the child must not release the shared space: the
+        // parent still runs in it.
+        // SAFETY: nothing runs in the fake child.
+        unsafe { reap(*child) };
+        assert_eq!(held().0, 1, "the parent keeps the address space");
+        // Without RFMEM the child gets its own space, as before.
+        rfork_from(&mut p, RFPROC).expect("rfork copy");
+        let copy = next().expect("the copying child");
+        assert!(!Arc::ptr_eq(&copy.pmmu, &p.pmmu), "its own address space");
+        assert_eq!(held().0, 2);
+        reap_all([copy, p]);
+        assert_eq!(held(), (0, 0), "the last reference releases each space");
     }
 
     #[test]

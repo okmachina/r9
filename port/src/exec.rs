@@ -146,8 +146,9 @@ fn close_cexec<A: ProcArch>() {
 }
 
 /// Make `pmmu` the current process's address space, with no segments, and
-/// release the old one and every page in it, which the process owns, as
-/// nothing shares a segment yet.
+/// release the old one and every page in it unless an RFMEM sibling
+/// still shares it, in which case this process simply detaches and
+/// the siblings keep the old image.
 fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     let up = A::up();
     assert!(!up.is_null(), "exec: no current process");
@@ -155,14 +156,16 @@ fn replace_pmmu<A: ProcArch>(pmmu: A::Pmmu) {
     // time, change its address space and segments.  Nothing refers to memory
     // through the old address space: what exec needs from it is copied in.
     unsafe {
-        let old = core::mem::replace(&mut (*up).pmmu, pmmu);
+        let old = core::mem::replace(&mut (*up).pmmu, Arc::new(pmmu));
         (*up).segments.clear();
         (*up).vm_regions.clear();
         (*up).bss = None;
         (*up).info.set_segments(Vec::new());
         (*up).info.set_bss(None);
         A::switch(&(*up).pmmu);
-        A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
+        if let Ok(old) = Arc::try_unwrap(old) {
+            A::release(old, |pa| free_physpage(pa).expect("exec: couldn't free a process page"));
+        }
     }
 }
 
