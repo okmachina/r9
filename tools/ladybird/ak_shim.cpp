@@ -108,6 +108,7 @@ extern "C" int strcasecmp(char const* a, char const* b)
 // the va_list desynchronized (e.g. "%n %s" reading the int* as
 // the later char*), and float conversions are NOT supported yet
 // (AK::Format/zmij is the honest path for those).
+#if !defined(R9_NATIVE_LLVM_PRINTF)
 namespace {
 struct Out {
     char* buf;
@@ -357,6 +358,7 @@ extern "C" int printf(char const* fmt, ...)
     va_end(ap);
     return n;
 }
+#endif
 #include <sys/time.h>
 extern "C" int gettimeofday(struct timeval* tv, void*)
 {

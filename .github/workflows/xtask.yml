@@ -233,11 +233,11 @@ jobs:
           echo "36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126  $publisher" | sha256sum --check
           chmod 0700 "$publisher"
           report=guest-screenshots.md
-          printf '# Native r9 guest capture\n\nCommit: `%s`\n\nActual 2×2 guest Bitmap/PNGWriter fixtures and 127×61 native Skia raster fill/blend fixture; not a rendered web page. Both native std smoke lanes independently validate the pixels.\n\n' "$PR_HEAD" > "$report"
+          printf '# Native r9 guest capture\n\nCommit: `%s`\n\nActual 2×2 guest Bitmap/PNGWriter fixtures and 127×61 native Skia raster and SkSurface/SkCanvas clip/translate/paint fixtures; not a rendered web page. Both native std smoke lanes independently validate the pixels.\n\n' "$PR_HEAD" > "$report"
           attachments=()
           for lane in aarch64-unseeded aarch64-seeded; do
             printf '## %s\n\n' "$lane" >> "$report"
-            for image in bitmap-rgba bitmap-bgra skia-raster; do
+            for image in bitmap-rgba bitmap-bgra skia-raster skia-canvas; do
               file="screenshots/$lane/$image.png"
               test -s "$file"
               test ! -L "$file"

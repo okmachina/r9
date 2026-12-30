@@ -1,0 +1,80 @@
+--- a/src/base/SkTime.cpp
++++ b/src/base/SkTime.cpp
+@@ -14 +14 @@
+-#if __has_feature(memory_sanitizer)
++#if __has_feature(memory_sanitizer) || defined(SK_BUILD_FOR_R9)
+@@ -15,0 +16,3 @@
++#if defined(SK_BUILD_FOR_R9)
++#include <cstdlib>
++#endif
+@@ -22 +25 @@
+-#if __has_feature(memory_sanitizer)
++#if __has_feature(memory_sanitizer) || defined(SK_BUILD_FOR_R9)
+@@ -24,0 +28,4 @@
++#if defined(SK_BUILD_FOR_R9)
++    if (clock_gettime(CLOCK_MONOTONIC, &tp) != 0)
++        std::abort();
++#else
+@@ -25,0 +33 @@
++#endif
+--- a/src/core/SkMesh.cpp
++++ b/src/core/SkMesh.cpp
+@@ -45,0 +46,3 @@
++#if defined(SK_BUILD_FOR_R9)
++#include <cctype>
++#else
+@@ -46,0 +50 @@
++#endif
+@@ -167,0 +172,3 @@
++#if defined(SK_BUILD_FOR_R9)
++        if (name[i] != '_' && !std::isalnum(static_cast<unsigned char>(name[i]))) {
++#else
+@@ -168,0 +176 @@
++#endif
+--- a/src/utils/SkShaderUtils.cpp
++++ b/src/utils/SkShaderUtils.cpp
+@@ -16,0 +17 @@
++#if !defined(SK_BUILD_FOR_R9)
+@@ -18,0 +20 @@
++#endif
+@@ -257,0 +260,16 @@
++#if defined(SK_BUILD_FOR_R9)
++std::string SpirvAsHexStream(SkSpan<const uint32_t> spirv) {
++    std::string result = "Paste the following SPIR-V binary in https://www.khronos.org/spir/visualizer/\n"
++                         "      or pass to `spirv-dis` (optionally with `--comment --nested-indent`)\n";
++    constexpr size_t kIndicesPerRow = 10;
++    size_t rowOffset = 0;
++    for (size_t index = 0; index < spirv.size(); ++index, ++rowOffset) {
++        if (rowOffset == kIndicesPerRow) {
++            result += '\n';
++            rowOffset = 0;
++        }
++        SkSL::String::appendf(&result, "0x%08X,", static_cast<unsigned>(spirv[index]));
++    }
++    return result;
++}
++#else
+@@ -275,0 +294,2 @@
++
++#endif
+--- a/src/sksl/tracing/SkSLDebugTracePriv.cpp
++++ b/src/sksl/tracing/SkSLDebugTracePriv.cpp
+@@ -14,0 +15 @@
++#if !defined(SK_BUILD_FOR_R9)
+@@ -15,0 +17 @@
++#endif
+@@ -86,0 +89,12 @@
++#if defined(SK_BUILD_FOR_R9)
++    // Match the upstream stream.good()/getline loop, including an
++    // empty final line after a trailing newline and the empty input.
++    size_t start = 0;
++    for (;;) {
++        size_t end = source.find('\n', start);
++        fSource.push_back(source.substr(start, end - start));
++        if (end == std::string::npos)
++            break;
++        start = end + 1;
++    }
++#else
+@@ -91,0 +106 @@
++#endif
