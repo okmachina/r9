@@ -926,6 +926,44 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual style bit words: 24 cascade fields, enum roundtrip and flow ok");
     }
 
+    // Complete original native alignment builder over real cascade winners.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "p {flex-direction:row; column-gap:1px} #main {-webkit-box-orient:vertical; -webkit-box-align:start; -webkit-box-pack:end; flex-direction:column-reverse; flex-wrap:wrap-reverse; flex-basis:25%; flex-grow:2.5; flex-shrink:0.5; -webkit-box-flex:1.5; order:-2; -webkit-box-ordinal-group:3; align-content:last baseline; align-items:safe center; align-self:last baseline; justify-content:unsafe end; justify-items:safe center; justify-self:unsafe end; column-gap:calc(10% + 4px); row-gap:normal}";
+        let value = |name: &[u8]| {
+            let winner = winner("main", &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap();
+            if matches!(&*winner, StyleValueData::Calculated(_)) {
+                let AbsolutizedCalculation::Value(computed) =
+                    absolutize_calculation_value(&winner, &resolution, None, &[]).unwrap()
+                else { panic!("alignment gap must resolve to a dimensional calculation"); };
+                RetainedStyleValueData::from_owned(computed)
+            } else {
+                RetainedStyleValueData::from_arc(winner)
+            }
+        };
+        let properties: [&[u8]; 14] = [
+            b"-webkit-box-orient", b"-webkit-box-align", b"-webkit-box-pack",
+            b"flex-direction", b"flex-wrap", b"flex-basis", b"align-content", b"align-items",
+            b"align-self", b"justify-content", b"justify-items", b"justify-self",
+            b"column-gap", b"row-gap",
+        ];
+        let number = |property: &[u8]| match value(property).data() {
+            StyleValueData::Number { value } => *value,
+            StyleValueData::Integer { value } => f64::from(*value),
+            _ => panic!("expected computed flex number"),
+        };
+        let integer = |property: &[u8]| match value(property).data() {
+            StyleValueData::Integer { value } => *value,
+            _ => panic!("expected computed order integer"),
+        };
+        crate::css::computed_values::verify_alignment_publication(
+            properties.map(value),
+            [number(b"flex-grow"), number(b"flex-shrink"), number(b"-webkit-box-flex")],
+            [integer(b"order"), integer(b"-webkit-box-ordinal-group")],
+        );
+        println!("r9 actual retained alignment group: flex, baseline, safe overflow and gap ok");
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
