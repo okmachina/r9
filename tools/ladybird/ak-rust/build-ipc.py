@@ -103,6 +103,9 @@ for relative in [
     "Libraries/LibGfx/Color.cpp",
     "Libraries/LibGfx/Point.ipc", "Libraries/LibGfx/Rect.ipc",
     "Libraries/LibGfx/Size.ipc",
+    "Libraries/LibWebCommon/PixelUnits.h",
+    "Libraries/LibWebCommon/PixelUnits.cpp",
+    "Libraries/LibWebCommon/PixelUnits.ipc",
 ]:
     vendored = here / "upstream" / relative.removeprefix("Libraries/")
     assert filecmp.cmp(vendored, source / relative, shallow=False), relative
@@ -111,9 +114,14 @@ geometry_codecs = [
     for name in ("Point", "Rect", "Size")
 ]
 
+pixel_codecs = require_file(
+    ak_headers / "LibWebCommon/PixelUnitsCodecs.cpp", "tools/ladybird/build-hello.sh"
+)
+
 sources = [
     here / "ak-rust/ipc-probe.cpp", out / "MessageWire.cpp",
     here / "upstream/LibGfx/Color.cpp", *geometry_codecs,
+    here / "upstream/LibWebCommon/PixelUnits.cpp", pixel_codecs,
     source / "Libraries/LibIPC/Encoder.cpp", source / "Libraries/LibIPC/Decoder.cpp",
     source / "Libraries/LibIPC/Attachment.cpp", source / "AK/MemoryStream.cpp",
     source / "AK/Stream.cpp", here / "libcore_shim/libcore_shim.cpp",
@@ -149,7 +157,10 @@ for symbol in ("IPC::Encoder::encode_size(", "IPC::Decoder::decode_size(",
                "Core::System::close(", "Gfx::Color::from_string(",
                "Gfx::Color::relative_luminance(", "IPC::encode<Gfx::Color>",
                "IPC::decode<Gfx::Point<int>", "IPC::decode<Gfx::Size<int>",
-               "IPC::decode<Gfx::Rect<int>"):
+               "IPC::decode<Gfx::Rect<int>", "IPC::decode<Gfx::Point<Web::CSSPixels>",
+               "IPC::decode<Gfx::Point<AK::DistinctNumeric<int, Web::__DevicePixels_tag",
+               "IPC::decode<Gfx::Size<AK::DistinctNumeric<int, Web::__DevicePixels_tag",
+               "IPC::decode<Gfx::Rect<AK::DistinctNumeric<int, Web::__DevicePixels_tag"):
     assert symbol in symbols, f"genuine wire symbol missing: {symbol}"
 # This data-wire fixture must not accidentally pull in a Connection,
 # platform transport or Rust URL parser replacement.
