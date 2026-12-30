@@ -1578,8 +1578,8 @@ entropy before parsing, and both entropy lanes have an explicit smoke
 marker.
 
 The scheme is an explicit test input; style inheritance and retained
-computed groups have not been implemented by this fixture. The next
-fixture below asserts actual native paint, but placement is supplied
+computed groups have not been implemented by this fixture. The same #337 paint
+fixture asserts actual native paint, but placement is supplied
 explicitly; no document layout is claimed.
 
 ### Computed box model paint (#349)
@@ -1593,3 +1593,24 @@ LibCompositing replay into native Skia and verified pixel-for-pixel in
 the seeded guest, with a seeded-only `css-box-model-paint` capture.
 Longhands only: no shorthand expansion, margin collapsing, auto sizing,
 retained layout tree or document layout is claimed.
+
+
+### Native layout geometry and replaced-object sizing (#341)
+
+Stage the actual pinned original layout geometry methods (Frame,
+AvailableSize, containing-block constraints and writing-direction
+queries), complete original replaced-object default sizing algorithm,
+and exact NaturalSize/OptionalCssPixels declarations. The original
+LibCompositing CSS pixel types and generated CSS keyword codes are
+reused. Verify each original source and generated closure against the
+pin; modified source and modified generation are rejected. Native
+parsed HTML image elements and real computed width/height/writing-mode/
+direction/color winners enter the original sizing/frame algorithms.
+The fixture independently asserts five physical placements and real
+object sizing fallback/aspect-ratio cases, then actual LibCompositing
+replay/SkCanvas paints three transformed rectangles. Separate native
+PNG decode checks every pixel plus untouched stride padding; seeded
+PR Artifacts adds css-layout-primitives, unseeded must decline.
+Natural dimensions and containing-block offsets are explicit fixture
+inputs, not image decoding, BFC placement, retained layout trees or
+full rendered page. No alternate IPC is introduced.

@@ -346,7 +346,7 @@ pub(crate) fn run_cascade_fixture() {
         style_value::StyleValueData,
     };
     let parser = parse(&[
-        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p>"#,
+        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e">"#,
     ]);
     let dom = &parser.dom;
     let node_for = |id: &str| {
@@ -774,5 +774,137 @@ pub(crate) fn run_cascade_fixture() {
             box_color(b"border-left-color"),
         ],
     });
+
+    // Original Ladybird layout sizing and writing-mode geometry. Natural
+    // dimensions and containing block belong to the trusted fixture, not
+    // image loading or a formatting-context/retained layout-tree claim.
+    use crate::layout::geometry::{
+        AvailableSize, ContainingBlockConstraints, Frame, start_is_low_side_in_frame,
+    };
+    use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
+    use crate::painting::host::FfiNaturalSize;
+    use libweb_css_parser::css::{
+        css_enums::{keyword, keyword_to_direction, keyword_to_writing_mode},
+        css_pixels::{CssPixelRect, CssPixelSize, CssPixels, FfiCssPixelSize, max_dimension_value},
+    };
+    let px = CssPixels::from_integer;
+    let natural = SizeWithAspectRatio::from_ffi(&FfiNaturalSize {
+        width: Some(px(120)).into(),
+        height: Some(px(60)).into(),
+        has_aspect_ratio: true,
+        aspect_ratio_numerator: px(2),
+        aspect_ratio_denominator: px(1),
+    });
+    let default = CssPixelSize::new(px(300), px(150));
+    assert_eq!(
+        run_default_sizing_algorithm(Some(px(40)), Some(px(30)), &natural, default),
+        CssPixelSize::new(px(40), px(30))
+    );
+    assert_eq!(
+        run_default_sizing_algorithm(None, Some(px(20)), &natural, default),
+        CssPixelSize::new(px(40), px(20))
+    );
+    assert_eq!(
+        run_default_sizing_algorithm(None, None, &natural, default),
+        CssPixelSize::new(px(120), px(60))
+    );
+    let ratio_only = SizeWithAspectRatio { width: None, height: None, ..natural };
+    assert_eq!(
+        run_default_sizing_algorithm(None, None, &ratio_only, CssPixelSize::new(px(90), px(90))),
+        CssPixelSize::new(px(90), px(45))
+    );
+    let dimensions_only = SizeWithAspectRatio { aspect_ratio: None, ..natural };
+    assert_eq!(
+        run_default_sizing_algorithm(Some(px(30)), None, &dimensions_only, default),
+        CssPixelSize::new(px(30), px(60))
+    );
+    assert_eq!(
+        run_default_sizing_algorithm(None, None, &SizeWithAspectRatio::default(), default),
+        default
+    );
+    assert_eq!(
+        AvailableSize::definite(CssPixels::from_raw(i32::MAX)),
+        AvailableSize::Definite(max_dimension_value())
+    );
+    assert!(AvailableSize::MinContent.is_intrinsic_sizing_constraint());
+    assert!(!AvailableSize::Indefinite.is_intrinsic_sizing_constraint());
+    let containing = FfiCssPixelSize { width: px(127), height: px(61) };
+    let css = "img {width:80px; height:auto; writing-mode:horizontal-tb; direction:ltr; color:#25804b} img[id] {width:calc(2em - 10px)} #layout-b {writing-mode:vertical-rl; direction:rtl; color:#fcba03} #layout-c {writing-mode:sideways-lr; color:#123456} #layout-d {writing-mode:vertical-lr} #layout-e {writing-mode:sideways-rl}";
+    let declarations = [(css, Author, 0)];
+    let property = |id: &str, name: &[u8]| {
+        winner(id, &declarations, property_id_from_name(name).unwrap()).unwrap()
+    };
+    let typed_keyword = |id: &str, name: &[u8]| {
+        let value = property(id, name);
+        let StyleValueData::Keyword { keyword } = &*value else {
+            panic!("fixture expected a keyword");
+        };
+        *keyword
+    };
+    let cases = [
+        ("layout-a", 3, 4, (3, 4)),
+        ("layout-b", 8, 20, (77, 38)),
+        ("layout-c", 8, 20, (20, 38)),
+        ("layout-d", 8, 20, (20, 8)),
+        ("layout-e", 8, 20, (77, 8)),
+    ];
+    let mut actual = Vec::new();
+    for (id, from_inline_start, from_block_start, (expected_x, expected_y)) in cases {
+        assert_eq!(typed_keyword(id, b"height"), keyword::AUTO);
+        let value = property(id, b"width");
+        let AbsolutizedCalculation::Value(value) =
+            absolutize_calculation_value(&value, &resolution, None, &[]).unwrap()
+        else {
+            panic!("fixture expects computed length");
+        };
+        let StyleValueData::Length { value, unit } = value else {
+            panic!("fixture expects computed absolute length");
+        };
+        let width =
+            absolutize_length(value, usize::from(unit), &FfiLengthResolutionContext::default());
+        assert!(width.handled);
+        let size = run_default_sizing_algorithm(
+            Some(CssPixels::nearest_value_for(width.px)),
+            None,
+            &natural,
+            default,
+        );
+        assert_eq!(size, CssPixelSize::new(px(30), px(15)));
+        let mode = keyword_to_writing_mode(typed_keyword(id, b"writing-mode"))
+            .expect("supported canonical mode");
+        let direction =
+            keyword_to_direction(typed_keyword(id, b"direction")).expect("supported direction");
+        let frame = Frame::of(mode);
+        let frame_size = frame.size_from_physical(size.into());
+        let available = frame.size_from_physical(containing);
+        let constraints = ContainingBlockConstraints {
+            percentage_basis_inline_size: Some(available.width),
+            percentage_basis_block_size: Some(available.height),
+            quirks_mode_percentage_basis_block_size: None,
+        };
+        let inline_extent = constraints.inline_basis();
+        assert_eq!(constraints.block_basis(), available.height);
+        let offset = if start_is_low_side_in_frame(frame, mode, direction, true) {
+            px(from_inline_start)
+        } else {
+            inline_extent - px(from_inline_start) - frame_size.width
+        };
+        let logical =
+            CssPixelRect::new(offset, px(from_block_start), frame_size.width, frame_size.height);
+        let physical = frame.rect_to_physical(logical, containing);
+        assert_eq!(frame.rect_from_physical(physical, containing), logical);
+        assert_eq!(physical, CssPixelRect::new(px(expected_x), px(expected_y), px(30), px(15)));
+        let Rgba { r, g, b, a } = resolve_color(id, css, color, &EMPTY_INPUT).unwrap();
+        actual.push((
+            libgfx_rust::IntRect::new(
+                physical.x.to_double() as i32,
+                physical.y.to_double() as i32,
+                physical.width.to_double() as i32,
+                physical.height.to_double() as i32,
+            ),
+            [r, g, b, a],
+        ));
+    }
+    crate::replay_probe::paint_layout_fixture(&actual[..3]);
     assert!(parser.finish().0 > 4);
 }

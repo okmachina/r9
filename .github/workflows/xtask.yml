@@ -298,16 +298,17 @@ jobs:
           echo "36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126  $publisher" | sha256sum --check
           chmod 0700 "$publisher"
           report=guest-screenshots.md
-          printf '# Native r9 guest capture\n\nCommit: `%s`\n\nActual 2×2 guest Bitmap/PNGWriter fixtures and 127×61 native Skia raster and SkSurface/SkCanvas clip/translate/paint and actual LibCompositing display-list replay fixtures, plus 96×44 native HarfBuzz/Skia glyph raster and 272×22 actual client-read mounted fontsrv subfont and 40×22 actual client-read zero-advance marks, plus seeded-only 127×61 parsed CSS winner paint through native replay (fixture placement, not layout) and seeded-only 127×61 computed CSS box-model (margin/border/padding) paint; not a rendered web page. Native std smoke independently validates the pixels; the unseeded lane must decline CSS paint.\n\n' "$PR_HEAD" > "$report"
+          printf '# Native r9 guest capture\n\nCommit: `%s`\n\nActual 2×2 guest Bitmap/PNGWriter fixtures and 127×61 native Skia raster and SkSurface/SkCanvas clip/translate/paint and actual LibCompositing display-list replay fixtures, plus 96×44 native HarfBuzz/Skia glyph raster and 272×22 actual client-read mounted fontsrv subfont and 40×22 actual client-read zero-advance marks, plus seeded-only 127×61 parsed CSS winner paint through native replay (fixture placement, not layout) and seeded-only 127×61 computed CSS box-model (margin/border/padding) paint and native replaced-object sizing/writing-mode frame geometry (fixture intrinsic dimensions and containing block); not a rendered web page. Native std smoke independently validates the pixels; the unseeded lane must decline CSS paint.\n\n' "$PR_HEAD" > "$report"
           attachments=()
           for lane in aarch64-unseeded aarch64-seeded; do
             printf '## %s\n\n' "$lane" >> "$report"
             images=(bitmap-rgba bitmap-bgra skia-raster skia-canvas skia-replay font-glyph-raster fontsrv-client fontsrv-zero-advance)
             if [[ "$lane" == aarch64-seeded ]]; then
-              images+=(css-cascade-paint css-box-model-paint)
+              images+=(css-cascade-paint css-box-model-paint css-layout-primitives)
             else
               test ! -e "screenshots/$lane/css-cascade-paint.png"
               test ! -e "screenshots/$lane/css-box-model-paint.png"
+              test ! -e "screenshots/$lane/css-layout-primitives.png"
             fi
             for image in "${images[@]}"; do
               file="screenshots/$lane/$image.png"

@@ -13,6 +13,7 @@ from source_pin import checked_source
 from css_overlays import transform as css_transform, verify_foldhash
 from selector_overlays import DIGESTS, ROOT, verify as verify_selector, self_test as selector_self_test
 from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT
+from layout_overlays import DIGESTS as LAYOUT_DIGESTS, ROOT as LAYOUT_ROOT, verify as verify_layout, self_test as layout_self_test
 
 
 def expected_files():
@@ -78,6 +79,8 @@ def expected_files():
         paths[str(ROOT / name)] = ()
     for name in CASCADE_DIGESTS:
         paths[str(CASCADE_ROOT / name)] = ()
+    for name in LAYOUT_DIGESTS:
+        paths[str(LAYOUT_ROOT / name)] = ()
     return paths
 
 
@@ -199,6 +202,9 @@ def main():
     selector_self_test(args.source)
     verified_selector = verify_selector(args.source, args.source / "r9-mixed/src/css")
     print(f"Verified {verified_selector} exact generated selector/cascade closure files")
+    layout_self_test(args.source)
+    verified_layout = verify_layout(args.source, args.source / "r9-mixed/src")
+    print(f"Verified {verified_layout} exact generated layout closure files")
     print(f"Verified {count} pinned upstream sources in one archive pass")
 
 
