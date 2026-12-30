@@ -1159,7 +1159,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 151] = [
+const SERVE_OUTPUT: [&str; 152] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1283,6 +1283,10 @@ const SERVE_OUTPUT: [&str; 151] = [
     // generator + Units.json; LengthUnit ratios/classification only,
     // no Length/CSSOM/layout.
     "akhello: LibWeb CSS Units ok (generated Units.h/cpp, no Length/CSSOM/layout)",
+    // LibWeb CSS Keyword (#276): generated Keyword.h/cpp from the
+    // pinned generator + Keywords.json; keyword table/name mapping
+    // only, no CSS parser/CSSOM/layout.
+    "akhello: LibWeb CSS Keyword ok (generated Keyword.h/cpp, no parser/CSSOM/layout)",
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).

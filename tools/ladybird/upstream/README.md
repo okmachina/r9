@@ -618,3 +618,33 @@ native) and the guest proof asserts `LengthUnit` names,
 absolute/font/container/viewport classification switches, in the
 aarch64 smoke. No `Length` TU, CSS parser, CSSOM, style
 computation or layout runs — see GAPS.md (#270).
+
+## LibWeb CSS Keyword generation (#276)
+
+Two more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, blob hashes verified
+against the pin: `bd863a72` Keywords.json, `b31c03a0` generator),
+BSD-2-Clause with their upstream copyright headers intact:
+
+    LibWeb/CSS/Keywords.json
+    Meta/Generators/generate_libweb_css_keyword.py
+
+(`Meta/Utils/utils.py`, the generator's only helper, was already
+vendored byte-identical by #235, blob `7ee567d3`.) These are the
+recorded generation inputs for `LibWeb/CSS/Keyword.h`/`Keyword.cpp`,
+which do not exist in the upstream tree: upstream
+`generate_css_implementation()` (`Meta/CMake/libweb_generators.cmake`)
+runs `invoke_py_generator("Keyword.cpp",
+"generate_libweb_css_keyword.py", CSS/Keywords.json, "CSS/Keyword.h",
+"CSS/Keyword.cpp", arguments -j CSS/Keywords.json, dependencies
+Meta/Utils/utils.py)`. The akhello build now runs that same step
+into `generated/LibWeb/CSS/`; the generated header/TU are never
+checked in or hand-edited. The generated TU links into akhello
+(closure: AK `Traits`/`StringView`/`Utf16FlyString`/`Utf16View`/
+`Assertions`/`CharacterTypes` + generated `LibWeb/Export.h`, all
+already native) and the guest proof asserts `keyword_from_string`
+(StringView + Utf16View, ASCII case-insensitive, unknown/empty
+rejected), `string_from_keyword`, `utf16_fly_string_from_keyword`
+and the `is_css_wide_keyword` overloads over the 780-keyword table,
+in the aarch64 smoke. No CSS parser, CSSOM, style computation or
+layout runs — see GAPS.md (#276).

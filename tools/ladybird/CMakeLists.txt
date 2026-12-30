@@ -237,6 +237,34 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.h
     VERBATIM)
 target_sources(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp)
+# LibWeb CSS Keyword generation (#276): upstream
+# generate_css_implementation() runs invoke_py_generator("Keyword.cpp",
+# "generate_libweb_css_keyword.py", CSS/Keywords.json, "CSS/Keyword.h",
+# "CSS/Keyword.cpp", arguments -j CSS/Keywords.json, dependencies
+# Meta/Utils/utils.py). Same recorded step here with the pinned
+# generator + Keywords.json vendored byte-identical
+# (upstream/README.md; utils.py already vendored by #235), into
+# generated/LibWeb/CSS/ — never checked in or hand-edited. The
+# generated TU (keyword_from_string/string_from_keyword/
+# utf16_fly_string_from_keyword over the full Keywords.json table)
+# links into akhello; its closure is AK Traits/StringView/
+# Utf16FlyString/Utf16View/Assertions/CharacterTypes plus the
+# generated LibWeb/Export.h below, all already native. No CSS
+# parser/CSSOM/style/layout — upstream/GAPS.md.
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.h
+        ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_keyword.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Keywords.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.h
+        -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Keywords.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_keyword.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+target_sources(akhello PRIVATE
+    ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.

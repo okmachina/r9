@@ -1027,3 +1027,33 @@ names, `ratio_between_units` for the absolute units, and
   and the IDL bindings. No CSS parsing, CSSOM, style computation,
   layout or rendering runs because of this slice; it is a
   numeric/data prerequisite with no visual output.
+
+## LibWeb CSS Keyword generation (#276)
+
+The second CSS generator table is generated, not hand-faked:
+pinned `Keywords.json` (780 keywords) +
+`generate_libweb_css_keyword.py` (utils.py already vendored, #235)
+run in the akhello build exactly as upstream
+`generate_css_implementation()` runs them, producing
+`generated/LibWeb/CSS/Keyword.{h,cpp}` in the build tree. The
+generated TU links and runs in the aarch64 guest:
+`keyword_from_string` in both StringView and Utf16View forms
+(ASCII case-insensitive, unknown/empty names yield no keyword),
+`string_from_keyword`, `utf16_fly_string_from_keyword`, and the
+`is_css_wide_keyword` overloads. Chosen ahead of PropertyID
+because that generator also consumes `Enums.json` (Dot's #272)
+and `LogicalPropertyGroups.json`; Length still needs the
+`Serialize.h`/`StyleValueRustFFI.h` closure above. Honest limits,
+nothing stubbed silently:
+
+- This is a name table only: no CSS parser, CSSOM, style
+  computation, cascade or layout consumes `Keyword` on r9 yet,
+  so no page behaviour changes.
+- `Keyword::Invalid` stringifies to upstream's
+  `(invalid CSS::Keyword)` placeholder in both reverse mappings;
+  the guest proof asserts that rather than inventing a name.
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID/
+  DescriptorID/PseudoClass/PseudoElement/TransformFunctions
+  tables and their generators, the cbindgen `*RustFFI.h` headers,
+  and the IDL bindings. Data prerequisite with no visual output;
+  screenshot evidence is not applicable.
