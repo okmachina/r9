@@ -76,6 +76,9 @@ headers = subprocess.check_output(["readelf", "-h", "-l", str(temporary)], text=
 assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
 assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(temporary)], text=True)
 symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
+# Private generic Rust replay helpers may be inlined or eliminated in the final link.
+# Require the stable C ABI replay fixtures below; guest runtime verifies actual pinned
+# LibCompositing replay, rejection without writes, and independently decoded pixels.
 for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback", "SkRasterPipeline::run(",
                "SkRasterPipeline::appendLoadDst(", "r9_skia_raster_render", "r9_skia_png_check_readback",
                "r9_skia_executor_check", "r9_skia_unsupported_runtime",
@@ -83,7 +86,6 @@ for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_r
                "SkSL::stoi(", "skstd::to_string(", "r9_skia_sksl_numeric_check",
                "SkSurfaces::WrapPixels(", "SkCanvas::drawRect(", "SkSurface::peekPixels(",
                "r9_skia_canvas_render", "r9_actual_replay_fixture", "r9_actual_replay_reject_fixture",
-               "libcompositing_rust::display_list::replay::play_record_resolving_frame_state",
                "r9_cpu_canvas_finish", "vfprintf", "vsnprintf",
                "r9_actual_font_unpack", "r9_css_parse_probe", "libweb_css_parser::css::parser::syntax_parser::parse_shared_stylesheet", "r9_actual_font_raster", "r9_font_raster_fixture",
                "r9_font_raster_png_check", "hb_font_draw_glyph", "SkCanvas::drawPath(", "r9_actual_harfbuzz_shape", "hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail"):
