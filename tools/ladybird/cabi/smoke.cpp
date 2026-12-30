@@ -904,6 +904,17 @@ void tls_test() {
 // Nothing in here may touch thread_local storage while TP is not
 // the ELF TLS block.
 volatile int thread_wait_detached_done = 0;
+int key_exit_pipe_write = -1;
+
+void key_exit_destructor(void*)
+{
+    // Report through the pipe: the parent proves the destructor
+    // ran in the child before it exited.
+    if (key_exit_pipe_write >= 0) {
+        ssize_t written = write(key_exit_pipe_write, "K", 1);
+        (void)written;
+    }
+}
 
 void* thread_wait_worker(void*)
 {
@@ -918,6 +929,34 @@ void* thread_wait_detached(void*)
 
 void thread_wait_test()
 {
+    // Main-thread key destructors before any pthread_create
+    // (Dot #309 re-review): with TP cleared, setspecific falls
+    // back to the main TCB, so pthread_exit from that state must
+    // still run the destructor. A forked child proves it without
+    // exiting this program: the destructor writes to a pipe.
+    {
+        int pipe_read = -1;
+        check(r9_fd_test_pipe(&pipe_read, &key_exit_pipe_write) == 0,
+            "key-exit pipe failed");
+        int child = r9_tls_test_fork();
+        check(child >= 0, "key-exit fork failed");
+        if (child == 0) {
+            __asm__ volatile("msr tpidr_el0, %0" ::"r"(static_cast<__UINTPTR_TYPE__>(0)) : "memory");
+            pthread_key_t key = 0;
+            if (pthread_key_create(&key, key_exit_destructor) != 0
+                || pthread_setspecific(key, reinterpret_cast<void*>(
+                       static_cast<__UINTPTR_TYPE__>(1))) != 0)
+                r9_tls_test_exit();
+            pthread_exit(nullptr);
+        }
+        close(key_exit_pipe_write);
+        key_exit_pipe_write = -1;
+        check(r9_tls_test_wait(child), "key-exit child did not exit cleanly");
+        char report = 0;
+        check(read(pipe_read, &report, 1) == 1 && report == 'K',
+            "main key destructor did not run on pthread_exit before first create");
+        close(pipe_read);
+    }
     __UINTPTR_TYPE__ elf_tp = 0;
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(elf_tp));
     check(elf_tp != 0, "ELF TLS TP not installed");

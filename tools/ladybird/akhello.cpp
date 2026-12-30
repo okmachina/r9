@@ -278,6 +278,20 @@ void* reuse_joinable(void* raw)
     return reinterpret_cast<void*>(static_cast<uintptr_t>(123));
 }
 
+// Thread-name churn (#309 re-review): alternates a long name
+// (truncated to 15 bytes) with a short one while main reads it
+// back concurrently; every snapshot must be NUL-terminated
+// within 15 bytes, never 16 nonzero bytes.
+void* name_worker(void* raw)
+{
+    for (int i = 0; i < 2000; ++i) {
+        pthread_setname_np(pthread_self(),
+            i % 2 ? "a-very-long-thread-name" : "hi");
+    }
+    __atomic_store_n(static_cast<int*>(raw), 1, __ATOMIC_SEQ_CST);
+    return nullptr;
+}
+
 // Monotonic timedwait signaller (#309): signals after a delay so
 // the waiter's timedwait returns 0 well before its deadline.
 struct TimedProbe {
@@ -1808,6 +1822,42 @@ extern "C" void main(int, char const* const*)
                 expect(pthread_join(signaller, nullptr) == 0, "timed signaller join failed");
                 expect(pthread_mutex_destroy(&timed_mutex) == 0, "timed mutex_destroy failed");
                 expect(pthread_cond_destroy(&timed_cond) == 0, "timed cond_destroy failed");
+            }
+            // Thread names (#309 re-review): long names truncate
+            // to 15 bytes + NUL, a too-small buffer is ERANGE, and
+            // concurrent set/get never observes an unterminated
+            // 16-byte name.
+            {
+                expect(pthread_setname_np(pthread_self(), "a-very-long-thread-name") == 0,
+                    "setname long failed");
+                char name_buf[32] = {};
+                expect(pthread_getname_np(pthread_self(), name_buf, sizeof(name_buf)) == 0,
+                    "getname long failed");
+                expect(name_buf[15] == '\0'
+                        && StringView(name_buf, 15) == "a-very-long-thr"sv,
+                    "long thread name not truncated to 15 bytes");
+                char small_buf[8] = {};
+                expect(pthread_getname_np(pthread_self(), small_buf, sizeof(small_buf)) == ERANGE,
+                    "getname small buffer not ERANGE");
+                int name_done = 0;
+                pthread_t namer = 0;
+                expect(pthread_create(&namer, nullptr, name_worker, &name_done) == 0,
+                    "name worker create failed");
+                for (int attempt = 0;
+                     attempt < 100000 && !__atomic_load_n(&name_done, __ATOMIC_SEQ_CST);
+                     ++attempt) {
+                    char snapshot[32] = {};
+                    int rc = pthread_getname_np(namer, snapshot, sizeof(snapshot));
+                    expect(rc == 0 || rc == ESRCH, "concurrent getname failed");
+                    if (rc == 0) {
+                        size_t snapshot_len = 0;
+                        while (snapshot_len < sizeof(snapshot) && snapshot[snapshot_len])
+                            ++snapshot_len;
+                        expect(snapshot_len <= 15,
+                            "concurrent getname observed unterminated name");
+                    }
+                }
+                expect(pthread_join(namer, nullptr) == 0, "name worker join failed");
             }
             expect(pthread_key_delete(proof.key) == 0, "key_delete failed");
             expect(pthread_mutex_destroy(&proof.mutex) == 0, "proof mutex_destroy failed");

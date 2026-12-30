@@ -14,7 +14,7 @@
 //! stack (or a new key's values) that the first cleaner's delayed
 //! free/clear then destroys.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 /// A thread slot nobody owns; a creator may claim it.
 pub(crate) const STATE_FREE: u32 = 0;
@@ -39,6 +39,48 @@ pub(crate) fn claim_free(state: &AtomicU32) -> bool {
 /// and must not touch the slot's result or heap stack.
 pub(crate) fn claim_exited(state: &AtomicU32) -> bool {
     state.compare_exchange(STATE_EXITED, STATE_CLAIMED, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// What a detached-reap attempt did with one slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReapOutcome {
+    /// The slot was not EXITED; nothing was claimed.
+    NotExited,
+    /// The slot was claimed, found detached, retired, and
+    /// published FREE.
+    Reaped,
+    /// The slot was claimed but is not detached (a joinable
+    /// thread, possibly a replacement generation the reaper's
+    /// stale observation never saw); it was restored to EXITED
+    /// untouched for its joiner.
+    Restored,
+}
+
+/// Reap one slot if it holds an exited detached thread, running
+/// `retire` (freeing the heap stack) under the exclusive claim.
+///
+/// Eligibility is decided *under* the claim, never before it: a
+/// reaper that reads EXITED+detached, is preempted while another
+/// reaper retires that generation and a creator reuses the slot
+/// for a joinable thread that then exits, must not claim and
+/// free the replacement. Claiming first and validating the
+/// detached flag under the claim makes the stale observation
+/// harmless — the replacement is restored to EXITED untouched.
+pub(crate) fn reap_if_detached(
+    state: &AtomicU32,
+    detached: &AtomicU32,
+    retire: impl FnOnce(),
+) -> ReapOutcome {
+    if !claim_exited(state) {
+        return ReapOutcome::NotExited;
+    }
+    if detached.load(Ordering::SeqCst) == 0 {
+        state.store(STATE_EXITED, Ordering::SeqCst);
+        return ReapOutcome::Restored;
+    }
+    retire();
+    publish_free(state);
+    ReapOutcome::Reaped
 }
 
 /// Publish a claimed slot as running, just before the rfork that
@@ -105,6 +147,34 @@ pub(crate) fn cond_wait_outcome(r: i64, seq_changed: bool) -> i32 {
     }
 }
 
+/// Store a thread name into its 16-byte TCB field, reading the
+/// source through `byte_at` (a NUL-terminated C string in
+/// pthread.rs). At most 15 bytes are stored and byte 15 is kept
+/// zero at all times — zeroed first, never written again — so a
+/// concurrent getter's snapshot always contains a NUL within the
+/// field, however it tears against this store. (Writing the 16th
+/// source byte and then zeroing it would let a preempted setter
+/// leave all 16 bytes nonzero for a getter to overrun.)
+pub(crate) fn store_thread_name(dst: &[AtomicU8; 16], byte_at: impl Fn(usize) -> u8) {
+    dst[15].store(0, Ordering::SeqCst);
+    for (i, slot) in dst[..15].iter().enumerate() {
+        let b = byte_at(i);
+        slot.store(b, Ordering::SeqCst);
+        if b == 0 {
+            break;
+        }
+    }
+}
+
+/// Snapshot a thread name and its length (excluding the NUL).
+/// The length is at most 15 even on a torn snapshot, so callers
+/// copying `name[..len]` plus a terminator stay in bounds.
+pub(crate) fn load_thread_name(src: &[AtomicU8; 16]) -> ([u8; 16], usize) {
+    let name: [u8; 16] = core::array::from_fn(|i| src[i].load(Ordering::SeqCst));
+    let len = name[..15].iter().position(|&b| b == 0).unwrap_or(15);
+    (name, len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +203,42 @@ mod tests {
         heap_stack.store(0x2000, Ordering::SeqCst);
         publish_running(&state);
         assert_eq!(heap_stack.load(Ordering::SeqCst), 0x2000, "new stack untouched");
+    }
+
+    #[test]
+    fn stale_reaper_observation_cannot_claim_a_replacement_thread() {
+        // Generation 1: a detached thread exited. A delayed
+        // reaper observes EXITED+detached, then is preempted
+        // before claiming (the stale observation).
+        let state = AtomicU32::new(STATE_EXITED);
+        let detached = AtomicU32::new(1);
+        let heap_stack = AtomicUsize::new(0x1000);
+        assert_eq!(state.load(Ordering::SeqCst), STATE_EXITED);
+        assert_eq!(detached.load(Ordering::SeqCst), 1);
+        // Another reaper retires generation 1 properly.
+        assert_eq!(
+            reap_if_detached(&state, &detached, || {
+                heap_stack.store(0, Ordering::SeqCst);
+            }),
+            ReapOutcome::Reaped
+        );
+        // A creator reuses the slot for a joinable large-stack
+        // thread, which runs and exits.
+        assert!(claim_free(&state), "creator reuses the slot");
+        detached.store(0, Ordering::SeqCst);
+        heap_stack.store(0x2000, Ordering::SeqCst);
+        publish_running(&state);
+        state.store(STATE_EXITED, Ordering::SeqCst);
+        // The delayed reaper resumes on its stale observation. It
+        // must not retire the replacement: eligibility is
+        // revalidated under the claim and the slot is restored
+        // EXITED, heap stack intact, for its joiner.
+        let mut retired = false;
+        assert_eq!(reap_if_detached(&state, &detached, || retired = true), ReapOutcome::Restored);
+        assert!(!retired, "stale reaper retired the replacement thread");
+        assert_eq!(heap_stack.load(Ordering::SeqCst), 0x2000, "replacement stack freed");
+        assert_eq!(state.load(Ordering::SeqCst), STATE_EXITED, "slot not restored");
+        assert!(claim_exited(&state), "joiner can still claim the exited slot");
     }
 
     #[test]
@@ -170,6 +276,33 @@ mod tests {
         assert!(claim_key_free(&active), "index reusable after cleanup");
         publish_key(&active, KEY_ACTIVE);
         assert_eq!(value.load(Ordering::SeqCst), 0, "reused key sees no old value");
+    }
+
+    #[test]
+    fn thread_name_is_always_nul_terminated_within_the_field() {
+        let dst: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
+        // A long name is truncated to 15 bytes; byte 15 stays
+        // zero throughout, so a concurrent getter can never see
+        // 16 nonzero bytes.
+        let long = b"a-very-long-thread-name";
+        store_thread_name(&dst, |i| long[i]);
+        assert_eq!(dst[15].load(Ordering::SeqCst), 0, "byte 15 must stay zero");
+        let (name, len) = load_thread_name(&dst);
+        assert_eq!(len, 15);
+        assert_eq!(&name[..len], b"a-very-long-thr");
+        // A short name overwrites with its NUL.
+        let short = b"hi\0";
+        store_thread_name(&dst, |i| short[i]);
+        let (name, len) = load_thread_name(&dst);
+        assert_eq!((len, &name[..len]), (2, b"hi".as_slice()));
+        // Even a torn snapshot with every byte nonzero (a setter
+        // preempted mid-store under the old scheme) loads with a
+        // bounded length.
+        for slot in &dst {
+            slot.store(b'x', Ordering::SeqCst);
+        }
+        let (_, len) = load_thread_name(&dst);
+        assert_eq!(len, 15, "torn snapshot length must stay in bounds");
     }
 
     #[test]

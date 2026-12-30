@@ -34,9 +34,10 @@
 //! stack / key values are retired.
 
 use crate::pthread_state::{
-    KEY_ACTIVE, KEY_FREE, STATE_CLAIMED, STATE_EXITED, STATE_FREE, STATE_RUNNING, claim_exited,
-    claim_free, claim_key_delete, claim_key_free, cond_wait_outcome, key_is_active, publish_free,
-    publish_key, publish_running,
+    KEY_ACTIVE, KEY_FREE, ReapOutcome, STATE_CLAIMED, STATE_EXITED, STATE_FREE, STATE_RUNNING,
+    claim_exited, claim_free, claim_key_delete, claim_key_free, cond_wait_outcome, key_is_active,
+    load_thread_name, publish_free, publish_key, publish_running, reap_if_detached,
+    store_thread_name,
 };
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
@@ -273,19 +274,23 @@ fn free_heap_stack(tcb: &Tcb) {
 
 /// Reap exited detached slots (a detach that raced the exit can
 /// leave one): claim the slot exclusively (EXITED -> CLAIMED),
-/// retire its heap stack under the claim, and only then publish
-/// FREE. Publishing FREE first would let a creator claim the
-/// slot and install a new heap stack that this reaper, resumed
-/// after a preemption, would then free from under the new thread
-/// (pthread_state.rs host-tests the interleaving).
+/// validate detached under the claim, retire its heap stack
+/// under the claim, and only then publish FREE. Publishing FREE
+/// first would let a creator claim the slot and install a new
+/// heap stack that this reaper, resumed after a preemption,
+/// would then free from under the new thread; validating
+/// detached before the claim would let a stale observation
+/// claim a replacement joinable thread instead. Both
+/// interleavings are host-tested in pthread_state.rs.
 fn reap_detached() {
     for slot in &SLOTS {
-        if slot.state.load(Ordering::SeqCst) == STATE_EXITED
-            && slot.tcb.detached.load(Ordering::SeqCst) != 0
-            && claim_exited(&slot.state)
-        {
+        let outcome = reap_if_detached(&slot.state, &slot.tcb.detached, || {
             free_heap_stack(&slot.tcb);
-            publish_free(&slot.state);
+        });
+        if outcome != ReapOutcome::NotExited {
+            // Reaped publishes FREE, Restored republishes EXITED:
+            // either way a waiter on the state word (a joiner
+            // that saw CLAIMED) must re-check.
             wake_word(&slot.state, u32::MAX);
         }
     }
@@ -406,8 +411,15 @@ fn run_key_destructors(tcb: &Tcb) {
 /// shared space, as POSIX requires of pthread_exit in main.
 fn exit_thread(result: usize) -> ! {
     let Some(tcb) = current_tcb() else {
-        // Main thread with no TCB installed: no keys were set
-        // through a TCB, so just exit the process.
+        // No TCB installed. With TP == 0 this is the main thread
+        // before its first pthread_create, and it may still hold
+        // key values: pthread_setspecific falls back to MAIN_TCB
+        // there, so its destructors must run. With a foreign TP,
+        // setspecific was refused (EINVAL) and there is no TCB of
+        // ours to destruct — fail closed and just exit.
+        if get_tp() == 0 {
+            run_key_destructors(&MAIN_TCB);
+        }
         libc::exits("");
     };
     if tcb.id() == MAIN_ID {
@@ -612,8 +624,25 @@ unsafe extern "C" fn pthread_join(thread: c_ulong, retval: *mut *mut c_void) -> 
     if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
         return EINVAL;
     }
-    while slot.state.load(Ordering::SeqCst) == STATE_RUNNING {
-        wait_word(&slot.state, STATE_RUNNING, -1);
+    // Wait out RUNNING, and also CLAIMED: a detached reaper now
+    // claims an EXITED slot before validating detached under the
+    // claim, so a joinable slot can be transiently CLAIMED and
+    // then restored to EXITED (reap_if_detached wakes us). A
+    // creator/joiner claim resolves to RUNNING/FREE instead; the
+    // generation re-check below keeps a stale id from joining a
+    // replacement thread that reused the slot meanwhile.
+    loop {
+        let state = slot.state.load(Ordering::SeqCst);
+        if state != STATE_RUNNING && state != STATE_CLAIMED {
+            break;
+        }
+        wait_word(&slot.state, state, -1);
+    }
+    if slot.generation.load(Ordering::SeqCst) != (thread >> 8) as u32 {
+        return ESRCH;
+    }
+    if slot.tcb.detached.load(Ordering::SeqCst) != 0 {
+        return EINVAL;
     }
     // Claim the exited slot exclusively (EXITED -> CLAIMED)
     // before reading its result or retiring its heap stack: a
@@ -743,17 +772,11 @@ unsafe extern "C" fn pthread_setname_np(thread: c_ulong, name: *const c_char) ->
         return EINVAL;
     }
     let Some(tcb) = tcb_for(thread) else { return ESRCH };
-    for (i, slot) in tcb.name.iter().enumerate() {
-        // SAFETY: name is NUL-terminated; we stop at the NUL.
-        let b = unsafe { *name.add(i) };
-        slot.store(b, Ordering::SeqCst);
-        if b == 0 {
-            break;
-        }
-        if i == 15 {
-            slot.store(0, Ordering::SeqCst);
-        }
-    }
+    // At most 15 bytes, byte 15 always zero (store_thread_name):
+    // a concurrent getter can never snapshot 16 nonzero bytes.
+    // SAFETY: name is NUL-terminated; reads stop at the NUL or
+    // after 15 bytes, whichever comes first.
+    store_thread_name(&tcb.name, |i| unsafe { *name.add(i) });
     0
 }
 
@@ -765,15 +788,17 @@ unsafe extern "C" fn pthread_getname_np(thread: c_ulong, buf: *mut c_char, len: 
         return EINVAL;
     }
     let Some(tcb) = tcb_for(thread) else { return ESRCH };
-    let name: [u8; 16] = core::array::from_fn(|i| tcb.name[i].load(Ordering::SeqCst));
-    let n = name.iter().position(|&b| b == 0).unwrap_or(16);
+    // Bounded even on a torn snapshot (load_thread_name): n <= 15.
+    let (name, n) = load_thread_name(&tcb.name);
     if len <= n {
         return ERANGE;
     }
-    for (i, &b) in name[..=n].iter().enumerate() {
+    for (i, &b) in name[..n].iter().enumerate() {
         // SAFETY: len > n, so buf has room through the NUL.
         unsafe { *buf.add(i) = b };
     }
+    // SAFETY: as above.
+    unsafe { *buf.add(n) = 0 };
     0
 }
 
