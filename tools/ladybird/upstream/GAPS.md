@@ -994,3 +994,36 @@ hashes. Actual draw replay, complete peer resource/work admission
 including curve and stroke cost, visual contexts, Skia, fonts and
 native JetStream 9P presentation remain open. No rendered page or
 framebuffer proof is claimed by this data prerequisite.
+
+## LibWeb CSS Units generation (#270)
+
+The first CSS generator table is generated, not hand-faked:
+pinned `Units.json` + `generate_libweb_css_units.py` +
+`Meta/Utils/css_dimensions.py` (utils.py already vendored, #235)
+run in the akhello build exactly as upstream
+`generate_css_implementation()` runs them, producing
+`generated/LibWeb/CSS/Units.{h,cpp}` in the build tree. The
+generated TU links and runs in the aarch64 guest: `LengthUnit`
+names, `ratio_between_units` for the absolute units, and
+`is_absolute`/`is_font_relative`/`is_container_relative`/
+`is_viewport_relative`. Honest limits, nothing stubbed silently:
+
+- Only length units exist at this pin's generator: there is no
+  generated Angle/Time/Frequency/Resolution unit table in
+  `Units.h` (those live elsewhere upstream); nothing here
+  supplies them.
+- `ratio_between_units` on a non-absolute unit is upstream
+  `VERIFY_NOT_REACHED` (abort); font/container/viewport-relative
+  resolution needs font metrics, container size and viewport
+  size, none of which exist on r9 yet. The guest proof does not
+  exercise the abort path.
+- `LibWeb/CSS/Length.{h,cpp}` is not vendored: `PixelUnits.h`
+  landed in #269 and Units generation removes another blocker,
+  but it still needs `Serialize.h`/`StyleValueRustFFI.h` (and
+  `LibWeb/Forward.h`/`SerializationMode.h` closures).
+- Still ungenerated, unchanged: Enums/Keyword/PropertyID/
+  DescriptorID/PseudoClass/PseudoElement/TransformFunctions
+  tables and their generators, the cbindgen `*RustFFI.h` headers,
+  and the IDL bindings. No CSS parsing, CSSOM, style computation,
+  layout or rendering runs because of this slice; it is a
+  numeric/data prerequisite with no visual output.

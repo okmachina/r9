@@ -208,6 +208,35 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsC
 add_custom_target(libwebcommon_pixel_units_codecs DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h)
 add_dependencies(akhello libwebcommon_pixel_units_codecs)
+# LibWeb CSS Units generation (#270): upstream
+# Meta/CMake/libweb_generators.cmake generate_css_implementation()
+# runs invoke_py_generator("Units.cpp",
+# "generate_libweb_css_units.py", CSS/Units.json, "CSS/Units.h",
+# "CSS/Units.cpp", arguments -j CSS/Units.json). Same recorded step
+# here with the pinned generator, its Meta/Utils helpers and
+# Units.json vendored byte-identical (upstream/README.md), into
+# generated/LibWeb/CSS/ — never checked in or hand-edited. The
+# generated TU (LengthUnit names, ratio_between_units, unit
+# classification) links into akhello; its only closure is AK
+# Utf16FlyString plus the generated LibWeb/Export.h below. No
+# Length TU yet (PixelUnits + Serialize), no CSSOM/layout —
+# upstream/GAPS.md.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS)
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.h
+        ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_units.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Units.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.h
+        -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Units.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_units.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/css_dimensions.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+target_sources(akhello PRIVATE
+    ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
