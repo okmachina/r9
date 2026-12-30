@@ -60,6 +60,48 @@ Rust. See `C2RUST.md` for the setup, the translation process,
 and the cleanup, in that order. Do not commit c2rust's output
 verbatim.
 
+## Porting C++: prefer translating to Rust where it helps
+
+When porting a C++ file — Ladybird or one of its friends
+(dependencies) — prefer translating it to Rust where that is
+feasible and where it helps. That is Ladybird's own tradition:
+upstream has been migrating libraries to Rust (LibJS, LibWeb,
+LibURL, LibUnicode, LibRegex, LibTextCodec, LibGC, …), and a Rust
+translation is easier to keep safe, test and shape to Plan 9 file
+contracts than a vendored C++ translation unit plus its shim
+surface.
+
+This is a preference, not a mandate. No file is required to be
+Rust, and translation must never block the port. Vendoring and
+compiling the C++ is acceptable — often the right call — when the
+translation cost, risk or divergence from upstream outweighs the
+benefit: a large or fast-moving file, generated code, a C++ API
+whose implementation upstream has already moved to Rust, an ABI
+surface other code depends on, or simple sequencing (get it
+running now, translate later).
+
+Each Ladybird/friend PR briefly states its translate-vs-vendor
+assessment for the files it touches: translated, vendored because
+…, or deferred with a tracked follow-up. A sentence is enough;
+this is not a hard gate like screenshot evidence. Existing
+vendored C++ closures are not exempt from the preference, but
+neither are they defects: track a Rust translation explicitly
+where it would help, rather than treating the vendored unit as
+either done forever or as something that must be redone before
+progress counts.
+
+Generated files stay generated: keep running the recorded upstream
+generator into the build tree. Hand-translating generator output
+is not translation, and checked-in generated code is not a Rust
+port. Where the generator itself is the blocker, say so.
+
+Translations and porting patches should live where they can be
+tracked against upstream — `devtools-ltd/ladybird` and its friend
+repos (private vendored copies: upstream branch, a snapshot at
+the r9 pin, and an `r9` branch) — rather than only as vendored
+fragments inside r9. r9 consumes a pinned snapshot; bumping the
+pin is a reviewed change like any other.
+
 ## CI and tests
 
 - Add or update regression tests in the same PR as a behaviour change.
