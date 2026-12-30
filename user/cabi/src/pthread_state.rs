@@ -314,6 +314,60 @@ pub(crate) fn load_thread_name(src: &[AtomicU8; 16]) -> ([u8; 16], usize) {
     (name, len)
 }
 
+/// Read/write lock state (#184, for AK::RWLock in the pinned
+/// LibCore EventLoop closure): the high bit is the writer, the
+/// low bits count readers. Writer and readers exclude each
+/// other by construction — a writer claim is a CAS from exactly
+/// zero, a reader claim only increments a writer-free count —
+/// so no interleaving admits both. New readers may barge ahead
+/// of a waiting writer (reader preference, as POSIX permits);
+/// a writer under a continuous stream of readers can starve,
+/// which pthread.rs documents rather than hides.
+pub(crate) const RWLOCK_WRITER: u32 = 1 << 31;
+pub(crate) const RWLOCK_READERS: u32 = RWLOCK_WRITER - 1;
+
+/// Take a read hold if no writer holds the lock and the reader
+/// count cannot overflow into the writer bit.
+pub(crate) fn rwlock_try_read(state: &AtomicU32) -> bool {
+    loop {
+        let current = state.load(Ordering::SeqCst);
+        if current & RWLOCK_WRITER != 0 || current == RWLOCK_READERS {
+            return false;
+        }
+        if state.compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+/// Take the write hold only from a completely unheld lock.
+pub(crate) fn rwlock_try_write(state: &AtomicU32) -> bool {
+    state.compare_exchange(0, RWLOCK_WRITER, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// Release one read hold, returning the readers remaining, or
+/// None when no reader hold exists to release (unheld, or a
+/// writer holds it — a reader unlock then is the caller's bug,
+/// never a decrement of the writer bit).
+pub(crate) fn rwlock_release_read(state: &AtomicU32) -> Option<u32> {
+    loop {
+        let current = state.load(Ordering::SeqCst);
+        if current & RWLOCK_WRITER != 0 || current == 0 {
+            return None;
+        }
+        if state.compare_exchange(current, current - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+        {
+            return Some(current - 1);
+        }
+    }
+}
+
+/// Release the write hold; false when no writer holds it.
+pub(crate) fn rwlock_release_write(state: &AtomicU32) -> bool {
+    state.compare_exchange(RWLOCK_WRITER, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +608,35 @@ mod tests {
         }
         let (_, len) = load_thread_name(&dst);
         assert_eq!(len, 15, "torn snapshot length must stay in bounds");
+    }
+
+    #[test]
+    fn rwlock_writer_and_readers_exclude_each_other() {
+        let state = AtomicU32::new(0);
+        // Readers share; a writer cannot barge in over them.
+        assert!(rwlock_try_read(&state));
+        assert!(rwlock_try_read(&state));
+        assert!(!rwlock_try_write(&state), "writer over readers");
+        assert_eq!(rwlock_release_read(&state), Some(1));
+        assert!(!rwlock_try_write(&state), "writer over last reader");
+        assert_eq!(rwlock_release_read(&state), Some(0));
+        assert_eq!(rwlock_release_read(&state), None, "release with no hold");
+        // Writer excludes readers and other writers.
+        assert!(rwlock_try_write(&state));
+        assert!(!rwlock_try_read(&state), "reader over writer");
+        assert!(!rwlock_try_write(&state), "second writer");
+        assert_eq!(
+            rwlock_release_read(&state),
+            None,
+            "reader release must not decrement the writer bit"
+        );
+        assert_eq!(state.load(Ordering::SeqCst), RWLOCK_WRITER);
+        assert!(rwlock_release_write(&state));
+        assert!(!rwlock_release_write(&state), "double writer release");
+        // Reader count cannot overflow into the writer bit.
+        state.store(RWLOCK_READERS, Ordering::SeqCst);
+        assert!(!rwlock_try_read(&state), "reader count overflow");
+        assert_eq!(state.load(Ordering::SeqCst), RWLOCK_READERS);
     }
 
     #[test]

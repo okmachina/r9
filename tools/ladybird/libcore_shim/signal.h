@@ -1,8 +1,12 @@
 /* SPDX-License-Identifier: MIT
- * r9 shim (#179): signal.h subset so pinned LibCore/System.h
- * parses. r9 has no POSIX signals (Plan 9 notes are the mechanism);
- * nothing here is implemented, and Core::System::signal/sigaction
- * are declared upstream but not linkable yet (GAPS.md). */
+ * r9 shim (#179, #184): signal.h subset so pinned LibCore/System.h
+ * and EventLoopImplementationUnix.cpp parse. r9 has no POSIX
+ * signals (Plan 9 notes are the mechanism, and they are not
+ * delivered to a user handler); signal() in libcore_shim.cpp
+ * fails closed by aborting with the reason, because upstream's
+ * register_signal ignores its return and a handler that silently
+ * never fires would be a false claim. Core::System::signal/
+ * sigaction remain declared upstream but not linkable (GAPS.md). */
 #ifndef R9_LIBCORE_SHIM_SIGNAL_H
 #define R9_LIBCORE_SHIM_SIGNAL_H
 #include <sys/types.h>
@@ -28,6 +32,9 @@ typedef void (*sighandler_t)(int);
 #define SIGCHLD 17
 #define SIGCONT 18
 #define SIGSTOP 19
+/* One past the highest signal number above; upstream sizes its
+ * pending-signal table with it (#184). */
+#define NSIG 20
 typedef struct {
     unsigned long __bits[16];
 } sigset_t;

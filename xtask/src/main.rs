@@ -1160,7 +1160,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 157] = [
+const SERVE_OUTPUT: [&str; 159] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1322,6 +1322,13 @@ const SERVE_OUTPUT: [&str; 157] = [
     // in the guest; shareable ENOSYS, no Painter/codecs yet.
     "akhello: LibGfx Bitmap create/fill/clone/crop/readback ok (shareable ENOSYS, no Painter/codecs yet)",
     "akhello: ladybird_math transcendentals + libm surface ok (pinned libm provider, float variants)",
+    // LibCore EventLoop closure (#184): pinned upstream EventLoop
+    // over System::poll on waitread; timers/deferred/notifier
+    // data+EOF/cross-thread wake/huge timer/churn, POLLOUT and
+    // signals unsupported. Runs in both seeded and unseeded
+    // lanes (no entropy dependence).
+    "akhello: LibCore EventLoop wake saturation/teardown + poll duplicate/invalid snapshot ok (nonblocking wake pipe, EAGAIN coalescing)",
+    "akhello: LibCore EventLoop timers/deferred/notifier data+EOF/cross-thread wake/huge timer/churn ok (poll over waitread, POLLOUT+signals unsupported)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
     "% sleep 1",

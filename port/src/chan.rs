@@ -99,10 +99,11 @@ pub struct Chan {
     /// Whether this channel is nonblocking, as ONONBLOCK
     /// asks: set when it's opened or created with ONONBLOCK,
     /// or later by fdctl, and so shared by the descriptors
-    /// dup'd from it, as append is. It is honoured only where
-    /// I/O cannot block (see sys::ONONBLOCK), so recording it
-    /// changes no transfer; it exists so F_GETFL and every
-    /// alias agree on the one channel state.
+    /// dup'd from it, as append is. Where it is honoured (see
+    /// sys::ONONBLOCK) it is either vacuous or, on a pipe,
+    /// the device reads it per transfer and answers
+    /// EWOULDBLOCK instead of waiting; it also exists so
+    /// F_GETFL and every alias agree on the one channel state.
     nonblock: AtomicBool,
 }
 

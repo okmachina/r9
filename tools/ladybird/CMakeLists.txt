@@ -101,6 +101,30 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     ladybird/Libraries/LibCore/Handle.cpp
     ladybird/Libraries/LibCore/ElapsedTimer.cpp
     libcore_shim/libcore_shim.cpp
+    # Pinned upstream LibCore EventLoop closure (#184),
+    # byte-identical: EventLoop + EventLoopImplementation +
+    # EventLoopImplementationUnix + ThreadEventQueue +
+    # EventReceiver + Timer + Notifier, plus AK::RWLock's POSIX TU
+    # over the pthread_rwlock C ABI in the native archive
+    # (user/cabi/src/pthread.rs). The Unix implementation polls
+    # through Core::System::poll, which libcore_shim maps onto
+    # the native waitread syscall (read readiness only: pipes and
+    # /net data/listen files; POLLOUT and unsupported devices are
+    # ENOSYS, never faked readiness) with day-chunked deadlines,
+    # and Core::System::pipe2 over the native pipe for the wake
+    # pipe. Signals have no r9 source (Plan 9 notes are not
+    # delivered to a handler), so register_signal fails closed in
+    # the shim's signal() rather than silently never firing;
+    # register_process stays upstream's VERIFY_NOT_REACHED.
+    # Limits in provenance/GAPS.md (#184).
+    ladybird/AK/RWLockPOSIX.cpp
+    ladybird/Libraries/LibCore/EventLoop.cpp
+    ladybird/Libraries/LibCore/EventLoopImplementation.cpp
+    ladybird/Libraries/LibCore/EventLoopImplementationUnix.cpp
+    ladybird/Libraries/LibCore/ThreadEventQueue.cpp
+    ladybird/Libraries/LibCore/EventReceiver.cpp
+    ladybird/Libraries/LibCore/Timer.cpp
+    ladybird/Libraries/LibCore/Notifier.cpp
     # LibThreading closure (#214, #309): upstream Thread +
     # ThreadPOSIX + AK Mutex/ConditionVariable POSIX TUs + LibCore
     # ThreadQoS, byte-identical at the pin, over the real pthread

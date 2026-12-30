@@ -62,6 +62,13 @@ pub const EUNMOUNT: &str = "not mounted";
 /// The mount is not in the union, as Plan 9's Eunion, "not in union"
 /// (error.h).
 pub const EUNION: &str = "not in union";
+/// A nonblocking read or write that cannot proceed now (r9's
+/// ONONBLOCK channels, #184): Plan 9 has no such error — its
+/// qnoblock drops over-limit blocks and reports them written —
+/// but a channel that promises not to block must say so when it
+/// cannot move bytes, rather than drop them silently or wait.
+/// The C ABI maps this to EAGAIN.
+pub const EWOULDBLOCK: &str = "i/o would block";
 
 /// An error as a syscall reports it: one of the strings above, or one from
 /// resolving a name, which shows the name, as Plan 9's namelenerror does,

@@ -181,11 +181,14 @@ impl Dev for PipeDev {
 
     /// Read a pipe, as Plan 9's piperead: data reads its queue, data1
     /// the other. A directory's read isn't supported, as devcons'.
+    /// An ONONBLOCK channel reads without waiting (#184): an empty
+    /// open pipe is EWOULDBLOCK, EOF still reads 0.
     fn read(&self, c: &Arc<Chan>, buf: &mut [u8], _offset: u64) -> crate::Result<u64> {
         let pipe = self.pipe(pipe_id_of(c.qid().path)).ok_or(ENONEXIST)?;
+        let read = if c.nonblock() { qio::qread_nonblocking } else { qio::qread };
         match file_of(c.qid().path) {
-            QDATA0 => Ok(qio::qread(&pipe.q[0], buf).map_err(qerr)? as u64),
-            QDATA1 => Ok(qio::qread(&pipe.q[1], buf).map_err(qerr)? as u64),
+            QDATA0 => Ok(read(&pipe.q[0], buf).map_err(qerr)? as u64),
+            QDATA1 => Ok(read(&pipe.q[1], buf).map_err(qerr)? as u64),
             _ => Err(ENOTSUP),
         }
     }
@@ -208,9 +211,16 @@ impl Dev for PipeDev {
     /// process, which is the effect of the note.
     fn write(&self, c: &Arc<Chan>, buf: &[u8], _offset: u64) -> crate::Result<u64> {
         let pipe = self.pipe(pipe_id_of(c.qid().path)).ok_or(ENONEXIST)?;
+        // An ONONBLOCK channel writes without waiting (#184): a
+        // full queue is EWOULDBLOCK, never a wait and never a
+        // silently dropped block. This is what makes an event
+        // loop's wake pipe safe to write from the loop's own
+        // thread: a pending wake already fills the queue, so the
+        // redundant wake is refused, not queued behind itself.
+        let write = if c.nonblock() { qio::qwrite_nonblocking } else { qio::qwrite };
         match file_of(c.qid().path) {
-            QDATA0 => Ok(qio::qwrite(&pipe.q[1], buf).map_err(qerr)? as u64),
-            QDATA1 => Ok(qio::qwrite(&pipe.q[0], buf).map_err(qerr)? as u64),
+            QDATA0 => Ok(write(&pipe.q[1], buf).map_err(qerr)? as u64),
+            QDATA1 => Ok(write(&pipe.q[0], buf).map_err(qerr)? as u64),
             _ => Err(ENOTSUP),
         }
     }
@@ -273,7 +283,7 @@ mod tests {
     use super::*;
     use crate::chan::{ORDWR, OWRITE};
     use crate::dev::open_name;
-    use crate::error::{EHUNGUP, Error};
+    use crate::error::{EHUNGUP, EWOULDBLOCK, Error};
     use crate::pgrp::Pgrp;
 
     /// The two ends of a fresh pipe, opened: data and data1, as
@@ -299,6 +309,48 @@ mod tests {
         assert_eq!(PIPE.write(&d1, b"back", 0).expect("write"), 4);
         assert_eq!(PIPE.read(&d0, &mut buf, 0).expect("read"), 4);
         assert_eq!(&buf[..4], b"back");
+    }
+
+    #[test]
+    fn nonblocking_end_never_waits() {
+        // An ONONBLOCK end (#184): empty read and full write are
+        // EWOULDBLOCK, so a writer that is also the only reader
+        // (an event loop waking itself) cannot deadlock against
+        // its own queue; EOF still reads 0, and the blocking end
+        // is unaffected.
+        let (d0, d1) = ends();
+        d0.set_nonblock(true);
+        let mut buf = [0u8; 4];
+        assert_eq!(PIPE.read(&d0, &mut buf, 0), Err(EWOULDBLOCK), "empty nonblocking read");
+        // Saturate the queue with wake-sized writes: more than
+        // PIPEQSIZE/4 succeed, then the next is refused, not
+        // waited on and not dropped.
+        let mut writes = 0usize;
+        loop {
+            match PIPE.write(&d0, b"wake", 0) {
+                Ok(4) => writes += 1,
+                Err(EWOULDBLOCK) => break,
+                other => panic!("saturating write: {other:?}"),
+            }
+            assert!(writes <= PIPEQSIZE / 4 + 1, "queue grew past its limit");
+        }
+        assert!(writes > PIPEQSIZE / 4 - 1, "queue filled: {writes} writes");
+        // Draining one block makes room for exactly more writes.
+        assert_eq!(PIPE.read(&d1, &mut buf, 0).expect("drain"), 4);
+        assert_eq!(PIPE.write(&d0, b"wake", 0).expect("write after drain"), 4);
+        // The other direction still blocks-or-succeeds as before:
+        // d1 is a blocking channel and its write queues at once.
+        assert_eq!(PIPE.write(&d1, b"back", 0).expect("blocking write"), 4);
+        assert_eq!(PIPE.read(&d0, &mut buf, 0).expect("nonblocking read"), 4);
+        assert_eq!(&buf, b"back");
+        // Closing the writer: queued data, then EOF 0 — never
+        // EWOULDBLOCK once the end is gone.
+        let (e0, e1) = ends();
+        e1.set_nonblock(true);
+        PIPE.write(&e0, b"last", 0).expect("write");
+        drop(e0);
+        assert_eq!(PIPE.read(&e1, &mut buf, 0).expect("last data"), 4);
+        assert_eq!(PIPE.read(&e1, &mut buf, 0).expect("EOF"), 0);
     }
 
     #[test]

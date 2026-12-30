@@ -190,18 +190,20 @@ pub(crate) fn root() -> Arc<Chan> {
     devroot::ROOT.attach("").expect("devroot attach")
 }
 
-/// Whether a channel on device `dc` can honour ONONBLOCK: only
-/// the kernel's own seekable regular trees — the boot tree '/'
-/// and the environment 'e' — whose reads and writes never
-/// block. Every other device may block (console, pipe, proc,
-/// net, dup) or is a mounted tree 'M' whose server cannot
-/// prove readiness whatever its stat record claims, so an
-/// ONONBLOCK open or create there is refused before the device
-/// is opened, created in or truncated, and a walk that would
-/// cross into a mounted tree is refused before the crossing
-/// RPC: the guarantee is the kernel's, not a stat record's.
+/// Whether a channel on device `dc` can honour ONONBLOCK: the
+/// kernel's own seekable regular trees — the boot tree '/' and
+/// the environment 'e' — whose reads and writes never block,
+/// and the pipe '|', whose queues answer EWOULDBLOCK instead
+/// of waiting (#184, qio's nonblocking read/write). Every
+/// other device may block (console, proc, net, dup) or is a
+/// mounted tree 'M' whose server cannot prove readiness
+/// whatever its stat record claims, so an ONONBLOCK open or
+/// create there is refused before the device is opened,
+/// created in or truncated, and a walk that would cross into
+/// a mounted tree is refused before the crossing RPC: the
+/// guarantee is the kernel's, not a stat record's.
 pub(crate) fn nonblocking_dc(dc: char) -> bool {
-    matches!(dc, '/' | 'e')
+    matches!(dc, '/' | 'e' | '|')
 }
 
 /// Whether a channel on device `dc` can honour OAPPEND: only
@@ -876,15 +878,19 @@ mod tests {
 
     #[test]
     fn nonblocking_opens() {
-        // ONONBLOCK is honoured only on the kernel's seekable
-        // regular trees, and refused before the device open
-        // everywhere else: the console may block, and a mounted
-        // tree's server cannot prove readiness.
+        // ONONBLOCK is honoured on the kernel's seekable
+        // regular trees and on pipes (whose queues answer
+        // EWOULDBLOCK, #184), and refused before the device
+        // open everywhere else: the console may block, and a
+        // mounted tree's server cannot prove readiness.
         let c = open("/", OREAD | ONONBLOCK).expect("/");
         assert_eq!(c.dev().dc(), '/');
         assert!(c.nonblock(), "ONONBLOCK recorded on the channel");
         assert!(!open("/", OREAD).expect("/").nonblock(), "no ONONBLOCK");
         assert_eq!(open("/env", OREAD | ONONBLOCK).expect("/env").dev().dc(), 'e');
+        let pipe = open("#|/data", ORDWR | ONONBLOCK).expect("#|/data");
+        assert_eq!(pipe.dev().dc(), '|');
+        assert!(pipe.nonblock(), "pipe ONONBLOCK recorded on the channel");
         assert_eq!(
             err("#c/cons", OREAD | ONONBLOCK),
             "'#c/cons' not supported",

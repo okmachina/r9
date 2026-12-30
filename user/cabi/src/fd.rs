@@ -13,12 +13,13 @@
 //! O_CREAT without O_EXCL is not a safe-create guarantee
 //! either — exclusion is ENOSYS, never approximated.
 //! O_NONBLOCK becomes the kernel's ONONBLOCK: the kernel
-//! honours it only where it is vacuous (its own seekable
-//! regular trees, boot and environment, whose reads and
-//! writes never block — as POSIX says O_NONBLOCK has no
-//! effect on regular files) and refuses it before any device
-//! open, create or truncation, and before crossing into a
-//! mounted tree, everywhere else. That ordering is the
+//! honours it where it is vacuous (its own seekable regular
+//! trees, boot and environment, whose reads and writes never
+//! block — as POSIX says O_NONBLOCK has no effect on regular
+//! files) and on pipes, whose queues answer EAGAIN instead
+//! of waiting (#184), and refuses it before any device open,
+//! create or truncation, and before crossing into a mounted
+//! tree, everywhere else. That ordering is the
 //! kernel's, because no user-space stat-then-open can prove
 //! it: a 9P server supplies the stat record and can claim a
 //! regular tree for a file whose open rendezvouses or whose
@@ -193,13 +194,15 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
 }
 
 /// Whether O_NONBLOCK can be honoured on a channel whose
-/// kernel device letter is `dev`: only the seekable regular
-/// trees (the boot tree '/' and the environment 'e') never
-/// block on read or write, so nonblocking is already true of
-/// them, directories included. Every other device (console,
-/// pipe, proc, net, a mount 'M', …) may block, and r9 has no
-/// nonblocking fd mode or write readiness to offer instead, so
-/// those opens refuse with ENOSYS.
+/// kernel device letter is `dev`: the seekable regular trees
+/// (the boot tree '/' and the environment 'e') never block on
+/// read or write, so nonblocking is already true of them,
+/// directories included, and a pipe ('|') answers EAGAIN
+/// instead of waiting (#184: an empty read, a full write).
+/// Every other device (console, proc, net, a mount 'M', …)
+/// may block, and r9 has no nonblocking mode or write
+/// readiness to offer instead, so those opens refuse with
+/// ENOSYS.
 ///
 /// The letter must be the kernel's, read from #p/<pid>/fd,
 /// never a stat record's type field: a 9P server supplies
@@ -209,7 +212,7 @@ pub(super) fn plan_open(flags: i32) -> Result<OpenPlan, i32> {
 /// is for F_SETFL on an already-open descriptor. Decided
 /// purely so it is host-testable.
 pub(super) fn nonblocking_supported(dev: u16) -> bool {
-    dev == b'/' as u16 || dev == b'e' as u16
+    dev == b'/' as u16 || dev == b'e' as u16 || dev == b'|' as u16
 }
 
 /// What the kernel's fd listing proves about one descriptor:
@@ -943,6 +946,15 @@ mod native {
         if libc::remove(unsafe { CStr::from_ptr(path) }) < 0 { fail_from_errstr(-1) } else { 0 }
     }
 
+    /// Yield the CPU (#184, for AK::Singleton's spin): Plan 9
+    /// sleep(0) yields instead of sleeping. Always succeeds;
+    /// there is no scheduling policy to honour or refuse.
+    #[unsafe(no_mangle)]
+    extern "C" fn sched_yield() -> c_int {
+        libc::sleep(0);
+        0
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn usleep(microseconds: c_uint) -> c_int {
         // Plan 9 sleep is millisecond-granular; round up so the
@@ -972,6 +984,50 @@ mod native {
         // SAFETY: caller contract above.
         let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), len) };
         if libc::secure_random(slice) { 0 } else { fail(ENOSYS, -1) }
+    }
+
+    /// Native read readiness for the LibCore EventLoop shim
+    /// (#184): the WAITREAD syscall itself, not a POSIX poll
+    /// emulation. Bit n of `mask` names descriptor n (the table
+    /// has 16 entries); `timeout_ms` 0 snapshots, -1 waits
+    /// indefinitely, a positive value is a monotonic deadline
+    /// that many milliseconds out. Returns the ready subset, 0
+    /// on timeout, or -1 with errno set (an unsupported device
+    /// in the mask is ENOSYS, a closed descriptor EBADF).
+    /// Readiness consumes nothing and includes EOF/error, which
+    /// the caller tells from data by reading.
+    #[unsafe(no_mangle)]
+    extern "C" fn r9_waitread(mask: u64, timeout_ms: i64) -> i64 {
+        let ready = libc::waitread(mask, timeout_ms);
+        if ready < 0 { fail_from_errstr(-1) } else { ready }
+    }
+
+    /// A native pipe for the LibCore EventLoop shim (#184):
+    /// Plan 9's pipe, both ends bidirectional channels, the
+    /// read end first. No POSIX pipe()/pipe2() is exported —
+    /// the shim's Core::System::pipe2 states which POSIX flags
+    /// r9 cannot honour — this is the native primitive under
+    /// it, as r9_secure_random is under AK::fill_with_random.
+    /// Writes both descriptors through the out pointers, 0 on
+    /// success, -1 with errno set.
+    ///
+    /// # Safety
+    /// Both pointers are writable ints.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn r9_pipe(read_fd: *mut c_int, write_fd: *mut c_int) -> c_int {
+        if read_fd.is_null() || write_fd.is_null() {
+            return fail(EINVAL, -1);
+        }
+        let mut fds = [-1; 2];
+        if libc::pipe(&mut fds) < 0 {
+            return fail_from_errstr(-1);
+        }
+        // SAFETY: caller contract above.
+        unsafe {
+            read_fd.write(fds[0]);
+            write_fd.write(fds[1]);
+        }
+        0
     }
 
     /// fcntl subset: F_GETFL reports the access mode plus
@@ -1150,13 +1206,13 @@ mod tests {
         assert_eq!(plan.create_mode, 2 | 32);
         let plan = plan_open(O_DIRECTORY | O_PATH | O_CLOEXEC).unwrap();
         assert_eq!(plan.plan9_mode, 32 | 1024);
-        // Only the kernel's seekable trees accept it; every
-        // other device — console, pipe, and a mount, whatever
+        // The kernel's seekable trees and pipes accept it;
+        // every other device — console and a mount, whatever
         // directory mode or type its server claimed — refuses.
         assert!(nonblocking_supported(b'/' as u16));
         assert!(nonblocking_supported(b'e' as u16));
+        assert!(nonblocking_supported(b'|' as u16));
         assert!(!nonblocking_supported(b'c' as u16));
-        assert!(!nonblocking_supported(b'|' as u16));
         assert!(!nonblocking_supported(b'M' as u16));
         // The kernel letter comes from the fd listing, where a
         // mounted file is 'M' even if its stat claimed '/'.
@@ -1241,6 +1297,7 @@ mod tests {
         assert_eq!(errno_from_errstr(b"'/nope' file does not exist"), ENOENT);
         assert_eq!(errno_from_errstr(b"permission denied"), EACCES);
         assert_eq!(errno_from_errstr(b"'/env/x' not supported"), 38);
+        assert_eq!(errno_from_errstr(b"i/o would block"), 11);
         assert_eq!(errno_from_errstr(b"fd out of range or not open"), 9);
         assert_eq!(errno_from_errstr(b"something else"), 5);
     }

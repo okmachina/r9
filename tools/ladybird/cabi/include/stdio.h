@@ -42,6 +42,9 @@ int fprintf(FILE*, const char*, ...);
 int vfprintf(FILE*, const char*, va_list);
 int snprintf(char*, size_t, const char*, ...);
 int vsnprintf(char*, size_t, const char*, va_list);
+/* #184, for LibCore EventLoopImplementationUnix: implemented in
+ * libcore_shim.cpp over fprintf/strerror. */
+void perror(const char*);
 #ifdef __cplusplus
 }
 #endif

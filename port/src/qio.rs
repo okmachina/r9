@@ -8,7 +8,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use crate::dat::{QLock, Rendez};
-use crate::error::{EHUNGUP, Error};
+use crate::error::{EHUNGUP, EWOULDBLOCK, Error};
 use crate::mcslock::{Lock, LockGuard, LockNode};
 
 /// The state bits of a queue, as Plan 9's Qstate in portdat.h.
@@ -276,15 +276,47 @@ fn qputback(s: &mut QState, b: Block) {
 /// Read a queue, as Plan 9's qread: the bytes read, or 0 at EOF, or the
 /// queue's error past its EOFs. A reader waits when the queue is empty.
 pub fn qread(q: &Queue, buf: &mut [u8]) -> Result<usize, Error> {
+    qread_mode(q, buf, false)
+}
+
+/// Read a queue without waiting (#184): as qread, but an empty,
+/// still-open queue is EWOULDBLOCK instead of a wait, and so is a
+/// reader lock another reader holds — waiting for that reader is
+/// still waiting. EOF and hangup report exactly as qread's do, so
+/// a nonblocking reader tells "nothing yet" from "nothing ever"
+/// by the error, never by guessing. This is per-operation, from
+/// the channel's ONONBLOCK flag, not the queue's noblock: two
+/// channels on one pipe end can disagree about blocking, as two
+/// open file descriptions can.
+pub fn qread_nonblocking(q: &Queue, buf: &mut [u8]) -> Result<usize, Error> {
+    qread_mode(q, buf, true)
+}
+
+fn qread_mode(q: &Queue, buf: &mut [u8], nonblocking: bool) -> Result<usize, Error> {
     if buf.is_empty() {
         return Ok(0);
     }
-    q.rlock.qlock();
+    if nonblocking {
+        if !q.rlock.canqlock() {
+            return Err(EWOULDBLOCK.into());
+        }
+    } else {
+        q.rlock.qlock();
+    }
     let node = LockNode::new();
     let mut guard = q.state.ilock(&node);
     // Wait for data, dropping empty blocks at the front when coalescing,
-    // as Plan 9's qread does with its `again` label.
+    // as Plan 9's qread does with its `again` label. A nonblocking
+    // reader checks before each wait: no queued block on an open
+    // queue would block. (A queued empty block is data of length
+    // zero, as qread reports it, not would-block; coalescing drops
+    // such blocks below and the check runs again.)
     loop {
+        if nonblocking && guard.blocks.is_empty() && guard.state & QCLOSED == 0 {
+            drop(guard);
+            q.rlock.qunlock();
+            return Err(EWOULDBLOCK.into());
+        }
         let (g, wait) = qwait(q, &node, guard);
         guard = g;
         match wait {
@@ -410,19 +442,62 @@ pub fn qbread(q: &Queue, len: usize) -> Result<Option<Block>, Error> {
 /// limit, unless the queue is nonblocking, when the block is dropped
 /// and its bytes are still reported as written.
 pub fn qbwrite(q: &Queue, b: Block) -> Result<usize, Error> {
+    qbwrite_mode(q, b, false)
+}
+
+/// Add a block without waiting (#184): as qbwrite, but a queue at
+/// or past its limit is EWOULDBLOCK — the block is not queued and
+/// not silently dropped. The decision is made under the short
+/// queue-state lock alone, never the writer lock: EWOULDBLOCK
+/// must mean the queue is actually full, because a caller like
+/// an event loop's wake() treats EAGAIN as proof a wake is
+/// already pending. Reporting it merely because another writer
+/// holds wlock — after queueing its block and notifying, before
+/// unlocking — loses the wake once the loop drains that block
+/// and waits again (#357 review). So a nonblocking writer does
+/// not take wlock at all, as qiwrite does not; concurrent
+/// nonblocking blocks queue in state-lock order, each whole.
+/// A block that fits under
+/// the limit queues whole and returns at once, even if it takes
+/// the queue past the limit: the next write is the one that
+/// would block. Per-operation, from the channel's ONONBLOCK
+/// flag, as qread_nonblocking is; the queue's own noblock
+/// (qnoblock, Plan 9's drop-and-report) is a different promise
+/// and still applies to blocking writers.
+pub fn qbwrite_nonblocking(q: &Queue, b: Block) -> Result<usize, Error> {
+    qbwrite_mode(q, b, true)
+}
+
+fn qbwrite_mode(q: &Queue, b: Block, nonblocking: bool) -> Result<usize, Error> {
     let n = b.len();
-    q.wlock.qlock();
+    // Only a blocking writer serialises on wlock (and may sleep
+    // in flow control below holding it). A nonblocking writer
+    // decides under the state lock alone, above.
+    if !nonblocking {
+        q.wlock.qlock();
+    }
     let node = LockNode::new();
     let mut guard = q.state.ilock(&node);
     // Give up if the queue is closed.
     if guard.state & QCLOSED != 0 {
         let err = guard.err;
         drop(guard);
-        q.wlock.qunlock();
+        if !nonblocking {
+            q.wlock.qunlock();
+        }
         drop(b);
         return Err(err.into());
     }
-    // If nonblocking, don't queue over the limit.
+    // Per-operation nonblocking refusal comes first: qnoblock's
+    // drop-and-report is only for blocking writers, so a full
+    // qnoblock queue still refuses an explicit nonblocking
+    // write with EWOULDBLOCK (#357 review).
+    if nonblocking && guard.len >= guard.limit {
+        drop(guard);
+        drop(b);
+        return Err(EWOULDBLOCK.into());
+    }
+    // If nonblocking (qnoblock), don't queue over the limit.
     if guard.len >= guard.limit && guard.noblock {
         drop(guard);
         q.wlock.qunlock();
@@ -452,7 +527,7 @@ pub fn qbwrite(q: &Queue, b: Block) -> Result<usize, Error> {
     loop {
         let node = LockNode::new();
         let mut g = q.state.ilock(&node);
-        if g.noblock || qnotfull(&g) {
+        if nonblocking || g.noblock || qnotfull(&g) {
             break;
         }
         g.state |= QFLOW;
@@ -463,19 +538,43 @@ pub fn qbwrite(q: &Queue, b: Block) -> Result<usize, Error> {
             qnotfull(&s)
         });
     }
-    q.wlock.qunlock();
+    if !nonblocking {
+        q.wlock.qunlock();
+    }
     Ok(n)
 }
 
 /// Write to a queue, as Plan 9's qwrite: only Maxatomic bytes at a time
 /// is atomic. Returns the length given, as Plan 9 returns len.
 pub fn qwrite(q: &Queue, data: &[u8]) -> Result<usize, Error> {
+    qwrite_mode(q, data, false)
+}
+
+/// Write to a queue without waiting (#184): as qwrite, but
+/// EWOULDBLOCK when nothing could be queued. A write that queued
+/// some Maxatomic chunks before the queue filled reports those
+/// bytes — a short write, as a nonblocking pipe gives — rather
+/// than an error that would hide bytes already in the queue.
+pub fn qwrite_nonblocking(q: &Queue, data: &[u8]) -> Result<usize, Error> {
+    qwrite_mode(q, data, true)
+}
+
+fn qwrite_mode(q: &Queue, data: &[u8], nonblocking: bool) -> Result<usize, Error> {
     let mut sofar = 0;
     loop {
         let n = (data.len() - sofar).min(MAXATOMIC);
         let mut b = allocb(n);
         b.write(&data[sofar..sofar + n]);
-        qbwrite(q, b)?;
+        let written = if nonblocking { qbwrite_nonblocking(q, b) } else { qbwrite(q, b) };
+        match written {
+            Ok(_) => {}
+            Err(error) => {
+                if sofar > 0 && error == Error::Str(EWOULDBLOCK) {
+                    return Ok(sofar);
+                }
+                return Err(error);
+            }
+        }
         sofar += n;
         if sofar >= data.len() || qstate(q) & QMSG != 0 {
             break;
@@ -1077,9 +1176,73 @@ mod tests {
         qnoblock(&q, true);
         assert_eq!(qwrite(&q, b"12345678").unwrap(), 8);
         assert_eq!(qwrite(&q, b"more").unwrap(), 4, "dropped, but reported");
+        // But an explicit nonblocking write to the same full
+        // qnoblock queue is refused, not silently dropped:
+        // qnoblock only applies to blocking writers (#357 review).
+        assert_eq!(
+            qwrite_nonblocking(&q, b"more"),
+            Err(Error::Str(EWOULDBLOCK)),
+            "explicit nonblocking refusal beats qnoblock drop"
+        );
         assert_eq!(qlen(&q), 8, "only the first write is queued");
         let mut buf = [0u8; 8];
         assert_eq!(qread(&q, &mut buf).unwrap(), 8);
+    }
+
+    #[test]
+    fn nonblocking_read_write() {
+        // Empty and open: would block, not EOF. Data reads back,
+        // a full queue refuses instead of dropping or waiting,
+        // and draining makes room again (#184).
+        let q = qopen(8, 0);
+        let mut buf = [0u8; 8];
+        assert_eq!(qread_nonblocking(&q, &mut buf), Err(Error::Str(EWOULDBLOCK)));
+        assert_eq!(qwrite_nonblocking(&q, b"12345678").unwrap(), 8);
+        assert_eq!(qwrite_nonblocking(&q, b"more"), Err(Error::Str(EWOULDBLOCK)));
+        assert_eq!(qlen(&q), 8, "the refused write queued nothing");
+        assert_eq!(qread_nonblocking(&q, &mut buf).unwrap(), 8);
+        assert_eq!(&buf, b"12345678");
+        assert_eq!(qwrite_nonblocking(&q, b"more").unwrap(), 4, "room again after drain");
+        // Closed is EOF, not would-block, even nonblocking
+        // (qclose discards what was queued, as qread sees it).
+        qclose(&q);
+        assert_eq!(qread_nonblocking(&q, &mut buf).unwrap(), 0, "EOF");
+        // A write that queues a whole chunk before filling
+        // reports the short count, not an error.
+        let q = qopen(8, 0);
+        let big = alloc::vec![0u8; MAXATOMIC + 4];
+        assert_eq!(qwrite_nonblocking(&q, &big).unwrap(), MAXATOMIC);
+        assert_eq!(qwrite_nonblocking(&q, b"x"), Err(Error::Str(EWOULDBLOCK)));
+    }
+
+    #[test]
+    fn nonblocking_write_ignores_writer_lock() {
+        // EWOULDBLOCK must mean the queue is full, never merely
+        // that another writer holds wlock (#357 review): a
+        // producer that queued its wake and notified, then is
+        // descheduled before qunlock, must not make the next
+        // producer's wake fail EAGAIN into an empty queue — the
+        // loop drains the first wake, waits, and the second
+        // callback is stranded. Hold wlock across the writes
+        // to stand in for that producer deterministically.
+        let q = qopen(8, 0);
+        q.wlock.qlock();
+        assert_eq!(qwrite_nonblocking(&q, b"wake").unwrap(), 4, "empty queue, wlock held");
+        assert_eq!(qlen(&q), 4, "the wake is queued, not refused");
+        // Full is still EWOULDBLOCK, wlock or not.
+        assert_eq!(qwrite_nonblocking(&q, b"1234").unwrap(), 4);
+        assert_eq!(qwrite_nonblocking(&q, b"more"), Err(Error::Str(EWOULDBLOCK)));
+        q.wlock.qunlock();
+        let mut buf = [0u8; 4];
+        assert_eq!(qread(&q, &mut buf).unwrap(), 4);
+        assert_eq!(&buf, b"wake");
+        // Closed still reports its error, not EWOULDBLOCK, and
+        // does not unlock a wlock it never took.
+        let q = qopen(8, 0);
+        qclose(&q);
+        q.wlock.qlock();
+        assert!(qwrite_nonblocking(&q, b"wake").is_err());
+        q.wlock.qunlock();
     }
 
     #[test]
