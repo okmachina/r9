@@ -1509,7 +1509,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 7] = [
+const GUEST_PNG_NAMES: [&str; 8] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1517,6 +1517,7 @@ const GUEST_PNG_NAMES: [&str; 7] = [
     "skia-replay",
     "font-glyph-raster",
     "fontsrv-client",
+    "fontsrv-zero-advance",
 ];
 
 /// Read only the named guest captures emitted by stdgfx before exit.

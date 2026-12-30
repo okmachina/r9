@@ -118,6 +118,7 @@ pub struct Bitmap {
 }
 fn subfont(
     bytes: &[u8],
+    first: u32,
     aa: bool,
     w: usize,
     h: usize,
@@ -186,6 +187,24 @@ fn subfont(
             }
         }
     }
+    // These actual cmap ranges contain mapped zero-advance glyphs:
+    // combining grave, acute, tilde, macron, diaeresis; fraction slash.
+    // Their nonempty Fontchar spans and actual ink must survive native
+    // rendering independent of the pen advance (zero).
+    let marks: &[usize] = match first {
+        0x300 => &[0, 1, 3, 4, 8],
+        0x2040 => &[4],
+        _ => &[],
+    };
+    for &i in marks {
+        let (x, next) = (glyph_x(i), glyph_x(i + 1));
+        if chars[i * 6 + 5] != 0
+            || x >= next
+            || !(0..h).any(|y| coverage[y * w + x..y * w + next].iter().any(|p| *p != 0))
+        {
+            return None;
+        }
+    }
     for y in 0..h {
         if coverage[y * w + glyph_x(32)..(y + 1) * w].iter().any(|p| *p != 0) {
             return None;
@@ -212,6 +231,8 @@ pub fn verify(root: &str) -> Option<Bitmap> {
         return None;
     }
     let mut image = None;
+    let mut combining = None;
+    let mut fraction = None;
     for (points, h, ascent, expected) in [
         (
             12,
@@ -221,6 +242,8 @@ pub fn verify(root: &str) -> Option<Bitmap> {
                 (0x20, 224, 224, 0x8cfc150e956c25e6u64),
                 (0x40, 272, 288, 0x90d8db950aadf1ce),
                 (0x60, 240, 256, 0xc0b581a53087b4cb),
+                (0x300, 28, 32, 0x73812b159fb90c1c),
+                (0x2040, 12, 32, 0xdbd1d312102db798),
             ],
         ),
         (
@@ -231,6 +254,8 @@ pub fn verify(root: &str) -> Option<Bitmap> {
                 (0x20, 316, 320, 0x22e3ec1751b6b5e7u64),
                 (0x40, 388, 416, 0x523d57bd7088ad52),
                 (0x60, 344, 352, 0xec0598a4aeb69b89),
+                (0x300, 40, 64, 0x3cea8dbef0164a43),
+                (0x2040, 16, 32, 0x40ddd0656d5163bc),
             ],
         ),
     ] {
@@ -265,7 +290,7 @@ pub fn verify(root: &str) -> Option<Bitmap> {
                 let path = format!("{dir}/x{first:06x}.bit");
                 let bytes = read_file(&path)?;
                 let w = if aa { k8 } else { k1 };
-                let Some(glyphs) = subfont(&bytes, aa, w, h, ascent, signature) else {
+                let Some(glyphs) = subfont(&bytes, first, aa, w, h, ascent, signature) else {
                     fprint(
                         2,
                         format_args!(
@@ -279,11 +304,100 @@ pub fn verify(root: &str) -> Option<Bitmap> {
                 if read_file(&path)? != bytes {
                     return None;
                 }
-                if points == 12 && aa && first == 0x40 {
-                    image = Some(glyphs);
+                if points == 12 && aa {
+                    match first {
+                        0x40 => image = Some(glyphs),
+                        0x300 => combining = Some(glyphs),
+                        0x2040 => fraction = Some(glyphs),
+                        _ => {}
+                    }
                 }
             }
         }
     }
+    emit_zero_advance_png(&combining?, &fraction?)?;
     image
+}
+
+// Capture only the actual mounted client bitmap data; show the 28px
+// combining-mark subfont and 12px fraction-slash subfont side by side.
+fn emit_zero_advance_png(combining: &Bitmap, fraction: &Bitmap) -> Option<()> {
+    use core::ffi::c_void;
+    use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
+    use std::{fmt::Write, io::Cursor};
+    const W: usize = 40;
+    const H: usize = 22;
+    if (combining.width, combining.height, fraction.width, fraction.height) != (28, H, 12, H) {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(W * H * 4);
+    for row in 0..H {
+        for bitmap in [combining, fraction] {
+            for &grey in &bitmap.coverage[row * bitmap.width..(row + 1) * bitmap.width] {
+                rgba.extend_from_slice(&[255 - grey, 255 - grey, 255 - grey, 255]);
+            }
+        }
+    }
+    unsafe extern "C" fn append(ctx: *mut c_void, bytes: *const u8, len: usize) -> bool {
+        // SAFETY: encoder lends its live bytes synchronously and ctx is our owned vector.
+        let dst = unsafe { &mut *ctx.cast::<Vec<u8>>() };
+        dst.extend_from_slice(unsafe { ak::slice_from_raw_parts(bytes, len) });
+        true
+    }
+    let options = PNGEncodeOptions {
+        icc_profile: core::ptr::null(),
+        icc_profile_len: 0,
+        has_cicp: false,
+        cicp_color_primaries: 0,
+        cicp_transfer_function: 0,
+        cicp_matrix_coefficients: 0,
+        cicp_video_full_range_flag: 0,
+        fast: false,
+        premultiplied: false,
+    };
+    let mut png = Vec::<u8>::new();
+    // SAFETY: rgba owns exactly W*H RGBA pixels and the callback borrows png synchronously.
+    if !unsafe {
+        png_rust_encode(
+            rgba.as_ptr(),
+            W as u32,
+            H as u32,
+            W * 4,
+            false,
+            &raw const options,
+            (&raw mut png).cast(),
+            append,
+        )
+    } || png.len() > 4096
+    {
+        return None;
+    }
+    // Independent decoder compares every pixel against the actual client-read
+    // source (each zero-advance span was independently required to contain ink).
+    let mut reader = png::Decoder::new(Cursor::new(&png)).read_info().ok()?;
+    if (
+        reader.info().width,
+        reader.info().height,
+        reader.info().color_type,
+        reader.info().bit_depth,
+    ) != (W as u32, H as u32, png::ColorType::Rgba, png::BitDepth::Eight)
+    {
+        return None;
+    }
+    let mut decoded = vec![0; rgba.len()];
+    if reader.next_frame(&mut decoded).ok()?.buffer_size() != rgba.len()
+        || reader.finish().is_err()
+        || decoded != rgba
+    {
+        return None;
+    }
+    let mut hex = alloc::string::String::with_capacity(png.len() * 2);
+    for byte in png {
+        write!(&mut hex, "{byte:02x}").ok()?;
+    }
+    println!("r9 guest-png fontsrv-zero-advance {hex}");
+    println!(
+        "r9 actual fontsrv zero-advance glyphs: mounted combining marks and fraction slash ink verified"
+    );
+    Some(())
 }

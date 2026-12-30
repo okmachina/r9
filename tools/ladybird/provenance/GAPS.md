@@ -1448,8 +1448,10 @@ fixture has no webfont admission or client-side font parsing.
 The opt-in native std guest builds a separate fontsrv executable and a
 client in the existing stdgfx fixture. The client mounts the intentionally
 exported installed-face service in its own composed name space, reads
-actual classic descriptor/k8/k1 files and compares both sizes and three
-ranges to independent FontTools metrics. The capture is of the genuine
+actual classic descriptor/k8/k1 files and compares both sizes and five
+ranges to independent FontTools metrics, including visible zero-advance
+combining marks and fraction slash; a separate 40×22 client-read capture
+proves this ink survives export. The capture is of the genuine
 client-read subfont bitmap using the native PNG writer, with separate PNG
 decode/pixel comparison. There is no animation, browser page, style or
 layout claim. This is a bounded test service, not general installed-font

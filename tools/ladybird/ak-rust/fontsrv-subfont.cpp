@@ -123,8 +123,10 @@ extern "C" bool r9_classic_subfont(const uint8_t* bytes,size_t length,
         if(!exists&&rune!=0) continue;
         auto advance_units=hb_font_get_glyph_h_advance(engine.font,id);
         auto advance=floor_div(2*int64_t(advance_units)*numerator+denominator,2*denominator);
-        if(advance<=0) continue;
-        if(advance>255) return false;
+        // The classic Fontchar width is the pen advance, not its
+        // bitmap width. A mapped combining mark or fraction slash can
+        // have zero advance and an actual outline; preserve that ink.
+        if(advance<0||advance>255) return false;
         g.id=id;
         g.advance=static_cast<int>(advance);
         hb_glyph_extents_t ext{};
