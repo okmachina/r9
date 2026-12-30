@@ -191,10 +191,9 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-arm clang lld cmake patch device-tree-compiler
       - name: Lint experimental std guest
         run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
-      - name: Native Rust std guest smoke
-        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --verbose
-      - name: Native secure entropy guest smoke
-        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --entropy-smoke --verbose
+      - name: Native Rust std guest smoke (unseeded and secure entropy)
+        # One exact-head build, two independent QEMU invocations.
+        run: cargo xtask smoke --arch aarch64 --semihosting --std-smoke --std-smoke-both --verbose
       - name: Upload native guest PNG screenshots
         uses: actions/upload-artifact@v4
         with:

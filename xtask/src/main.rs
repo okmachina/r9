@@ -231,6 +231,8 @@ fn main() {
                     clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
                     clap::arg!(--"std-smoke" "Run the opt-in restricted Rust std guest (requires aarch64 and semihosting)"),
                     clap::arg!(--"entropy-smoke" "Use QEMU bootloader-provided secure entropy (requires std-smoke)").requires("std-smoke"),
+                    clap::arg!(--"std-smoke-both" "Build once, then run separate unseeded and secure entropy std guests")
+                        .requires("std-smoke").conflicts_with("entropy-smoke"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
                     ),
@@ -261,7 +263,21 @@ fn main() {
             let s1 = BuildStep::new(m);
             let s2 = DistStep::new(m);
             let s3 = SmokeStep::new(m);
-            s3.validate().and_then(|_| s1.run()).and_then(|_| s2.run()).and_then(|_| s3.run())
+            let both = m.get_flag("std-smoke-both");
+            let seeded = s3.entropy_smoke;
+            s3.validate().and_then(|_| s1.run()).and_then(|_| s2.run()).and_then(|_| {
+                run_smoke_lanes(both, seeded, |entropy_smoke| {
+                    let mut step = SmokeStep::new(m);
+                    step.entropy_smoke = entropy_smoke;
+                    if both {
+                        println!(
+                            "Native std smoke lane: {}",
+                            if entropy_smoke { "seeded" } else { "unseeded" }
+                        );
+                    }
+                    step.run()
+                })
+            })
         }
         Some(("clean", _)) => CleanStep::new().run(),
         _ => Err("bad subcommand".into()),
@@ -1492,6 +1508,25 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
         return Err("invalid or incomplete guest PNG capture".into());
     }
     Ok(bytes)
+}
+
+/// The image has already been built in this invocation. A dual-lane
+/// smoke runs two independent QEMU processes over that same immutable
+/// image; each retains its existing DTB, deadline, markers and captures.
+fn run_smoke_lanes(
+    both: bool,
+    seeded: bool,
+    mut smoke: impl FnMut(bool) -> Result<()>,
+) -> Result<()> {
+    if both {
+        if seeded {
+            return Err("std-smoke-both conflicts with entropy-smoke".into());
+        }
+        smoke(false)?;
+        smoke(true)
+    } else {
+        smoke(seeded)
+    }
 }
 
 struct SmokeStep {
@@ -2915,6 +2950,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn dual_std_smoke_runs_both_lanes_in_order_and_stops_on_failure() {
+        let mut lanes = Vec::new();
+        run_smoke_lanes(true, false, |seeded| {
+            lanes.push(seeded);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lanes, [false, true]);
+        lanes.clear();
+        run_smoke_lanes(false, true, |seeded| {
+            lanes.push(seeded);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lanes, [true]);
+        lanes.clear();
+        assert!(
+            run_smoke_lanes(true, false, |seeded| {
+                lanes.push(seeded);
+                Err("unseeded lane failed".into())
+            })
+            .is_err()
+        );
+        assert_eq!(lanes, [false]);
+        assert!(run_smoke_lanes(true, true, |_| panic!("conflicting modes ran")).is_err());
     }
 
     #[test]
