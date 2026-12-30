@@ -6,7 +6,8 @@
  * honestly: O_CREAT|O_EXCL is ENOSYS (no atomic create-exclusive
  * primitive yet), and O_NONBLOCK is accepted only on the
  * kernel's seekable regular trees (boot, /env — verified by
- * kernel device letter, not stat metadata), ENOSYS for devices
+ * kernel device letter, not stat metadata) and on pipes
+ * (EAGAIN instead of waiting, #184), ENOSYS for other devices
  * whose I/O may block and for mounted trees. O_PATH and
  * O_NONBLOCK are kernel channel flags (OPATH/ONONBLOCK),
  * shared by dup aliases and read back from #d metadata, so

@@ -1710,10 +1710,12 @@ there, data told from EOF by reading. What does not work, exactly:
   mounted 9P file or write-only descriptor fails the whole poll
   (ENOSYS/EBADF) and upstream aborts; those devices need their
   own readiness contracts first. A closed descriptor is POLLNVAL
-  and excluded, as POSIX requires. The owner must read bounded
-  amounts after an activation: descriptors are blocking (there
-  is no nonblocking mode for pipes//net yet), so reading past
-  what is queued blocks the loop.
+  and excluded, as POSIX requires — every entry, duplicates and
+  events=0 included, in one snapshot with the ready entries.
+  The owner must read bounded amounts after an activation on a
+  blocking descriptor: /net descriptors have no nonblocking
+  mode yet, so reading past what is queued blocks the loop
+  (a pipe can be made nonblocking, below).
 - Signals: `EventLoop::register_signal` has no source — Plan 9
   notes are not delivered to a user handler — so the shim's
   `signal()` aborts with the reason rather than register a
@@ -1721,13 +1723,16 @@ there, data told from EOF by reading. What does not work, exactly:
   return). `register_process` is upstream's default
   VERIFY_NOT_REACHED in the Unix manager; process-exit handlers
   need a wait/await file contract, not a helper-proc poll.
-- `System::pipe2` accepts O_CLOEXEC|O_NONBLOCK but honours
-  neither: both ends are bidirectional Plan 9 pipe channels,
-  inherited across exec, and blocking. For the wake pipe that
-  is safe (read only after waitread reports a queued block; a
-  wake write blocks only after 32 KiB of undrained wakes, where
-  upstream would drop them EAGAIN), but a general pipe2 caller
-  must not rely on either flag yet. Other flags are EINVAL.
+- `System::pipe2` honours O_NONBLOCK on both ends (kernel
+  ONONBLOCK channel flag; empty read and full write are
+  EAGAIN), which upstream's `wake()` requires: it drops EAGAIN
+  when a wake is already pending, so wake saturation — same
+  thread before `exec()`, inside a callback, or a cross-thread
+  producer against loop teardown — coalesces in the pipe
+  itself instead of deadlocking. O_CLOEXEC is accepted but not
+  honoured: both ends are bidirectional Plan 9 pipe channels,
+  inherited across exec, so a general pipe2 caller must not
+  rely on close-on-exec yet. Other flags are EINVAL.
 - Fork: `EventLoopManagerUnix::did_fork` cannot complete —
   dup2 of the close-on-exec wake pipe and fcntl F_SETFD are
   ENOSYS in r9-cabi — so an event loop carried across a

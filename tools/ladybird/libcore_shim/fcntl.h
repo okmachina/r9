@@ -4,8 +4,9 @@
  * include path). O_* values are the usual Linux numbers; r9-cabi
  * (fd.rs) translates them to Plan 9 open modes. O_CREAT|O_EXCL
  * is ENOSYS (no atomic create-exclusive primitive yet) and
- * O_NONBLOCK is accepted only where I/O cannot block, ENOSYS
- * for devices; O_NOFOLLOW is a no-op (Plan 9 namespaces have no
+ * O_NONBLOCK is accepted only where I/O cannot block or on
+ * pipes (EAGAIN, #184), ENOSYS for other devices; O_NOFOLLOW
+ * is a no-op (Plan 9 namespaces have no
  * symlinks to follow). See provenance/GAPS.md. */
 #ifndef R9_LIBCORE_SHIM_FCNTL_H
 #define R9_LIBCORE_SHIM_FCNTL_H

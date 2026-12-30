@@ -186,9 +186,11 @@ ErrorOr<int> dup(int source_fd)
 
 ErrorOr<void> set_socket_blocking(int, bool enabled)
 {
-    // r9 fds are blocking; there is no nonblocking mode to switch
-    // to (waitread/helper procs are the readiness story, #151).
-    // Enabling blocking is already true; disabling it is refused.
+    // Socket-shaped fds (/net files) are blocking; there is no
+    // nonblocking mode to switch them to (waitread/helper procs
+    // are the readiness story, #151; pipes do have one, #184,
+    // but they are not sockets). Enabling blocking is already
+    // true; disabling it is refused.
     if (!enabled)
         return Error::from_syscall("set_socket_blocking"sv, ENOSYS);
     return {};
@@ -242,10 +244,15 @@ ErrorOr<void> sleep_ms(u32 milliseconds)
 //   Write/HangUp/Error notifiers therefore do not work yet.
 // - A closed descriptor (or one past the 16-entry table, which
 //   cannot be open) is POLLNVAL and excluded, as POSIX requires;
-//   the rest still wait. Classification after a waitread error
-//   probes fcntl F_GETFL, so a descriptor closed and reopened by
-//   another thread in that window can be misclassified — the
-//   wait itself captured the original channels in the kernel.
+//   the rest still report in the same snapshot. Every entry is
+//   classified, duplicates and events=0 entries included:
+//   POLLNVAL is an error condition, reported whether or not it
+//   was asked for, and each duplicate entry is its own result.
+//   Classification probes fcntl F_GETFL before waiting and again
+//   after a waitread error (a descriptor closed mid-wait), so a
+//   descriptor closed and reopened by another thread in either
+//   window can be misclassified — the wait itself captured the
+//   original channels in the kernel.
 // - The timeout is a monotonic deadline recomputed after every
 //   chunk, and each waitread is capped at one day: upstream caps
 //   its poll timeout at INT32_MAX milliseconds (~24.8 days, a
@@ -274,14 +281,19 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
             ++invalid_count;
             continue;
         }
-        if (poll_fd.events & POLLOUT) {
-            if (::fcntl(poll_fd.fd, F_GETFL) < 0 && errno == EBADF) {
-                poll_fd.revents = POLLNVAL;
-                ++invalid_count;
-                continue;
-            }
-            return Error::from_syscall("poll"sv, ENOSYS);
+        // Classify closed descriptors up front, whatever events
+        // they carry (including none): waitread's mask cannot
+        // name an events=0 entry, so classifying only after a
+        // waitread error would leave it unreported, and each
+        // duplicate of a closed descriptor is POLLNVAL in its
+        // own right.
+        if (::fcntl(poll_fd.fd, F_GETFL) < 0 && errno == EBADF) {
+            poll_fd.revents = POLLNVAL;
+            ++invalid_count;
+            continue;
         }
+        if (poll_fd.events & POLLOUT)
+            return Error::from_syscall("poll"sv, ENOSYS);
         if (poll_fd.events & POLLIN)
             mask |= 1ULL << poll_fd.fd;
     }
@@ -341,15 +353,18 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
         if (error == EINTR)
             return Error::from_syscall("poll"sv, EINTR);
         // waitread refuses the whole mask if any descriptor is
-        // closed or unsupported. Closed ones are POLLNVAL, not a
-        // failed poll: exclude them and wait again on the rest.
-        // Anything else (unsupported device ENOSYS, write-only
-        // EBADF) fails the poll with waitread's errno.
+        // closed or unsupported. One closed since the up-front
+        // classification is POLLNVAL, not a failed poll: mark
+        // every entry naming it — duplicates and events=0
+        // entries included, none gated on the mask bit the
+        // first duplicate clears — exclude it, and snapshot
+        // the rest. Anything else (unsupported device ENOSYS,
+        // write-only EBADF) fails the poll with waitread's
+        // errno; an entry already POLLNVAL is not progress, so
+        // that failure still surfaces on the next pass.
         bool excluded_any = false;
         for (auto& poll_fd : poll_fds) {
-            if (poll_fd.fd < 0 || poll_fd.fd >= 16 || !(poll_fd.events & POLLIN))
-                continue;
-            if (!(mask & (1ULL << poll_fd.fd)))
+            if (poll_fd.fd < 0 || poll_fd.fd >= 16 || poll_fd.revents == POLLNVAL)
                 continue;
             if (::fcntl(poll_fd.fd, F_GETFL) < 0 && errno == EBADF) {
                 poll_fd.revents = POLLNVAL;
@@ -369,16 +384,21 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 // The event loop's wake pipe (#184), over Plan 9's native pipe.
 // Both ends are bidirectional channels (Plan 9 pipe ends are),
 // so writing the read end succeeds where POSIX would EBADF.
-// O_CLOEXEC and O_NONBLOCK are accepted but not honoured: the
-// descriptors are inherited across exec, and both ends block.
-// That narrowing is safe for the wake pipe specifically — it is
-// read only after waitread reports a queued wake block, which a
-// pipe read returns without filling the buffer, and a wake write
-// blocks only once 32 KiB of wakes (8192 of them) sit undrained,
-// where upstream's nonblocking pipe would drop them with EAGAIN
-// — and it is recorded in provenance/GAPS.md rather than
-// dressed as honoured. Any other flag is EINVAL, touching
-// nothing.
+// O_NONBLOCK is honoured, on both ends, through the kernel
+// channel flag (fcntl F_SETFL): an empty read and a full write
+// are EAGAIN instead of a wait. That is load-bearing, not
+// decoration — upstream EventLoopImplementationUnix::wake()
+// assumes it and drops EAGAIN when a wake is already pending,
+// so a blocking wake pipe deadlocks the loop against itself
+// once 32 KiB of wakes (8192 of them) sit undrained, whether
+// the producer is the loop thread before exec() or a
+// cross-thread deferred_invoke holding the weak reference's
+// read lock against loop destruction's write lock. There is
+// no second coalescing mechanism: the pipe itself refuses the
+// redundant wake, exactly as upstream's does. O_CLOEXEC is
+// accepted but not honoured (the descriptors are inherited
+// across exec; recorded in provenance/GAPS.md). Any other flag
+// is EINVAL, touching nothing.
 ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
 {
     if (flags & ~(O_CLOEXEC | O_NONBLOCK))
@@ -387,6 +407,14 @@ ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
     int write_fd = -1;
     if (r9_pipe(&read_fd, &write_fd) < 0)
         return Error::from_syscall("pipe2"sv, errno);
+    if (flags & O_NONBLOCK) {
+        if (::fcntl(read_fd, F_SETFL, O_NONBLOCK) < 0 || ::fcntl(write_fd, F_SETFL, O_NONBLOCK) < 0) {
+            int error = errno;
+            ::close(read_fd);
+            ::close(write_fd);
+            return Error::from_syscall("pipe2"sv, error);
+        }
+    }
     return Array<Handle, 2> { Handle::adopt(read_fd), Handle::adopt(write_fd) };
 }
 

@@ -141,6 +141,7 @@ extern "C" void ladybird_gfx_rasterizer_data_destroy(void*);
 
 #include <compare>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits>
 #include <AK/Math.h>
 #include <cmath>
@@ -2559,9 +2560,13 @@ extern "C" void main(int, char const* const*)
         waker.weak = weak_loop;
         waker.loop = &loop;
         pthread_t waker_thread {};
+        // Start timing before creating the waker: its sleep
+        // starts at creation (the child is scheduled first), so
+        // recording start afterwards could shrink the measured
+        // wait below the waker's delay on a scheduling hiccup.
+        auto start = AK::MonotonicTime::now();
         expect(pthread_create(&waker_thread, nullptr, Waker::run, &waker) == 0,
             "huge timer waker create failed");
-        auto start = AK::MonotonicTime::now();
         int exit_code = loop.exec();
         auto elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
         expect(pthread_join(waker_thread, nullptr) == 0, "huge timer waker join failed");
@@ -2610,6 +2615,236 @@ extern "C" void main(int, char const* const*)
                 && after_handles[1].fd() == baseline_write,
             "timer/notifier churn leaked descriptors");
     }
+    // Wake saturation and poll classification regressions
+    // (#184, Dot's review of #357): upstream wake() assumes a
+    // nonblocking wake pipe and drops EAGAIN, so the pipe must
+    // actually refuse redundant wakes; and poll must classify
+    // every closed entry, duplicates and events=0 included.
+    {
+        // Mixed snapshot: duplicate closed POLLIN entries, a
+        // closed events=0 entry, a ready descriptor, an open
+        // events=0 entry and an ignored negative descriptor,
+        // all reported in one prompt snapshot.
+        auto pipe_or_error = Core::System::pipe2(0);
+        expect(!pipe_or_error.is_error(), "poll snapshot pipe2 failed");
+        auto pipe = pipe_or_error.release_value();
+        // A second pipe, both ends kept open, is the empty valid
+        // descriptor below: the first pipe's read end is at EOF
+        // once its write end closes and the byte drains, so it
+        // is POLLIN-ready, not empty. Created before the close
+        // so neither end reuses the closed descriptor's number.
+        auto empty_pipe_or_error = Core::System::pipe2(0);
+        expect(!empty_pipe_or_error.is_error(), "poll snapshot empty pipe2 failed");
+        auto empty_pipe = empty_pipe_or_error.release_value();
+        int read_fd = pipe[0].fd();
+        int closed_fd = pipe[1].fd();
+        expect(::write(closed_fd, "x", 1) == 1, "poll snapshot pipe write failed");
+        pipe[1].close();
+        pollfd snapshot[6] = {
+            { .fd = closed_fd, .events = POLLIN, .revents = 0 },
+            { .fd = closed_fd, .events = POLLIN, .revents = 0 },
+            { .fd = closed_fd, .events = 0, .revents = 0 },
+            { .fd = read_fd, .events = POLLIN, .revents = 0 },
+            { .fd = read_fd, .events = 0, .revents = 0 },
+            { .fd = -1, .events = POLLIN, .revents = 0 },
+        };
+        auto snapshot_result = Core::System::poll(AK::Span<pollfd> { snapshot, 6 }, 5000);
+        expect(!snapshot_result.is_error() && snapshot_result.value() == 4,
+            "poll duplicate/invalid snapshot count wrong");
+        expect(snapshot[0].revents == POLLNVAL && snapshot[1].revents == POLLNVAL
+                && snapshot[2].revents == POLLNVAL,
+            "poll duplicate closed entries not all POLLNVAL");
+        expect(snapshot[3].revents == POLLIN && snapshot[4].revents == 0
+                && snapshot[5].revents == 0,
+            "poll mixed snapshot ready/events=0/ignored wrong");
+        // Invalid beside an empty valid descriptor reports at
+        // once, not after the timeout.
+        char byte = 0;
+        expect(::read(read_fd, &byte, 1) == 1 && byte == 'x', "poll snapshot drain failed");
+        pollfd invalid_beside_empty[2] = {
+            { .fd = closed_fd, .events = POLLIN, .revents = 0 },
+            { .fd = empty_pipe[0].fd(), .events = POLLIN, .revents = 0 },
+        };
+        auto start = AK::MonotonicTime::now();
+        auto invalid_result = Core::System::poll(AK::Span<pollfd> { invalid_beside_empty, 2 }, 5000);
+        auto elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
+        expect(!invalid_result.is_error() && invalid_result.value() == 1
+                && invalid_beside_empty[0].revents == POLLNVAL
+                && invalid_beside_empty[1].revents == 0 && elapsed_ms < 1000,
+            "poll invalid beside empty not a prompt snapshot");
+    }
+    {
+        // pipe2(O_NONBLOCK) is honoured on both ends: empty
+        // read and full write are EAGAIN, never a wait and
+        // never a silently dropped write.
+        auto pipe_or_error = Core::System::pipe2(O_NONBLOCK);
+        expect(!pipe_or_error.is_error(), "nonblocking pipe2 failed");
+        auto pipe = pipe_or_error.release_value();
+        int read_fd = pipe[0].fd();
+        int write_fd = pipe[1].fd();
+        expect((::fcntl(read_fd, F_GETFL) & O_NONBLOCK) != 0
+                && (::fcntl(write_fd, F_GETFL) & O_NONBLOCK) != 0,
+            "pipe2 O_NONBLOCK not on both ends");
+        char buffer[4] = {};
+        errno = 0;
+        expect(::read(read_fd, buffer, sizeof(buffer)) == -1 && errno == EAGAIN,
+            "nonblocking empty pipe read not EAGAIN");
+        int writes = 0;
+        while (writes < 20000) {
+            errno = 0;
+            auto written = ::write(write_fd, "wake", 4);
+            if (written == -1) {
+                expect(errno == EAGAIN, "nonblocking full pipe write not EAGAIN");
+                break;
+            }
+            expect(written == 4, "nonblocking pipe write short");
+            ++writes;
+        }
+        // The queue holds 32 KiB of 4-byte wakes (8192); the
+        // bound above turns a blocking regression into a
+        // failure count, and saturation must actually happen.
+        expect(writes > 8000 && writes < 20000, "nonblocking pipe never saturated");
+        expect(::read(read_fd, buffer, sizeof(buffer)) == 4, "nonblocking pipe drain failed");
+        expect(::write(write_fd, "wake", 4) == 4, "nonblocking pipe write after drain failed");
+    }
+    {
+        // Public wake() saturation, same thread before exec and
+        // inside a callback, plus a cross-thread producer
+        // queueing more deferred invocations than the wake
+        // pipe holds while the loop is not yet pumping. Every
+        // queued callback must still run; completion is
+        // bounded by the elapsed checks and the watchdog.
+        struct WakeProof {
+            int deferred { 0 };
+            int cross_thread { 0 };
+        };
+        WakeProof proof;
+        Core::EventLoop loop;
+        auto weak_loop = Core::EventLoop::current_weak();
+        auto maybe_quit = [&] {
+            if (proof.deferred == 3 && proof.cross_thread == 9000)
+                loop.quit(11);
+        };
+        for (int i = 0; i < 3; ++i) {
+            loop.deferred_invoke([&] {
+                ++proof.deferred;
+                if (proof.deferred == 1) {
+                    for (int wake = 0; wake < 20000; ++wake)
+                        loop.wake();
+                }
+                maybe_quit();
+            });
+        }
+        auto start = AK::MonotonicTime::now();
+        for (int wake = 0; wake < 20000; ++wake)
+            loop.wake();
+        auto wake_elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
+        expect(wake_elapsed_ms < 4000, "same-thread wake saturation not bounded");
+
+        struct Producer {
+            RefPtr<Core::WeakEventLoopReference> weak;
+            WakeProof* proof { nullptr };
+            Core::EventLoop* loop { nullptr };
+            int queued { 0 };
+            static void* run(void* raw)
+            {
+                auto* producer = static_cast<Producer*>(raw);
+                for (int i = 0; i < 9000; ++i) {
+                    auto* proof = producer->proof;
+                    auto* loop = producer->loop;
+                    if (producer->weak->deferred_invoke([proof, loop] {
+                            ++proof->cross_thread;
+                            if (proof->deferred == 3 && proof->cross_thread == 9000)
+                                loop->quit(11);
+                        }))
+                        ++producer->queued;
+                }
+                return nullptr;
+            }
+        };
+        Producer producer;
+        producer.weak = weak_loop;
+        producer.proof = &proof;
+        producer.loop = &loop;
+        pthread_t producer_thread {};
+        expect(pthread_create(&producer_thread, nullptr, Producer::run, &producer) == 0,
+            "wake producer create failed");
+        // Join before exec: the producer wakes a pipe nobody is
+        // draining, past its capacity, and must still finish.
+        start = AK::MonotonicTime::now();
+        expect(pthread_join(producer_thread, nullptr) == 0, "wake producer join failed");
+        auto producer_elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
+        expect(producer.queued == 9000 && producer_elapsed_ms < 4000,
+            "cross-thread wake saturation not bounded");
+        auto watchdog = Core::Timer::create_single_shot(
+            AK::Duration::from_milliseconds(5000),
+            [] { fail("wake saturation watchdog fired"); });
+        watchdog->start();
+        int exit_code = loop.exec();
+        watchdog->stop();
+        expect(exit_code == 11 && proof.deferred == 3 && proof.cross_thread == 9000,
+            "wake saturation lost queued callbacks");
+    }
+    {
+        // Cross-thread wake racing loop teardown: destruction
+        // revokes the weak reference (write lock) while the
+        // producer may hold the read lock inside a wake; the
+        // nonblocking wake lets both finish. Queued callbacks
+        // are not lost: a fresh loop on the thread drains
+        // exactly the ones the producer queued.
+        struct TeardownProof {
+            int ran { 0 };
+            int queued { 0 };
+            int rejected { 0 };
+        };
+        TeardownProof proof;
+        RefPtr<Core::WeakEventLoopReference> weak_loop;
+        struct Producer {
+            RefPtr<Core::WeakEventLoopReference> weak;
+            TeardownProof* proof { nullptr };
+            static void* run(void* raw)
+            {
+                auto* producer = static_cast<Producer*>(raw);
+                for (int i = 0; i < 9000; ++i) {
+                    auto* proof = producer->proof;
+                    if (producer->weak->deferred_invoke([proof] { ++proof->ran; }))
+                        ++producer->proof->queued;
+                    else
+                        ++producer->proof->rejected;
+                }
+                return nullptr;
+            }
+        };
+        Producer producer;
+        producer.proof = &proof;
+        pthread_t producer_thread {};
+        {
+            Core::EventLoop loop;
+            weak_loop = Core::EventLoop::current_weak();
+            producer.weak = weak_loop;
+            expect(pthread_create(&producer_thread, nullptr, Producer::run, &producer) == 0,
+                "teardown producer create failed");
+        } // Loop destroyed here, racing the producer.
+        auto start = AK::MonotonicTime::now();
+        expect(pthread_join(producer_thread, nullptr) == 0, "teardown producer join failed");
+        auto elapsed_ms = (AK::MonotonicTime::now() - start).to_milliseconds();
+        expect(proof.queued + proof.rejected == 9000 && elapsed_ms < 4000,
+            "teardown wake/revoke not bounded");
+        expect(!weak_loop->deferred_invoke([] { }),
+            "revoked weak reference still queues");
+        Core::EventLoop loop;
+        auto watchdog = Core::Timer::create_single_shot(
+            AK::Duration::from_milliseconds(5000),
+            [] { fail("teardown drain watchdog fired"); });
+        watchdog->start();
+        loop.deferred_invoke([&] { loop.quit(12); });
+        int exit_code = loop.exec();
+        watchdog->stop();
+        expect(exit_code == 12 && proof.ran == proof.queued,
+            "teardown lost queued callbacks");
+    }
+    print_line("akhello: LibCore EventLoop wake saturation/teardown + poll duplicate/invalid snapshot ok (nonblocking wake pipe, EAGAIN coalescing)");
+
     print_line("akhello: LibCore EventLoop timers/deferred/notifier data+EOF/cross-thread wake/huge timer/churn ok (poll over waitread, POLLOUT+signals unsupported)");
 
     print_line("hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok");

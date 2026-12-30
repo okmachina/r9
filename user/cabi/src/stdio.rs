@@ -38,6 +38,7 @@ impl Mode {
 pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
     const ENOENT: i32 = 2;
     const EIO: i32 = 5;
+    const EAGAIN: i32 = 11;
     const EBADF: i32 = 9;
     const EACCES: i32 = 13;
     const EEXIST: i32 = 17;
@@ -60,6 +61,11 @@ pub(super) fn errno_from_errstr(error: &[u8]) -> i32 {
         ENOSYS
     } else if ends(b"read or write too large") {
         EFBIG
+    } else if ends(b"i/o would block") {
+        // A nonblocking pipe that cannot move bytes now
+        // (#184): EAGAIN, which upstream's wake() drops as
+        // "a pending event already fills the pipe".
+        EAGAIN
     } else if ends(b"fd out of range or not open") {
         EBADF
     } else {

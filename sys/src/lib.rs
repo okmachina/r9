@@ -88,13 +88,15 @@ pub const OTRUNC: u32 = 16;
 pub const OCEXEC: u32 = 32;
 pub const ORCLOSE: u32 = 64;
 /// Plan 9's ONONBLOCK: the open must not block, and the channel's
-/// I/O must not either. r9 honours it only where that is already
+/// I/O must not either. r9 honours it where that is already
 /// true (the boot and environment trees, whose reads and writes
-/// never block) and refuses it, before any device open, create or
-/// truncation and before crossing into a mounted tree, everywhere
-/// else: a 9P server's stat record cannot prove readiness, and
-/// devices that may block have no nonblocking mode yet. Refusing
-/// is the honest answer; pretending would hang the caller. The
+/// never block) and on pipes, whose queues answer "i/o would
+/// block" instead of waiting (#184), and refuses it, before any
+/// device open, create or truncation and before crossing into a
+/// mounted tree, everywhere else: a 9P server's stat record
+/// cannot prove readiness, and the other devices that may block
+/// have no nonblocking mode yet. Refusing is the honest answer;
+/// pretending would hang the caller. The
 /// flag is recorded on the channel, shared by every descriptor
 /// naming it, toggled by fdctl and reported in #d metadata, so
 /// no user-space mirror of it can go stale when a descriptor is

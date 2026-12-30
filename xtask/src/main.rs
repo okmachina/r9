@@ -1160,7 +1160,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 158] = [
+const SERVE_OUTPUT: [&str; 159] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1327,6 +1327,7 @@ const SERVE_OUTPUT: [&str; 158] = [
     // data+EOF/cross-thread wake/huge timer/churn, POLLOUT and
     // signals unsupported. Runs in both seeded and unseeded
     // lanes (no entropy dependence).
+    "akhello: LibCore EventLoop wake saturation/teardown + poll duplicate/invalid snapshot ok (nonblocking wake pipe, EAGAIN coalescing)",
     "akhello: LibCore EventLoop timers/deferred/notifier data+EOF/cross-thread wake/huge timer/churn ok (poll over waitread, POLLOUT+signals unsupported)",
     "hello from real upstream AK on r9: vector+erroror+optional+stringview+checked+variant+string ok",
     "% exportfs boot /bin &",
