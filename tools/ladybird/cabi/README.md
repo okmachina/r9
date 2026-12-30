@@ -35,10 +35,10 @@ script and lld, never the host's libc or C++ runtime.
 
 | Header | Implemented |
 |---|---|
-| `string.h` | `memcpy`, `memmove`, `memset`, `memcmp` (Rust compiler-builtins); `memchr`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strcpy`, `strspn`, `strcspn`, `strerror` |
+| `string.h` | `memcpy`, `memmove`, `memset`, `memcmp` (Rust compiler-builtins); `memchr`, `strlen`, `strnlen`, `strcmp`, `strncmp`, `strchr`, `strrchr`, `strcpy`, `strncpy`, `strstr`, `strspn`, `strcspn`, `strerror` |
 | `stdio.h` | Opaque inherited streams plus `fopen`/`fclose`, `fread`/`fwrite`, `fgetc`/`getchar`, `fputs`, `fputc`, `puts`, `putchar`, `feof`/`ferror`/`clearerr`, `fileno`, `fflush`, `fseek`/`ftell`/`rewind`, `remove`. Unbuffered native I/O, complete items, separate EOF/error and checked counts; see [native file stdio](../../../docs/user-stdio.md). |
 | `errno.h` | Single-process-thread errno (`EIO`, `EBADF`, `ENOMEM`, `EINVAL`, `EMFILE`, `ENOSYS`, `EDOM`, `ERANGE`, `EOVERFLOW`), with coarse native syscall error translation. `strerror` returns read-only static text. |
-| `stdlib.h` | `strtoull` (C locale, base 0 or 2–36, signed subject sequence, exact end pointer and overflow signaling; C17 hexadecimal/octal prefixes, no C23 binary extension); immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); `getenv`/`setenv` over native `/env`, shared `atexit`/`__cxa_atexit`/`__cxa_finalize` and `exit` (see [native environment and exit](../../../docs/user-env-exit.md)). |
+| `stdlib.h` | `strtoull`, `strtoul`, `strtol`, `atoi` (C locale, base 0 or 2–36, signed subject sequence, exact end pointer and overflow signaling; C17 hexadecimal/octal prefixes, no C23 binary extension; valid int range for atoi); immediate `_Exit` (zero maps to successful Plan 9 exit, nonzero to failure string), `abort` (failure status); `malloc`, `calloc`, `realloc`, `aligned_alloc` and `free` share Rust’s reclaiming heap (#137); `getenv`/`setenv` over native `/env`, shared `atexit`/`__cxa_atexit`/`__cxa_finalize` and `exit` (see [native environment and exit](../../../docs/user-env-exit.md)). |
 | `math.h` | The libm surface (#236): transcendentals (sin/cos/tan/asin/acos/atan/atan2/sinh/cosh/tanh/exp/exp2/exp10/expm1/log/log2/log10/log1p/pow/cbrt/hypot, float variants, `sincos`), rounding (floor/ceil/trunc/round/rint/nearbyint), fmod/remainder/fmax/fmin/fdim/copysign/nextafter/scalbn/ldexp/frexp/modf/sqrt, and the 42 `ladybird_math_*` names AK/MathFunctions.h declares, all over r9-libc math; compiler classification macros. Accuracy bounds and absent functions (erf/tgamma/lgamma/Bessel) are in upstream/GAPS.md. No errno/fenv math signaling. |
 | `time.h` | `clock_gettime(CLOCK_MONOTONIC)` reads one native clock snapshot and computes normalized seconds/nanoseconds from count/frequency, not adjustable wall-time fields. `CLOCK_REALTIME` explicitly returns ENOSYS until UTC is trustworthy; unknown IDs EINVAL. |
 | `unistd.h`, `sys/types.h` | `sysconf(_SC_PAGESIZE)` is r9's 4096-byte user ELF page size; all other selectors fail EINVAL. `ssize_t` only. |
@@ -89,3 +89,7 @@ thread-safe C++ statics and thread-local destructors remain unsupported.
 Exceptions, POSIX sockets, general libc++, full Lagom,
 LibWeb and rendering are not claimed by this slice. Networking remains
 native `/net` and mounted DNS.
+
+HarfBuzz's bounded copy and substring prerequisites use native `strncpy`
+(NUL padding, not a guaranteed terminator on truncation) and `strstr`.
+Signed and unsigned LP64 conversion share the same checked subject parser.

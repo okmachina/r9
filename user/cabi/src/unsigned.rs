@@ -1,4 +1,4 @@
-//! C-locale unsigned integer conversion for the native C ABI.
+//! C-locale integer conversion for the native C ABI.
 //! The reader supplies one byte at a time from a NUL-terminated string;
 //! no allocation or host locale is involved.
 
@@ -20,7 +20,17 @@ fn digit(byte: u8) -> Option<u32> {
 
 /// Implements the subject sequence of ISO C strtoull. The reader must make
 /// the terminating NUL available, but this routine never reads past it.
-pub(super) fn parse(mut byte_at: impl FnMut(usize) -> u8, base: i32) -> Conversion {
+pub(super) fn parse(byte_at: impl FnMut(usize) -> u8, base: i32) -> Conversion {
+    parse_integer(byte_at, base, false)
+}
+
+/// Signed long conversion returns the two's-complement bits of the i64 value.
+/// All supported r9 C ABIs use 64-bit long.
+pub(super) fn parse_signed(byte_at: impl FnMut(usize) -> u8, base: i32) -> Conversion {
+    parse_integer(byte_at, base, true)
+}
+
+fn parse_integer(mut byte_at: impl FnMut(usize) -> u8, base: i32, signed: bool) -> Conversion {
     if base != 0 && !(2..=36).contains(&base) {
         return Conversion::InvalidBase;
     }
@@ -53,14 +63,15 @@ pub(super) fn parse(mut byte_at: impl FnMut(usize) -> u8, base: i32) -> Conversi
         radix = 10;
     }
 
+    let limit = if signed { i64::MAX as u64 + u64::from(negative) } else { u64::MAX };
     let start = i;
     let mut value = 0u64;
     let mut overflow = false;
     while let Some(d) = digit(byte_at(i)).filter(|&d| d < radix) {
         if !overflow {
             match value.checked_mul(u64::from(radix)).and_then(|v| v.checked_add(u64::from(d))) {
-                Some(v) => value = v,
-                None => overflow = true,
+                Some(v) if v <= limit => value = v,
+                _ => overflow = true,
             }
         }
         // On overflow, still consume the complete subject sequence.
@@ -71,7 +82,7 @@ pub(super) fn parse(mut byte_at: impl FnMut(usize) -> u8, base: i32) -> Conversi
     } else {
         Conversion::Value {
             value: if overflow {
-                u64::MAX
+                if signed && negative { limit.wrapping_neg() } else { limit }
             } else if negative {
                 value.wrapping_neg()
             } else {
@@ -118,6 +129,25 @@ mod tests {
         for base in [i32::MIN, -1, 1, 37, i32::MAX] {
             assert_eq!(parse(|_| panic!("invalid base read input"), base), Conversion::InvalidBase);
         }
+    }
+
+    #[test]
+    fn signed_range_and_subject_sequence() {
+        let signed = |s: &[u8], base| parse_signed(|i| s[i], base);
+        assert_eq!(signed(b"9223372036854775807\0", 10), value(i64::MAX as u64, 19));
+        assert_eq!(signed(b"-9223372036854775808\0", 10), value(i64::MIN as u64, 20));
+        assert_eq!(signed(b" -0x2a!\0", 0), value((-42i64) as u64, 6));
+        assert_eq!(signed(b"  -z\0", 10), Conversion::NoDigits);
+        assert_eq!(signed(b"0x\0", 16), value(0, 1));
+        assert_eq!(
+            signed(b"922337203685477580800!\0", 10),
+            Conversion::Value { value: i64::MAX as u64, end: 21, overflow: true }
+        );
+        assert_eq!(
+            signed(b"-922337203685477580900!\0", 10),
+            Conversion::Value { value: i64::MIN as u64, end: 22, overflow: true }
+        );
+        assert_eq!(parse_signed(|_| panic!("invalid base read input"), 1), Conversion::InvalidBase);
     }
 
     #[test]

@@ -68,7 +68,7 @@ for i, path in enumerate(sources):
 temporary = output.with_name(output.name + ".tmp")
 subprocess.run(cxx + ["--target=aarch64-unknown-none", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,-m,aarch64elf",
     "-Wl,-zmax-page-size=4096", "-Wl,--gc-sections", "-Wl,-u,_start", "-Wl,--strip-debug", "-T" + str(root / "user/lib/user.ld")]
-    + compiled + [str(skia), str(archive), "-o", str(temporary)], check=True)
+    + compiled + [str(skia.with_name("harfbuzz.a")), str(skia), str(archive), "-o", str(temporary)], check=True)
 headers = subprocess.check_output(["readelf", "-h", "-l", str(temporary)], text=True)
 assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
 assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(temporary)], text=True)
@@ -81,9 +81,11 @@ for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_r
                "SkSurfaces::WrapPixels(", "SkCanvas::drawRect(", "SkSurface::peekPixels(",
                "r9_skia_canvas_render", "r9_actual_replay_fixture", "r9_actual_replay_reject_fixture",
                "libcompositing_rust::display_list::replay::play_record_resolving_frame_state",
-               "r9_cpu_canvas_finish", "vfprintf", "vsnprintf"):
+               "r9_cpu_canvas_finish", "vfprintf", "vsnprintf",
+               "r9_actual_harfbuzz_shape", "hb_shape", "hb_ot_font_set_funcs", "hb_blob_create_or_fail"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
+assert "hb_blob_create_from_file" not in symbols, "unsupported host file API retained"
 temporary.replace(output)
 print("actual upstream C++ PNGWriter + generated FFI: ET_EXEC AArch64")

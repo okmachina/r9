@@ -1105,6 +1105,54 @@ extern "C" void main(int argc, const char* const* argv) {
           "strtoull overflow consumes full subject and saturates");
     check(strtoull(max, &end, 1) == 0 && end == max && errno == EINVAL,
           "strtoull unsupported base");
+    // HarfBuzz uses bounded string copies, substring search and signed
+    // decimal/radix parsing. Check both truncation and NUL padding.
+    memset(copy, 0xA5, sizeof copy);
+    const char unclosed[] = {'a', 'b', 'c'};
+    check(strncpy(copy, unclosed, sizeof unclosed) == copy
+              && memcmp(copy, unclosed, sizeof unclosed) == 0
+              && static_cast<unsigned char>(copy[3]) == 0xA5,
+          "strncpy bounded source without terminator");
+    check(strncpy(copy, "x", 5) == copy && copy[0] == 'x'
+              && copy[1] == 0 && copy[2] == 0 && copy[3] == 0 && copy[4] == 0
+              && static_cast<unsigned char>(copy[5]) == 0xA5,
+          "strncpy NUL padding and untouched tail");
+    check(strncpy(copy, "z", 0) == copy && copy[0] == 'x',
+          "strncpy zero count");
+    const char hay[] = "ababac";
+    check(strstr(hay, "abac") == hay + 2 && strstr(hay, "") == hay
+              && strstr(hay, "acab") == nullptr && strstr("", "x") == nullptr,
+          "strstr overlap, empty and absent");
+    const char signed_min[] = "-9223372036854775808!";
+    const char signed_max[] = "9223372036854775807!";
+    const char signed_underflow[] = "-922337203685477580900!";
+    const char signed_overflow[] = "922337203685477580800!";
+    errno = EIO;
+    check(strtol(signed_min, &end, 10) == (-__LONG_MAX__ - 1) && *end == '!'
+              && errno == EIO && strtol(signed_max, &end, 10) == __LONG_MAX__
+              && *end == '!' && errno == EIO,
+          "strtol exact signed bounds preserve errno");
+    check(strtol(signed_underflow, &end, 10) == (-__LONG_MAX__ - 1)
+              && *end == '!' && errno == ERANGE,
+          "strtol underflow consumes complete subject");
+    errno = 0;
+    check(strtol(signed_overflow, &end, 10) == __LONG_MAX__
+              && *end == '!' && errno == ERANGE,
+          "strtol overflow consumes complete subject");
+    errno = EIO;
+    check(strtol(prefixed, &end, 0) == -255 && *end == '!' && errno == EIO
+              && strtol(no_digits, &end, 10) == 0 && end == no_digits && errno == EIO,
+          "strtol sign, radix, no conversion");
+    check(strtoul(max, &end, 10) == ~0UL && *end == 0 && errno == EIO
+              && strtoul("-1", nullptr, 10) == ~0UL && errno == EIO,
+          "strtoul LP64 boundary and signed subject");
+    check(strtol(max, &end, 1) == 0 && end == max && errno == EINVAL,
+          "strtol invalid radix");
+    errno = EIO;
+    check(atoi(" \t-123x") == -123 && atoi("+42") == 42
+              && atoi("-2147483648") == (-__INT_MAX__ - 1) && atoi("x") == 0
+              && errno == EIO,
+          "atoi decimal valid int range");
     // Genuine native C ABI calls; volatile inputs prevent constant folding.
     volatile double dx = 1.0 + 0x1p-27, dy = 1.0 - 0x1p-27;
     volatile float fx = 1.0f + 0x1p-13f, fy = 1.0f - 0x1p-13f;

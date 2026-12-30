@@ -2090,6 +2090,13 @@ impl SmokeStep {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native HarfBuzz OpenType guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )

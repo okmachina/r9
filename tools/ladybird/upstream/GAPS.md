@@ -1287,3 +1287,16 @@ form submission, document lifecycle/navigation, CSS/style/layout
 (Dot's parser closure) or display-list generation from a real
 document. Screenshot evidence is not applicable: there is no
 rendering yet, only asserted tree shapes.
+### Native HarfBuzz shaping prerequisite
+
+- The actual pinned HarfBuzz 10.2.0 aggregate compiles to native
+  AArch64 and links with the restricted single-thread stdgfx guest.
+  Original read-only memory-font OpenType shaping is tested with
+  Unicode and Adobe GSUB fixtures, exact glyph/cluster/advance
+  assertions and an explicit feature-disabled control. No file-based
+  host font loading, native font discovery, glyph rasterizer, style
+  resolution or rendered document is implied.
+- Native signed and unsigned LP64 number parsing, bounded string copy
+  and substring search are real Rust C ABI functions, not stub symbols.
+  Remaining upstream Rust LibGfx font integration and font service
+  require their own native tests and 9P resource contract (#316).

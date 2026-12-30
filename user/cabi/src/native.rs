@@ -3,7 +3,7 @@
 //! (memcpy, memmove, memset, memcmp) come from Rust compiler-builtins.
 
 use core::alloc::Layout;
-use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulonglong, c_void};
+use core::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
@@ -125,6 +125,38 @@ unsafe extern "C" fn strcpy(dst: *mut c_char, src: *const c_char) -> *mut c_char
     dst
 }
 
+/// Copy at most count bytes of source, padding the destination with NUL.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strncpy(dst: *mut c_char, src: *const c_char, count: usize) -> *mut c_char {
+    if count == 0 {
+        return dst;
+    }
+    // SAFETY: source is readable up to its first NUL or count bytes;
+    // destination is disjoint and writable for count bytes.
+    let len = unsafe { strnlen(src, count) };
+    unsafe {
+        ptr::copy_nonoverlapping(src, dst, len);
+        if len < count {
+            ptr::write_bytes(dst.add(len), 0, count - len);
+        }
+    }
+    dst
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char {
+    // SAFETY: caller supplies NUL-terminated strings. A returned pointer
+    // always stays within the original haystack, not a temporary slice.
+    let needle = unsafe { slice::from_raw_parts(needle.cast::<u8>(), strlen(needle)) };
+    if needle.is_empty() {
+        return haystack.cast_mut();
+    }
+    let hay = unsafe { slice::from_raw_parts(haystack.cast::<u8>(), strlen(haystack)) };
+    hay.windows(needle.len())
+        .position(|window| window == needle)
+        .map_or(ptr::null_mut(), |offset| unsafe { haystack.add(offset).cast_mut() })
+}
+
 /// Count the prefix of s whose bytes are (or are not) members of set.
 unsafe fn byte_span(s: *const c_char, set: *const c_char, accept: bool) -> usize {
     // SAFETY: both inputs are NUL-terminated; membership never includes NUL.
@@ -154,10 +186,47 @@ unsafe extern "C" fn strcspn(s: *const c_char, reject: *const c_char) -> usize {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn strtoull(s: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulonglong {
+    // SAFETY: caller supplies a valid C string and optional writable endptr.
+    unsafe { convert_integer(s, end, base, false) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strtoul(s: *const c_char, end: *mut *mut c_char, base: c_int) -> c_ulong {
+    // All supported r9 targets use LP64.
+    unsafe { convert_integer(s, end, base, false) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strtol(s: *const c_char, end: *mut *mut c_char, base: c_int) -> c_long {
+    // SAFETY: same input contract as strtoull, returning signed LP64 bits.
+    unsafe { convert_integer(s, end, base, true) as c_long }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn atoi(s: *const c_char) -> c_int {
+    // C only defines atoi for an int-representable result. No errno change
+    // is needed for that valid range; parse the same decimal subject.
+    match super::unsigned::parse_signed(|i| unsafe { s.cast::<u8>().add(i).read() }, 10) {
+        super::unsigned::Conversion::Value { value, .. } => value as c_int,
+        _ => 0,
+    }
+}
+
+unsafe fn convert_integer(
+    s: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+    signed: bool,
+) -> u64 {
     use super::unsigned::Conversion;
     // SAFETY: caller supplies a NUL-terminated C string. The parser only
     // reads bytes up to and including NUL, and reads none for an invalid base.
-    let parsed = super::unsigned::parse(|i| unsafe { s.cast::<u8>().add(i).read() }, base);
+    let reader = |i| unsafe { s.cast::<u8>().add(i).read() };
+    let parsed = if signed {
+        super::unsigned::parse_signed(reader, base)
+    } else {
+        super::unsigned::parse(reader, base)
+    };
     let (value, offset) = match parsed {
         Conversion::InvalidBase => {
             set_errno(EINVAL);
