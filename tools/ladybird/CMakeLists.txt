@@ -11,6 +11,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT DEFINED R9_CABI_ARCHIVE)
     message(FATAL_ERROR "R9_CABI_ARCHIVE not set; use tools/ladybird/build-hello.sh")
 endif()
+# Ladybird sources are the okmachina/ladybird submodule (#329).
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/AK/Forward.h)
+    message(FATAL_ERROR "ladybird submodule not checked out; run: git submodule update --init tools/ladybird/ladybird")
+endif()
 
 # Freestanding C++ subset headers (#125): hand-written for r9, not
 # libc++. -nostdinc++ so only these are visible; what works is listed
@@ -31,8 +35,8 @@ target_compile_options(hello PRIVATE -nostdinc -nostdinc++
 target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 
 # Real upstream Ladybird AK (#166): the pinned, unmodified subset in
-# upstream/ (BSD-2-Clause; provenance in upstream/README.md, gaps in
-# upstream/GAPS.md) plus ak_shim.cpp, the hand-written r9 hook
+# ladybird/ submodule (BSD-2-Clause; provenance in provenance/README.md, gaps in
+# provenance/GAPS.md) plus ak_shim.cpp, the hand-written r9 hook
 # surface. -Wno-user-defined-literals -Wno-unknown-warning-option: upstream AK/StringView.h
 # defines operator""sv, a reserved suffix upstream accepts; the
 # vendored files stay byte-identical to the pinned commit, so the
@@ -41,32 +45,32 @@ target_link_libraries(hello PRIVATE ${R9_CABI_ARCHIVE})
 # configure_file(Debug.h.in Debug.h @ONLY) and likewise Backtrace.h.
 # Same recorded generation step here, all *_DEBUG flags unset (0) and
 # no Backtrace library found, into the build tree — never hand-edited.
-configure_file(upstream/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
-configure_file(upstream/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
+configure_file(ladybird/AK/Debug.h.in ${CMAKE_BINARY_DIR}/generated/AK/Debug.h @ONLY)
+configure_file(ladybird/AK/Backtrace.h.in ${CMAKE_BINARY_DIR}/generated/AK/Backtrace.h @ONLY)
 # Generated LibWeb export header (#222): upstream ladybird_generate_export_header
 # (Meta/CMake/targets.cmake at the pin) runs CMake GenerateExportHeader with
 # EXPORT_MACRO_NAME WEB_API plus -fvisibility=hidden. Same recorded step here,
 # into generated/LibWeb/Export.h — never hand-written. Other Export.h/RustFFI.h
-# families remain ungenerated (upstream/GAPS.md).
+# families remain ungenerated (provenance/GAPS.md).
 # Pinned upstream LibGC cell/pointer header closure (#209):
-# upstream/LibGC/*.h byte-identical to the pin, plus libgc_shim/
+# ladybird/Libraries/LibGC/*.h byte-identical to the pin, plus libgc_shim/
 # (labelled, not upstream): LibGC/Export.h for CMake's
 # generate_export_header output and the pre-region registration
-# state. No Heap/BlockAllocator/libgc_rust yet — upstream/GAPS.md.
+# state. No Heap/BlockAllocator/libgc_rust yet — provenance/GAPS.md.
 add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     libgc_shim/libgc_shim.cpp
-    upstream/AK/Error.cpp upstream/AK/kmalloc.cpp
-    upstream/AK/String.cpp upstream/AK/StringBase.cpp
-    upstream/AK/StringBuilder.cpp upstream/AK/ByteString.cpp
-    upstream/AK/ByteStringImpl.cpp upstream/AK/StringView.cpp
-    upstream/AK/StringUtils.cpp upstream/AK/Utf8View.cpp
-    upstream/AK/Utf16String.cpp upstream/AK/Utf16StringData.cpp
-    upstream/AK/Utf16View.cpp upstream/AK/Utf16StringBuilder.cpp
-    upstream/AK/Utf16FlyString.cpp
-    upstream/AK/Format.cpp upstream/AK/LexicalPath.cpp
-    upstream/AK/ThreadID.cpp upstream/AK/Time.cpp
-    upstream/AK/StringConversions.cpp upstream/zmij/zmij.cc
-    upstream/simdutf/simdutf.cpp
+    ladybird/AK/Error.cpp ladybird/AK/kmalloc.cpp
+    ladybird/AK/String.cpp ladybird/AK/StringBase.cpp
+    ladybird/AK/StringBuilder.cpp ladybird/AK/ByteString.cpp
+    ladybird/AK/ByteStringImpl.cpp ladybird/AK/StringView.cpp
+    ladybird/AK/StringUtils.cpp ladybird/AK/Utf8View.cpp
+    ladybird/AK/Utf16String.cpp ladybird/AK/Utf16StringData.cpp
+    ladybird/AK/Utf16View.cpp ladybird/AK/Utf16StringBuilder.cpp
+    ladybird/AK/Utf16FlyString.cpp
+    ladybird/AK/Format.cpp ladybird/AK/LexicalPath.cpp
+    ladybird/AK/ThreadID.cpp ladybird/AK/Time.cpp
+    ladybird/AK/StringConversions.cpp third-party/zmij/zmij.cc
+    third-party/simdutf/simdutf.cpp
     # Pinned upstream LibCore file-IO closure (#179), byte-identical:
     # Core::File (File.cpp + FilePosix.cpp), Handle, ElapsedTimer.
     # LibCore/System.cpp is not vendored (it wraps sockets/spawn/
@@ -79,28 +83,28 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     # (LibTextCodec C++ wrappers are NOT in akhello: they need the
     # genuine cbindgen RustFFI.h from the mixed native-std build;
     # they link in the stdtextcodec guest, #176.)
-    upstream/AK/Stream.cpp
-    upstream/AK/CircularBuffer.cpp
-    upstream/LibCore/File.cpp
-    upstream/LibCore/FilePosix.cpp
-    upstream/LibCore/Handle.cpp
-    upstream/LibCore/ElapsedTimer.cpp
+    ladybird/AK/Stream.cpp
+    ladybird/AK/CircularBuffer.cpp
+    ladybird/Libraries/LibCore/File.cpp
+    ladybird/Libraries/LibCore/FilePosix.cpp
+    ladybird/Libraries/LibCore/Handle.cpp
+    ladybird/Libraries/LibCore/ElapsedTimer.cpp
     libcore_shim/libcore_shim.cpp
     # LibThreading closure (#214): upstream Thread + ThreadPOSIX +
     # AK Mutex/ConditionVariable POSIX TUs + LibCore ThreadQoS,
     # byte-identical at the pin, over the labelled single-thread
     # pthread shim. ThreadPool.cpp is vendored but NOT linked: its
     # ctor MUSTs starting 4 workers, impossible until #143.
-    upstream/AK/MutexPOSIX.cpp upstream/AK/ConditionVariablePOSIX.cpp
-    upstream/LibThreading/Thread.cpp upstream/LibThreading/ThreadPOSIX.cpp
-    upstream/LibCore/Platform/ThreadQoS.cpp
+    ladybird/AK/MutexPOSIX.cpp ladybird/AK/ConditionVariablePOSIX.cpp
+    ladybird/Libraries/LibThreading/Thread.cpp ladybird/Libraries/LibThreading/ThreadPOSIX.cpp
+    ladybird/Libraries/LibCore/Platform/ThreadQoS.cpp
     libthreading_shim/libthreading_shim.cpp
     # LibGfx groundwork (#233): first LibGfx TU in the guest.
     # RasterizerData.cpp is byte-identical at the pin; its closure
     # is AK Atomic/Once/NonnullOwnPtr/kmalloc (vendored). Color.h
     # is header-only here: Color.cpp needs LibIPC Encoder/Decoder
     # (Dot #216) — GAPS.md.
-    upstream/LibGfx/RasterizerData.cpp
+    ladybird/Libraries/LibGfx/RasterizerData.cpp
     # LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
     # LibCore/AnonymousBuffer, byte-identical at the pin.
     # Point/Rect/Size use genuine generated codec declarations
@@ -110,17 +114,17 @@ add_executable(akhello akhello.cpp ak_shim.cpp ak_fly_shim.cpp cxx_runtime.cpp
     # File), so Bitmap::to_shareable_bitmap is not linkable, and
     # anon_create/mmap are ENOSYS shims, so create_shareable fails
     # closed — GAPS.md.
-    upstream/LibGfx/Bitmap.cpp
-    upstream/LibGfx/Point.cpp
-    upstream/LibGfx/Rect.cpp
-    upstream/LibGfx/Size.cpp
-    upstream/LibCore/AnonymousBuffer.cpp)
+    ladybird/Libraries/LibGfx/Bitmap.cpp
+    ladybird/Libraries/LibGfx/Point.cpp
+    ladybird/Libraries/LibGfx/Rect.cpp
+    ladybird/Libraries/LibGfx/Size.cpp
+    ladybird/Libraries/LibCore/AnonymousBuffer.cpp)
 include(GenerateExportHeader)
 # PNGWriter includes LibMediaCodecs' real color metadata header. Run the
 # original CMake export-header mechanism; the CICP IPC TU is provenance
 # only, never compiled/linked into this data-only graphics fixture.
 add_library(libmediacodecs_cicp OBJECT EXCLUDE_FROM_ALL
-    upstream/LibMediaCodecs/Color/CodingIndependentCodePoints.cpp)
+    ladybird/Libraries/LibMediaCodecs/Color/CodingIndependentCodePoints.cpp)
 generate_export_header(libmediacodecs_cicp EXPORT_MACRO_NAME MEDIACODECS_API
     EXPORT_FILE_NAME generated/LibMediaCodecs/Export.h)
 
@@ -133,10 +137,10 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 # Upstream ladybird_lib(LibGfx gfx) has no EXPLICIT_SYMBOL_EXPORT,
 # so compile_ipc receives an empty LADYBIRD_EXPORT_MACRO at this pin.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibGfx)
-set(R9_IPC_GENERATOR ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_ipc_definitions.py)
+set(R9_IPC_GENERATOR ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_ipc_definitions.py)
 set(R9_IPC_OUTPUTS)
 foreach(type Point Rect Size)
-    set(spec ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibGfx/${type}.ipc)
+    set(spec ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibGfx/${type}.ipc)
     set(header ${CMAKE_BINARY_DIR}/generated/LibGfx/${type}Codecs.h)
     set(implementation ${CMAKE_BINARY_DIR}/generated/LibGfx/${type}Codecs.cpp)
     add_custom_command(OUTPUT ${header} ${implementation}
@@ -145,8 +149,8 @@ foreach(type Point Rect Size)
             --input ${spec} --output ${header} --implementation ${implementation}
             --header-name ${type}Codecs.h --library LibGfx --export-macro=
         DEPENDS ${spec} ${R9_IPC_GENERATOR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
-            ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/lexer.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
         VERBATIM)
     list(APPEND R9_IPC_OUTPUTS ${header} ${implementation})
 endforeach()
@@ -166,14 +170,14 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCod
         ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.cpp
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE} ${R9_IPC_GENERATOR}
-        --input ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibHTTP/Cookie/Cookie.ipc
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibHTTP/Cookie/Cookie.ipc
         --output ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h
         --implementation ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.cpp
         --header-name Cookie/CookieCodecs.h --library LibHTTP --export-macro=
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibHTTP/Cookie/Cookie.ipc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibHTTP/Cookie/Cookie.ipc
         ${R9_IPC_GENERATOR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/lexer.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 add_custom_target(libhttp_cookie_codecs DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibHTTP/Cookie/CookieCodecs.h)
@@ -195,15 +199,15 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsC
         ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.cpp
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE} ${R9_IPC_GENERATOR}
-        --input ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWebCommon/PixelUnits.ipc
+        --input ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWebCommon/PixelUnits.ipc
         --output ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h
         --implementation ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.cpp
         --header-name PixelUnitsCodecs.h --library LibWebCommon
         --export-macro=WEBCOMMON_API
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWebCommon/PixelUnits.ipc
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWebCommon/PixelUnits.ipc
         ${R9_IPC_GENERATOR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/lexer.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/lexer.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 add_custom_target(libwebcommon_pixel_units_codecs DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWebCommon/PixelUnitsCodecs.h)
@@ -214,26 +218,26 @@ add_dependencies(akhello libwebcommon_pixel_units_codecs)
 # "generate_libweb_css_units.py", CSS/Units.json, "CSS/Units.h",
 # "CSS/Units.cpp", arguments -j CSS/Units.json). Same recorded step
 # here with the pinned generator, its Meta/Utils helpers and
-# Units.json vendored byte-identical (upstream/README.md), into
+# Units.json vendored byte-identical (provenance/README.md), into
 # generated/LibWeb/CSS/ — never checked in or hand-edited. The
 # generated TU (LengthUnit names, ratio_between_units, unit
 # classification) links into akhello; its only closure is AK
 # Utf16FlyString plus the generated LibWeb/Export.h below. No
 # Length TU yet (PixelUnits + Serialize), no CSSOM/layout —
-# upstream/GAPS.md.
+# provenance/GAPS.md.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.h
         ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_units.py
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Units.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_units.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/Units.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.h
         -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Units.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_units.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/css_dimensions.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/Units.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_units.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/css_dimensions.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 target_sources(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Units.cpp)
@@ -243,25 +247,25 @@ target_sources(akhello PRIVATE
 # "CSS/Keyword.cpp", arguments -j CSS/Keywords.json, dependencies
 # Meta/Utils/utils.py). Same recorded step here with the pinned
 # generator + Keywords.json vendored byte-identical
-# (upstream/README.md; utils.py already vendored by #235), into
+# (provenance/README.md; utils.py already vendored by #235), into
 # generated/LibWeb/CSS/ — never checked in or hand-edited. The
 # generated TU (keyword_from_string/string_from_keyword/
 # utf16_fly_string_from_keyword over the full Keywords.json table)
 # links into akhello; its closure is AK Traits/StringView/
 # Utf16FlyString/Utf16View/Assertions/CharacterTypes plus the
 # generated LibWeb/Export.h below, all already native. No CSS
-# parser/CSSOM/style/layout — upstream/GAPS.md.
+# parser/CSSOM/style/layout — provenance/GAPS.md.
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.h
         ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_keyword.py
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Keywords.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_keyword.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/Keywords.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.h
         -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/Keywords.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_keyword.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/Keywords.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_keyword.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 target_sources(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/Keyword.cpp)
@@ -275,36 +279,36 @@ target_sources(akhello PRIVATE
 # "CSS/PseudoElement.h", "CSS/PseudoElement.cpp", arguments -j ...)
 # for the LibWeb header/TU. Same two recorded steps here with the
 # pinned generator + PseudoElements.json vendored byte-identical
-# (upstream/README.md; utils.py already vendored by #235), into
+# (provenance/README.md; utils.py already vendored by #235), into
 # generated/LibWebCommon/CSS/ and generated/LibWeb/CSS/ — never
 # checked in or hand-edited. The generated TU (pseudo_element_name /
 # is_highlight_pseudo_element over the full PseudoElements.json
 # table) links into akhello; its closure is AK Types/StringView plus
 # the generated LibWeb/Export.h below, all already native. No CSS
-# parser/CSSOM/style/layout — upstream/GAPS.md.
+# parser/CSSOM/style/layout — provenance/GAPS.md.
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_element.py
         --enum-only
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoElements.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoElements.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_element.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.h
         ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_element.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoElements.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.h
         -c ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoElement.cpp
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoElements.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_element.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoElements.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_element.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
         ${CMAKE_BINARY_DIR}/generated/LibWebCommon/CSS/PseudoElement.h
     VERBATIM)
 target_sources(akhello PRIVATE
@@ -315,7 +319,7 @@ target_sources(akhello PRIVATE
 # CSS/TransformFunctions.json, "CSS/TransformFunctions.h", arguments
 # -j CSS/TransformFunctions.json). Same recorded step here with the
 # pinned generator + TransformFunctions.json vendored byte-identical
-# (upstream/README.md; the generator is self-contained, no
+# (provenance/README.md; the generator is self-contained, no
 # Meta/Utils helper), into generated/LibWeb/CSS/ — never checked in
 # or hand-edited. Header-only upstream: the generated header is the
 # 21-entry TransformFunction enum with no includes and no TU exists;
@@ -324,15 +328,15 @@ target_sources(akhello PRIVATE
 # utils.py) as the smallest closure, and DescriptorID, whose
 # generated header includes LibWeb/Forward.h and thus the generated
 # LibWeb/Bindings/Forward.h absent from the pinned tree. No CSS
-# parser/CSSOM/style/layout/transform application — upstream/GAPS.md.
+# parser/CSSOM/style/layout/transform application — provenance/GAPS.md.
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_transform_functions.py
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/TransformFunctions.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_transform_functions.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/TransformFunctions.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/TransformFunctions.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_transform_functions.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/TransformFunctions.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_transform_functions.py
     VERBATIM)
 add_custom_target(libweb_css_transform_functions DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h)
@@ -343,7 +347,7 @@ add_dependencies(akhello libweb_css_transform_functions)
 # CSS/PseudoClasses.json, "CSS/PseudoClass.h", arguments
 # -j CSS/PseudoClasses.json). Same recorded step here with the
 # pinned generator + PseudoClasses.json vendored byte-identical
-# (upstream/README.md; the generator imports Meta/Utils/utils.py
+# (provenance/README.md; the generator imports Meta/Utils/utils.py
 # title_casify, already vendored byte-identical by #235), into
 # generated/LibWeb/CSS/ — never checked in or hand-edited.
 # Header-only upstream: the generated header is the 72-entry
@@ -354,16 +358,16 @@ add_dependencies(akhello libweb_css_transform_functions)
 # Enums (#272) and PropertyID (#278) are Dot's, and DescriptorID's
 # generated header includes LibWeb/Forward.h and thus the generated
 # LibWeb/Bindings/Forward.h absent from the pinned tree. No CSS
-# parser/CSSOM/selector matching/style/layout — upstream/GAPS.md.
+# parser/CSSOM/selector matching/style/layout — provenance/GAPS.md.
 add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h
     COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
         ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_class.py
-        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoClasses.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_class.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoClasses.json
         -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoClasses.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_class.py
-        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries/LibWeb/CSS/PseudoClasses.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Generators/generate_libweb_css_pseudo_class.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Meta/Utils/utils.py
     VERBATIM)
 add_custom_target(libweb_css_pseudo_class DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h)
@@ -371,7 +375,7 @@ add_dependencies(akhello libweb_css_pseudo_class)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
-add_library(libweb_mutation_type OBJECT upstream/LibWeb/DOM/MutationType.cpp)
+add_library(libweb_mutation_type OBJECT ladybird/Libraries/LibWeb/DOM/MutationType.cpp)
 generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
     EXPORT_FILE_NAME generated/LibWeb/Export.h)
 # First LibWebCommon TU (#228): byte-identical vendored
@@ -389,8 +393,8 @@ generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
 # closure, see the PixelUnitsCodecs generation above). No layout,
 # style computation, painting or rendering runs yet.
 add_library(libwebcommon_preferred_color_scheme OBJECT
-    upstream/LibWebCommon/CSS/PreferredColorScheme.cpp
-    upstream/LibWebCommon/CSS/SystemColor.cpp)
+    ladybird/Libraries/LibWebCommon/CSS/PreferredColorScheme.cpp
+    ladybird/Libraries/LibWebCommon/CSS/SystemColor.cpp)
 generate_export_header(libwebcommon_preferred_color_scheme
     EXPORT_MACRO_NAME WEBCOMMON_API
     EXPORT_FILE_NAME generated/LibWebCommon/Export.h)
@@ -408,7 +412,7 @@ generate_export_header(libwebcommon_preferred_color_scheme
 # exists only so GenerateExportHeader has a library target, as
 # upstream LibTextCodec is one.
 add_library(libtextcodec_wrappers OBJECT EXCLUDE_FROM_ALL
-    upstream/LibTextCodec/Decoder.cpp upstream/LibTextCodec/Encoder.cpp)
+    ladybird/Libraries/LibTextCodec/Decoder.cpp ladybird/Libraries/LibTextCodec/Encoder.cpp)
 generate_export_header(libtextcodec_wrappers
     EXPORT_MACRO_NAME TEXTCODEC_API
     EXPORT_FILE_NAME generated/LibTextCodec/Export.h)
@@ -416,9 +420,10 @@ target_include_directories(akhello PRIVATE
     ${CMAKE_BINARY_DIR}/generated
     ${CMAKE_CURRENT_SOURCE_DIR}/libcore_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/libthreading_shim
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/simdutf
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream/zmij
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries
+    ${CMAKE_CURRENT_SOURCE_DIR}/third-party/simdutf
+    ${CMAKE_CURRENT_SOURCE_DIR}/third-party/zmij
     ${CMAKE_CURRENT_SOURCE_DIR}/libgc_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
@@ -435,15 +440,16 @@ target_compile_options(akhello PRIVATE -nostdinc -nostdinc++
 # vcpkg.json; no threads on r9 yet, scalar/NEON runtime dispatch is
 # simdutf's own. Warnings in vendored code are not ours to fix by
 # editing it, so they are silenced for that TU only.
-set_source_files_properties(upstream/zmij/zmij.cc PROPERTIES
+set_source_files_properties(third-party/zmij/zmij.cc PROPERTIES
     COMPILE_OPTIONS "-w")
-set_source_files_properties(upstream/simdutf/simdutf.cpp PROPERTIES
+set_source_files_properties(third-party/simdutf/simdutf.cpp PROPERTIES
     COMPILE_OPTIONS "-w;-DSIMDUTF_NO_THREADS=1;-DSIMDUTF_NO_PORTABILITY_WARNING=1")
 target_compile_definitions(akhello PRIVATE SIMDUTF_NO_THREADS=1)
 target_link_options(akhello PRIVATE -Wl,--gc-sections)
 target_include_directories(libweb_mutation_type PRIVATE
     ${CMAKE_BINARY_DIR}/generated
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(libweb_mutation_type PRIVATE -nostdinc -nostdinc++
@@ -452,7 +458,8 @@ target_compile_options(libweb_mutation_type PRIVATE -nostdinc -nostdinc++
     -fvisibility=hidden -ffunction-sections -fdata-sections -femulated-tls)
 target_include_directories(libwebcommon_preferred_color_scheme PRIVATE
     ${CMAKE_BINARY_DIR}/generated
-    ${CMAKE_CURRENT_SOURCE_DIR}/upstream
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird
+    ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/cabi/include)
 target_compile_options(libwebcommon_preferred_color_scheme PRIVATE -nostdinc -nostdinc++

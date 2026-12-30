@@ -1,0 +1,4 @@
+[submodule "tools/ladybird/ladybird"]
+	path = tools/ladybird/ladybird
+	url = https://github.com/okmachina/ladybird.git
+	branch = r9

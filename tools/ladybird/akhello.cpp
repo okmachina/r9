@@ -1,11 +1,11 @@
 // Real upstream Ladybird AK on r9 (#166, epic #88, follow-up to
 // #131): AK::Vector, AK::ErrorOr/TRY, AK::Optional, AK::StringView,
-// AK::Checked and AK::Variant from the pinned vendored subset in
-// upstream/ (BSD-2-Clause, unmodified), allocating through upstream
+// AK::Checked and AK::Variant from the pinned okmachina/ladybird submodule in
+// ladybird/ (BSD-2-Clause, unmodified), allocating through upstream
 // AK/kmalloc.cpp onto r9's one shared native heap. Exact output is
 // asserted in the aarch64 guest smoke (xtask) as /bin/akhello.
 // The r9-side hook surface is ak_shim.cpp; what does not work yet
-// is listed in upstream/GAPS.md.
+// is listed in provenance/GAPS.md.
 // — Muse (ok machina)
 #include <AK/Checked.h>
 #include <AK/Error.h>
@@ -45,7 +45,7 @@
 // LibIPC Encoder/Decoder closure and are not linked in akhello)
 // and CSS/SystemColor.cpp (real TU, canvas/selection colours over
 // LibGfx Color + PreferredColorScheme). No layout, style
-// computation, painting or rendering runs yet — upstream/GAPS.md.
+// computation, painting or rendering runs yet — provenance/GAPS.md.
 #include <LibWebCommon/CSS/SystemColor.h>
 #include <LibWebCommon/PixelUnits.h>
 // LibWeb CSS Units (#270): generated/LibWeb/CSS/Units.h is a build
@@ -83,7 +83,7 @@
 // (AK/Math.h + LibIPC/Forward.h declarations only) and the first
 // LibGfx TU in the guest, RasterizerData.cpp. No Color.cpp (its
 // IPC codec/to_string surface is linked separately in stdipc
-// under #235), no Font/rendering — upstream/GAPS.md.
+// under #235), no Font/rendering — provenance/GAPS.md.
 // LibGfx Bitmap closure (#239): Bitmap + Point/Rect/Size +
 // LibCore/AnonymousBuffer TUs, byte-identical at the pin. IPC
 // codec declarations are generated in this build (#235); the
@@ -172,7 +172,7 @@ AK::ErrorOr<int> always_fails()
 // GC::Cell with a GC::Member edge, exercised through upstream
 // Ptr/Ref/Member and compressed/NanBoxedValue encoding. This is a
 // stack probe object, NOT a heap cell: no LibGC heap, region or
-// collector exists on r9 yet (libgc_shim/, upstream/GAPS.md).
+// collector exists on r9 yet (libgc_shim/, provenance/GAPS.md).
 class ProbeCell final : public GC::Cell {
 public:
     explicit ProbeCell(int value)
@@ -230,7 +230,7 @@ struct ProbeRasterizerData final : Gfx::RasterizerData {
 } // namespace
 
 // r9's entry convention (user/libc runtime): extern "C" void main,
-// not upstream LibMain's int main — see upstream/GAPS.md.
+// not upstream LibMain's int main — see provenance/GAPS.md.
 extern "C" void main(int, char const* const*)
 {
     auto sum = vector_sum();
@@ -1636,7 +1636,7 @@ extern "C" void main(int, char const* const*)
     // Shareable bitmaps fail closed: anon_create/mmap are ENOSYS
     // shims, no heap-faked shared memory. Geometry codec
     // declarations are genuine generated headers; stdipc links
-    // their implementations (#235) — upstream/GAPS.md.
+    // their implementations (#235) — provenance/GAPS.md.
     {
         volatile int bmp_w = 4;
         volatile int bmp_h = 3;

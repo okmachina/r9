@@ -26,7 +26,7 @@ assert "cbindgen:0.29.2" in rust_ffi.replace(" ", "")
 assert "PNGEncodeOptions" in rust_ffi and "png_rust_encode" in rust_ffi
 for relative in ["LibGfx/ImageFormats/PNGWriter.cpp", "LibGfx/ImageFormats/PNGWriter.h",
                  "LibMediaCodecs/Color/CodingIndependentCodePoints.cpp", "LibMediaCodecs/Color/CodingIndependentCodePoints.h"]:
-    assert filecmp.cmp(here / "upstream" / relative, source / "Libraries" / relative, shallow=False), relative
+    assert filecmp.cmp(here / "ladybird/Libraries" / relative, source / "Libraries" / relative, shallow=False), relative
 output = args.output.resolve()
 objects = output.parent / "gfx" / "obj"
 objects.mkdir(parents=True, exist_ok=True)
@@ -39,18 +39,18 @@ flags = ["--target=aarch64-unknown-none", "-ffreestanding", "-fno-exceptions", "
          "-ffunction-sections", "-fdata-sections", "-femulated-tls", "-Wall", "-Wextra", "-Werror",
          "-Wno-user-defined-literals", "-Wno-unknown-warning-option", "-DSIMDUTF_NO_THREADS=1"]
 for path in [generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
-             here / "include", here / "cabi/include", here / "upstream/simdutf", here / "upstream/zmij",
-             here / "upstream", source, source / "Libraries"]:
+             here / "include", here / "cabi/include", here / "third-party/simdutf", here / "third-party/zmij",
+             here / "ladybird", here / "ladybird/Libraries", source, source / "Libraries"]:
     flags.append("-I" + str(path))
-sources = [here / "ak-rust/gfx-probe.cpp", here / "upstream/LibGfx/ImageFormats/PNGWriter.cpp",
-           here / "upstream/LibGfx/Bitmap.cpp", here / "upstream/LibGfx/Point.cpp", here / "upstream/LibGfx/Rect.cpp",
-           here / "upstream/LibGfx/Size.cpp", here / "upstream/LibCore/AnonymousBuffer.cpp", here / "upstream/LibCore/Handle.cpp",
+sources = [here / "ak-rust/gfx-probe.cpp", here / "ladybird/Libraries/LibGfx/ImageFormats/PNGWriter.cpp",
+           here / "ladybird/Libraries/LibGfx/Bitmap.cpp", here / "ladybird/Libraries/LibGfx/Point.cpp", here / "ladybird/Libraries/LibGfx/Rect.cpp",
+           here / "ladybird/Libraries/LibGfx/Size.cpp", here / "ladybird/Libraries/LibCore/AnonymousBuffer.cpp", here / "ladybird/Libraries/LibCore/Handle.cpp",
            here / "libcore_shim/libcore_shim.cpp", here / "libthreading_shim/libthreading_shim.cpp",
            here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp"]
-sources.extend(here / f"upstream/AK/{name}.cpp" for name in ["Error", "kmalloc", "String", "StringBase",
+sources.extend(here / f"ladybird/AK/{name}.cpp" for name in ["Error", "kmalloc", "String", "StringBase",
     "StringBuilder", "ByteString", "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString", "Format", "LexicalPath", "ThreadID", "Time", "StringConversions"])
-sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+sources.extend([here / "third-party/zmij/zmij.cc", here / "third-party/simdutf/simdutf.cpp"])
 # Real native Skia objects use the separately pinned libc++ header profile.
 # Only the native rendering and runtime probes' C ABI crosses into AK.
 skia = output.parent / "skia" / "raster.a"

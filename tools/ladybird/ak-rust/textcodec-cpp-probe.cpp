@@ -2,7 +2,7 @@
 // (#176). This file is hand-written r9 test code, not upstream.
 // Everything it asserts runs in vendored upstream
 // LibTextCodec/Decoder.cpp and Encoder.cpp
-// (tools/ladybird/upstream/LibTextCodec, byte-identical at the
+// (tools/ladybird/ladybird/LibTextCodec, byte-identical at the
 // Ladybird pin) linked against the genuine libtextcodec_rust crate
 // (#194) through the real cbindgen RustFFI.h from that exact Cargo
 // build. No codec, label table or FFI declaration is reimplemented

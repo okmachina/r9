@@ -21,7 +21,7 @@
 // No static fly strings are generated for r9 yet (upstream generates
 // this table from Meta/static-fly-string-sources.txt); the table is
 // empty and no _static_utf16_fly_string literal may be used until
-// the generator runs as a recorded build step. See upstream/GAPS.md.
+// the generator runs as a recorded build step. See provenance/GAPS.md.
 extern "C" unsigned int const g_utf16_static_string_data[] = { 0 };
 
 namespace {

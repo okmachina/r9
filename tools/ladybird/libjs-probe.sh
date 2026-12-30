@@ -3,8 +3,7 @@
 # not wired into CI, not a guest proof, vendors nothing.
 #
 # What it does:
-#   1. Fetches Ladybird at the pinned commit and verifies the tarball
-#      against the same SHA-256 tools/ladybird/ak-rust/build.sh pins.
+#   1. Uses the okmachina/ladybird submodule checkout (gitlink pin).
 #   2. Syntax-only compiles the smallest real LibJS C++ TU,
 #      Libraries/LibJS/Heap/Cell.cpp (200 bytes at the pin), for
 #      aarch64 freestanding C++23 against the extracted upstream
@@ -33,9 +32,7 @@
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
-pin=0c23a87c218d70221dbcd3380a990470c8609e74
-# Same pin + checksum as tools/ladybird/ak-rust/build.sh (#190/#194).
-sha=2a8f7f380c3ab785a564b6e2a8f6d600f1cf6a2641186f6b1ab69967ac8d007e
+# Sources are the okmachina/ladybird submodule (#329); gitlink is the pin.
 
 categorize() {
     log=$1
@@ -91,21 +88,10 @@ fi
 
 cache="$root/target/ladybird-libjs-probe"
 mkdir -p "$cache"
-archive="$cache/ladybird-$pin.tar.gz"
-if [ ! -f "$archive" ]; then
-    curl --fail --location --retry 3 \
-        "https://codeload.github.com/LadybirdBrowser/ladybird/tar.gz/$pin" \
-        -o "$archive.tmp"
-    mv "$archive.tmp" "$archive"
-fi
-printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
-source="$cache/ladybird-$pin"
-if [ ! -d "$source" ]; then
-    tmp=$(mktemp -d "$cache/.ladybird.XXXXXX")
-    trap 'rm -rf "$tmp"' EXIT HUP INT TERM
-    tar -xzf "$archive" -C "$tmp" --strip-components=1
-    mv "$tmp" "$source"
-    trap - EXIT HUP INT TERM
+source="$here/ladybird"
+if [ ! -f "$source/AK/Forward.h" ]; then
+    echo "ladybird submodule not checked out; run: git submodule update --init tools/ladybird/ladybird" >&2
+    exit 1
 fi
 
 echo "== Rust closure at pin (from pinned manifests)"

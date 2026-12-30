@@ -96,11 +96,15 @@ is not translation, and checked-in generated code is not a Rust
 port. Where the generator itself is the blocker, say so.
 
 Translations and porting patches should live where they can be
-tracked against upstream — `devtools-ltd/ladybird` and its friend
-repos (private vendored copies: upstream branch, a snapshot at
-the r9 pin, and an `r9` branch) — rather than only as vendored
-fragments inside r9. r9 consumes a pinned snapshot; bumping the
-pin is a reviewed change like any other.
+tracked against upstream — `okmachina/ladybird` (Sevki's fork of
+LadybirdBrowser/ladybird; `master` tracks upstream, `r9` carries
+the pin plus r9 patches) and, as slices need them, friend forks —
+rather than only as vendored fragments inside r9. r9 consumes
+`okmachina/ladybird` as the git submodule
+`tools/ladybird/ladybird`, pinned by gitlink; bumping the pin is
+a reviewed change like any other. Glue, shims and generated
+headers stay in r9; provenance/gaps in
+`tools/ladybird/provenance/`.
 
 ## CI and tests
 

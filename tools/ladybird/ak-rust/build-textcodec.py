@@ -2,7 +2,7 @@
 """Build the pinned upstream LibTextCodec C++ wrapper guest (#176).
 
 Compiles the vendored, byte-identical LibTextCodec C++ TUs
-(tools/ladybird/upstream/LibTextCodec: Decoder.cpp, Encoder.cpp)
+(tools/ladybird/ladybird/Libraries/LibTextCodec: Decoder.cpp, Encoder.cpp)
 plus the AK closure they need, and links them against the mixed
 native-std archive from ak-rust/build.sh, which contains the
 genuine libtextcodec_rust crate (#194). The wrappers call upstream
@@ -71,27 +71,27 @@ flags = [
 for include in [
     mixed_generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
     here / "include", here / "cabi/include",
-    here / "upstream/simdutf", here / "upstream/zmij", here / "upstream",
+    here / "third-party/simdutf", here / "third-party/zmij", here / "ladybird", here / "ladybird/Libraries",
 ]:
     flags.extend(["-I" + str(include)])
 
 sources = [
     here / "ak-rust/textcodec-cpp-probe.cpp",
-    here / "upstream/LibTextCodec/Decoder.cpp",
-    here / "upstream/LibTextCodec/Encoder.cpp",
+    here / "ladybird/Libraries/LibTextCodec/Decoder.cpp",
+    here / "ladybird/Libraries/LibTextCodec/Encoder.cpp",
     here / "libcore_shim/libcore_shim.cpp",
     # AK Format.cpp uses the established single-thread pthread surface
     # for diagnostics; reuse it, never define a parallel shim.
     here / "libthreading_shim/libthreading_shim.cpp",
     here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp",
 ]
-sources.extend(here / f"upstream/AK/{name}.cpp" for name in [
+sources.extend(here / f"ladybird/AK/{name}.cpp" for name in [
     "Error", "kmalloc", "String", "StringBase", "StringBuilder", "ByteString",
     "ByteStringImpl", "StringView", "StringUtils", "Utf8View", "Utf16String",
     "Utf16StringData", "Utf16View", "Utf16StringBuilder", "Utf16FlyString",
     "Format", "LexicalPath", "ThreadID", "Time", "StringConversions",
 ])
-sources.extend([here / "upstream/zmij/zmij.cc", here / "upstream/simdutf/simdutf.cpp"])
+sources.extend([here / "third-party/zmij/zmij.cc", here / "third-party/simdutf/simdutf.cpp"])
 compiled = []
 for i, filename in enumerate(sources):
     obj = objects / f"{i}-{filename.name}.o"
