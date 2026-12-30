@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Verify actual selected source bytes in a single pass over the pinned tarball.
 
-The caller verifies the exact committed gitlink and Git-object archive
-before extraction and before this comparison. Only explicit, checked visibility, mechanical lint and native replay adaptations are normalized.
+The caller generates the archive from the verified gitlink commit before extraction and comparison. Only explicit, checked visibility, mechanical lint and native replay adaptations are normalized.
 """
 import argparse
 import io
@@ -11,6 +10,8 @@ from pathlib import Path
 import tarfile
 from replay_overlays import OVERLAYS
 from source_pin import checked_source
+from css_overlays import transform as css_transform, verify_foldhash
+from selector_overlays import DIGESTS, ROOT, verify as verify_selector, self_test as selector_self_test
 
 
 def expected_files():
@@ -60,20 +61,43 @@ def expected_files():
     )
     paths[comp + "visual_context/world_transforms.rs"] = (b"fn raster_inputs(",)
     paths[comp + "visual_context/transforms_in_motion.rs"] = (b"fn largest_axis_scale(",)
+    # Every original parser source and manifest is verified by the complete
+    # prefix below. These original JSON/TXT/C++ inputs drive its generator.
+    for name in (
+        "Descriptors.json", "Enums.json", "EnvironmentVariables.json",
+        "Keywords.json", "LogicalPropertyGroups.json", "MathFunctions.json",
+        "MediaFeatures.json", "Properties.json", "PseudoElementPropertyGroups.txt",
+        "PseudoElements.json", "TransformFunctions.json", "Units.json",
+    ):
+        paths["Libraries/LibWeb/CSS/" + name] = ()
+    paths["Libraries/LibGfx/Color.cpp"] = ()
+    paths["Libraries/LibWebCommon/Rust/src/mime_sniff/mod.rs"] = ()
+    paths["Libraries/LibURL/Rust/src/url/blob_url_entry.rs"] = ()
+    for name in DIGESTS:
+        paths[str(ROOT / name)] = ()
     return paths
 
 
-def verify_sources(archive, prefix, source, expected):
+def verify_sources(archive, prefix, source, expected, whole_prefixes=()):
     wanted = {prefix + "/" + relative: (relative, rules) for relative, rules in expected.items()}
     seen = set()
+    whole_seen = set()
     with tarfile.open(archive, mode="r|gz") as members:
         for member in members:
-            if member.name not in wanted:
+            relative = member.name.removeprefix(prefix + "/")
+            whole = relative != member.name and any(
+                relative.startswith(directory + "/") for directory in whole_prefixes
+            )
+            if member.name not in wanted and not whole:
+                continue
+            if whole and member.isdir():
                 continue
             if member.name in seen or not member.isfile():
                 raise ValueError(f"duplicate or nonregular pinned archive member: {member.name}")
             seen.add(member.name)
-            relative, rules = wanted[member.name]
+            if whole:
+                whole_seen.add(relative)
+            relative, rules = wanted.get(member.name, (relative, ()))
             with members.extractfile(member) as stream:
                 original = stream.read()
             for declaration in rules:
@@ -94,11 +118,20 @@ def verify_sources(archive, prefix, source, expected):
                     original = original.replace(old, new)
             if relative in OVERLAYS:
                 original = OVERLAYS[relative](original)
+            original = css_transform(relative, original)
             if (source / relative).read_bytes() != original:
                 raise ValueError(f"pinned source differs: {relative}")
     missing = sorted(wanted.keys() - seen)
     if missing:
         raise ValueError(f"missing pinned source members: {missing}")
+    actual_whole = {
+        str(p.relative_to(source))
+        for directory in whole_prefixes
+        for p in (source / directory).rglob("*")
+        if p.is_file()
+    }
+    if actual_whole != whole_seen:
+        raise ValueError("actual parser source file list differs from pinned archive")
     return len(seen)
 
 
@@ -149,12 +182,20 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("pin")
     parser.add_argument("source", type=Path)
+    parser.add_argument("--foldhash", required=True, type=Path)
     args = parser.parse_args()
     pin, _ = checked_source()
     if args.pin != pin:
         parser.error("archive pin differs from verified committed gitlink")
     self_test()
-    count = verify_sources(args.archive, "ladybird-" + args.pin, args.source, expected_files())
+    count = verify_sources(
+        args.archive, "ladybird-" + args.pin, args.source, expected_files(),
+        ("Libraries/LibWeb/CSS/Parser/Rust",),
+    )
+    verify_foldhash(args.source, args.foldhash)
+    selector_self_test(args.source)
+    verified_selector = verify_selector(args.source, args.source / "r9-mixed/src/css")
+    print(f"Verified {verified_selector} exact generated selector closure files")
     print(f"Verified {count} pinned upstream sources in one archive pass")
 
 

@@ -34,7 +34,11 @@ Supported in this slice:
   single OS thread. Shared-memory threads, Rust TLS destructor semantics and
   native thread creation are not provided.
 
-Missing: filesystem, networking, clock/time, environment variables beyond
+Monotonic `std::time::Instant` uses the native `#c/time` counter and checked
+duration arithmetic. Wall-clock `SystemTime::now` remains unsupported; boot-relative
+time must not be interpreted as UTC.
+
+Missing: filesystem, networking, wall clock, environment variables beyond
 argv, process spawning, full error mapping, unwinding/backtraces, shared-memory
 threads and complete `libc`/platform bindings. Native secure entropy now works
 when the bootloader provides a trusted seed (#174).

@@ -23,6 +23,8 @@ extern "C" bool r9_actual_replay_reject_fixture(u32*, size_t);
 extern "C" bool r9_skia_sksl_numeric_check();
 extern "C" bool r9_actual_harfbuzz_shape();
 extern "C" bool r9_actual_font_unpack();
+extern "C" int r9_css_parse_probe();
+extern "C" int r9_selector_match_probe();
 extern "C" bool r9_classic_font_client(u32*, size_t);
 extern "C" bool r9_fontsrv_png_check(u8 const*, size_t, u32 const*, size_t);
 extern "C" bool r9_actual_font_raster(u32*, size_t);
@@ -215,6 +217,17 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts("r9 actual LibGfx font containers: WOFF/WOFF2 decoded SFNT and bounded owned output ok");
     check_font_raster();
     check_classic_font_service();
+    auto css = r9_css_parse_probe();
+    expect(css == 0 || css == 1, "native CSS parser fixture");
+    puts(css == 1
+        ? "r9 actual CSS parser: typed properties, selector specificity and recovery ok"
+        : "r9 actual CSS parser: unseeded rejected before parsing");
+    auto selector = r9_selector_match_probe();
+    expect(selector == css, "native CSS selector fixture entropy and match result");
+    puts(selector == 1
+        ? "r9 actual selector evaluator: parsed DOM and CSS, ordinary matches and unsupported refusal ok"
+        : "r9 actual selector evaluator: unseeded rejected before parsing");
+
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

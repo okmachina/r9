@@ -1460,3 +1460,61 @@ shaping extension. The latter depends on the reviewed #299 authority and
 a full temporary allocation budget. RISC-V native user entry/syscalls
 remain tracked under #324; the portable protocol/codec itself cross-checks
 for all supported architectures.
+
+### Restricted native Rust CSS parser and clock (#316, #326)
+
+The real pinned LibWeb CSS parser crate and its original build.rs generate
+property metadata, enums, keyword, descriptor, unit and selector tables
+from the pinned source files. The native profile retains actual syntax,
+selector arena and declaration payloads but does not admit untrusted CSS,
+provide font-dependent style computation, select fonts, or adopt C++
+BlobURL authorities. Font palette syntax is retained; its conversion
+into live font-engine data and the platform font plugin are not compiled.
+An attempted font-dependent initial-metric resolution fails closed.
+The native BlobURL-entry type is uninhabited and rejects a non-null
+borrowed entry instead of leaking or fabricating one. MIME type parsing
+uses the actual LibWebCommon/LibHTTP data-only closure, not LibCore or
+another transport. The two AK string release entrypoints are small exact
+upstream C++ ownership calls, retained rather than reimplementing the
+existing C++ string ownership boundary.
+
+The CSS parser retention cache now has real Rust std Instant using the
+native #c/time counter/frequency; wall-clock SystemTime remains unsupported.
+Foldhash 0.2.0 is extracted from its original checksum-pinned Cargo registry
+archive (original license and all source files verified) with a narrowly
+scoped r9 global seed adapter reading genuine native secure entropy, not
+boot-relative time pretending to be UTC or predictable layout addresses.
+The upstream mixing algorithm is unchanged. Foldhash is not a security
+boundary or strong HashDoS defense: bounded resource admission and genuine
+font/URL/service authority are still required before arbitrary web content.
+
+The finite seeded guest fixture checks property ID/name, 127px typed length,
+exact RGBA color, invalid value and property rejection, actual selector
+specificity and the typed declaration block's important-vs-normal cascade
+precedence. The unseeded guest refuses to enter the parser before accessing
+hash/cache state. There is no layout, paint, document style integration or
+new visual output; all existing native guest glyph/bitmap/Skia screenshots
+remain required by the combined smoke. The eventual page screenshot must
+come from a genuine document-to-style-to-layout-to-display-list path.
+
+### Actual ordinary-selector evaluation over parsed DOM (#331)
+
+The native mixed process now exercises the genuine upstream generic
+SelectorEvaluator and component_matching implementation against the already
+reviewed HTML TreeHost and actual CSS parser. The evaluator and compiler
+modules are retained byte-for-byte; only exact declarations and attribute
+and positional helper ranges from the much larger style engine are
+extracted to avoid pulling in unneeded cache, projection and transport
+dependencies. Six original file hashes and the generated closure are
+verified, in addition to the pinned source verification.
+
+The bounded standards-mode HTML fixture asserts 39 match/non-match
+results on actual parsed elements (type/id/class/attribute, descendant,
+child and adjacent/following siblings, HTML case rules). Text/comment nodes
+are not elements. Unsupported dynamic, logical, positional, shadow and
+pseudo-element selectors are refused by a full selector preflight rather
+than fabricating state. Any accidental dynamic-state hook fails closed.
+Native unseeded entropy refusal is checked before entering the parser.
+This is not a full DOM, cascade engine, style calculation or layout; no
+new graphical output is asserted. Existing native guest captures
+remain required and the eventual actual webpage screenshot remains open.
