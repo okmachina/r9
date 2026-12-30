@@ -827,3 +827,57 @@ policy names (`allow-audio-and-video`/`block-audio`/
 the `u8` ordinals, and asserts unknown/empty/case-mismatched names
 yield no policy, in the aarch64 smoke. No media element, autoplay
 decision, HTML parser or rendering runs — see GAPS.md (#296).
+
+## LibCore EventLoop closure (#184)
+
+Eight more translation units from the okmachina/ladybird submodule
+at the pinned commit (`0c23a87c218d70221dbcd3380a990470c8609e74`),
+byte-identical, BSD-2-Clause with their upstream copyright headers
+intact, linked into akhello by `tools/ladybird/CMakeLists.txt`
+(no overlays; the submodule checkout is consumed as-is and
+verified by `source_pin.py` at build time):
+
+    AK/RWLockPOSIX.cpp                              (blob 788a01f0)
+    Libraries/LibCore/EventLoop.cpp                 (blob 95556ec6)
+    Libraries/LibCore/EventLoopImplementation.cpp   (blob 52cfde56)
+    Libraries/LibCore/EventLoopImplementationUnix.cpp (blob ef23431e)
+    Libraries/LibCore/ThreadEventQueue.cpp          (blob e4f55884)
+    Libraries/LibCore/EventReceiver.cpp             (blob f671007c)
+    Libraries/LibCore/Timer.cpp                     (blob b78b32ce)
+    Libraries/LibCore/Notifier.cpp                  (blob 694efe8a)
+
+Their header closure (EventLoop.h, EventLoopTimer.h, TimeoutSet.h,
+Notifier.h, Timer.h, Event.h, Promise.h, Platform/
+ScopedAutoreleasePool.h, AK HashMap/RWLock/Singleton/…) comes from
+the same submodule. What runs in the aarch64 guest proof, asserted
+in xtask in both seeded and unseeded lanes: single-shot and
+repeating `Core::Timer`s on the monotonic clock, a cancelled timer
+that never fires, a `Duration::max()` timer that saturates instead
+of overflowing, a 50-deep deferred-invocation chain serviced in
+bounded batches without starving a ready notifier, a Read
+`Core::Notifier` on a pipe telling data from EOF by reading, a
+worker thread posting through `WeakEventLoopReference` (waking the
+loop through its wake pipe) and producing the second pipe byte,
+and timer/notifier churn that reclaims its registrations.
+
+The substrate is the native waitread syscall, not POSIX poll
+theatre: `Core::System::poll` in `libcore_shim/libcore_shim.cpp`
+maps POLLIN onto waitread (pipes and /net data/listen files) with
+day-chunked monotonic deadlines, and `Core::System::pipe2` over
+the native pipe for the wake pipe, both over new r9-cabi
+primitives (`r9_waitread`, `r9_pipe`, `sched_yield` in
+`user/cabi/src/fd.rs`). `AK::RWLock` runs over a new
+`pthread_rwlock_*` C ABI in `user/cabi/src/pthread.rs` (state
+machine in `pthread_state.rs`, host-tested there). Hand-written
+and labelled shims: `libcore_shim/sys/select.h` (declarations
+only; upstream includes it but calls no select), `NSIG` in
+`libcore_shim/signal.h`, `cabi/include/sched.h`, and `perror` in
+the shim. Exact limits — POLLOUT, signals, process-exit handlers,
+pipe2 flag narrowing, did_fork — are in GAPS.md (#184).
+
+Translate-vs-vendor assessment (#311): vendored, because these
+are the pinned upstream TUs themselves and the slice's point is
+that genuine upstream EventLoop semantics run; translating them
+to Rust would fork the semantics the port must match. The r9-side
+substrate under them (poll mapping, rwlock, waitread/pipe
+primitives) is Rust where it is ours to write.

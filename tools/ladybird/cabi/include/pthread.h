@@ -73,6 +73,25 @@ typedef struct {
 } pthread_once_t;
 #define PTHREAD_ONCE_INIT { 0 }
 
+/* Read/write locks (#184, for AK::RWLock in the LibCore EventLoop
+ * closure): reader preference — a new reader may barge ahead of a
+ * waiting writer, so a writer can starve under a continuous
+ * reader stream. Process-private only; a recursive write, or a
+ * read by the writer, fails EDEADLK rather than deadlocking.
+ * 0x72397277 is the rwlock magic ("r9rw") pthread.rs checks. */
+#define PTHREAD_PROCESS_PRIVATE 0
+#define PTHREAD_PROCESS_SHARED 1
+typedef struct {
+    unsigned __magic;
+    unsigned __state;
+    unsigned long __owner;
+    unsigned __wait;
+    unsigned __pad;
+} pthread_rwlock_t;
+typedef struct {
+    int __pshared;
+} pthread_rwlockattr_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -120,6 +139,18 @@ int pthread_condattr_init(pthread_condattr_t*);
 int pthread_condattr_destroy(pthread_condattr_t*);
 int pthread_condattr_setclock(pthread_condattr_t*, clockid_t);
 int pthread_condattr_getclock(const pthread_condattr_t*, clockid_t*);
+
+int pthread_rwlock_init(pthread_rwlock_t*, const pthread_rwlockattr_t*);
+int pthread_rwlock_destroy(pthread_rwlock_t*);
+int pthread_rwlock_rdlock(pthread_rwlock_t*);
+int pthread_rwlock_tryrdlock(pthread_rwlock_t*);
+int pthread_rwlock_wrlock(pthread_rwlock_t*);
+int pthread_rwlock_trywrlock(pthread_rwlock_t*);
+int pthread_rwlock_unlock(pthread_rwlock_t*);
+int pthread_rwlockattr_init(pthread_rwlockattr_t*);
+int pthread_rwlockattr_destroy(pthread_rwlockattr_t*);
+int pthread_rwlockattr_setpshared(pthread_rwlockattr_t*, int);
+int pthread_rwlockattr_getpshared(const pthread_rwlockattr_t*, int*);
 #ifdef __cplusplus
 }
 #endif

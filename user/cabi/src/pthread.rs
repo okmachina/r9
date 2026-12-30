@@ -34,10 +34,11 @@
 //! stack / key values are retired.
 
 use crate::pthread_state::{
-    DetachOutcome, JoinOutcome, KEY_ACTIVE, KEY_FREE, ReapOutcome, STATE_CLAIMED, STATE_EXITED,
-    STATE_FREE, STATE_RUNNING, claim_free, claim_key_delete, claim_key_free, cond_wait_outcome,
-    detach_slot, join_claim, key_is_active, load_thread_name, publish_free, publish_key,
-    publish_running, reap_if_detached, store_thread_name,
+    DetachOutcome, JoinOutcome, KEY_ACTIVE, KEY_FREE, RWLOCK_WRITER, ReapOutcome, STATE_CLAIMED,
+    STATE_EXITED, STATE_FREE, STATE_RUNNING, claim_free, claim_key_delete, claim_key_free,
+    cond_wait_outcome, detach_slot, join_claim, key_is_active, load_thread_name, publish_free,
+    publish_key, publish_running, reap_if_detached, rwlock_release_read, rwlock_release_write,
+    rwlock_try_read, rwlock_try_write, store_thread_name,
 };
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
@@ -57,6 +58,7 @@ const ERANGE: c_int = 34;
 
 const MUTEX_MAGIC: u32 = 0x7239_6d78; // "r9mx"
 const COND_MAGIC: u32 = 0x7239_6376; // "r9cv"
+const RWLOCK_MAGIC: u32 = 0x7239_7277; // "r9rw"
 const TCB_MAGIC: u64 = 0x7239_7463_6200_0001; // "r9tcb" + version
 
 const MAX_THREADS: usize = 8;
@@ -1333,6 +1335,239 @@ unsafe extern "C" fn pthread_condattr_getclock(attr: *const CondAttr, clock: *mu
     }
     // SAFETY: caller supplied valid pointers.
     unsafe { *clock = (*attr).clock };
+    0
+}
+
+// --- Read/write locks -------------------------------------------------
+//
+// For AK::RWLock (RWLockPOSIX.cpp), which the pinned LibCore
+// EventLoop closure needs (#184): WeakEventLoopReference holds a
+// read lock across deferred_invoke while revoke takes the write
+// lock, and the Unix implementation's per-thread registry is
+// RWLock-guarded. The state word and its transitions live in
+// pthread_state.rs (host-tested there); blocking is the same
+// wordwait/wordwake pair as mutexes, on a sequence word bumped
+// by every release that could admit a waiter. Reader preference:
+// a new reader may barge ahead of a waiting writer, so a writer
+// can starve under a continuous reader stream — documented in
+// pthread.h, not hidden. The writer's identity is recorded so a
+// recursive write (or a read by the writer, which POSIX leaves
+// undefined) fails EDEADLK instead of deadlocking, and a writer
+// unlock by another thread fails EPERM; reader identity is not
+// tracked, so unlocking a read hold one does not own is the
+// caller's undefined behaviour, as with a NORMAL mutex.
+
+#[repr(C)]
+struct RwLock {
+    magic: u32,
+    state: AtomicU32,
+    owner: AtomicU64,
+    wait: AtomicU32,
+    pad: u32,
+}
+
+#[repr(C)]
+struct RwLockAttr {
+    pshared: c_int,
+}
+
+const PTHREAD_PROCESS_PRIVATE: c_int = 0;
+
+fn valid_rwlock(lock: *const RwLock) -> Option<&'static RwLock> {
+    // SAFETY: as valid_mutex.
+    let lock = unsafe { lock.as_ref() }?;
+    (lock.magic == RWLOCK_MAGIC).then_some(lock)
+}
+
+fn rwlock_wake_waiters(lock: &RwLock) {
+    lock.wait.fetch_add(1, Ordering::SeqCst);
+    wake_word(&lock.wait, u32::MAX);
+}
+
+/// # Safety
+/// `lock` is writable; `attr` is null or valid.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_init(lock: *mut RwLock, attr: *const RwLockAttr) -> c_int {
+    if lock.is_null() {
+        return EINVAL;
+    }
+    if !attr.is_null() {
+        // SAFETY: caller supplied valid attr.
+        if unsafe { (*attr).pshared } != PTHREAD_PROCESS_PRIVATE {
+            // No process-shared locks: threads share one address
+            // space, separate processes do not share this object.
+            return ENOSYS;
+        }
+    }
+    // SAFETY: caller supplied writable lock storage.
+    unsafe {
+        ptr::write(
+            lock,
+            RwLock {
+                magic: RWLOCK_MAGIC,
+                state: AtomicU32::new(0),
+                owner: AtomicU64::new(0),
+                wait: AtomicU32::new(0),
+                pad: 0,
+            },
+        );
+    }
+    0
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_destroy(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    if l.state.load(Ordering::SeqCst) != 0 {
+        return EBUSY;
+    }
+    // SAFETY: as above.
+    unsafe { (*lock).magic = 0 };
+    0
+}
+
+fn rwlock_read_inner(lock: &RwLock, try_only: bool) -> c_int {
+    if lock.state.load(Ordering::SeqCst) & RWLOCK_WRITER != 0
+        && lock.owner.load(Ordering::SeqCst) == self_id()
+    {
+        return if try_only { EBUSY } else { EDEADLK };
+    }
+    loop {
+        let seq = lock.wait.load(Ordering::SeqCst);
+        if rwlock_try_read(&lock.state) {
+            return 0;
+        }
+        if try_only {
+            return EBUSY;
+        }
+        wait_word(&lock.wait, seq, -1);
+    }
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_rdlock(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    rwlock_read_inner(l, false)
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_tryrdlock(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    rwlock_read_inner(l, true)
+}
+
+fn rwlock_write_inner(lock: &RwLock, try_only: bool) -> c_int {
+    let me = self_id();
+    loop {
+        let seq = lock.wait.load(Ordering::SeqCst);
+        if rwlock_try_write(&lock.state) {
+            lock.owner.store(me, Ordering::SeqCst);
+            return 0;
+        }
+        if lock.state.load(Ordering::SeqCst) & RWLOCK_WRITER != 0
+            && lock.owner.load(Ordering::SeqCst) == me
+        {
+            return if try_only { EBUSY } else { EDEADLK };
+        }
+        if try_only {
+            return EBUSY;
+        }
+        wait_word(&lock.wait, seq, -1);
+    }
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_wrlock(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    rwlock_write_inner(l, false)
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_trywrlock(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    rwlock_write_inner(l, true)
+}
+
+/// # Safety
+/// `lock` is a valid rwlock or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlock_unlock(lock: *mut RwLock) -> c_int {
+    let Some(l) = valid_rwlock(lock) else { return EINVAL };
+    if l.state.load(Ordering::SeqCst) & RWLOCK_WRITER != 0 {
+        if l.owner.load(Ordering::SeqCst) != self_id() {
+            return EPERM;
+        }
+        l.owner.store(0, Ordering::SeqCst);
+        if !rwlock_release_write(&l.state) {
+            return EPERM;
+        }
+        rwlock_wake_waiters(l);
+        return 0;
+    }
+    match rwlock_release_read(&l.state) {
+        // Last reader out admits a waiting writer.
+        Some(0) => {
+            rwlock_wake_waiters(l);
+            0
+        }
+        Some(_) => 0,
+        None => EPERM,
+    }
+}
+
+/// # Safety
+/// `attr` is writable or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlockattr_init(attr: *mut RwLockAttr) -> c_int {
+    if attr.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied writable attr.
+    unsafe { (*attr).pshared = PTHREAD_PROCESS_PRIVATE };
+    0
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlockattr_destroy(attr: *mut RwLockAttr) -> c_int {
+    if attr.is_null() { EINVAL } else { 0 }
+}
+
+/// # Safety
+/// `attr` is valid or null.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlockattr_setpshared(attr: *mut RwLockAttr, pshared: c_int) -> c_int {
+    if attr.is_null() || pshared != PTHREAD_PROCESS_PRIVATE {
+        return if attr.is_null() { EINVAL } else { ENOSYS };
+    }
+    // SAFETY: as above.
+    unsafe { (*attr).pshared = pshared };
+    0
+}
+
+/// # Safety
+/// `attr`/`pshared` are valid or null-checked here.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_rwlockattr_getpshared(
+    attr: *const RwLockAttr,
+    pshared: *mut c_int,
+) -> c_int {
+    if attr.is_null() || pshared.is_null() {
+        return EINVAL;
+    }
+    // SAFETY: caller supplied valid pointers.
+    unsafe { *pshared = (*attr).pshared };
     0
 }
 

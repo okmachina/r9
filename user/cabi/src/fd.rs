@@ -943,6 +943,15 @@ mod native {
         if libc::remove(unsafe { CStr::from_ptr(path) }) < 0 { fail_from_errstr(-1) } else { 0 }
     }
 
+    /// Yield the CPU (#184, for AK::Singleton's spin): Plan 9
+    /// sleep(0) yields instead of sleeping. Always succeeds;
+    /// there is no scheduling policy to honour or refuse.
+    #[unsafe(no_mangle)]
+    extern "C" fn sched_yield() -> c_int {
+        libc::sleep(0);
+        0
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn usleep(microseconds: c_uint) -> c_int {
         // Plan 9 sleep is millisecond-granular; round up so the
@@ -972,6 +981,50 @@ mod native {
         // SAFETY: caller contract above.
         let slice = unsafe { core::slice::from_raw_parts_mut(buf.cast::<u8>(), len) };
         if libc::secure_random(slice) { 0 } else { fail(ENOSYS, -1) }
+    }
+
+    /// Native read readiness for the LibCore EventLoop shim
+    /// (#184): the WAITREAD syscall itself, not a POSIX poll
+    /// emulation. Bit n of `mask` names descriptor n (the table
+    /// has 16 entries); `timeout_ms` 0 snapshots, -1 waits
+    /// indefinitely, a positive value is a monotonic deadline
+    /// that many milliseconds out. Returns the ready subset, 0
+    /// on timeout, or -1 with errno set (an unsupported device
+    /// in the mask is ENOSYS, a closed descriptor EBADF).
+    /// Readiness consumes nothing and includes EOF/error, which
+    /// the caller tells from data by reading.
+    #[unsafe(no_mangle)]
+    extern "C" fn r9_waitread(mask: u64, timeout_ms: i64) -> i64 {
+        let ready = libc::waitread(mask, timeout_ms);
+        if ready < 0 { fail_from_errstr(-1) } else { ready }
+    }
+
+    /// A native pipe for the LibCore EventLoop shim (#184):
+    /// Plan 9's pipe, both ends bidirectional channels, the
+    /// read end first. No POSIX pipe()/pipe2() is exported —
+    /// the shim's Core::System::pipe2 states which POSIX flags
+    /// r9 cannot honour — this is the native primitive under
+    /// it, as r9_secure_random is under AK::fill_with_random.
+    /// Writes both descriptors through the out pointers, 0 on
+    /// success, -1 with errno set.
+    ///
+    /// # Safety
+    /// Both pointers are writable ints.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn r9_pipe(read_fd: *mut c_int, write_fd: *mut c_int) -> c_int {
+        if read_fd.is_null() || write_fd.is_null() {
+            return fail(EINVAL, -1);
+        }
+        let mut fds = [-1; 2];
+        if libc::pipe(&mut fds) < 0 {
+            return fail_from_errstr(-1);
+        }
+        // SAFETY: caller contract above.
+        unsafe {
+            read_fd.write(fds[0]);
+            write_fd.write(fds[1]);
+        }
+        0
     }
 
     /// fcntl subset: F_GETFL reports the access mode plus

@@ -200,12 +200,8 @@ Pinned upstream `Core::File`, `Core::Handle` and
 `Core::ElapsedTimer` build and run in the aarch64 guest over
 r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
 
-- Event loop: `Core::EventLoop`/`EventLoopImplementationUnix`
-  (poll, Notifier, Timer, ThreadEventQueue, Promise) is not
-  vendored. `Core::System::poll` is declared (System.h) but not
-  linkable; the r9 mapping is waitread/helper procs (#151, #167),
-  and that slice is Dot's next piece (see #179's follow-up issue).
-  ElapsedTimer + `System::sleep_ms` are the timer pieces that run.
+- Event loop: closed by #184 (see the #184 update at the end of
+  this file for what runs and what still does not).
 - `LibCore/System.cpp` is not vendored; `libcore_shim.cpp`
   implements only the System subset File/Handle need (open,
   openat, close, read, write, lseek, ftruncate, stat, lstat,
@@ -217,7 +213,7 @@ r9-cabi's new Plan 9 fd surface. Exact gaps from that scoping:
   chmod/chown/fchown, link/symlink/readlink, mkdir/rmdir/chdir/
   getcwd/rename/unlink/utimensat/access/mkstemp at the System
   layer (cabi has unlink; File does not use the rest), waitpid,
-  resource limits, pipe2/socketpair, current_executable_path,
+  resource limits, socketpair, current_executable_path,
   hardware_concurrency, physical_memory_bytes, isatty,
   terminal_size, set_close_on_exec, is_socket.
 - POSIX fd semantics Plan 9 cannot honour, failing honestly and
@@ -1687,3 +1683,63 @@ preserves forked generations, and distinguishes identity/style/other
 writes. Single-thread fixture exercises the original ownership protocol;
 does not prove parallel layout passes, full arena or formatting context.
 No visual changes; existing screenshot suite is preserved.
+
+## Update (#184): pinned LibCore EventLoop over waitread
+
+Pinned upstream `Core::EventLoop`, `EventLoopImplementationUnix`,
+`ThreadEventQueue`, `EventReceiver`, `Timer` and `Notifier` build
+and run in the aarch64 guest (akhello, seeded and unseeded lanes),
+polling through `Core::System::poll` in libcore_shim over the
+native waitread syscall. Timers (single-shot, repeating,
+cancelled, `Duration::max()`), deferred invocation (including
+cross-thread through `WeakEventLoopReference`, waking the loop
+through its wake pipe), and Read notifiers on pipes are proven
+there, data told from EOF by reading. What does not work, exactly:
+
+- Write readiness: `System::poll` refuses POLLOUT ENOSYS before
+  waiting (r9 has no write-readiness primitive, and a helper proc
+  cannot probe writability without writing into the owner's
+  stream), so Write/HangUp/Error notifiers must not be
+  registered — upstream treats a poll error as fatal and the
+  loop aborts. HangUp/Error are also never reported distinctly
+  for Read notifiers: waitread readiness includes EOF/error and
+  is reported as POLLIN, told apart by reading, because telling
+  them apart in poll would mean consuming the owner's bytes.
+- Read notifiers only work on waitread-supported descriptors
+  (pipes, /net TCP/UDP data, TCP listen). A regular file, console,
+  mounted 9P file or write-only descriptor fails the whole poll
+  (ENOSYS/EBADF) and upstream aborts; those devices need their
+  own readiness contracts first. A closed descriptor is POLLNVAL
+  and excluded, as POSIX requires. The owner must read bounded
+  amounts after an activation: descriptors are blocking (there
+  is no nonblocking mode for pipes//net yet), so reading past
+  what is queued blocks the loop.
+- Signals: `EventLoop::register_signal` has no source — Plan 9
+  notes are not delivered to a user handler — so the shim's
+  `signal()` aborts with the reason rather than register a
+  handler that silently never fires (upstream ignores signal()'s
+  return). `register_process` is upstream's default
+  VERIFY_NOT_REACHED in the Unix manager; process-exit handlers
+  need a wait/await file contract, not a helper-proc poll.
+- `System::pipe2` accepts O_CLOEXEC|O_NONBLOCK but honours
+  neither: both ends are bidirectional Plan 9 pipe channels,
+  inherited across exec, and blocking. For the wake pipe that
+  is safe (read only after waitread reports a queued block; a
+  wake write blocks only after 32 KiB of undrained wakes, where
+  upstream would drop them EAGAIN), but a general pipe2 caller
+  must not rely on either flag yet. Other flags are EINVAL.
+- Fork: `EventLoopManagerUnix::did_fork` cannot complete —
+  dup2 of the close-on-exec wake pipe and fcntl F_SETFD are
+  ENOSYS in r9-cabi — so an event loop carried across a
+  fork-without-exec is unsupported; exec a fresh program (its
+  ThreadData and wake pipe are its own) instead.
+- `pthread_rwlock` (new, for AK::RWLock) is reader-preference:
+  a writer can starve under a continuous reader stream.
+  Process-shared locks are ENOSYS. A read lock by the writer, or
+  a recursive write, fails EDEADLK; unlocking a read hold one
+  does not own is undefined, as with a NORMAL mutex.
+- One event loop per thread, as upstream; per-thread ThreadData
+  (wake pipe, timer/notifier registry) lives for the thread's
+  lifetime, so its two descriptors are held until thread exit.
+  `quit()` from another thread still needs `wake()` beside it,
+  exactly as upstream.
