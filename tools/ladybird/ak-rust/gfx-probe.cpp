@@ -254,6 +254,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual layout column: unseeded rejected before parsing");
         puts("r9 actual layout shape writes: unseeded rejected before parsing");
         puts("r9 actual layout box generation: unseeded rejected before parsing");
+        puts("r9 actual retained surround style group: unseeded rejected before parsing");
     }
 
     int fd = r9_gfx_probe_open_fd();
