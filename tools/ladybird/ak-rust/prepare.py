@@ -54,7 +54,7 @@ probe = source / "r9-probe"
 (probe / "src").mkdir(parents=True, exist_ok=True)
 (probe / "src/main.rs").write_bytes((here / "probe.rs").read_bytes())
 (probe / "src/getrandom-r9.rs").write_bytes((here.parent.parent / "rust-std/getrandom-r9.rs").read_bytes())
-for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs", "animation-probe.rs", "visual-context-probe.rs"]:
+for name in ["unicode-identifier-r9.rs", "parser-probe.rs", "gc-probe.rs", "compress-probe.rs", "html-probe.rs", "html-tree-probe.rs", "css-probe.rs", "png-probe.rs", "gfx-geometry-probe.rs", "gfx-filter-probe.rs", "gfx-path-probe.rs", "gfx-process-state.rs", "display-list-probe.rs", "animation-probe.rs", "visual-context-probe.rs"]:
     (probe / "src" / name).write_bytes((here / name).read_bytes())
 parity = source / "r9-unicode-id-parity"
 (parity / "src").mkdir(parents=True, exist_ok=True)
@@ -195,6 +195,19 @@ assert body.count("Some(0x2F) | Some(0x3E) | None") == 2
 tokenizer.write_text(body.replace("Some(0x2F) | Some(0x3E) | None", "Some(0x2F | 0x3E) | None"))
 replace(tokenizer, "Some(0x78) | Some(0x58)", "Some(0x78 | 0x58)")
 replace(html / "src/token_dump.rs", "for attribute in attributes.iter() {", "for attribute in attributes {")
+# Tree construction (#317) is now driven in the guest. Its insertion
+# target redirection map keys only internal TreeNode identities, never
+# peer strings; std HashMap's RandomState correctly fails closed on an
+# unseeded r9 boot, so use the deterministic BTreeMap, as the visual
+# context overlay does with FastMap. Algorithms are unchanged.
+parser_rs = html / "src/parser.rs"
+replace(parser_rs, "use std::collections::HashMap;", "use std::collections::BTreeMap;")
+replace(parser_rs, "insertion_target_redirection_map: HashMap<TreeNode, RedirectedInsertionLocation>,",
+        "insertion_target_redirection_map: BTreeMap<TreeNode, RedirectedInsertionLocation>,")
+replace(parser_rs, "insertion_target_redirection_map: HashMap::new(),",
+        "insertion_target_redirection_map: BTreeMap::new(),")
+replace(parser_rs, "#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]\n#[repr(transparent)]\npub struct TreeNode",
+        "#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]\n#[repr(transparent)]\npub struct TreeNode")
 # CSS Syntax needs only the real WebCommon infra character helpers.
 # Keep the original default full module graph for other consumers while
 # CSS opts into the actual infra-only feature boundary. No IPC stubs,
