@@ -341,7 +341,8 @@ pub(crate) fn run_cascade_fixture() {
         pipeline::restricted_longhand::choose,
     };
     use libweb_css_parser::css::{
-        property_metadata::property_id_from_name, style_compute::px_length_unit,
+        property_metadata::property_id_from_name,
+        style_compute::{FfiFontMetrics, FfiLengthResolutionContext, absolutize_length},
         style_value::StyleValueData,
     };
     let parser = parse(&[
@@ -363,7 +364,7 @@ pub(crate) fn run_cascade_fixture() {
     };
     let width = property_id_from_name(b"width").unwrap();
     let context = ParseContext::default();
-    let compute = |id: &str, sources: &[(&str, CascadeOrigin, u64)]| {
+    let winner = |id: &str, sources: &[(&str, CascadeOrigin, u64)], property: u16| {
         let node = node_for(id);
         let sheets: Vec<_> = sources
             .iter()
@@ -377,10 +378,8 @@ pub(crate) fn run_cascade_fixture() {
             sheets.iter().zip(sources).enumerate()
         {
             for (rule_rank, &root) in sheet.roots.as_slice().iter().enumerate() {
-                let ParsedRulePayload::Style {
-                    selectors: Some(selectors),
-                    declaration_block,
-                } = &sheet.rules.as_slice()[root as usize].payload
+                let ParsedRulePayload::Style { selectors: Some(selectors), declaration_block } =
+                    &sheet.rules.as_slice()[root as usize].payload
                 else {
                     panic!("unsupported rule")
                 };
@@ -412,9 +411,28 @@ pub(crate) fn run_cascade_fixture() {
                 values.push(declarations.values());
             }
         }
-        choose(&blocks, width).map(|(block, index)| match &*values[block][index] {
-            StyleValueData::Length { value, unit } if *unit == px_length_unit() => *value,
+        choose(&blocks, property).map(|(block, index)| values[block][index].clone())
+    };
+    let compute_with = |id: &str,
+                        sources: &[(&str, CascadeOrigin, u64)],
+                        resolution: &FfiLengthResolutionContext| {
+        winner(id, sources, width).map(|value| match &*value {
+            StyleValueData::Length { value, unit } => {
+                let result = absolutize_length(*value, usize::from(*unit), resolution);
+                (
+                    result.handled,
+                    result.changed,
+                    result.resolved_viewport_relative_length,
+                    result.px,
+                )
+            }
             _ => panic!("unsupported winning value"),
+        })
+    };
+    let compute = |id: &str, sources: &[(&str, CascadeOrigin, u64)]| {
+        compute_with(id, sources, &FfiLengthResolutionContext::default()).map(|r| {
+            assert!(r.0);
+            r.3
         })
     };
     let basic = [(
@@ -424,17 +442,10 @@ pub(crate) fn run_cascade_fixture() {
     )];
     assert_eq!(compute("main", &basic), Some(31.0));
     assert_eq!(compute("other", &basic), Some(20.0));
-    let importance = [(
-        "#main {width:31px} p.note {width:42px!important}",
-        Author,
-        0,
-    )];
+    let importance = [("#main {width:31px} p.note {width:42px!important}", Author, 0)];
     assert_eq!(compute("main", &importance), Some(42.0));
     assert_eq!(
-        compute(
-            "main",
-            &[importance[0], ("p {width:51px!important}", User, 0)]
-        ),
+        compute("main", &[importance[0], ("p {width:51px!important}", User, 0)]),
         Some(51.0)
     );
     assert_eq!(
@@ -451,56 +462,134 @@ pub(crate) fn run_cascade_fixture() {
     assert_eq!(
         compute(
             "main",
-            &[
-                ("p {width:25px}", User, 0),
-                ("p {width:44px} #main {width:revert}", Author, 0)
-            ]
+            &[("p {width:25px}", User, 0), ("p {width:44px} #main {width:revert}", Author, 0)]
         ),
         Some(25.0)
     );
+    assert_eq!(compute("main", &[("p {width:44px} #main {width:revert}", Author, 0)]), None);
     assert_eq!(
-        compute(
-            "main",
-            &[("p {width:44px} #main {width:revert}", Author, 0)]
-        ),
-        None
-    );
-    assert_eq!(
-        compute(
-            "main",
-            &[
-                ("#main {width:19px}", Author, 1),
-                ("p {width:26px}", Author, 2)
-            ]
-        ),
+        compute("main", &[("#main {width:19px}", Author, 1), ("p {width:26px}", Author, 2)]),
         Some(26.0)
     );
     assert_eq!(
         compute(
             "main",
-            &[
-                ("p {width:19px!important}", Author, 1),
-                ("#main {width:26px!important}", Author, 2)
-            ]
+            &[("p {width:19px!important}", Author, 1), ("#main {width:26px!important}", Author, 2)]
         ),
         Some(19.0)
     );
     assert_eq!(
         compute(
             "main",
-            &[
-                ("p {width:19px}", Author, 1),
-                ("#main {width:revert-layer}", Author, 2)
-            ]
+            &[("p {width:19px}", Author, 1), ("#main {width:revert-layer}", Author, 2)]
         ),
         Some(19.0)
     );
     assert_eq!(
-        compute(
-            "main",
-            &[("p {width:13px} #main {width:revert-rule}", Author, 0)]
-        ),
+        compute("main", &[("p {width:13px} #main {width:revert-rule}", Author, 0)]),
         Some(13.0)
     );
+    // Actual typed winners feed Ladybird's original style_compute length
+    // resolver. Contexts are explicit fixture inputs, not a retained style
+    // group, computed font selection, layout box, or container query engine.
+    let metrics = FfiFontMetrics::new(20.0, [9.0, 14.0, 10.0], 24.0);
+    let root = FfiFontMetrics::new(16.0, [8.0, 12.0, 8.0], 19.0);
+    let resolution =
+        FfiLengthResolutionContext::new((800.0, 600.0), (metrics, false), (root, true), true);
+    let resolve = |css: &str, context: &FfiLengthResolutionContext| {
+        compute_with("main", &[(css, Author, 0)], context).unwrap()
+    };
+    for (css, expected) in [
+        ("p {width:2in}", (true, true, false, 192.0)),
+        ("p {width:3em} #main {width:2em}", (true, true, false, 40.0)),
+        ("p {width:2rem}", (true, true, true, 32.0)),
+        ("p {width:2ex}", (true, true, false, 18.0)),
+        ("p {width:2ch}", (true, true, false, 20.0)),
+        ("p {width:2lh}", (true, true, false, 48.0)),
+        ("p {width:10vw}", (true, true, true, 80.0)),
+        ("p {width:10vh}", (true, true, true, 60.0)),
+        ("p {width:10vi}", (true, true, true, 80.0)),
+        ("p {width:10vmin}", (true, true, true, 60.0)),
+        ("p {width:42px}", (true, false, false, 42.0)),
+        ("p {width:10cqw}", (false, false, false, 0.0)),
+    ] {
+        assert_eq!(resolve(css, &resolution), expected, "{css}");
+    }
+    let vertical =
+        FfiLengthResolutionContext { subject_inline_axis_is_horizontal: false, ..resolution };
+    assert_eq!(resolve("p {width:10vi}", &vertical), (true, true, true, 60.0));
+    let container = FfiLengthResolutionContext {
+        has_container_width_basis: true,
+        has_container_height_basis: true,
+        container_width_basis: 300.0,
+        container_height_basis: 200.0,
+        ..resolution
+    };
+    assert_eq!(resolve("p {width:10cqw}", &container), (true, true, false, 30.0));
+    assert_eq!(resolve("p {width:10cqmin}", &container), (true, true, false, 20.0));
+    let zoomed = FfiLengthResolutionContext { zoom: 2.0, ..resolution };
+    assert_eq!(resolve("p {width:42px}", &zoomed), (true, true, false, 84.0));
+    assert_eq!(resolve("p {width:10vw}", &zoomed), (true, true, true, 160.0));
+    // CSS math uses the same actual declared value and original upstream
+    // computed-value simplifier. Resolve a percentage only at a known
+    // containing-block basis, not at cascade/computation time.
+    use libweb_css_parser::css::calc::{
+        AbsolutizedCalculation, absolutize_calculation_value,
+        resolve_calculated_length_percentage_with_context,
+    };
+    let calc_winner = |css: &str| winner("main", &[(css, Author, 0)], width).unwrap();
+    let actual_calculated =
+        |css: &str, context: &FfiLengthResolutionContext, bases: &[(f64, f64)]| {
+            let value = calc_winner(css);
+            assert!(matches!(&*value, StyleValueData::Calculated(_)), "{css}");
+            let computed = absolutize_calculation_value(&value, context, None, &[])
+                .expect("actual upstream calculation");
+            for &(basis, expected) in bases {
+                let value = match &computed {
+                    AbsolutizedCalculation::Unchanged => &*value,
+                    AbsolutizedCalculation::Value(value) => value,
+                    AbsolutizedCalculation::Percentage(_) => {
+                        panic!("fixture requires mixed or dimensional value")
+                    }
+                };
+                let result = match value {
+                    StyleValueData::Length { value, unit } => {
+                        let resolved = absolutize_length(
+                            *value,
+                            usize::from(*unit),
+                            &FfiLengthResolutionContext::default(),
+                        );
+                        assert!(resolved.handled);
+                        Some(resolved.px)
+                    }
+                    StyleValueData::Calculated(_) => {
+                        resolve_calculated_length_percentage_with_context(value, basis, context)
+                    }
+                    _ => panic!("unsupported calculation result"),
+                };
+                assert_eq!(result, Some(expected), "{css} at {basis}");
+            }
+            computed
+        };
+    assert!(matches!(
+        actual_calculated("p {width:calc(2em + 3px)}", &resolution, &[(100.0, 43.0)]),
+        AbsolutizedCalculation::Value(StyleValueData::Length { .. })
+    ));
+    assert!(matches!(
+        actual_calculated(
+            "p {width:99px} #main {width:calc(50% - 2em)}",
+            &resolution,
+            &[(200.0, 60.0), (400.0, 160.0)]
+        ),
+        AbsolutizedCalculation::Value(StyleValueData::Calculated(_))
+    ));
+    actual_calculated("p {width:clamp(10px, 5vw, 80px)}", &resolution, &[(400.0, 40.0)]);
+    actual_calculated("p {width:min(100px, 25vw)}", &resolution, &[(400.0, 100.0)]);
+    actual_calculated("p {width:max(10px, calc(1em + 2px))}", &resolution, &[(400.0, 22.0)]);
+    let unresolved = calc_winner("p {width:calc(10cqw + 2px)}");
+    assert!(matches!(&*unresolved, StyleValueData::Calculated(_)));
+    assert!(absolutize_calculation_value(&unresolved, &resolution, None, &[]).is_none());
+    actual_calculated("p {width:calc(10cqw + 2px)}", &container, &[(400.0, 32.0)]);
+    assert!(winner("main", &[("p {width:calc(20px + 5s)}", Author, 0)], width).is_none());
     assert!(parser.finish().0 > 4);
 }
