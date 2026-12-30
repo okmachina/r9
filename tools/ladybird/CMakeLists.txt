@@ -337,6 +337,37 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunc
 add_custom_target(libweb_css_transform_functions DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/TransformFunctions.h)
 add_dependencies(akhello libweb_css_transform_functions)
+# LibWeb CSS PseudoClass generation (#290): upstream
+# generate_css_implementation() runs invoke_py_header_generator(
+# "PseudoClass.h", "generate_libweb_css_pseudo_class.py",
+# CSS/PseudoClasses.json, "CSS/PseudoClass.h", arguments
+# -j CSS/PseudoClasses.json). Same recorded step here with the
+# pinned generator + PseudoClasses.json vendored byte-identical
+# (upstream/README.md; the generator imports Meta/Utils/utils.py
+# title_casify, already vendored byte-identical by #235), into
+# generated/LibWeb/CSS/ — never checked in or hand-edited.
+# Header-only upstream: the generated header is the 72-entry
+# PseudoClass enum (75 JSON entries minus 3 legacy aliases the
+# generator skips, plus trailing __Count) with no includes and no
+# TU exists; the JSON argument/style-engine-state metadata is not
+# generated into C++ upstream. Last unclaimed CSS generator table:
+# Enums (#272) and PropertyID (#278) are Dot's, and DescriptorID's
+# generated header includes LibWeb/Forward.h and thus the generated
+# LibWeb/Bindings/Forward.h absent from the pinned tree. No CSS
+# parser/CSSOM/selector matching/style/layout — upstream/GAPS.md.
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h
+    COMMAND ${CMAKE_COMMAND} -E env PYTHONDONTWRITEBYTECODE=1
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_class.py
+        -j ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoClasses.json
+        -h ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/upstream/LibWeb/CSS/PseudoClasses.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Generators/generate_libweb_css_pseudo_class.py
+        ${CMAKE_CURRENT_SOURCE_DIR}/upstream/Meta/Utils/utils.py
+    VERBATIM)
+add_custom_target(libweb_css_pseudo_class DEPENDS
+    ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h)
+add_dependencies(akhello libweb_css_pseudo_class)
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.
