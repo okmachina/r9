@@ -16,6 +16,7 @@
 #define EINVAL 22
 #define EMFILE 24
 #define ENOSYS 38
+#define EDOM 33
 #define ERANGE 34
 #define EOVERFLOW 75
 /* #179, for LibCore: values are the usual Linux numbers; r9-cabi

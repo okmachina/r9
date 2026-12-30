@@ -683,3 +683,16 @@ The #286 regression additionally builds genuine top-level isolated groups
 with distinct content/mask streams: 511 and 512 groups validate (1022/1024
 pending streams), 513 are rejected by the specific pending-stream budget
 before the 4096-command, 256 KiB tape or 64 KiB run limits.
+
+#### Actual native Skia raster fixture (#285)
+
+The stdgfx probe also builds the pinned upstream SkRasterPipeline and
+its real native CPU stage/allocator/skcms closure using the isolated
+genuine libc++ header profile in build-skia.py (no host binary
+libraries). It verifies solid rectangles and source-over on an odd-width
+127×61 padded buffer, wraps that guest memory in the original Bitmap,
+encodes it through PNGWriter, independently decodes every pixel in the
+guest, and emits the PNG as `skia-raster`. Both native std QEMU lanes
+must produce the screenshot and all existing baseline PNGs. The exact
+PR Artifacts report carries the actual three captures per lane; this is
+not a browser page or a claim the full Skia CPU library runs.

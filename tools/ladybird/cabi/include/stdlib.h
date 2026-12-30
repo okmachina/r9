@@ -16,6 +16,13 @@ void* aligned_alloc(size_t, size_t);
  * tools/ladybird/ak_shim.cpp over aligned_alloc, not in the archive. */
 int posix_memalign(void**, size_t, size_t);
 void free(void*);
+/* ISO C division result objects, backed by the native C ABI. */
+typedef struct { int quot, rem; } div_t;
+typedef struct { long quot, rem; } ldiv_t;
+typedef struct { long long quot, rem; } lldiv_t;
+div_t div(int, int);
+ldiv_t ldiv(long, long);
+lldiv_t lldiv(long long, long long);
 /* #239, for LibGfx/Bitmap.cpp diff(): C abs family. */
 int abs(int);
 long labs(long);

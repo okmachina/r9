@@ -3,7 +3,7 @@
 //! (memcpy, memmove, memset, memcmp) come from Rust compiler-builtins.
 
 use core::alloc::Layout;
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_longlong, c_void};
 use core::ptr;
 use core::ptr::NonNull;
 use core::slice;
@@ -15,6 +15,7 @@ pub(super) const EINVAL: c_int = 22;
 pub(super) const EMFILE: c_int = 24;
 pub(super) const ENOSYS: c_int = 38;
 pub(super) const EFBIG: c_int = 27;
+pub(super) const EDOM: c_int = 33;
 pub(super) const EOVERFLOW: c_int = 75;
 
 // r9 has processes, but no supported C thread/TLS ABI. This storage and
@@ -126,6 +127,7 @@ extern "C" fn strerror(error: c_int) -> *mut c_char {
         EMFILE => c"Too many open files",
         ENOSYS => c"Function not implemented",
         EFBIG => c"File too large",
+        EDOM => c"Domain error",
         EOVERFLOW => c"Value too large",
         _ => c"Unknown error",
     };
@@ -248,6 +250,63 @@ extern "C" fn labs(x: c_long) -> c_long {
 #[unsafe(no_mangle)]
 extern "C" fn llabs(x: i64) -> i64 {
     x.wrapping_abs()
+}
+
+// C quotient/remainder ABI: both results follow truncation toward zero.
+// C leaves division by zero and an unrepresentable quotient undefined;
+// this restricted native runtime terminates rather than panicking.
+macro_rules! integer_division {
+    ($ty:ty, $result:ident, $name:ident) => {
+        #[repr(C)]
+        struct $result {
+            quot: $ty,
+            rem: $ty,
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $name(numer: $ty, denom: $ty) -> $result {
+            match numer.checked_div(denom) {
+                Some(quot) => $result { quot, rem: numer % denom },
+                None => abort(),
+            }
+        }
+    };
+}
+integer_division!(c_int, DivResult, div);
+integer_division!(c_long, LongDivResult, ldiv);
+integer_division!(c_longlong, LongLongDivResult, lldiv);
+
+#[unsafe(no_mangle)]
+extern "C" fn fma(x: f64, y: f64, z: f64) -> f64 {
+    libc::fma(x, y, z)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fmaf(x: f32, y: f32, z: f32) -> f32 {
+    libc::fmaf(x, y, z)
+}
+
+// Native r9 has the default round-to-nearest/even mode only (no fenv).
+// Return LONG_MIN for non-representable values, and set EDOM rather than
+// casting with Rust's saturation (which would silently return another value).
+fn checked_long_round(rounded: f64) -> c_long {
+    let lower = c_long::MIN as f64;
+    let upper = -lower;
+    if rounded >= lower && rounded < upper {
+        rounded as c_long
+    } else {
+        set_errno(EDOM);
+        c_long::MIN
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn lrint(x: f64) -> c_long {
+    checked_long_round(libc::rint(x))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn lrintf(x: f32) -> c_long {
+    checked_long_round(f64::from(libc::rintf(x)))
 }
 
 #[unsafe(no_mangle)]

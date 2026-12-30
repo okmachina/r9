@@ -87,6 +87,46 @@ unsafe extern "C" fn r9_png_check_readback(bytes: *const u8, length: usize) -> b
     frame.buffer_size() == expected.len() && decoded == expected && reader.finish().is_ok()
 }
 
+// Independent decode of the actual native pinned Skia output, without
+// comparing against a second call to the rasterizer.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn r9_skia_png_check_readback(bytes: *const u8, length: usize) -> bool {
+    use std::io::Cursor;
+    if bytes.is_null() || length > 4096 {
+        return false;
+    }
+    // SAFETY: C++ lends its live ByteBuffer synchronously.
+    let bytes = unsafe { ak::slice_from_raw_parts(bytes, length) };
+    let Ok(mut reader) = png::Decoder::new(Cursor::new(bytes)).read_info() else {
+        return false;
+    };
+    let info = reader.info();
+    if (info.width, info.height, info.color_type, info.bit_depth)
+        != (127, 61, png::ColorType::Rgba, png::BitDepth::Eight)
+    {
+        return false;
+    }
+    let mut decoded = vec![0; 127 * 61 * 4];
+    let Ok(frame) = reader.next_frame(&mut decoded) else {
+        return false;
+    };
+    if frame.buffer_size() != decoded.len() || reader.finish().is_err() {
+        return false;
+    }
+    decoded.as_chunks::<4>().0.iter().enumerate().all(|(index, pixel)| {
+        let (x, y) = (index % 127, index / 127);
+        let red = (7..86).contains(&x) && (8..45).contains(&y);
+        let green = (53..114).contains(&x) && (23..54).contains(&y);
+        *pixel
+            == match (red, green) {
+                (false, false) => [0, 0, 255, 255],
+                (true, false) => [255, 0, 0, 255],
+                (true, true) => [127, 128, 0, 255],
+                (false, true) => [0, 128, 127, 255],
+            }
+    })
+}
+
 // Native descriptor for testing the mixed C ABI close adapter. Opening
 // through Rust and closing through C must use the same kernel fd table.
 #[unsafe(no_mangle)]

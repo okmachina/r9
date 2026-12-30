@@ -8,6 +8,12 @@
  * absent, not stubbed. */
 #ifndef R9_CABI_MATH_H
 #define R9_CABI_MATH_H
+/* Match the native fpclassify macro below; libc++ requires these names. */
+#define FP_NAN 0
+#define FP_INFINITE 1
+#define FP_NORMAL 2
+#define FP_SUBNORMAL 3
+#define FP_ZERO 4
 #define NAN (__builtin_nanf(""))
 #define INFINITY (__builtin_inff())
 #define HUGE_VAL (__builtin_inf())
@@ -89,6 +95,11 @@ double nearbyint(double);
 float nearbyintf(float);
 double fabs(double);
 float fabsf(float);
+double fma(double, double, double);
+float fmaf(float, float, float);
+/* Default round-to-nearest/even; invalid result returns LONG_MIN, EDOM. */
+long lrint(double);
+long lrintf(float);
 double fmod(double, double);
 float fmodf(float, float);
 double remainder(double, double);

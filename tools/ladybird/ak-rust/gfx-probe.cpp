@@ -11,6 +11,8 @@
 
 extern "C" bool r9_png_check_readback(u8 const*, size_t);
 extern "C" int r9_gfx_probe_open_fd();
+extern "C" bool r9_skia_raster_render(u32*, size_t);
+extern "C" bool r9_skia_png_check_readback(u8 const*, size_t);
 
 static void expect(bool test, char const* message)
 {
@@ -19,6 +21,42 @@ static void expect(bool test, char const* message)
         fputc('\n', stderr);
         abort();
     }
+}
+
+// Send only the actual upstream PNGWriter output; the independent Rust
+// decoder validates every pixel in the guest before the CI capture.
+static void emit_png(char const* capture_name, u8 const* data, size_t size)
+{
+    expect(size <= 4096, "PNG screenshot bound");
+    fputs("r9 guest-png ", stdout);
+    fputs(capture_name, stdout);
+    fputc(' ', stdout);
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < size; ++i) {
+        auto byte = data[i];
+        fputc(hex[byte >> 4], stdout);
+        fputc(hex[byte & 15], stdout);
+    }
+    fputc('\n', stdout);
+}
+
+static void check_skia()
+{
+    constexpr int width = 127, height = 61, stride = 131;
+    alignas(64) static u32 pixels[stride * height];
+    expect(!r9_skia_raster_render(nullptr, stride * height), "Skia null buffer rejection");
+    expect(!r9_skia_raster_render(pixels, stride * height - 1), "Skia short buffer rejection");
+    expect(r9_skia_raster_render(pixels, stride * height), "actual Skia CPU fill/blend/padding readback");
+    auto bitmap = Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888,
+        Gfx::AlphaType::Premultiplied, { width, height }, stride * sizeof(u32),
+        reinterpret_cast<u8*>(pixels));
+    expect(!bitmap.is_error(), "Skia raster Bitmap wrapping");
+    Gfx::PNGWriterOptions options;
+    auto png = Gfx::PNGWriter::encode(*bitmap.value(), options);
+    expect(!png.is_error(), "Skia raster PNG encoding");
+    expect(r9_skia_png_check_readback(png.value().data(), png.value().size()), "Skia PNG independent pixel decode");
+    emit_png("skia-raster", png.value().data(), png.value().size());
+    puts("r9 actual Skia CPU raster: native solid fill, source-over, odd-width tail, padding and PNG readback ok");
 }
 
 static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompression compression, char const* capture_name, u8* bytes)
@@ -34,18 +72,7 @@ static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompre
     auto png = Gfx::PNGWriter::encode(*bitmap.value(), options);
     expect(!png.is_error(), "PNGWriter encoding");
     expect(r9_png_check_readback(png.value().data(), png.value().size()), "PNGWriter pixel/metadata readback");
-    // Emit the actual verified PNG bytes on the diagnostic serial console.
-    // The host only decodes these bytes to an artifact; it never draws pixels.
-    expect(png.value().size() <= 4096, "PNG screenshot bound");
-    fputs("r9 guest-png ", stdout);
-    fputs(capture_name, stdout);
-    fputc(' ', stdout);
-    constexpr char hex[] = "0123456789abcdef";
-    for (auto byte : png.value().bytes()) {
-        fputc(hex[byte >> 4], stdout);
-        fputc(hex[byte & 15], stdout);
-    }
-    fputc('\n', stdout);
+    emit_png(capture_name, png.value().data(), png.value().size());
 }
 
 // Actual generated in-process path ABI: independent little-endian v1
@@ -74,6 +101,7 @@ static void check_path()
 extern "C" int r9_mixed_main(int, char const* const*)
 {
     check_path();
+    check_skia();
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

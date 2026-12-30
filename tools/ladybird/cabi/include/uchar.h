@@ -4,4 +4,12 @@
  * them to uint16_t/uint32_t. No C11 conversion functions yet. */
 #ifndef R9_CABI_UCHAR_H
 #define R9_CABI_UCHAR_H
+#include <stdint.h>
+/* UTF-8 conversion state type required by real libc++'s char_traits/fpos.
+ * Zero initializes the initial state; conversion routines remain absent. */
+typedef struct {
+    uint32_t codepoint;
+    uint8_t remaining;
+    uint8_t total;
+} mbstate_t;
 #endif

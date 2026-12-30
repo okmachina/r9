@@ -1064,6 +1064,30 @@ extern "C" void main(int argc, const char* const* argv) {
           "memmove overlap");
     check(memmove(buffer, buffer + 1, 6) == buffer && memcmp(buffer, "abcabc", 6) == 0,
           "memmove reverse overlap");
+    // Genuine native C ABI calls; volatile inputs prevent constant folding.
+    volatile double dx = 1.0 + 0x1p-27, dy = 1.0 - 0x1p-27;
+    volatile float fx = 1.0f + 0x1p-13f, fy = 1.0f - 0x1p-13f;
+    check(fma(dx, dy, -1.0) == -0x1p-54 && fmaf(fx, fy, -1.0f) == -0x1p-26f,
+          "fma fused single rounding");
+    volatile double round_half = 2.5;
+    volatile float round_negative = -3.5f;
+    check(lrint(round_half) == 2 && lrintf(round_negative) == -4,
+          "lrint ties even");
+    errno = 0;
+    volatile double invalid_round = INFINITY;
+    check(lrint(invalid_round) == (-__LONG_MAX__ - 1) && errno == EDOM &&
+          strcmp(strerror(errno), "Domain error") == 0, "lrint invalid");
+    errno = 0;
+    volatile float invalid_float = NAN;
+    check(lrintf(invalid_float) == (-__LONG_MAX__ - 1) && errno == EDOM, "lrintf invalid");
+    volatile int dividend = -17, divisor = 5;
+    const div_t quotient = div(dividend, divisor);
+    const ldiv_t long_quotient = ldiv(dividend, -divisor);
+    const lldiv_t wide_quotient = lldiv(17, -divisor);
+    check(quotient.quot == -3 && quotient.rem == -2 &&
+          long_quotient.quot == 3 && long_quotient.rem == -2 &&
+          wide_quotient.quot == -3 && wide_quotient.rem == 2,
+          "native div/ldiv/lldiv quotient and remainder");
     check(sqrt(81.0) == 9.0 && isnan(sqrt(-1.0)), "sqrt");
     double integral = 0.0;
     check(modf(-3.25, &integral) == -0.25 && integral == -3.0, "modf");
