@@ -401,14 +401,19 @@ generate_export_header(libweb_mutation_type EXPORT_MACRO_NAME WEB_API
 # preferred-color-scheme name mapping; no CSSOM/preference plumbing.
 # CSS/SystemColor.cpp (#266) joins the same OBJECT library: canvas/
 # canvas_text/inactive_highlight/selection colours over vendored
-# LibGfx Color + PreferredColorScheme. PixelUnits.h (#266) is
+# LibGfx Color + PreferredColorScheme. HTML/AutoplayPolicy.cpp
+# (#296) joins it too: the smallest remaining LibWebCommon TU whose
+# closure (AK Optional/Types/Utf16View + generated Export.h) is
+# already native; name mapping only, no media/autoplay decision.
+# PixelUnits.h (#266) is
 # header-only in akhello (CSSPixels/DevicePixels arithmetic);
 # PixelUnits.cpp is vendored but not linked (LibIPC Encoder/Decoder
 # closure, see the PixelUnitsCodecs generation above). No layout,
 # style computation, painting or rendering runs yet.
 add_library(libwebcommon_preferred_color_scheme OBJECT
     ladybird/Libraries/LibWebCommon/CSS/PreferredColorScheme.cpp
-    ladybird/Libraries/LibWebCommon/CSS/SystemColor.cpp)
+    ladybird/Libraries/LibWebCommon/CSS/SystemColor.cpp
+    ladybird/Libraries/LibWebCommon/HTML/AutoplayPolicy.cpp)
 generate_export_header(libwebcommon_preferred_color_scheme
     EXPORT_MACRO_NAME WEBCOMMON_API
     EXPORT_FILE_NAME generated/LibWebCommon/Export.h)

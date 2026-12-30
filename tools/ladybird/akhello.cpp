@@ -86,6 +86,12 @@
 // style IDs only, no CSS parser, CSSOM or style computation yet.
 #include <LibCompositing/Forward.h>
 #include <LibWeb/CSS/StyleEngineIdentifiers.h>
+// LibWebCommon HTML AutoplayPolicy (#296): byte-identical vendored
+// AutoplayPolicy.h/.cpp TU, the smallest remaining LibWebCommon TU
+// whose closure (AK Optional/Types/Utf16View + generated
+// LibWebCommon/Export.h) is already native. Name mapping only; no
+// media element, autoplay decision or HTML parser consumes it yet.
+#include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWeb/CSS/StyleRecordID.h>
 #include <LibWebCommon/Forward.h>
 #include <LibGC/Cell.h>
@@ -1298,6 +1304,53 @@ extern "C" void main(int, char const* const*)
             "UniqueNodeID Increment/Comparison wrong");
     }
     print_line("akhello: LibWeb Forward-closure subset ok (StyleEngineIdentifiers/StyleRecordID, no DescriptorID/parser/CSSOM/layout)");
+    // LibWebCommon HTML AutoplayPolicy (#296): the real vendored TU
+    // round-trips all three policy names. Upstream matching is exact
+    // (no ASCII case folding, unlike PreferredColorScheme), so
+    // unknown, empty and case-mismatched names yield no policy.
+    // autoplay_policy_to_string on an out-of-range value is upstream
+    // VERIFY_NOT_REACHED (abort); not exercised. No media element,
+    // autoplay decision, HTML parser or rendering runs.
+    {
+        using Web::HTML::AutoplayPolicy;
+        static_assert(__is_same(__underlying_type(AutoplayPolicy), u8)
+            && static_cast<u8>(AutoplayPolicy::AllowAudioAndVideo) == 0
+            && static_cast<u8>(AutoplayPolicy::BlockAudio) == 1
+            && static_cast<u8>(AutoplayPolicy::BlockAudioAndVideo) == 2);
+        expect(Web::HTML::autoplay_policy_from_string(u"allow-audio-and-video"sv)
+                == AutoplayPolicy::AllowAudioAndVideo,
+            "AutoplayPolicy from_string allow-audio-and-video wrong");
+        expect(Web::HTML::autoplay_policy_from_string(u"block-audio"sv)
+                == AutoplayPolicy::BlockAudio,
+            "AutoplayPolicy from_string block-audio wrong");
+        expect(Web::HTML::autoplay_policy_from_string(u"block-audio-and-video"sv)
+                == AutoplayPolicy::BlockAudioAndVideo,
+            "AutoplayPolicy from_string block-audio-and-video wrong");
+        expect(Web::HTML::autoplay_policy_to_string(AutoplayPolicy::AllowAudioAndVideo)
+                == u"allow-audio-and-video"sv,
+            "AutoplayPolicy to_string AllowAudioAndVideo wrong");
+        expect(Web::HTML::autoplay_policy_to_string(AutoplayPolicy::BlockAudio)
+                == u"block-audio"sv,
+            "AutoplayPolicy to_string BlockAudio wrong");
+        expect(Web::HTML::autoplay_policy_to_string(AutoplayPolicy::BlockAudioAndVideo)
+                == u"block-audio-and-video"sv,
+            "AutoplayPolicy to_string BlockAudioAndVideo wrong");
+        // Round-trip through the real TU in both directions.
+        for (auto policy : { AutoplayPolicy::AllowAudioAndVideo,
+                 AutoplayPolicy::BlockAudio,
+                 AutoplayPolicy::BlockAudioAndVideo }) {
+            expect(Web::HTML::autoplay_policy_from_string(
+                       Web::HTML::autoplay_policy_to_string(policy))
+                    == policy,
+                "AutoplayPolicy round-trip wrong");
+        }
+        expect(!Web::HTML::autoplay_policy_from_string(u"allow"sv).has_value()
+                && !Web::HTML::autoplay_policy_from_string(u""sv).has_value()
+                && !Web::HTML::autoplay_policy_from_string(u"Block-Audio"sv).has_value()
+                && !Web::HTML::autoplay_policy_from_string(u"block-audio "sv).has_value(),
+            "AutoplayPolicy from_string accepted an unknown name");
+    }
+    print_line("akhello: LibWebCommon HTML AutoplayPolicy ok (real TU, no media/autoplay decision yet)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —

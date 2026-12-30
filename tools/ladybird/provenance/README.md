@@ -790,3 +790,25 @@ proof asserts the distinct-numeric style-ID behaviour
 comparison and casts) and forward-declared enum underlying types,
 in the aarch64 smoke. No CSS parser, CSSOM, style computation or
 layout runs — see GAPS.md (#293).
+
+## LibWebCommon HTML AutoplayPolicy TU (#296)
+
+Two more files from the okmachina/ladybird submodule at the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, verified by `cmp`
+against the pin tarball and by git blob hash against the pin:
+`01ea14f0` AutoplayPolicy.h, `54f1c6df` AutoplayPolicy.cpp),
+BSD-2-Clause with their upstream copyright headers intact:
+
+    Libraries/LibWebCommon/HTML/AutoplayPolicy.cpp
+    Libraries/LibWebCommon/HTML/AutoplayPolicy.h
+
+The TU joins the existing LibWebCommon OBJECT library in
+`tools/ladybird/CMakeLists.txt` (generated `LibWebCommon/Export.h`
+as in #228; closure AK Optional/Types/Utf16View, already native)
+and links into akhello. The guest proof round-trips all three
+policy names (`allow-audio-and-video`/`block-audio`/
+`block-audio-and-video`) through
+`autoplay_policy_from_string`/`autoplay_policy_to_string`, asserts
+the `u8` ordinals, and asserts unknown/empty/case-mismatched names
+yield no policy, in the aarch64 smoke. No media element, autoplay
+decision, HTML parser or rendering runs — see GAPS.md (#296).
