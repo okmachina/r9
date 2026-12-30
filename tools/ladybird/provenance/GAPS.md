@@ -1779,3 +1779,20 @@ input is admitted by the fixture; the upstream builder is retained, not
 replaced. This is a dependency of style-record/row publication, not
 a complete StyleGroups mirror, formatting context or a new visual output.
 Existing guest screenshot regressions remain unchanged.
+
+### Retained box group (#363)
+
+The real pinned `BoxValues`, `ComputedVerticalAlign`, `ComputedAspectRatio`,
+`ComputedContainIntrinsicSize`, the original initial constructor and
+`rust_build_box_group` run through original payload publication and ownership.
+Unlike SIZING/SURROUND, BOX has 21 trailing retained value slots at this pin.
+The projection of original GroupValueLayout slot assignment uses the original
+physical-alias mapping, group home, generated bit-field codes and exact
+typed/handle longhand membership; no other groups' offsets are fabricated.
+The upstream C++ full payload materializer is not staged: the trusted fixture
+supplies native cascaded display and column-width with all other values coming
+from the original initial constructor. It asserts inline-grid, a 42px column
+width, parent/default sharing, an independent clone, full slot allocation and
+retained trailing column-width value clone/release after source values drop.
+No full StyleGroups/NodeData, tree arena, formatting context or new visual
+output; existing guest screenshots remain required. No new IPC.
