@@ -857,24 +857,15 @@ pub(crate) fn run_cascade_fixture() {
         else {
             panic!("fixture expects computed length");
         };
-        use crate::css::computed_value_types::ComputedSize;
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
         let computed_width = RetainedStyleValueData::from_owned(value);
-        assert!(crate::css::sizing_profile::admitted(computed_width.data()));
-        let width = ComputedSize::from_data(&computed_width);
-        drop(computed_width);
-        assert!(width.is_length());
         let computed_height = RetainedStyleValueData::from_arc(property(id, b"height"));
-        assert!(crate::css::sizing_profile::admitted(computed_height.data()));
-        let height = ComputedSize::from_data(&computed_height);
-        drop(computed_height);
-        assert!(height.is_auto());
-        let size = run_default_sizing_algorithm(
-            Some(width.to_px(containing.width)),
-            None,
-            &natural,
-            default,
+        let width = crate::css::computed_values::group_layout_width(
+            computed_width,
+            computed_height,
+            containing.width,
         );
+        let size = run_default_sizing_algorithm(Some(width), None, &natural, default);
         assert_eq!(size, CssPixelSize::new(px(30), px(15)));
         let mode = keyword_to_writing_mode(typed_keyword(id, b"writing-mode"))
             .expect("supported canonical mode");
@@ -948,6 +939,14 @@ pub(crate) fn run_cascade_fixture() {
             let height = source(b"height");
             let min_height = source(b"min-height");
             let max_height = source(b"max-height");
+            crate::css::computed_values::verify_group_publication([
+                &width,
+                &min_width,
+                &max_width,
+                &height,
+                &min_height,
+                &max_height,
+            ]);
             let wanted_pointer = width.pointer();
             (
                 SizingValues {

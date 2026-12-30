@@ -245,6 +245,9 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts(cascade == 1
         ? "r9 actual retained CSS sizing: live cloned handles and lazy percentage/calc reads ok"
         : "r9 actual retained CSS sizing: unseeded rejected before parsing");
+    puts(cascade == 1
+        ? "r9 actual retained sizing group: upstream publication, sharing, clone and release ok"
+        : "r9 actual retained sizing group: unseeded rejected before parsing");
     if (cascade == 0) {
         puts("r9 actual CSS cascade paint: unseeded rejected before parsing");
         puts("r9 actual CSS layout primitives: unseeded rejected before parsing");

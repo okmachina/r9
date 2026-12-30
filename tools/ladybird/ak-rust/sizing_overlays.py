@@ -5,6 +5,7 @@ admits unresolved anchor, container, or font input.
 """
 from hashlib import sha256
 from pathlib import Path
+from sizing_group_overlays import select as select_group
 
 ROOT = Path("Libraries/LibWeb/Rust/src/css")
 DIGESTS = {
@@ -50,7 +51,7 @@ def select(source):
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
         Path("computed_value_types.rs"): types[:types.index("/// A computed flex-basis value.")].encode(),
-        Path("computed_values.rs"): values.encode(),
+        Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }
 

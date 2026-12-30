@@ -142,6 +142,15 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated sizing closure accepted")
         stage(root, out)
+        published_group = out / "computed_values.rs"
+        published_group.write_bytes(published_group.read_bytes() + b"\n")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated sizing group closure accepted")
+        stage(root, out)
         sizing_original = root / SIZING_ROOT / "computed_values.rs"
         original_data = sizing_original.read_bytes()
         sizing_original.write_bytes(original_data + b"\n")
