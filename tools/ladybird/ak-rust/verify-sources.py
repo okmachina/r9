@@ -2,13 +2,14 @@
 """Verify actual selected source bytes in a single pass over the pinned tarball.
 
 The caller verifies the archive SHA-256 before extraction and before this
-comparison. Only explicit, checked visibility-only changes are normalized.
+comparison. Only explicit, checked visibility and native replay adaptations are normalized.
 """
 import argparse
 import io
 import tempfile
 from pathlib import Path
 import tarfile
+from replay_overlays import OVERLAYS
 
 
 def expected_files():
@@ -20,6 +21,7 @@ def expected_files():
         "trigonometry.rs", "geometry.rs", "color.rs", "corner_radii.rs", "paint_enums.rs",
         "path/arcs.rs", "path/curves.rs", "path/geometry.rs", "path/hit_test.rs",
         "path/measure.rs", "path/stroke.rs", "path/ffi.rs", "path/svg_text.rs",
+        "bsp_tree.rs", "image_frame.rs",
     ):
         paths[gfx + "src/" + path] = ()
     for path in (
@@ -30,6 +32,12 @@ def expected_files():
         "animation_timing/playback.rs", "animation_timing/time_value.rs", "css_pixels.rs",
         "fast_hash.rs", "display_list/chunks.rs", "display_list/nested_records.rs",
         "display_list/record_fields.rs", "display_list/tape.rs",
+        "display_list/animated_transform_spaces.rs", "display_list/depth_sorted_plan.rs",
+        "display_list/effect_geometry.rs", "display_list/layers.rs", "display_list/placement.rs",
+        "display_list/plane_spaces.rs", "display_list/raster_caches.rs", "display_list/reach.rs",
+        "display_list/replay.rs", "display_list/storage.rs", "display_list/summary.rs",
+        "display_list/tile_keys.rs", "display_list/tiles.rs", "display_list/window_server_placement.rs",
+        "host/mod.rs", "host/replay.rs", "force_dark.rs",
     ):
         paths[comp + path] = ()
     paths[comp + "visual_animation.rs"] = (b"fn values_padded_with_zeros(",)
@@ -62,6 +70,8 @@ def verify_sources(archive, prefix, source, expected):
                 if original.count(old) != 1:
                     raise ValueError(f"unexpected pinned declaration in {relative}: {old!r}")
                 original = original.replace(old, new)
+            if relative in OVERLAYS:
+                original = OVERLAYS[relative](original)
             if (source / relative).read_bytes() != original:
                 raise ValueError(f"pinned source differs: {relative}")
     missing = sorted(wanted.keys() - seen)

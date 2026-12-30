@@ -907,6 +907,7 @@ name = "r9_ak_textcodec"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "libcompositing_rust",
  "libgc_rust",
  "libgfx_rust",
  "libhttp_rust",

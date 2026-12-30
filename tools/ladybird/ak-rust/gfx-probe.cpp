@@ -17,6 +17,8 @@ extern "C" bool r9_skia_executor_check();
 extern "C" void r9_skia_unsupported_runtime(u32);
 extern "C" bool r9_gfx_expect_c_abort(u32, void (*)(u32));
 extern "C" bool r9_skia_canvas_render(u32*, size_t);
+extern "C" bool r9_actual_replay_fixture(u32*, size_t);
+extern "C" bool r9_actual_replay_reject_fixture(u32*, size_t);
 extern "C" bool r9_skia_sksl_numeric_check();
 extern "C" void r9_skia_unsupported_format(u32);
 
@@ -84,6 +86,30 @@ static void check_canvas()
     puts("r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok");
 }
 
+static void check_replay()
+{
+    constexpr int width=127,height=61,stride=131;
+    alignas(64) static u32 pixels[stride*height];
+    for (auto& pixel : pixels)
+        pixel = 0xdeadbeefU;
+    expect(r9_actual_replay_reject_fixture(pixels, stride*height), "Replay rejects valid unsupported and malformed tape");
+    for (auto pixel : pixels)
+        expect(pixel == 0xdeadbeefU, "Rejected tape must not touch surface");
+    expect(!r9_actual_replay_fixture(nullptr, stride*height), "Replay null rejection");
+    expect(!r9_actual_replay_fixture(pixels, stride*height-1), "Replay short buffer rejection");
+    expect(r9_actual_replay_fixture(pixels, stride*height), "actual upstream replay readback");
+    auto bitmap=Gfx::Bitmap::create_wrapper(Gfx::BitmapFormat::RGBA8888,
+        Gfx::AlphaType::Premultiplied,{width,height},stride*sizeof(u32),
+        reinterpret_cast<u8*>(pixels));
+    expect(!bitmap.is_error(), "Replay bitmap wrapping");
+    Gfx::PNGWriterOptions options;
+    auto png=Gfx::PNGWriter::encode(*bitmap.value(),options);
+    expect(!png.is_error(), "Replay actual PNG encoding");
+    expect(r9_skia_png_check_readback(png.value().data(),png.value().size()), "Replay independent pixel decode");
+    emit_png("skia-replay",png.value().data(),png.value().size());
+    puts("r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok");
+}
+
 static void check(Gfx::BitmapFormat format, Gfx::AlphaType alpha, Gfx::PNGCompression compression, char const* capture_name, u8* bytes)
 {
     // The original Bitmap wrapper consumes 2 rows of 12 bytes with padding.
@@ -137,6 +163,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
         "unsupported SkSL formatter must fail closed");
     puts("r9 actual SkSL numeric: pinned classic-locale reference and bounded format failure ok");
     check_canvas();
+    check_replay();
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");
