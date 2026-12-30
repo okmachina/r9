@@ -1159,7 +1159,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 156] = [
+const SERVE_OUTPUT: [&str; 157] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1307,6 +1307,9 @@ const SERVE_OUTPUT: [&str; 156] = [
     // StyleRecordID distinct-numeric IDs; DescriptorID still blocked
     // on generated LibWeb/Bindings/Forward.h, no parser/CSSOM/layout.
     "akhello: LibWeb Forward-closure subset ok (StyleEngineIdentifiers/StyleRecordID, no DescriptorID/parser/CSSOM/layout)",
+    // LibWebCommon HTML AutoplayPolicy (#296): real submodule TU,
+    // name mapping only; no media element/autoplay decision yet.
+    "akhello: LibWebCommon HTML AutoplayPolicy ok (real TU, no media/autoplay decision yet)",
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).

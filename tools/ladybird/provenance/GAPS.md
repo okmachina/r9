@@ -1342,3 +1342,34 @@ types. Honest limits, nothing stubbed silently:
   generators, the cbindgen `*RustFFI.h` headers, and the IDL
   bindings. Data prerequisite with no visual output; screenshot
   evidence is not applicable.
+
+## LibWebCommon HTML AutoplayPolicy TU (#296)
+
+The smallest remaining real LibWebCommon TU whose closure is already
+native now links and runs in the aarch64 guest:
+`Libraries/LibWebCommon/HTML/AutoplayPolicy.{h,cpp}` from the okmachina/ladybird submodule at the pin
+(closure: AK Optional/Types/Utf16View plus the generated
+`LibWebCommon/Export.h`), in the existing LibWebCommon OBJECT
+library. The guest proof round-trips all three policy names through
+`autoplay_policy_from_string`/`autoplay_policy_to_string`, asserts
+the `u8` ordinals, and asserts unknown/empty/case-mismatched/
+trailing-space names yield no policy (upstream matching is exact,
+no ASCII case folding). Chosen ahead of the remaining
+LibWebCommon/CSS headers (PreferredContrast/PreferredMotion are
+bare enums; SizeWithAspectRatio is header-only over PixelUnits) and
+StyleSheetIdentifier, whose TU needs the LibIPC Encoder/Decoder
+closure that exists only in the stdipc lane. Honest limits, nothing
+stubbed silently:
+
+- Name mapping only: no media element, autoplay decision, HTML
+  parser, settings/preference plumbing or rendering consumes
+  `AutoplayPolicy` on r9 yet, so no page behaviour changes.
+- `autoplay_policy_to_string` on an out-of-range value is upstream
+  `VERIFY_NOT_REACHED` (abort); the guest proof does not exercise
+  the abort path.
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID
+  (#278, Dot)/DescriptorID (blocked on generated
+  `LibWeb/Bindings/Forward.h`) tables and their generators, the
+  cbindgen `*RustFFI.h` headers, and the IDL bindings. Data
+  prerequisite with no visual output; screenshot evidence is not
+  applicable.
