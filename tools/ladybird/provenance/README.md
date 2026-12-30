@@ -757,3 +757,36 @@ the alias skip and the `title_casify` of
 smoke. The JSON `argument`/`style-engine-state` metadata is not
 generated into C++ upstream. No CSS parser, CSSOM, selector
 matching, style computation or layout runs — see GAPS.md (#290).
+
+## LibWeb Forward-closure subset (#293)
+
+Four more files from the okmachina/ladybird submodule at the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, verified by `cmp`
+against the checksum-verified pin tarball; blob hashes `e3e85dab`
+LibWebCommon/Forward.h, `b6616118` LibCompositing/Forward.h,
+`93e0a982` StyleEngineIdentifiers.h, `b20d23ad` StyleRecordID.h),
+BSD-2-Clause with their upstream copyright headers intact:
+
+    Libraries/LibCompositing/Forward.h
+    Libraries/LibWeb/CSS/StyleEngineIdentifiers.h
+    Libraries/LibWeb/CSS/StyleRecordID.h
+    Libraries/LibWebCommon/Forward.h
+
+These are the compilable remainder of `LibWeb/Forward.h`'s include
+closure, which the generated `LibWeb/CSS/DescriptorID.h` includes
+(upstream `generate_css_implementation()` runs
+`invoke_py_generator("DescriptorID.cpp",
+"generate_libweb_css_descriptors.py", CSS/Descriptors.json,
+"CSS/DescriptorID.h", "CSS/DescriptorID.cpp", arguments -j
+CSS/Descriptors.json)`). DescriptorID itself is not generated and
+`LibWeb/Forward.h`/`Descriptors.json`/its generator are not
+used: `LibWeb/Forward.h` includes `LibWeb/Bindings/Forward.h`,
+which is generated IDL-bindings output absent from the pinned tree
+(see GAPS.md, #293). The four headers are header-only in akhello
+(closure: AK DistinctNumeric/Types, LibIPC/Forward.h and the
+generated LibWebCommon/Export.h, all already native) and the guest
+proof asserts the distinct-numeric style-ID behaviour
+(`style_node_is_text`, TreeScopeID/UniqueNodeID increment,
+comparison and casts) and forward-declared enum underlying types,
+in the aarch64 smoke. No CSS parser, CSSOM, style computation or
+layout runs — see GAPS.md (#293).
