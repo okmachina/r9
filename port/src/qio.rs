@@ -488,22 +488,21 @@ fn qbwrite_mode(q: &Queue, b: Block, nonblocking: bool) -> Result<usize, Error> 
         drop(b);
         return Err(err.into());
     }
-    // If nonblocking, don't queue over the limit.
-    if guard.len >= guard.limit && guard.noblock {
-        drop(guard);
-        if !nonblocking {
-            q.wlock.qunlock();
-        }
-        drop(b);
-        return Ok(n);
-    }
+    // Per-operation nonblocking refusal comes first: qnoblock's
+    // drop-and-report is only for blocking writers, so a full
+    // qnoblock queue still refuses an explicit nonblocking
+    // write with EWOULDBLOCK (#357 review).
     if nonblocking && guard.len >= guard.limit {
         drop(guard);
-        if !nonblocking {
-            q.wlock.qunlock();
-        }
         drop(b);
         return Err(EWOULDBLOCK.into());
+    }
+    // If nonblocking (qnoblock), don't queue over the limit.
+    if guard.len >= guard.limit && guard.noblock {
+        drop(guard);
+        q.wlock.qunlock();
+        drop(b);
+        return Ok(n);
     }
     // Queue the block.
     guard.len += b.alloc_len();
@@ -1177,6 +1176,14 @@ mod tests {
         qnoblock(&q, true);
         assert_eq!(qwrite(&q, b"12345678").unwrap(), 8);
         assert_eq!(qwrite(&q, b"more").unwrap(), 4, "dropped, but reported");
+        // But an explicit nonblocking write to the same full
+        // qnoblock queue is refused, not silently dropped:
+        // qnoblock only applies to blocking writers (#357 review).
+        assert_eq!(
+            qwrite_nonblocking(&q, b"more"),
+            Err(Error::Str(EWOULDBLOCK)),
+            "explicit nonblocking refusal beats qnoblock drop"
+        );
         assert_eq!(qlen(&q), 8, "only the first write is queued");
         let mut buf = [0u8; 8];
         assert_eq!(qread(&q, &mut buf).unwrap(), 8);
