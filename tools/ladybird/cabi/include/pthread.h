@@ -14,7 +14,11 @@
  * TLS surface), and the default cond clock CLOCK_REALTIME still
  * cannot be read (no RTC), so a default cond's timedwait returns
  * ENOSYS with the mutex held rather than ETIMEDOUT; MONOTONIC is
- * not substituted. C stdio streams are not yet thread-safe. */
+ * not substituted. C stdio streams and the atexit registry are
+ * not yet thread-safe, and exit/exec from a created thread exits
+ * or detaches only that thread's process (siblings keep running;
+ * its slot is not published, so joining it afterwards hangs) —
+ * use pthread_exit. */
 #ifndef R9_CABI_PTHREAD_H
 #define R9_CABI_PTHREAD_H
 #include <stddef.h>

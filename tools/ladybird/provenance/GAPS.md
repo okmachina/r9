@@ -574,7 +574,10 @@ limits, nothing stubbed silently:
   cond's timedwait still returns ENOSYS (CLOCK_REALTIME unreadable,
   no RTC; MONOTONIC not substituted); monotonic timedwait sleeps
   in the kernel now, no polling. C stdio streams and the fly-string
-  table are not yet thread-safe. Heap growth while threads live
+  table and atexit registry are not yet thread-safe; exit/exec
+  from a created thread affects only that thread's process and
+  does not publish its slot (joining it afterwards hangs) — use
+  pthread_exit. Heap growth while threads live
   fails EINUSE, so allocation-heavy thread work must pre-grow.
 - `ThreadPool.cpp` is not linked yet: its worker proof (and
   `ak_release_idle_thread_memory`/`ak_kmalloc_collect`) is a

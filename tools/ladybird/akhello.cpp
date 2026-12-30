@@ -1597,7 +1597,7 @@ extern "C" void main(int, char const* const*)
         thread->set_stack_size(8 * 1024 * 1024);
         auto started = thread->try_start();
         expect(!started.is_error(), "Thread try_start failed");
-        auto joined = thread->join();
+        auto joined = thread->join<intptr_t>();
         expect(!joined.is_error() && joined.value() == 7, "Thread join value wrong");
         expect(__atomic_load_n(&action_ran, __ATOMIC_SEQ_CST) == 1, "Thread action did not run");
 
