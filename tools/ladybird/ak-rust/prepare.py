@@ -2,6 +2,7 @@
 """Apply a small checked r9 overlay to a scratch copy of pinned upstream."""
 import pathlib
 import sys
+from replay_overlays import apply_replay_overlays
 
 source = pathlib.Path(sys.argv[1])
 native = pathlib.Path(sys.argv[2]).resolve()
@@ -377,7 +378,7 @@ original_lib = (gfx / "src/lib.rs").read_text()
 assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + ''.join(f'pub mod {name};\n' for name in ('color', 'corner_radii', 'filter', 'geometry', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry'))
+    + ''.join(f'pub mod {name};\n' for name in ('bsp_tree', 'color', 'corner_radii', 'filter', 'geometry', 'image_frame', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry'))
     + 'mod ipc;\n'
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
@@ -523,15 +524,9 @@ comp_original = comp_root.read_text()
 assert comp_original.count("pub mod display_list;") == 1
 comp_root.write_text(comp_original.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
-# Actual visual animation data and sampling. Preserve the complete
-# upstream visual_context/ffi_types.rs; expose only the real host re-export,
-# without the host implementation, generated FFI or any transport.
-host_root = compositing / "src/host/mod.rs"
-host_original = host_root.read_text()
-reexport = "pub use crate::visual_context::ffi_types::*;"
-assert host_original.count(reexport) == 1
-host_root.write_text(host_original.split("*/")[0] + "*/\n\n" + reexport + "\n")
+    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod force_dark;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
+# Use original upstream host/replay.rs and its real callback structs.
+# No transport implementation or generated service IPC is enabled.
 # The upstream scale helper is re-exported for the still-unused
 # placement module; keep the implementation unchanged, exposing it to
 # the native math fixture to prove the actual calculation.
@@ -576,17 +571,7 @@ replace(serialize, "        let structural_epoch = decoder.decode()?;",
             return Err(DecodeError::SizeTooLarge(decoder.remaining_bytes()));
         }
         let structural_epoch = decoder.decode()?;""")
-# This is the real pinned predicate used by visual animation targets,
-# extracted unchanged while placement/animated raster spaces are not built.
-animated = compositing / "src/display_list/animated_transform_spaces.rs"
-animated_original = animated.read_text()
-start_plane = "/// Whether every sample of a transform animation"
-end_plane = "/// Per spatial node of the tree"
-assert animated_original.count(start_plane) == 1 and animated_original.count(end_plane) == 1
-animated.write_text(animated_original.split("*/")[0] + "*/\n\n"
-    + "use crate::host::FfiVisualAnimationTransformOperationKind;\n"
-    + "use crate::visual_animation::{VisualAnimation, VisualAnimationTransformOperation, VisualAnimationValue};\n\n"
-    + animated_original[animated_original.index(start_plane):animated_original.index(end_plane)])
+# Keep original full animated_transform_spaces and placement with replay.
 # This upstream helper is used by the unported host descriptor FFI.
 # Expose the existing implementation to the native probe, rather than
 # suppressing unused-code warnings or inventing a replacement.
@@ -597,25 +582,15 @@ display_root = compositing / "src/display_list/mod.rs"
 display_original = display_root.read_text()
 assert display_original.count("pub mod validate;") == 1
 display_root.write_text(display_original.split("pub mod animated_transform_spaces;")[0] +
-    ''.join(f"pub mod {module};\n" for module in ("animated_transform_spaces", "builder", "chunks", "commands", "nested_records", "placement", "record_fields", "tape", "validate")) +
+    ''.join(f"pub mod {module};\n" for module in ("animated_transform_spaces", "builder", "chunks", "commands", "depth_sorted_plan",
+        "effect_geometry", "layers", "nested_records", "placement", "plane_spaces",
+        "raster_caches", "reach", "record_fields", "replay", "storage", "summary",
+        "tape", "tile_keys", "tiles", "validate", "window_server_placement")) +
     "pub use zerocopy::{Immutable, IntoBytes};\n")
-# The real builder uses only this original placement extent helper.
-# Extract precisely checked original bodies, not a stand-in placement
-# engine or fake visual context. The other placement modules stay absent.
-placement = compositing / "src/display_list/placement.rs"
-placement_source = placement.read_text()
-extent_start = "const LARGEST_DEVICE_PIXEL_RATIO_EXTENTS_COVER_PAGES_AT: f32"
-extent_end = "/// What the anchor of a space is"
-helper_start = "pub(crate) fn enclosing_int_rect_within_extent_limit(rect: FloatRect) -> IntRect {"
-helper_end = "// The space anchored at `anchor`"
-for boundary in (extent_start, extent_end, helper_start, helper_end):
-    assert placement_source.count(boundary) == 1, boundary
-placement.write_text(placement_source.split("//! Where the content")[0] +
-    "use libgfx_rust::{FloatRect, IntRect, enclosing_int_rect};\n" +
-    placement_source[placement_source.index(extent_start):placement_source.index(extent_end)] +
-    placement_source[placement_source.index(helper_start):placement_source.index(helper_end)] +
-    placement_source[placement_source.index("pub(crate) fn is_finite_rect("):
-                     placement_source.index("/// What the filters and clips of a list")])
+# Actual original placement, depth sorting, storage and replay. For
+# native r9 only, exclude the unported image transfer (not local ownership)
+# and adapt the internal raster cache's time/hasher to real AK primitives.
+apply_replay_overlays(source)
 # The record's glyph wire layout remains genuine; exclude only the
 # conversion from the unported shaped-text runtime, which is not needed
 # to build/validate a non-text tape.
@@ -696,8 +671,9 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes())
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
+(mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
 (mixed / "Cargo.toml").write_text(f'''[package]
 name = "r9_ak_textcodec"
 version = "0.1.0"
@@ -709,6 +685,7 @@ r9-cabi = {{ path = "{(native.parent / "cabi").as_posix()}" }}
 libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
+libcompositing_rust = {{ path = "../Libraries/LibCompositing/Rust" }}
 png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}

@@ -255,7 +255,7 @@ std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListLIFOThreadPool(int, int, bo
                   for name in graph["native_platform_sources"]]
         units += [(here / name, graph["common_defines"] + graph["skia_defines"])
                   for name in ("skia-raster-probe.cpp", "skia-executor-probe.cpp",
-                               "skia-sksl-numeric-probe.cpp", "skia-canvas-probe.cpp")]
+                               "skia-sksl-numeric-probe.cpp", "skia-canvas-probe.cpp", "skia-replay-canvas.cpp")]
 
         def compile_unit(item):
             i, (file, defines) = item
@@ -300,7 +300,7 @@ std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListLIFOThreadPool(int, int, bo
                        "skstd::to_string(", "SkSL::stod(", "SkSL::stoi(",
                        "r9_skia_sksl_numeric_check", "strtof", "strtod",
                        "SkSurfaces::WrapPixels(", "SkCanvas::drawRect(",
-                       "SkSurface::peekPixels(", "r9_skia_canvas_render", "vsnprintf", "vfprintf"):
+                       "SkSurface::peekPixels(", "r9_skia_canvas_render", "r9_cpu_canvas_finish", "vsnprintf", "vfprintf"):
             if symbol not in symbols:
                 raise ValueError(f"missing actual Skia symbol: {symbol}")
         tmp.replace(output)

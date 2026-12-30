@@ -1500,7 +1500,8 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 4] = ["bitmap-rgba", "bitmap-bgra", "skia-raster", "skia-canvas"];
+const GUEST_PNG_NAMES: [&str; 5] =
+    ["bitmap-rgba", "bitmap-bgra", "skia-raster", "skia-canvas", "skia-replay"];
 
 /// Read only the named guest captures emitted by stdgfx before exit.
 /// These are actual PNG bytes from the previously decoded and asserted
@@ -2073,6 +2074,13 @@ impl SmokeStep {
             )
         {
             Some("actual SkSL numeric guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",

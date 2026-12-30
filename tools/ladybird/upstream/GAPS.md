@@ -1176,8 +1176,8 @@ Ladybird Bitmap and PNGWriter with independent native Rust PNG decoding.
 The exact PR Artifacts report carries the actual captured PNGs.
 This is **native rendering primitives, not a rendered browser page**.
 Remaining work includes full admitted SkSL runtime effects, fonts,
-actual SkiaPainter replay and private JetStream 9P compositor/frame
-service. Do not present a mock or host-rendered frame as browser output.
+general SkiaPainter callbacks, actual page frames and private JetStream
+9P compositor/frame service. Bounded actual Rust replay is described below. Do not present a mock or host-rendered frame as browser output.
 
 ## Native LibCompositing visual context (#287)
 
@@ -1232,3 +1232,23 @@ limits, nothing stubbed silently:
   their generators, the cbindgen `*RustFFI.h` headers, and the IDL
   bindings. Data prerequisite with no visual output; screenshot
   evidence is not applicable.
+
+## Actual native LibCompositing replay (#313)
+
+The genuine upstream Rust replay and placement/storage/depth/effect
+geometry/raster-cache closure builds on the existing native visual
+context and tape validator. The first narrow Rust CPU ReplayPainter
+adapter drives the genuine Skia CPU canvas through native in-process
+C ABI calls, not new IPC. Actual builder records + validated tape and
+original replay_records perform normal solid rectangle fill, transform
+and rectangular clipping through SkCanvas. Unsupported valid records
+and malformed tape fail admission without touching the buffer;
+unexpected calls poison the frame. Readback checks actual Skia
+surface/padding and independent PNG decode; two genuine guest lanes
+publish `skia-replay` with existing baselines in the PR Artifacts tab.
+Native cache uses genuine AK monotonic clock and upstream deterministic
+maps for bounded internal numeric keys. Local image-frame types are
+original; external descriptor transfer is excluded, and the painter
+does not admit images, text, layers or filters. Full page layout,
+arbitrary display-list replay, native 9P frame resource/authority
+and interactive browser still outstanding.

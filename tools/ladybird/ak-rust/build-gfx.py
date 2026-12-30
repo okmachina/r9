@@ -79,7 +79,9 @@ for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_r
                "SkExecutor::GetDefault()", "SkSemaphore::try_wait()", "SkSL::stod(",
                "SkSL::stoi(", "skstd::to_string(", "r9_skia_sksl_numeric_check",
                "SkSurfaces::WrapPixels(", "SkCanvas::drawRect(", "SkSurface::peekPixels(",
-               "r9_skia_canvas_render", "vfprintf", "vsnprintf"):
+               "r9_skia_canvas_render", "r9_actual_replay_fixture", "r9_actual_replay_reject_fixture",
+               "libcompositing_rust::display_list::replay::play_record_resolving_frame_state",
+               "r9_cpu_canvas_finish", "vfprintf", "vsnprintf"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
