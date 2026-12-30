@@ -1539,3 +1539,31 @@ revert/revert-layer/revert-rule and absence of a winning value. This is
 the native longhand selection boundary, not computed style, layout or
 rendering. Existing guest screenshots remain required; this change
 adds no standalone visual output.
+
+### Native length computation from actual cascade winners (#336)
+
+The same restricted ordinary-rule host hands the selected typed Length
+declaration directly to the pinned LibWeb CSS parser's original
+`style_compute::absolutize_length` (no additional source overlay or
+substitute computation). Seventeen native assertions cover absolute
+and relative lengths, explicit font, viewport and container metrics,
+writing direction, zoom, changed and dependency flags, and unavailable
+container basis remaining unresolved. The native smoke checks a
+distinct completion marker, also checking entropy refusal.
+
+All contexts are explicit fixture inputs, not calculated from retained
+style records, real selected fonts or layout boxes. Inheritance and the complete
+computed-style/group pipeline remain outside this slice. No graphical output is asserted; existing actual
+guest screenshots are still mandatory.
+
+The calculation successor within #336 passes actual selected typed
+`Calculated` values through the pinned upstream
+`absolutize_calculation_value` and
+`resolve_calculated_length_percentage_with_context` functions, not a
+second arithmetic evaluator. The guest verifies collapse of mixed
+absolute/font lengths, preservation of a mixed percentage expression
+at computed-value time and different used results at two explicit box
+bases, min/max/clamp, container-context failure and success, and parser
+refusal of incompatible units. The percentage basis and font/viewport
+metrics are fixture inputs rather than layout-derived values. A
+distinct mandatory native smoke marker covers both entropy lanes.

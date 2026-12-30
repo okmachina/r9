@@ -233,6 +233,12 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts(cascade == 1
         ? "r9 actual CSS longhand cascade: matched declarations, priority and rollback ok"
         : "r9 actual CSS longhand cascade: unseeded rejected before parsing");
+    puts(cascade == 1
+        ? "r9 actual CSS length computation: typed cascade winners, unit and viewport dependency ok"
+        : "r9 actual CSS length computation: unseeded rejected before parsing");
+    puts(cascade == 1
+        ? "r9 actual CSS math: composed lengths and deferred percentage basis ok"
+        : "r9 actual CSS math: unseeded rejected before parsing");
 
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");

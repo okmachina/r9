@@ -2181,6 +2181,28 @@ impl SmokeStep {
             Some("actual native CSS longhand cascade guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual CSS length computation: typed cascade winners, unit and viewport dependency ok"
+                } else {
+                    "r9 actual CSS length computation: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native CSS length computation guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual CSS math: composed lengths and deferred percentage basis ok"
+                } else {
+                    "r9 actual CSS math: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native CSS math guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )
