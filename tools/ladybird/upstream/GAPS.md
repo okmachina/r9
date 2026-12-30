@@ -978,3 +978,19 @@ work bounds for downstream curve/stroke/raster operations,
 LibCompositing tape/validator/resource closure, real font/text,
 Skia and private JetStream 9P frame service remain open. No
 painted pixels or page rendering are claimed by this slice.
+
+### Actual LibCompositing tape data prerequisite (#274)
+
+The native scratch closure selects genuine upstream CSS pixels, fast
+hash, record/tape, builder, chunks, validator and nested data modules
+with the original extent helper. Only the explicit checked native
+data-admission overlay, crate feature boundary, and the unported
+shaped-text adapter removal differ. It uses the actual LibGfx Path
+and Filter native strict data paths, bounds input/run/record/pending
+work and validates nonempty serialized path spans. It does not link
+LibCore, host LibIPC transport, WebGL or the real compositor. No
+generic IPC bus, file descriptors or permission decisions via chunk
+hashes. Actual draw replay, complete peer resource/work admission
+including curve and stroke cost, visual contexts, Skia, fonts and
+native JetStream 9P presentation remain open. No rendered page or
+framebuffer proof is claimed by this data prerequisite.
