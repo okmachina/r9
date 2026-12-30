@@ -1614,3 +1614,23 @@ PR Artifacts adds css-layout-primitives, unseeded must decline.
 Natural dimensions and containing-block offsets are explicit fixture
 inputs, not image decoding, BFC placement, retained layout trees or
 full rendered page. No alternate IPC is introduced.
+
+
+### Retained computed sizing values (#344)
+
+The pinned upstream `ComputedSize`, `SizingValues`, handle retain/clone/drop
+and lazy inline/fallback length-percentage readers now execute over six
+actual typed cascade winners, after the original sheets and source values
+are dropped. Exact source digests and generated ranges are checked against
+the fork pin. A bounded fixture admission rejects unresolved anchor/relative
+and container inputs rather than supplying fake facts. Absolute lengths,
+percentages with and without inline storage, a computed deferred mixed
+calculation at two independently provided bases, fit-content and keyword
+forms exercise the original representation, equality and lifetime. The
+previous replaced-object layout fixture now reads its computed width and
+auto height through these retained values; its real guest PNG remains
+unchanged. No
+full group sharing/publication engine or LayoutNodeArena is implemented by
+this dependency. It is nonvisual; retained prior screenshots remain
+mandatory and the full rendered page still requires actual document
+layout and compositor integration.

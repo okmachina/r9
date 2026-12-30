@@ -12,6 +12,7 @@ import shutil
 import tempfile
 from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT, select as select_cascade
 from pathlib import Path
+from sizing_overlays import DIGESTS as SIZING_DIGESTS, ROOT as SIZING_ROOT, select as select_sizing
 
 ROOT = Path("Libraries/LibWeb/Rust/src/css/style")
 DIGESTS = {
@@ -75,6 +76,8 @@ pub(crate) mod component_matching;
     result = {Path("style") / k: v.encode() for k, v in files.items()}
     result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena,css_pixels};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
     result.update(select_cascade(source))
+    result.update(select_sizing(source))
+    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
     return result
 
 def stage(source, destination):
@@ -106,6 +109,10 @@ def self_test(source):
             path = root / CASCADE_ROOT / name
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / CASCADE_ROOT / name, path)
+        for name in SIZING_DIGESTS:
+            path = root / SIZING_ROOT / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / SIZING_ROOT / name, path)
         out = root / "closure"
         stage(root, out)
         verify(root, out)
@@ -126,6 +133,25 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated cascade closure accepted")
         stage(root, out)
+        generated = out / "computed_value_views.rs"
+        generated.write_bytes(generated.read_bytes() + b"\n")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated sizing closure accepted")
+        stage(root, out)
+        sizing_original = root / SIZING_ROOT / "computed_values.rs"
+        original_data = sizing_original.read_bytes()
+        sizing_original.write_bytes(original_data + b"\n")
+        try:
+            select(root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified upstream sizing accepted")
+        sizing_original.write_bytes(original_data)
         cascade_original = root / CASCADE_ROOT / "style/pipeline/cascade.rs"
         original_data = cascade_original.read_bytes()
         cascade_original.write_bytes(original_data + b"\n")

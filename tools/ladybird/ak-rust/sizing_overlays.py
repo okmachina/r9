@@ -1,0 +1,59 @@
+"""Exact pinned layout-side computed size representation and reader closure.
+
+This is not the group arena/publication engine. The restricted caller never
+admits unresolved anchor, container, or font input.
+"""
+from hashlib import sha256
+from pathlib import Path
+
+ROOT = Path("Libraries/LibWeb/Rust/src/css")
+DIGESTS = {
+    "computed_value_types.rs": "26a183cd40eed88af2c13e08a302b44cb5556ca5f467ecf1c2d9733db69bbf4a",
+    "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
+    "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
+}
+
+def select(source):
+    originals = {}
+    for name, digest in DIGESTS.items():
+        path = source / ROOT / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError(f"missing/nonregular computed sizing source: {path}")
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != digest:
+            raise ValueError(f"modified pinned computed sizing source: {path}")
+        originals[name] = data.decode()
+    def between(name, start, end):
+        text = originals[name]
+        a = text.index(start)
+        b = text.index(end, a + len(start))
+        return text[a:b]
+    types = originals["computed_value_types.rs"]
+    header = types.split("/// The computed forms", 1)[0]
+    ownership = "computed_values.rs"
+    values = (
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues};\n"
+        "use super::computed_value_views::InlineLengthPercentage;\n"
+        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData};\n"
+        "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
+        + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
+        + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
+        + between(ownership, "/// A handle to the calculated style value wrapping", "impl ComputedLengthPercentageOrAuto {")
+    )
+    views = (
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle};\n"
+        "use super::css_pixels::CssPixels;\n"
+        "use super::style_value::{CalculatedPayload, StyleValueData};\n"
+        "use std::ffi::c_void;\n\n"
+        + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "impl ComputedLengthPercentageOrAuto {")
+    )
+    return {
+        Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
+        Path("computed_value_types.rs"): types[:types.index("/// A computed flex-basis value.")].encode(),
+        Path("computed_values.rs"): values.encode(),
+        Path("computed_value_views.rs"): views.encode(),
+    }
+
+def stage(source, out):
+    for path, data in select(source).items():
+        (out / path).write_bytes(data)
