@@ -1096,13 +1096,26 @@ unsafe extern "C" fn pthread_cond_timedwait(
     if c.clock != CLOCK_MONOTONIC {
         return ENOSYS;
     }
-    let Ok((sec, nsec)) = libc::monotonic_clock() else {
-        return ENOSYS;
-    };
-    let remaining_ms = (deadline.tv_sec as i128 - sec as i128) * 1000
-        + (deadline.tv_nsec as i128 - nsec as i128) / 1_000_000;
-    let timeout_ms = remaining_ms.clamp(0, i64::MAX as i128) as i64;
-    cond_wait_inner(c, m, timeout_ms)
+    // Wait in a loop against the absolute deadline: rounding the
+    // remaining time down to whole milliseconds would return
+    // ETIMEDOUT before the deadline, so round up and re-check.
+    loop {
+        let Ok((sec, nsec)) = libc::monotonic_clock() else {
+            return ENOSYS;
+        };
+        let remaining_ns = (deadline.tv_sec as i128 - sec as i128) * 1_000_000_000
+            + (deadline.tv_nsec as i128 - nsec as i128);
+        if remaining_ns <= 0 {
+            // Still release and reacquire, as a timed-out wait
+            // must, before reporting the elapsed deadline.
+            return cond_wait_inner(c, m, 0);
+        }
+        let timeout_ms = ((remaining_ns + 999_999) / 1_000_000).min(i64::MAX as i128) as i64;
+        let r = cond_wait_inner(c, m, timeout_ms);
+        if r == 0 {
+            return 0;
+        }
+    }
 }
 
 /// # Safety
