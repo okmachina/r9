@@ -387,17 +387,36 @@ impl Dom {
 
 // The HostParser context is the fixture itself. The fixture never calls
 // back into the parser (no script runs), so no host call re-enters while
-// a reference derived here is live.
-fn dom_ref<'a>(host: &HostParser<'_>) -> &'a Dom {
-    // SAFETY: The context is the live fixture set up by Parser::new for
-    // exactly the runs that pass this HostParser.
+// a reference derived here is live. The returned reference is bound to
+// the borrow of the HostParser it came from, so a safe caller cannot
+// extend it past that borrow (no &'static, no overlapping aliases from
+// two calls: dom_mut's &mut borrow excludes any other live reference).
+fn dom_ref<'a>(host: &'a HostParser<'_>) -> &'a Dom {
+    // SAFETY: The context is the live fixture the run's HostParser was
+    // constructed against (see host_parser), and it outlives 'a because
+    // the HostParser's own lifetime is the borrow of that fixture.
     unsafe { &*host.context().cast::<Dom>().as_ptr() }
 }
 
-fn dom_mut<'a>(host: &mut HostParser<'_>) -> &'a mut Dom {
+fn dom_mut<'a>(host: &'a mut HostParser<'_>) -> &'a mut Dom {
     // SAFETY: As dom_ref; &mut HostParser is the tree builder's proof
     // that this call is the only user of the run.
     unsafe { &mut *host.context().cast::<Dom>().as_ptr() }
+}
+
+/// The run host for one tree-builder run, constructed against a borrow
+/// of the arena: by lifetime elision the returned HostParser carries
+/// that borrow's lifetime, so the context cannot outlive the fixture
+/// and nothing else can use the fixture while the run holds it.
+/// Callers pass a disjoint field borrow (`&mut self.dom`) so
+/// construction/tokenizer stay usable.
+fn host_parser(dom: &mut Dom) -> HostParser<'_> {
+    let context = NonNull::new(&raw mut *dom).expect("fixture").cast::<c_void>();
+    // SAFETY: The context is `dom`, mutably borrowed for the returned
+    // HostParser's lifetime; the HostParser is consumed by the run it
+    // is made for, inside that borrow, and the fixture is used by
+    // nothing else during that run.
+    unsafe { HostParser::new(context) }
 }
 
 static HOST: TreeHost = TreeHost {
@@ -662,16 +681,18 @@ static HOST: TreeHost = TreeHost {
     },
 };
 
-/// One parse: fixture, tree construction and tokenizer, in that
-/// lifetime order. The parser and tokenizer are dropped before the
-/// arena is freed in `finish`.
+/// One parse: tree construction, tokenizer and fixture. Field order
+/// is drop order: construction (which holds TreeNodes into the arena)
+/// and the tokenizer drop before `dom` frees the arena, including on
+/// an early exit that drops the Parser without `finish`. `finish`
+/// also drops them explicitly before teardown.
 struct Parser {
-    dom: Box<Dom>,
     construction: TreeConstruction,
     tokenizer: HtmlTokenizer,
     allow_declarative_shadow_roots: bool,
     pending_scripts: Vec<usize>,
     pending_meta_elements: Vec<usize>,
+    dom: Box<Dom>,
 }
 
 impl Parser {
@@ -679,36 +700,38 @@ impl Parser {
         let mut tokenizer = HtmlTokenizer::new(Utf16View::Latin1(&[]));
         tokenizer.set_input_stream_closed(false);
         Self {
-            dom: Box::new(Dom::new()),
             construction: TreeConstruction::default(),
             tokenizer,
             allow_declarative_shadow_roots,
             pending_scripts: Vec::new(),
             pending_meta_elements: Vec::new(),
+            dom: Box::new(Dom::new()),
         }
-    }
-
-    fn host_parser(&mut self) -> HostParser<'static> {
-        let context = NonNull::new(&raw mut *self.dom).expect("fixture").cast::<c_void>();
-        // SAFETY: The context is this parser's fixture, which outlives
-        // the run and is used by nothing else during it.
-        unsafe { HostParser::new(context) }
     }
 
     fn run(&mut self, stop_at_insertion_point: bool) {
         loop {
-            let host = self.host_parser();
+            // Disjoint field borrows: the run host borrows only `dom`
+            // for the duration of this one run (it is consumed by
+            // TreeConstruction::run, so the borrow ends before the
+            // pending-element handling below touches `dom` again),
+            // while construction/tokenizer are separate fields.
+            let host = host_parser(&mut self.dom);
+            let construction = &raw mut self.construction;
+            let tokenizer = &raw mut self.tokenizer;
+            let allow_declarative_shadow_roots = self.allow_declarative_shadow_roots;
             // SAFETY: construction and tokenizer are live fields of
-            // self, HOST is the fixture's host, and every node in the
+            // self, disjoint from the `dom` borrow `host` carries,
+            // HOST is the fixture's host, and every node in the
             // construction state is owned by self.dom.
             let result = unsafe {
                 TreeConstruction::run(
-                    &raw mut self.construction,
+                    construction,
                     &HOST,
-                    &raw mut self.tokenizer,
+                    tokenizer,
                     host,
                     true,
-                    self.allow_declarative_shadow_roots,
+                    allow_declarative_shadow_roots,
                     stop_at_insertion_point,
                 )
             };
@@ -738,12 +761,35 @@ impl Parser {
         }
     }
 
-    /// Network input: incremental UTF-16 chunks through the real
-    /// tokenizer, running the tree builder after each chunk.
+    /// Network input: incremental chunks through the real tokenizer,
+    /// running the tree builder after each chunk. Storage selection
+    /// mirrors upstream parser/tests.rs `append_and_close` at the pin:
+    /// a chunk whose code units all fit in a byte is handed over as
+    /// Latin1 (the café case), a wider chunk as Utf16 (the
+    /// em-dash/emoji case) — never Utf16 unconditionally.
     fn feed(&mut self, chunks: &[&str]) {
         for chunk in chunks {
             let code_units: Vec<u16> = chunk.encode_utf16().collect();
-            self.tokenizer.append_input(Utf16View::Utf16(&code_units));
+            if code_units.iter().all(|&code_unit| code_unit <= 0xff) {
+                let bytes: Vec<u8> = code_units.iter().map(|&code_unit| code_unit as u8).collect();
+                self.tokenizer.append_input(Utf16View::Latin1(&bytes));
+            } else {
+                self.tokenizer.append_input(Utf16View::Utf16(&code_units));
+            }
+            self.run(false);
+        }
+    }
+
+    /// Network input as raw UTF-16 code units, running the tree
+    /// builder after each chunk. Unlike `feed(&[&str])`, a chunk
+    /// boundary can fall between the halves of a surrogate pair: the
+    /// pinned tokenizer pauses before a trailing high surrogate while
+    /// the input stream is open (`should_pause_before_next_input_character`:
+    /// "Network input can wait for the next chunk"), so the pair is
+    /// completed by the next chunk rather than replaced.
+    fn feed_utf16(&mut self, chunks: &[&[u16]]) {
+        for chunk in chunks {
+            self.tokenizer.append_input(Utf16View::Utf16(chunk));
             self.run(false);
         }
     }
@@ -751,9 +797,12 @@ impl Parser {
     fn close(&mut self) {
         self.tokenizer.insert_eof();
         self.run(false);
-        let host = self.host_parser();
+        // As in run(): the host borrows only `dom`, disjoint from
+        // construction, and is consumed by the call.
+        let host = host_parser(&mut self.dom);
+        let construction = &raw mut self.construction;
         // SAFETY: As run().
-        unsafe { TreeConstruction::pop_all_open_elements(&raw mut self.construction, &HOST, host) };
+        unsafe { TreeConstruction::pop_all_open_elements(construction, &HOST, host) };
     }
 
     fn shape(&self) -> String {
@@ -795,7 +844,8 @@ fn parse_shadow(chunks: &[&str]) -> Parser {
 }
 
 /// Script-created parser, as in upstream tests.rs: input is written at
-/// the insertion point and the builder stops there.
+/// the insertion point (Utf16, as upstream `write` does) and the
+/// builder stops there.
 fn script_created(markup: &str) -> Parser {
     let mut parser = Parser::new(false);
     parser.tokenizer.update_insertion_point();
@@ -867,6 +917,9 @@ pub fn html_tree_fixture() {
     }
 
     // Upstream test: text is one node however the tokenizer emits it.
+    // `feed` preserves upstream `append_and_close`'s storage choice:
+    // the café input (every code unit <= 0xff) goes in as Latin1, the
+    // wide inputs as Utf16.
     for (markup, expected) in [
         (
             "<p>plain<p>caf\u{e9}\nau lait",
@@ -886,14 +939,26 @@ pub fn html_tree_fixture() {
         parser.finish();
     }
 
-    // Insertion modes, doctype, attributes and incremental UTF-16:
-    // chunks split a tag, an entity and a surrogate pair.
+    // Insertion modes, doctype, attributes and incremental input:
+    // chunks split a tag and an entity, and raw UTF-16 chunks split
+    // U+1F600 between its high surrogate 0xD83D (end of one chunk,
+    // tree builder run with the pair incomplete) and its low
+    // surrogate 0xDE00 (start of the next). A `&str` chunk could not
+    // express that boundary, so this goes through `feed_utf16`.
     {
-        let parser = parse(&[
+        let mut parser = Parser::new(false);
+        parser.feed(&[
             "<!DOCTYPE html><html lang=\"en\"><head><title>T</title></head><bo",
             "dy class=\"c\">A&am",
-            "p;B \u{1f600}</body></html>",
         ]);
+        let mut up_to_high_surrogate: Vec<u16> = "p;B ".encode_utf16().collect();
+        up_to_high_surrogate.push(0xd83d);
+        let mut from_low_surrogate: Vec<u16> = vec![0xde00];
+        from_low_surrogate.extend("</body></html>".encode_utf16());
+        assert_eq!(up_to_high_surrogate.last(), Some(&0xd83d));
+        assert_eq!(from_low_surrogate.first(), Some(&0xde00));
+        parser.feed_utf16(&[&up_to_high_surrogate, &from_low_surrogate]);
+        parser.close();
         assert_eq!(parser.dom.quirks_mode, Some(RustFfiHtmlQuirksMode::No));
         assert_eq!(
             parser.shape(),
