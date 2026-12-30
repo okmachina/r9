@@ -39,7 +39,7 @@ flags = ["--target=aarch64-unknown-none", "-ffreestanding", "-fno-exceptions", "
          "-ffunction-sections", "-fdata-sections", "-femulated-tls", "-Wall", "-Wextra", "-Werror",
          "-Wno-user-defined-literals", "-Wno-unknown-warning-option", "-DSIMDUTF_NO_THREADS=1"]
 for path in [generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
-             here / "include", here / "cabi/include", here / "third-party/simdutf", here / "third-party/zmij",
+             here / "include", here / "cabi/include", here / "third-party", here / "third-party/simdutf", here / "third-party/zmij",
              here / "ladybird", here / "ladybird/Libraries", source, source / "Libraries"]:
     flags.append("-I" + str(path))
 sources = [here / "ak-rust/gfx-probe.cpp", here / "ladybird/Libraries/LibGfx/ImageFormats/PNGWriter.cpp",

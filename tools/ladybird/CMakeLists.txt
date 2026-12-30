@@ -423,6 +423,7 @@ target_include_directories(akhello PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/ladybird
     ${CMAKE_CURRENT_SOURCE_DIR}/ladybird/Libraries
     ${CMAKE_CURRENT_SOURCE_DIR}/third-party/simdutf
+    ${CMAKE_CURRENT_SOURCE_DIR}/third-party
     ${CMAKE_CURRENT_SOURCE_DIR}/third-party/zmij
     ${CMAKE_CURRENT_SOURCE_DIR}/libgc_shim
     ${CMAKE_CURRENT_SOURCE_DIR}/include

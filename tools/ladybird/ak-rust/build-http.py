@@ -149,7 +149,7 @@ flags = [
 for include in [
     mixed_generated, generated, here / "libcore_shim", here / "libthreading_shim", ak_headers,
     source, source / "Libraries", here / "include", here / "cabi/include",
-    here / "third-party/simdutf", here / "third-party/zmij", here / "ladybird", here / "ladybird/Libraries",
+    here / "third-party", here / "third-party/simdutf", here / "third-party/zmij", here / "ladybird", here / "ladybird/Libraries",
 ]:
     flags.extend(["-I" + str(include)])
 
