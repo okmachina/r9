@@ -11,6 +11,11 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/node_data.rs": "33a479029aee964aa21264e0a825508f92c623342f388b63a2a41dd18b8f613b",
+    "layout/tree_builder.rs": "40ad0fb624943f9973f42b55d80f98e815e31e16e6a2c12a9f804beade945e44",
+    "layout/tree_plan/mod.rs": "aecd8f6a507155c54d6dbd011b291d5caf0b8a0a55cdbfd7dfc28bf00e37b671",
+    "layout/node_facts.rs": "b71ed536f54ba2c7dd09506db537bfb56c7faa9cd73fcc91f0966f2da321e93e",
+    "css/style_compute.rs": "658bffbca8fa5ffff98f0bb49c03fae968e1171b62efbac54624f03f29d2c1df",
     "fork_vec.rs": "622218d78a8a7cc5ae5777914f59d249ca35f70d4a88ad7b94d52d2a7e7c543c",
     "layout/tree_shape.rs": "118f5cbec2511c064d9277a4a86580d65e61de111477ca563726d4303d50c639",
     "cow_column.rs": "d98cd64a947f83c283d5e05a8ebaad236ea4e892d2db790db25c3e4065b9c355",
@@ -51,8 +56,19 @@ def select(source):
             raise ValueError(f"unexpected pinned shape method: {method}")
         shape = shape.replace(old, f"    pub(crate) fn {method}(")
 
+    # Keep the entire original enum/mask declarations and independent
+    # classifier functions. No fake NodeData or retained style mirror.
+    node_data = between("layout/node_data.rs", "/// The kinds of nodes that are not boxes", "/// Facts about what element a row")
+    builder = between("layout/tree_builder.rs", "/// The display the box of `kind`", "pub(crate) fn element_layout_kind(")
+    facts = between("layout/node_facts.rs", "/// Whether an element with the published construction facts", "/// The [`ElementFact`]s of the principal box")
+    facts += between("layout/node_facts.rs", "/// The flags a row of `kind` is built with", "/// The facts of a node the questions above")
+    facts += between("layout/node_facts.rs", "pub(crate) fn kind_is_text(", "pub(crate) fn kind_and_style_make_scroll_container(")
+    facts += between("layout/node_facts.rs", "pub(crate) fn kind_is_box(", "/// A pass-scoped lens over one node")
+    plan = between("layout/tree_plan/mod.rs", "/// What the style of a planned box says", "/// A box the planner makes")
+    plan += between("layout/tree_plan/mod.rs", "/// The facts `display` alone decides.", "/// The slots of a fresh row")
+    display = between("css/style_compute.rs", "/// The display a computed `display` value holds.", "/// The document's own style, computed from `defaults`.")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\n",
         "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
 // The computed sizing fixture explicitly refuses unresolved anchor input.
 pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
@@ -61,6 +77,10 @@ pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
     panic!("native sizing profile does not admit anchor positioning")
 }
 """,
+        "layout/node_data.rs": header + node_data,
+        "layout/node_facts.rs": header + "use super::node_data::{NodeKind, NodeFlag};\n\n" + facts,
+        "layout/tree_builder.rs": header + "use super::node_data::{NodeKind, NodeFlag};\nuse crate::css::style::bridge::ElementBoxKind;\nuse libweb_css_parser::css::display::FfiDisplay;\nuse libweb_css_parser::css::style_value::{RetainedStyleValueData, StyleValueData};\n\n" + display + builder,
+        "layout/tree_plan.rs": header + "use libweb_css_parser::css::display::FfiDisplay;\n\n" + plan,
         "layout/geometry.rs": geometry[:geometry.index(end)],
         "layout/cow_column.rs": originals["cow_column.rs"],
         "layout/fork_vec.rs": originals["fork_vec.rs"],
@@ -115,7 +135,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs"):
+        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:
@@ -125,7 +145,7 @@ def self_test(source):
             else:
                 raise RuntimeError("modified generated layout shape source accepted")
             stage(root, out)
-        for relative in ("fork_vec.rs", "layout/tree_shape.rs"):
+        for relative in ("fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
             pin = root / ROOT / relative
             original_data = pin.read_bytes()
             pin.write_bytes(original_data + b"\n")
