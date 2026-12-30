@@ -103,7 +103,7 @@ for relative in [
     "Libraries/LibTextCodec/Decoder.cpp", "Libraries/LibTextCodec/Encoder.h",
     "Libraries/LibTextCodec/Encoder.cpp",
 ]:
-    vendored = here / "ladybird/Libraries" / relative.removeprefix("Libraries/")
+    vendored = here / "ladybird" / relative
     assert filecmp.cmp(vendored, source / relative, shallow=False), relative
 
 # No second message type, no socket definitions. The upstream

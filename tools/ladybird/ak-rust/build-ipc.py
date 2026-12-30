@@ -107,7 +107,7 @@ for relative in [
     "Libraries/LibWebCommon/PixelUnits.cpp",
     "Libraries/LibWebCommon/PixelUnits.ipc",
 ]:
-    vendored = here / "ladybird/Libraries" / relative.removeprefix("Libraries/")
+    vendored = here / "ladybird" / relative
     assert filecmp.cmp(vendored, source / relative, shallow=False), relative
 geometry_codecs = [
     require_file(ak_headers / f"LibGfx/{name}Codecs.cpp", "tools/ladybird/build-hello.sh")
