@@ -817,6 +817,19 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Original typed BoxValues with the actual display/column-width cascade.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        use crate::layout::tree_builder::display_of;
+        let css = "p {display:block; column-width:17px} #main {display:inline grid; column-width:42px}";
+        let value = |name: &[u8]| RetainedStyleValueData::from_arc(
+            winner("main", &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap()
+        );
+        let display = display_of(&value(b"display"));
+        crate::css::computed_values::verify_box_publication(display, value(b"column-width"));
+        println!("r9 actual retained box style group: display, column width and trailing slots ok");
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

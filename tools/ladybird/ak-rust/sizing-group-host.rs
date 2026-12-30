@@ -280,3 +280,139 @@ pub(crate) fn verify_surround_publication(values: [RetainedStyleValueData; 12]) 
     drop(copied);
     drop(initial);
 }
+
+// Project the original GroupValueLayout::compute slot-assignment loop onto
+// BOX only. The original home/mapping/bit-field logic and both original
+// property tables supply all exclusions. No offsets for unadmitted types
+// are fabricated. BOX has no typed sentinel.
+const fn box_trailing_slot(property: u16) -> bool {
+    if maps_in_every_flow(property)
+        || StyleBitField::of(property).is_some()
+        || home(property) != group_index::BOX
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < PAYLOAD_HANDLE_IDS.len() {
+        if PAYLOAD_HANDLE_IDS[i] == property {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < PAYLOAD_TYPED_LONGHANDS.len() {
+        if PAYLOAD_TYPED_LONGHANDS[i].0 == property {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn count_box_slots() -> usize {
+    use libweb_css_parser::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
+    let mut property = FIRST_LONGHAND_PROPERTY_ID;
+    let mut count = 0;
+    while property <= LAST_LONGHAND_PROPERTY_ID {
+        if box_trailing_slot(property) {
+            count += 1;
+        }
+        property += 1;
+    }
+    assert!(count <= 63);
+    count
+}
+
+const BOX_VALUE_COUNT: usize = count_box_slots();
+const fn box_value_count() -> usize {
+    BOX_VALUE_COUNT
+}
+
+// The C++ materializer normally builds the whole BoxValues payload. This
+// trusted native fixture supplies only actual cascaded display and column-width,
+// with other values from the genuine upstream initial constructor.
+pub(crate) fn verify_box_publication(
+    display: libweb_css_parser::css::display::FfiDisplay,
+    column_width: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::{css_pixels::CssPixels, display::FfiDisplay, property_metadata::property_id};
+    let group = group_index::BOX;
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        assert_eq!(owned.group, group_index::BOX);
+        // SAFETY: owned outlives the borrowed reference.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let count = |owned: &HeldGroup| refcount_of(owned.as_ptr(), payload_align(group)).load(Ordering::Acquire);
+    assert!(super::sizing_profile::admitted(column_width.data()));
+    assert_eq!(BOX_VALUE_COUNT, 21, "pinned BOX retained value count");
+    assert!(display.is_inline_outside() && display.is_grid_inside());
+    assert!(box_trailing_slot(property_id::DISPLAY));
+    assert!(box_trailing_slot(property_id::COLUMN_WIDTH));
+    let initial = unsafe { HeldGroup::adopt(group, publish_group_payload(group, BoxValues::initial())) };
+    let defaults = GroupShares { parent: None, default: borrow(&initial) };
+    let same = unsafe { HeldGroup::adopt(group, rust_build_box_group(group, BoxValues::initial(), defaults)) };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    assert_eq!(count(&initial), 2);
+    drop(same);
+    assert_eq!(count(&initial), 1);
+    let make = |width: &RetainedStyleValueData| {
+        let mut built = BoxValues::initial();
+        built.display = display;
+        built.display_before_box_type_transformation = display;
+        built.column_width = ComputedSize::from_data(width);
+        built
+    };
+    let witness = StyleValueArc::new(column_width.data().clone());
+    let source = RetainedStyleValueData::from_arc(witness.clone());
+    let owned = unsafe { HeldGroup::adopt(group, rust_build_box_group(group, make(&source), defaults)) };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    let borrowed = borrow(&owned);
+    assert_eq!(borrowed.group_values().len(), BOX_VALUE_COUNT);
+    assert!(borrowed.group_values().iter().all(|value| value.optional_data().is_none()));
+    assert_eq!(borrow(&initial).values::<BoxValues>().display, FfiDisplay::inline());
+    let shared = unsafe { HeldGroup::adopt(group, rust_build_box_group(
+        group, make(&source), GroupShares { parent: Some(borrowed), default: borrow(&initial) },
+    )) };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    assert_eq!(count(&owned), 2);
+    drop(owned);
+    drop(source);
+    assert_eq!(count(&shared), 1);
+    let copied = unsafe { HeldGroup::adopt(group, clone_group_payload(group, shared.as_ptr()).cast_const()) };
+    assert_ne!(copied.as_ptr(), shared.as_ptr());
+    assert!(borrow(&copied).equals(borrow(&shared)));
+    drop(shared);
+    let payload = borrow(&copied).values::<BoxValues>();
+    assert_eq!(payload.display, display);
+    assert_eq!(payload.display_before_box_type_transformation, display);
+    assert_eq!(payload.column_width.to_px(CssPixels::from_integer(200)), CssPixels::from_integer(42));
+    assert_eq!(payload.column_width.to_px(CssPixels::from_integer(400)), CssPixels::from_integer(42));
+    assert!(!payload.has_z_index);
+    assert!(payload.vertical_align.is_keyword);
+    assert!(!payload.aspect_ratio.has_preferred_ratio);
+    assert!(!payload.contain_intrinsic_width.has_length);
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copied);
+    assert!(StyleValueArc::is_unique(&witness), "last box group release must retire column-width");
+    // Full trailing-slot allocation and clone/drop, independently of sharing
+    // which compares typed payloads. Fill one slot while it is uniquely owned.
+    let mut slot = 0;
+    use libweb_css_parser::css::property_metadata::FIRST_LONGHAND_PROPERTY_ID;
+    for property in FIRST_LONGHAND_PROPERTY_ID..property_id::COLUMN_WIDTH {
+        if box_trailing_slot(property) {
+            slot += 1;
+        }
+    }
+    assert!(slot < BOX_VALUE_COUNT);
+    let holder = unsafe { HeldGroup::adopt(group, publish_group_payload(group, BoxValues::initial())) };
+    let witness = StyleValueArc::new(column_width.data().clone());
+    unsafe { values_of_mut(group, holder.as_ptr().cast_mut())[slot] = RetainedStyleValueData::from_arc(witness.clone()) };
+    let copy = unsafe { HeldGroup::adopt(group, clone_group_payload(group, holder.as_ptr()).cast_const()) };
+    drop(holder);
+    assert_eq!(borrow(&copy).group_values().len(), BOX_VALUE_COUNT);
+    assert!(borrow(&copy).group_values()[slot].data() == column_width.data());
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 box group native trailing slots: {BOX_VALUE_COUNT}");
+}
