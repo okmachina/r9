@@ -304,7 +304,19 @@ pub fn write(fd: i32, buf: &[u8]) -> isize {
 /// `fds`, the read end first and the write end second, as syspipe writes
 /// data and data1.  Return 0, or -1.
 pub fn pipe(fds: &mut [i32; 2]) -> i32 {
-    syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
+    pipe_mode(fds, 0)
+}
+
+/// Make a pipe with a creation `mode` (r9 extension, #364):
+/// OCEXEC and ONONBLOCK, alone or together, are applied to both
+/// ends' channels in the kernel before either descriptor is
+/// published, so no sibling sharing the fd group can observe or
+/// exec with an unflagged end — the atomicity pipe2(O_CLOEXEC)
+/// exists for, which pipe-then-fcntl cannot give. Mode 0 is
+/// Plan 9's pipe. Any other mode bit fails with -1 and
+/// publishes nothing. Return 0, or -1.
+pub fn pipe_mode(fds: &mut [i32; 2], mode: u32) -> i32 {
+    syscall(PIPE, fds.as_mut_ptr().addr() as u64, u64::from(mode), 0, 0, 0, 0) as i32
 }
 
 /// Wait for read readiness, without consuming data. The mask uses one

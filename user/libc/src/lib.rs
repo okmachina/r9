@@ -49,8 +49,8 @@ pub use runtime::{
     RFFDG, RFMEM, RFNAMEG, RFNOMNT, RFNOTEG, RFNOWAIT, RFPROC, RFREND, r#await, bind, brk, brk_,
     chdir, close, create, dup, errstr, exec, exits, fdctl_append, fdctl_cexec, fdctl_nonblock,
     fork, fprint, fstat, fwstat, heap_allocate, heap_reallocate, heap_release, mount, open, pipe,
-    pread, pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk, secure_random, seek,
-    serve, sleep, stat, unmount, vmcommit, vmdecommit, vmrelease, vmreserve, wait, waitread,
-    werrstr, word_wait, word_wake, write, wstat,
+    pipe_mode, pread, pread_raw, pwrite, pwrite_raw, read, remove, rerrstr, rfork, sbrk,
+    secure_random, seek, serve, sleep, stat, unmount, vmcommit, vmdecommit, vmrelease, vmreserve,
+    wait, waitread, werrstr, word_wait, word_wake, write, wstat,
 };
 pub use wait::{Waitmsg, parse_waitmsg, tokenize};

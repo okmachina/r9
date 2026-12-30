@@ -2709,13 +2709,20 @@ extern "C" void main(int, char const* const*)
         expect(::write(write_fd, "wake", 4) == 4, "nonblocking pipe write after drain failed");
     }
     {
-        // pipe2(O_CLOEXEC) is honoured on both ends (#364):
-        // F_GETFD reports the kernel OCEXEC bit, F_SETFD
-        // clears and re-sets it, unknown F_SETFD bits are
+        // pipe2(O_CLOEXEC|O_NONBLOCK) is honoured atomically
+        // at creation on both ends (#364): the kernel pipe
+        // creation mode sets OCEXEC/ONONBLOCK on both channels
+        // before publishing either descriptor, so there is no
+        // pipe-then-fcntl window for a sibling sharing the fd
+        // group to exec with an unflagged end. F_GETFD/F_GETFL
+        // report the kernel bits, F_SETFD clears and re-sets
+        // cloexec after creation, unknown F_SETFD bits are
         // EINVAL touching nothing, and a plain pipe2 starts
-        // inheritable. Exec closing OCEXEC channels is the
-        // kernel's existing sysexec behaviour.
-        auto cloexec_pipe_or_error = Core::System::pipe2(O_CLOEXEC);
+        // inheritable and blocking. That the marked ends
+        // actually close at a real exec boundary while plain
+        // ends survive is proven by cabismoke's
+        // pipe-cloexec-check guest regression.
+        auto cloexec_pipe_or_error = Core::System::pipe2(O_CLOEXEC | O_NONBLOCK);
         expect(!cloexec_pipe_or_error.is_error(), "cloexec pipe2 failed");
         auto cloexec_pipe = cloexec_pipe_or_error.release_value();
         int cloexec_read = cloexec_pipe[0].fd();
@@ -2723,6 +2730,9 @@ extern "C" void main(int, char const* const*)
         expect(::fcntl(cloexec_read, F_GETFD) == FD_CLOEXEC
                 && ::fcntl(cloexec_write, F_GETFD) == FD_CLOEXEC,
             "pipe2 O_CLOEXEC not on both ends");
+        expect((::fcntl(cloexec_read, F_GETFL) & O_NONBLOCK) != 0
+                && (::fcntl(cloexec_write, F_GETFL) & O_NONBLOCK) != 0,
+            "pipe2 O_NONBLOCK not on both ends");
         expect(::fcntl(cloexec_read, F_SETFD, 0) == 0
                 && ::fcntl(cloexec_read, F_GETFD) == 0,
             "F_SETFD clear cloexec failed");
@@ -2737,8 +2747,10 @@ extern "C" void main(int, char const* const*)
         expect(!plain_pipe_or_error.is_error(), "plain pipe2 failed");
         auto plain_pipe = plain_pipe_or_error.release_value();
         expect(::fcntl(plain_pipe[0].fd(), F_GETFD) == 0
-                && ::fcntl(plain_pipe[1].fd(), F_GETFD) == 0,
-            "plain pipe2 not inheritable");
+                && ::fcntl(plain_pipe[1].fd(), F_GETFD) == 0
+                && (::fcntl(plain_pipe[0].fd(), F_GETFL) & O_NONBLOCK) == 0
+                && (::fcntl(plain_pipe[1].fd(), F_GETFL) & O_NONBLOCK) == 0,
+            "plain pipe2 not inheritable/blocking");
     }
     {
         // Public wake() saturation, same thread before exec and

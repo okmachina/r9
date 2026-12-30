@@ -89,6 +89,45 @@ extern "C" fn r9_fd_test_exec_cloexec(cloexec_fd: i32, control_fd: i32) -> i32 {
     libc::exec(c"/bin/cabismoke", &[c"cabismoke", c"cloexec-check", &cloexec, &control])
 }
 
+/// The pipe2 exec regression (#364): exec cabismoke in its
+/// pipe-cloexec-check mode naming both ends of a pipe created
+/// O_CLOEXEC and both ends of a plain control pipe, so the
+/// exec'd program can prove the marked ends are closed and
+/// the plain ends survived and still carry data.
+#[unsafe(no_mangle)]
+extern "C" fn r9_fd_test_exec_pipe_cloexec(
+    cloexec_read: i32,
+    cloexec_write: i32,
+    plain_read: i32,
+    plain_write: i32,
+) -> i32 {
+    use alloc::ffi::CString;
+    use alloc::format;
+    let fds = [cloexec_read, cloexec_write, plain_read, plain_write];
+    let mut names = [const { None }; 4];
+    for (slot, fd) in names.iter_mut().zip(fds) {
+        match CString::new(format!("{fd}")) {
+            Ok(name) => *slot = Some(name),
+            Err(_) => return -1,
+        }
+    }
+    let [Some(cloexec_read), Some(cloexec_write), Some(plain_read), Some(plain_write)] = names
+    else {
+        return -1;
+    };
+    libc::exec(
+        c"/bin/cabismoke",
+        &[
+            c"cabismoke",
+            c"pipe-cloexec-check",
+            &cloexec_read,
+            &cloexec_write,
+            &plain_read,
+            &plain_write,
+        ],
+    )
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn r9_fd_test_exit() -> ! {
     libc::exits("")

@@ -1008,18 +1008,38 @@ mod native {
     /// the shim's Core::System::pipe2 states which POSIX flags
     /// r9 cannot honour — this is the native primitive under
     /// it, as r9_secure_random is under AK::fill_with_random.
-    /// Writes both descriptors through the out pointers, 0 on
-    /// success, -1 with errno set.
+    /// `flags` is the POSIX pipe2 flag word: O_CLOEXEC and
+    /// O_NONBLOCK become the kernel pipe creation mode, so
+    /// both ends carry OCEXEC/ONONBLOCK before either
+    /// descriptor is published (#364) — never pipe-then-fcntl,
+    /// whose window would let a sibling sharing the fd group
+    /// exec with an unflagged end. Any other flag is EINVAL
+    /// touching nothing. Writes both descriptors through the
+    /// out pointers, 0 on success, -1 with errno set.
     ///
     /// # Safety
     /// Both pointers are writable ints.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn r9_pipe(read_fd: *mut c_int, write_fd: *mut c_int) -> c_int {
-        if read_fd.is_null() || write_fd.is_null() {
+    unsafe extern "C" fn r9_pipe_mode(
+        read_fd: *mut c_int,
+        write_fd: *mut c_int,
+        flags: c_int,
+    ) -> c_int {
+        if read_fd.is_null()
+            || write_fd.is_null()
+            || flags & !(super::O_CLOEXEC | super::O_NONBLOCK) != 0
+        {
             return fail(EINVAL, -1);
         }
+        let mut mode = 0;
+        if flags & super::O_CLOEXEC != 0 {
+            mode |= libc::OCEXEC;
+        }
+        if flags & super::O_NONBLOCK != 0 {
+            mode |= libc::ONONBLOCK;
+        }
         let mut fds = [-1; 2];
-        if libc::pipe(&mut fds) < 0 {
+        if libc::pipe_mode(&mut fds, mode) < 0 {
             return fail_from_errstr(-1);
         }
         // SAFETY: caller contract above.
@@ -1047,9 +1067,10 @@ mod native {
     /// toggled before nonblock, so a failed F_SETFL changes
     /// nothing at all). F_GETFD reports the kernel-proven
     /// close-on-exec bit from #d metadata; F_SETFD toggles
-    /// the channel's OCEXEC through fdctl (#364), so a pipe
-    /// created without an open mode can be made
-    /// close-on-exec — dup aliases share the flag, as they
+    /// the channel's OCEXEC through fdctl after creation
+    /// (#364; creation-time close-on-exec is the pipe mode
+    /// above, applied before publication) — dup aliases
+    /// share the flag, as they
     /// share append/nonblock, where POSIX FD_CLOEXEC is per
     /// descriptor; unknown F_SETFD bits are EINVAL touching
     /// nothing, and a path-only descriptor refuses EBADF.

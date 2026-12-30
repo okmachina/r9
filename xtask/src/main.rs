@@ -2495,7 +2495,10 @@ impl SmokeStep {
             "cabi: C++ string, stdio, math and native monotonic clock ok",
         ) {
             Some("the native file stdio smoke did not complete".to_string())
-        } else if !before("cabi: create CLOEXEC closed on exec ok", "cabi: fd open flags ok")
+        } else if !before(
+            "cabi: pipe2 CLOEXEC closed on exec, plain pipe survived ok",
+            "cabi: fd open flags ok",
+        ) || !before("cabi: create CLOEXEC closed on exec ok", "cabi: fd open flags ok")
             || !before(
                 "cabi: fd open flags ok",
                 "cabi: C++ string, stdio, math and native monotonic clock ok",

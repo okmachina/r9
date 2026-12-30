@@ -7,7 +7,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use crate::chan::{Chan, NOPEN, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode};
+use crate::chan::{
+    Chan, NOPEN, OCEXEC, ONONBLOCK, ORDWR, OREAD, OWRITE, QTDIR, fdtochan, freefd, openmode,
+};
 use crate::dat::{Access, ProcArch};
 use crate::dev::{
     Dev, append_dc, create_name, nonblocking_dc, open_name, open_name_nomount, remove_name,
@@ -503,12 +505,28 @@ fn sysunmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     Ok(0)
 }
 
-/// pipe(fd): create a pipe and put its two ends on two descriptors, as
-/// Plan 9's syspipe: attach to #| once, so both ends are one pipe, walk
-/// to data and data1, open both read-write, install them, and write the
-/// two descriptors back to the user's array, as two ints.
+/// pipe(fd, mode): create a pipe and put its two ends on two
+/// descriptors, as Plan 9's syspipe — attach to #| once, so both
+/// ends are one pipe, walk to data and data1, open both
+/// read-write, install them, and write the two descriptors back
+/// to the user's array, as two ints — with r9's creation mode
+/// (#364): mode 0 is Plan 9's pipe unchanged, and OCEXEC and
+/// ONONBLOCK are set on both channels before either descriptor
+/// is published, so pipe2(O_CLOEXEC|O_NONBLOCK) is atomic at
+/// creation. There is no window in which a sibling sharing the
+/// fd group (rfork without RFFDG/RFCFDG) could exec with, or a
+/// RFFDG copy could inherit, an end not yet carrying its
+/// creation flags: exec's close-on-exec sweep and the fd-group
+/// copy both take the same Fds lock the install below holds,
+/// and by the time either can run, both published ends are
+/// already flagged. Any other mode bit is EBADARG, refused
+/// before a pipe is made, so it publishes nothing.
 fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     let fds = args[0] as usize;
+    let mode = args[1];
+    if mode & !u64::from(OCEXEC | ONONBLOCK) != 0 {
+        return Err(EBADARG.into());
+    }
     // Two ints, as Plan 9's syspipe writes fd[2] to the user's address:
     // checked first, so a bad address kills the process before a pipe
     // is made.
@@ -519,6 +537,17 @@ fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     drop(dir);
     let c0 = devpipe::PIPE.open(&d0, ORDWR)?;
     let c1 = devpipe::PIPE.open(&d1, ORDWR)?;
+    // The creation flags, on both channels while they are still
+    // unpublished: nothing outside this syscall can name either
+    // end yet, so no observer can catch one unflagged.
+    if mode & u64::from(OCEXEC) != 0 {
+        c0.set_cexec(true);
+        c1.set_cexec(true);
+    }
+    if mode & u64::from(ONONBLOCK) != 0 {
+        c0.set_nonblock(true);
+        c1.set_nonblock(true);
+    }
     // Install both, as Plan 9's newfd2: if the second descriptor can't
     // be had, the first is taken back, and both channels are dropped,
     // so the pipe is freed.
@@ -838,9 +867,10 @@ fn sysfdctl<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
             }
             c.set_nonblock(arg == 1);
         }
-        // OCEXEC is a channel flag like the others, so a pipe
-        // created without an open mode can still be made
-        // close-on-exec (#364); dup aliases share it.
+        // OCEXEC is a channel flag like the others, toggled
+        // after creation as F_SETFD does (#364) — creation-time
+        // close-on-exec is syspipe's mode, applied before
+        // publication; dup aliases share it.
         _ => c.set_cexec(arg == 1),
     }
     Ok(0)
@@ -1028,7 +1058,7 @@ fn syssleep<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chan::ORDWR;
+    use crate::chan::{ORCLOSE, ORDWR};
     use crate::dat::ProcArch;
     use crate::error::{
         EBADARG, EBADFD, EBADUSEFD, EHUNGUP, ENOATTACH, ENOFD, ENONEXIST, ENOTSUP, ETOOSMALL,
@@ -2064,6 +2094,56 @@ mod tests {
             assert_eq!(syscall::<Fake>(PWRITE, [fd0, wbuf as u64, 1, u64::MAX, 0, 0]), u64::MAX);
             assert_eq!(current_errstr(), EHUNGUP.as_bytes());
             assert_eq!(syscall::<Fake>(PREAD, [fd0, rbuf as u64, 8, u64::MAX, 0, 0]), 0, "EOF");
+        });
+    }
+
+    #[test]
+    fn pipe_creation_mode_flags_both_ends_before_publication() {
+        as_proc(|| {
+            let mem = user_mem();
+            let base = mem.base();
+            // An unknown mode bit is refused before anything is
+            // published: the next pipe still gets the first free
+            // descriptors, so the refusal installed neither end.
+            assert_eq!(
+                syscall::<Fake>(PIPE, [base as u64, u64::from(ORCLOSE), 0, 0, 0, 0]),
+                u64::MAX
+            );
+            assert_eq!(current_errstr(), EBADARG.as_bytes());
+            // OCEXEC|ONONBLOCK at creation: both channels carry
+            // both flags at the first moment either descriptor
+            // can be observed, because syspipe sets them before
+            // installing either end in the fd group (#364).
+            let mode = u64::from(OCEXEC | ONONBLOCK);
+            assert_eq!(syscall::<Fake>(PIPE, [base as u64, mode, 0, 0, 0, 0]), 0);
+            let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as usize;
+            let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as usize;
+            assert_eq!((fd0, fd1), (3, 4), "the refusal published nothing");
+            // SAFETY: as_proc set up the current process, and its
+            // syscalls run one at a time.
+            let flags = unsafe {
+                (*Fake::up()).fds().with(|fds| {
+                    [fd0, fd1].map(|fd| {
+                        let c = fds[fd].as_ref().expect("a published pipe end");
+                        (c.cexec(), c.nonblock())
+                    })
+                })
+            };
+            assert_eq!(flags, [(true, true), (true, true)], "both ends, both flags");
+            // The legacy mode-0 pipe is unchanged: neither flag.
+            assert_eq!(syscall::<Fake>(PIPE, [base as u64, 0, 0, 0, 0, 0]), 0);
+            let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as usize;
+            let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as usize;
+            // SAFETY: as above.
+            let flags = unsafe {
+                (*Fake::up()).fds().with(|fds| {
+                    [fd0, fd1].map(|fd| {
+                        let c = fds[fd].as_ref().expect("a published pipe end");
+                        (c.cexec(), c.nonblock())
+                    })
+                })
+            };
+            assert_eq!(flags, [(false, false), (false, false)], "legacy pipe unflagged");
         });
     }
 
