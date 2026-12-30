@@ -1159,7 +1159,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 155] = [
+const SERVE_OUTPUT: [&str; 156] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1302,6 +1302,11 @@ const SERVE_OUTPUT: [&str; 155] = [
     // PseudoClasses.json; enum table only, no CSS
     // parser/CSSOM/selector matching/layout.
     "akhello: LibWeb CSS PseudoClass ok (generated PseudoClass.h, no parser/CSSOM/layout)",
+    // LibWeb Forward-closure subset (#293): submodule
+    // LibWebCommon/LibCompositing Forward.h + StyleEngineIdentifiers/
+    // StyleRecordID distinct-numeric IDs; DescriptorID still blocked
+    // on generated LibWeb/Bindings/Forward.h, no parser/CSSOM/layout.
+    "akhello: LibWeb Forward-closure subset ok (StyleEngineIdentifiers/StyleRecordID, no DescriptorID/parser/CSSOM/layout)",
     // LibThreading closure (#214): upstream Mutex/ConditionVariable/
     // Queue run; Thread::try_start fails closed ENOSYS (no thread
     // started) until kernel threads land (#143).

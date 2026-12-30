@@ -75,6 +75,19 @@
 // PseudoClasses.json (CMakeLists.txt); header-only PseudoClass enum,
 // no CSS parser, CSSOM, selector matching or style computation yet.
 #include <LibWeb/CSS/PseudoClass.h>
+// LibWeb Forward-closure subset (#293): byte-identical vendored
+// LibWebCommon/Forward.h + LibCompositing/Forward.h +
+// LibWeb/CSS/StyleEngineIdentifiers.h + LibWeb/CSS/StyleRecordID.h
+// — the compilable remainder of LibWeb/Forward.h's closure, which
+// the generated DescriptorID.h includes. LibWeb/Forward.h itself
+// and DescriptorID stay blocked on generated
+// LibWeb/Bindings/Forward.h (full IDL bindings generation); see
+// upstream/GAPS.md (#293). Forward declarations + distinct-numeric
+// style IDs only, no CSS parser, CSSOM or style computation yet.
+#include <LibCompositing/Forward.h>
+#include <LibWeb/CSS/StyleEngineIdentifiers.h>
+#include <LibWeb/CSS/StyleRecordID.h>
+#include <LibWebCommon/Forward.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -1227,6 +1240,64 @@ extern "C" void main(int, char const* const*)
             "PseudoClass enumerators not distinct");
     }
     print_line("akhello: LibWeb CSS PseudoClass ok (generated PseudoClass.h, no parser/CSSOM/layout)");
+    // LibWeb Forward-closure subset (#293): the distinct-numeric
+    // style IDs are real types with real behaviour — StyleNodeID's
+    // top bit marks text nodes (style_node_is_text), TreeScopeID and
+    // Web::UniqueNodeID increment, all of them compare and cast to
+    // their underlying type, and the zero ID is falsy via operator!.
+    // The forward-declared enums keep their pinned underlying types.
+    // The IPC encode/decode declarations in LibWebCommon/Forward.h
+    // are declarations only: not called, not stubbed. This is not
+    // DescriptorID (still blocked on generated
+    // LibWeb/Bindings/Forward.h) and no CSS parser, CSSOM, style
+    // computation or layout runs.
+    {
+        using namespace Web::CSS;
+        static_assert(sizeof(StyleNodeID) == sizeof(u32)
+            && sizeof(StyleAtomID) == sizeof(u32)
+            && sizeof(StyleEngineRuleID) == sizeof(u32)
+            && sizeof(SheetID) == sizeof(u32)
+            && sizeof(TreeScopeID) == sizeof(u32)
+            && sizeof(StyleRecordID) == sizeof(u64)
+            && sizeof(Web::UniqueNodeID) == sizeof(i64));
+        static_assert(__is_same(__underlying_type(Web::ScrollGesturePhase), u8)
+            && __is_same(__underlying_type(Web::WheelDeltaPrecision), u8)
+            && __is_same(__underlying_type(Web::Bindings::NavigationType), u8)
+            && __is_same(__underlying_type(Web::Bindings::RequestCredentials), u8)
+            && __is_same(__underlying_type(Web::Bindings::WorkerType), u8)
+            && __is_same(__underlying_type(Web::HTML::SandboxingFlagSet), u32)
+            && __is_same(__underlying_type(Compositing::FontSmoothing), u8)
+            && __is_same(__underlying_type(Compositing::PictureInPictureControl), u8));
+        expect(text_style_node_bit == (1u << 31), "text_style_node_bit wrong");
+        expect(!style_node_is_text(StyleNodeID { 0 })
+                && !style_node_is_text(StyleNodeID { 42 })
+                && style_node_is_text(StyleNodeID { text_style_node_bit })
+                && style_node_is_text(StyleNodeID { text_style_node_bit | 42u }),
+            "style_node_is_text wrong");
+        expect(!StyleNodeID { 0 } && !!StyleNodeID { 1 }
+                && !StyleRecordID { 0 } && !!StyleRecordID { 1 },
+            "distinct-numeric CastToBool wrong");
+        expect(static_cast<u32>(StyleAtomID { 7 }) == 7
+                && static_cast<u32>(StyleEngineRuleID { 8 }) == 8
+                && static_cast<u32>(SheetID { 9 }) == 9
+                && static_cast<u64>(StyleRecordID { 10 }) == 10,
+            "distinct-numeric CastToUnderlying wrong");
+        expect(StyleNodeID { 1 } < StyleNodeID { 2 }
+                && SheetID { 2 } > SheetID { 1 }
+                && StyleAtomID { 3 } == StyleAtomID { 3 }
+                && StyleAtomID { 3 } != StyleAtomID { 4 },
+            "distinct-numeric Comparison wrong");
+        TreeScopeID scope { 41 };
+        expect(scope++.value() == 41 && scope.value() == 42
+                && (++scope).value() == 43 && scope--.value() == 43
+                && scope.value() == 42,
+            "TreeScopeID Increment wrong");
+        Web::UniqueNodeID node { 100 };
+        expect((++node).value() == 101 && node > Web::UniqueNodeID { 100 }
+                && static_cast<i64>(node) == 101,
+            "UniqueNodeID Increment/Comparison wrong");
+    }
+    print_line("akhello: LibWeb Forward-closure subset ok (StyleEngineIdentifiers/StyleRecordID, no DescriptorID/parser/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —

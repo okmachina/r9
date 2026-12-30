@@ -372,6 +372,20 @@ add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h
 add_custom_target(libweb_css_pseudo_class DEPENDS
     ${CMAKE_BINARY_DIR}/generated/LibWeb/CSS/PseudoClass.h)
 add_dependencies(akhello libweb_css_pseudo_class)
+# LibWeb Forward-closure subset (#293): no generator step — four
+# headers from the okmachina/ladybird submodule at the pin
+# (Libraries/LibWebCommon/Forward.h, Libraries/LibCompositing/Forward.h,
+# Libraries/LibWeb/CSS/StyleEngineIdentifiers.h,
+# Libraries/LibWeb/CSS/StyleRecordID.h) on the existing submodule
+# include path, exercised header-only in akhello. They are the
+# compilable remainder of LibWeb/Forward.h's closure, which the
+# generated DescriptorID.h includes; LibWeb/Forward.h itself stays
+# unused because it includes generated LibWeb/Bindings/Forward.h
+# (full IDL bindings generation, absent from the pinned tree), so
+# DescriptorID remains blocked and was not hand-faked.
+# LibWebCommon/Forward.h's only non-AK include beyond
+# LibIPC/Forward.h is the generated LibWebCommon/Export.h below.
+# No CSS parser/CSSOM/style/layout — provenance/GAPS.md.
 # First real LibWeb TU (#222): byte-identical vendored MutationType.cpp as an
 # OBJECT library (GenerateExportHeader requires a library target, as upstream
 # LibWeb is one); only the three mutation-type fly strings, no DOM runs.

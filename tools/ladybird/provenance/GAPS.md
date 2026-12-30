@@ -1287,6 +1287,7 @@ form submission, document lifecycle/navigation, CSS/style/layout
 (Dot's parser closure) or display-list generation from a real
 document. Screenshot evidence is not applicable: there is no
 rendering yet, only asserted tree shapes.
+
 ### Native HarfBuzz shaping prerequisite
 
 - The actual pinned HarfBuzz 10.2.0 aggregate compiles to native
@@ -1300,3 +1301,44 @@ rendering yet, only asserted tree shapes.
   and substring search are real Rust C ABI functions, not stub symbols.
   Remaining upstream Rust LibGfx font integration and font service
   require their own native tests and 9P resource contract (#316).
+
+## LibWeb Forward-closure subset; DescriptorID still blocked (#293)
+
+DescriptorID was investigated first at the pin and remains blocked,
+not faked: `generate_css_implementation()` runs
+`generate_libweb_css_descriptors.py` over `CSS/Descriptors.json`
+(6 at-rules, 40 non-alias descriptors plus `Custom`, 1 legacy alias
+skipped) producing `CSS/DescriptorID.h/.cpp`; the generated header
+includes `<AK/Utf16FlyString.h>`/`<AK/Types.h>` (already native) and
+`<LibWeb/Forward.h>`. That header's closure is mostly small forward
+declarations, but it includes `<LibWeb/Bindings/Forward.h>`, absent
+from the pinned tree because it is output of
+`generate_libweb_bindings.py` (the 25-module
+`Meta/Generators/libweb_bindings/` package) over all parsed IDL
+files in `generate_js_bindings()` — the full IDL bindings generation
+step, not a small honest closure, and a hand-written substitute
+would be a fake.
+
+What is used instead, from the okmachina/ladybird submodule at the pin, is the compilable remainder of that Forward
+closure, at the pin: `Libraries/LibWebCommon/Forward.h`,
+`Libraries/LibCompositing/Forward.h`, `Libraries/LibWeb/CSS/StyleEngineIdentifiers.h`
+and `Libraries/LibWeb/CSS/StyleRecordID.h`. The guest proof exercises the real
+distinct-numeric style IDs (`style_node_is_text` top bit,
+TreeScopeID/UniqueNodeID increment, comparison, underlying/bool
+casts, sizes) and the forward-declared enums' pinned underlying
+types. Honest limits, nothing stubbed silently:
+
+- Forward declarations only beyond the ID types: no LibWeb, DOM,
+  CSSOM, style-engine or compositor type is defined or runs; the
+  IPC `encode`/`decode` declarations for `ScrollGesturePhase`/
+  `WheelDeltaPrecision` in `LibWebCommon/Forward.h` are declarations
+  only, not called and not stubbed — their definitions live in
+  LibWebCommon TUs not linked here.
+- `LibWeb/Forward.h` itself is not used and DescriptorID is not
+  generated: both wait on the IDL bindings generation step that
+  produces `LibWeb/Bindings/Forward.h` (and `IntrinsicDefinitions.h`).
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID
+  (#278, Dot)/DescriptorID (blocked as above) tables and their
+  generators, the cbindgen `*RustFFI.h` headers, and the IDL
+  bindings. Data prerequisite with no visual output; screenshot
+  evidence is not applicable.
