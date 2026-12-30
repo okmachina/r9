@@ -1094,3 +1094,20 @@ enums with no TU. Honest limits, nothing stubbed silently:
   and their generators, the cbindgen `*RustFFI.h` headers, and the
   IDL bindings. Data prerequisite with no visual output; screenshot
   evidence is not applicable.
+
+## LibCompositing native animation timing and sampling (#284)
+
+Actual pinned easing, animation timing, visual animation and filter
+function sampling algorithms now form a native data-only prerequisite
+for the visual context and placement/replay closure. The genuine
+`visual_context/ffi_types.rs`, original host re-export and exact manual
+transform wire codec are used; there is no fabricated host or painter.
+Native guest checks cover timing, easing, transform, color, filter samples,
+wire bytes and invalid input. These do not execute CSS animations in a
+browser, admit arbitrary peer animations or render pixels. The full
+visual-context tree and its bounded publication, world transforms,
+placement, storage, actual replay and pinned Skia CPU raster remain
+outstanding (#240/#285). Screenshot evidence is not applicable to
+the numeric prerequisite; existing native PNG baselines remain mandatory.
+
+The #286 pending-stream budget review follow-up also exercises 511/512 actual isolated groups (1022/1024 distinct nested streams) and exact rejection at 513, below the other native caps.

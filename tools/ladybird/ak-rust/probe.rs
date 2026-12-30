@@ -6,6 +6,8 @@ use ak::{
 };
 use r9_native as _;
 
+#[path = "animation-probe.rs"]
+mod animation_probe;
 #[path = "compress-probe.rs"]
 mod compress_probe;
 #[path = "css-probe.rs"]
@@ -178,6 +180,7 @@ fn main() {
     gfx_filter_probe::filter_fixture();
     gfx_path_probe::path_fixture();
     display_list_probe::tape_fixture();
+    animation_probe::animation_fixture();
 }
 
 /// Actual pinned upstream `libjs_abi` (Libraries/LibJS/ABI, no_std, no
