@@ -1211,3 +1211,41 @@ visual output; ownership, aggregate admission/work budgets, canvas
 storage, full placement, actual replay, full Skia Canvas and native 9P
 compositor remain outstanding. PNG baseline fixtures remain mandatory;
 screenshot evidence for this data-only delta is not applicable.
+
+## LibWeb CSS PseudoClass generation (#290)
+
+The fifth CSS generator table is generated, not hand-faked: pinned
+`PseudoClasses.json` (75 pseudo-classes) +
+`generate_libweb_css_pseudo_class.py` (imports `Meta/Utils/utils.py`
+`title_casify`, already vendored byte-identical by #235) run in the
+akhello build exactly as upstream `generate_css_implementation()`
+runs them (`invoke_py_header_generator`, arguments `-j
+CSS/PseudoClasses.json`), producing `generated/LibWeb/CSS/PseudoClass.h`
+in the build tree. The generated header is header-only upstream —
+the `PseudoClass` enum with no includes and no TU — and runs in the
+aarch64 guest: every enumerator asserted at its ordinal in JSON
+order (`LibwebHtmlDocument`=0 .. `Where`=71, `__Count`=72). This is
+the last unclaimed CSS generator table: Enums (#272) and PropertyID
+(#278) are Dot's, and DescriptorID is a real TU but its generated
+header includes `LibWeb/Forward.h`, whose closure reaches
+`LibWeb/Bindings/Forward.h` — absent from the pinned tree because it
+is generated IDL-bindings output — so that closure is not feasible
+without the IDL generation step and was not hand-faked. Honest
+limits, nothing stubbed silently:
+
+- This is an enum table only: no CSS parser, CSSOM, selector
+  matching, style computation, cascade or layout consumes
+  `PseudoClass` on r9 yet, so no page behaviour changes.
+- The 3 legacy aliases in the JSON (`-webkit-any-link`,
+  `-webkit-autofill`, `-webkit-full-screen`) have no enumerator of
+  their own — the generator skips them, exactly as upstream; the
+  guest proof pins that via ordinals (`Active`=2). The JSON's
+  per-class `argument`/`style-engine-state` metadata is not
+  generated into C++ upstream at this pin; nothing here supplies
+  argument validation or style-engine state tracking.
+- Still ungenerated, unchanged: Enums (#272, Dot)/PropertyID
+  (#278, Dot)/DescriptorID (blocked on generated
+  `LibWeb/Bindings/Forward.h` via `LibWeb/Forward.h`) tables and
+  their generators, the cbindgen `*RustFFI.h` headers, and the IDL
+  bindings. Data prerequisite with no visual output; screenshot
+  evidence is not applicable.

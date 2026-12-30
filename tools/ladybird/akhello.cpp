@@ -70,6 +70,11 @@
 // header-only TransformFunction enum, no CSS parser, CSSOM, style
 // computation or transform application yet.
 #include <LibWeb/CSS/TransformFunctions.h>
+// LibWeb CSS PseudoClass (#290): generated/LibWeb/CSS/PseudoClass.h
+// is a build product of the pinned upstream generator over vendored
+// PseudoClasses.json (CMakeLists.txt); header-only PseudoClass enum,
+// no CSS parser, CSSOM, selector matching or style computation yet.
+#include <LibWeb/CSS/PseudoClass.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -1153,6 +1158,75 @@ extern "C" void main(int, char const* const*)
             "TransformFunction enumerators not distinct");
     }
     print_line("akhello: LibWeb CSS TransformFunctions ok (generated TransformFunctions.h, no parser/CSSOM/layout)");
+    // LibWeb CSS PseudoClass (#290): generated header-only
+    // PseudoClass enum from the pinned generator +
+    // PseudoClasses.json (75 JSON entries at the pin; the generator
+    // skips the 3 legacy aliases -webkit-any-link/-webkit-autofill/
+    // -webkit-full-screen, leaving 72 enumerators in JSON order plus
+    // a trailing __Count). Every enumerator is asserted at its
+    // ordinal, which also pins the alias skip (Active is 2, not 5)
+    // and utils.py title_casify on the vendor-prefixed/hyphenated
+    // names (-libweb-html-document -> LibwebHtmlDocument,
+    // picture-in-picture -> PictureInPicture). This is not selector
+    // support: the JSON argument/style-engine-state metadata is not
+    // generated into C++ upstream, and no CSS parser, CSSOM,
+    // selector matching, style computation or layout runs.
+    {
+        using Web::CSS::PseudoClass;
+        PseudoClass const in_order[] = {
+            PseudoClass::LibwebHtmlDocument, PseudoClass::LibwebListBox,
+            PseudoClass::Active,             PseudoClass::AnyLink,
+            PseudoClass::Autofill,           PseudoClass::Buffering,
+            PseudoClass::Checked,            PseudoClass::Current,
+            PseudoClass::Default,            PseudoClass::Defined,
+            PseudoClass::Dir,                PseudoClass::Disabled,
+            PseudoClass::Empty,              PseudoClass::Enabled,
+            PseudoClass::EvenLessGoodValue,  PseudoClass::FirstChild,
+            PseudoClass::FirstOfType,        PseudoClass::Focus,
+            PseudoClass::FocusVisible,       PseudoClass::FocusWithin,
+            PseudoClass::Fullscreen,         PseudoClass::Has,
+            PseudoClass::Heading,            PseudoClass::HighValue,
+            PseudoClass::Host,               PseudoClass::HostContext,
+            PseudoClass::Hover,              PseudoClass::InRange,
+            PseudoClass::Indeterminate,      PseudoClass::Invalid,
+            PseudoClass::Is,                 PseudoClass::Lang,
+            PseudoClass::LastChild,          PseudoClass::LastOfType,
+            PseudoClass::Link,               PseudoClass::LocalLink,
+            PseudoClass::LowValue,           PseudoClass::Modal,
+            PseudoClass::Muted,              PseudoClass::Not,
+            PseudoClass::NthChild,           PseudoClass::NthLastChild,
+            PseudoClass::NthLastOfType,      PseudoClass::NthOfType,
+            PseudoClass::OnlyChild,          PseudoClass::OnlyOfType,
+            PseudoClass::Open,               PseudoClass::OptimalValue,
+            PseudoClass::Optional,           PseudoClass::OutOfRange,
+            PseudoClass::PopoverOpen,        PseudoClass::Paused,
+            PseudoClass::PictureInPicture,   PseudoClass::PlaceholderShown,
+            PseudoClass::Playing,            PseudoClass::ReadOnly,
+            PseudoClass::ReadWrite,          PseudoClass::Required,
+            PseudoClass::Root,               PseudoClass::Scope,
+            PseudoClass::Seeking,            PseudoClass::Stalled,
+            PseudoClass::State,              PseudoClass::SuboptimalValue,
+            PseudoClass::Target,             PseudoClass::Unchecked,
+            PseudoClass::UserInvalid,        PseudoClass::UserValid,
+            PseudoClass::Valid,              PseudoClass::Visited,
+            PseudoClass::VolumeLocked,       PseudoClass::Where,
+        };
+        expect(sizeof(in_order) / sizeof(in_order[0]) == 72,
+            "PseudoClass count wrong");
+        for (int i = 0; i < 72; ++i)
+            expect(static_cast<int>(in_order[i]) == i,
+                "PseudoClass ordinal order wrong");
+        expect(static_cast<int>(PseudoClass::__Count) == 72,
+            "PseudoClass __Count wrong");
+        expect(PseudoClass::Active != PseudoClass::AnyLink
+                && PseudoClass::Focus != PseudoClass::FocusVisible
+                && PseudoClass::Host != PseudoClass::HostContext
+                && PseudoClass::NthChild != PseudoClass::NthLastChild
+                && PseudoClass::ReadOnly != PseudoClass::ReadWrite
+                && PseudoClass::UserInvalid != PseudoClass::UserValid,
+            "PseudoClass enumerators not distinct");
+    }
+    print_line("akhello: LibWeb CSS PseudoClass ok (generated PseudoClass.h, no parser/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —

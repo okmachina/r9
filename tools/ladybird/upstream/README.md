@@ -713,3 +713,34 @@ camelCase title-casing `Matrix3d`/`TranslateX`/`Rotate3d`), in the
 aarch64 smoke. The JSON parameter metadata is not generated into C++
 upstream. No CSS parser, CSSOM, style computation, layout or
 transform application runs — see GAPS.md (#288).
+
+## LibWeb CSS PseudoClass generation (#290)
+
+Two more files, byte-identical to the pinned commit
+(`0c23a87c218d70221dbcd3380a990470c8609e74`, verified by `cmp`
+against the checksum-verified pin tarball; blob hashes `c67b379f`
+PseudoClasses.json, `399569aa` generator), BSD-2-Clause with their
+upstream copyright headers intact:
+
+    LibWeb/CSS/PseudoClasses.json
+    Meta/Generators/generate_libweb_css_pseudo_class.py
+
+The generator imports `Meta/Utils/utils.py` (`title_casify`), already
+vendored byte-identical at the pin by #235 (blob `7ee567d3`). These
+are the recorded generation inputs for `LibWeb/CSS/PseudoClass.h`,
+which does not exist in the upstream tree: upstream
+`generate_css_implementation()` (`Meta/CMake/libweb_generators.cmake`)
+runs `invoke_py_header_generator("PseudoClass.h",
+"generate_libweb_css_pseudo_class.py", CSS/PseudoClasses.json,
+"CSS/PseudoClass.h", arguments -j CSS/PseudoClasses.json)`. The
+akhello build now runs that same step into `generated/LibWeb/CSS/`;
+the generated header is never checked in or hand-edited. It is
+header-only upstream — the 72-entry `PseudoClass` enum (75 JSON
+entries minus the 3 legacy aliases the generator skips, plus
+trailing `__Count`), no includes, no TU — and the guest proof
+asserts every enumerator at its ordinal in JSON order (including
+the alias skip and the `title_casify` of
+`-libweb-html-document`/`picture-in-picture`), in the aarch64
+smoke. The JSON `argument`/`style-engine-state` metadata is not
+generated into C++ upstream. No CSS parser, CSSOM, selector
+matching, style computation or layout runs — see GAPS.md (#290).
