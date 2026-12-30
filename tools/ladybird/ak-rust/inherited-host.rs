@@ -16,10 +16,13 @@
 //
 // Admission is deliberately narrow and fails closed: only the longhands
 // below, and only values whose computed form needs no font metrics,
-// container/viewport basis, custom-property environment or other unresolved
-// input, are resolved. Anything else returns `None` rather than a fabricated
-// computed value, and a descendant that would inherit from a refused parent
-// is refused too instead of silently falling back to the initial value. A
+// container/viewport basis, custom-property environment, color scheme,
+// currentColor context or other unresolved input, are resolved. Admitted
+// absolute lengths are normalized to px before publication, so inheritance
+// carries the computed length, not the specified unit. Anything else
+// returns `None` rather than a fabricated computed value, and a descendant
+// that would inherit from a refused parent is refused too instead of
+// silently falling back to the initial value. A
 // descendant with its own cascaded winner (or `initial`) does not depend on
 // the refused parent and still resolves. This is not the full StyleGroups /
 // NodeData style engine, logical-alias pairing, zoom, animation overlay or
@@ -28,8 +31,11 @@ use libweb_css_parser::css::{
     color_resolution::{EMPTY_INPUT, to_color},
     css_enums::{keyword_to_direction, keyword_to_writing_mode},
     property_metadata::property_id,
-    style_compute::{absolute_length_to_px, initial_value_handle},
-    style_value::{RetainedStyleValueData, StyleValueData},
+    style_compute::{absolute_length_to_px, initial_value_handle, px_length_unit},
+    style_value::{
+        RetainedStyleValueData, StyleValueData, value_depends_on_color_scheme,
+        value_depends_on_current_color,
+    },
 };
 
 /// What the parent element resolved to, as the upstream drive's parent
@@ -70,8 +76,26 @@ fn admitted_value(property: u16, value: &StyleValueData) -> bool {
     }
     match property {
         property_id::COLOR => {
+            // Bare `color: currentColor` is the one contextual form admitted:
+            // the genuine decision turns it into inheritance of the parent's
+            // already-resolved color, so no currentColor value is published.
+            // Every other explicit color must be genuinely context
+            // independent. `to_color(value, &EMPTY_INPUT)` alone is not an
+            // admission oracle for that: pinned upstream defaults an absent
+            // current_color to BLACK and an absent scheme to Light, so it
+            // happily resolves nested currentColor (in color-mix, a relative
+            // color origin, contrast-color or light-dark), system colors
+            // and light-dark() against fabricated context, and this adapter
+            // would then publish/inherit the original symbolic value. The
+            // upstream dependence predicates walk exactly those nestings;
+            // only a color depending on neither, which also resolves with
+            // no context at all, is admitted. Anything contextual is
+            // refused (and refused inheritance propagates) until a real
+            // scheme/currentColor context is supplied upstream.
             matches!(value, StyleValueData::Keyword { keyword: word } if *word == keyword::CURRENTCOLOR)
-                || to_color(value, &EMPTY_INPUT).is_some()
+                || (!value_depends_on_current_color(value)
+                    && !value_depends_on_color_scheme(value)
+                    && to_color(value, &EMPTY_INPUT).is_some())
         }
         property_id::FONT_SIZE | property_id::WIDTH | property_id::MARGIN_LEFT => match value {
             // Absolute lengths only: em/rem/%/calc/container units need
@@ -101,6 +125,29 @@ fn admitted_value(property: u16, value: &StyleValueData) -> bool {
     }
 }
 
+/// Publish an admitted cascaded winner in computed form. Absolute lengths
+/// are normalized to px through the original upstream
+/// `absolute_length_to_px` (1in = 96px), so what descendants inherit is the
+/// computed px length, not the specified unit. Other admitted values are
+/// already context-independent as admitted above; keywords pass through for
+/// the genuine decision. Returns `None` (fail closed) if an admitted length
+/// somehow has no finite px form.
+fn normalized_cascaded(
+    property: u16,
+    cascaded: RetainedStyleValueData,
+) -> Option<RetainedStyleValueData> {
+    if matches!(property, property_id::FONT_SIZE | property_id::WIDTH | property_id::MARGIN_LEFT)
+        && let Some(StyleValueData::Length { value, unit }) = cascaded.optional_data()
+    {
+        let px = absolute_length_to_px(*value, *unit).filter(|px| px.is_finite())?;
+        return Some(RetainedStyleValueData::from_owned(StyleValueData::Length {
+            value: px,
+            unit: px_length_unit(),
+        }));
+    }
+    Some(cascaded)
+}
+
 fn initial(property: u16) -> Option<RetainedStyleValueData> {
     let handle = initial_value_handle(property);
     handle.optional_data()?;
@@ -122,6 +169,12 @@ pub(crate) fn resolve_computed_value(
     {
         return None;
     }
+    // Normalize before publication/inheritance (absolute lengths to px);
+    // this does not affect the keyword decision below.
+    let cascaded = match cascaded {
+        Some(value) => Some(normalized_cascaded(property, value)?),
+        None => None,
+    };
     let decision = longhand_decision(
         cascaded.as_ref().and_then(RetainedStyleValueData::optional_data),
         property,
@@ -130,10 +183,7 @@ pub(crate) fn resolve_computed_value(
         ParentValue::Computed(parent_value) if decision.should_inherit => {
             // The upstream drive: an inherited fetch that finds no value, or
             // an initial/unset keyword, falls back to the initial value.
-            if parent_value
-                .optional_data()
-                .is_none_or(value_is_initial_or_unset)
-            {
+            if parent_value.optional_data().is_none_or(value_is_initial_or_unset) {
                 initial(property)
             } else {
                 Some(parent_value.clone())

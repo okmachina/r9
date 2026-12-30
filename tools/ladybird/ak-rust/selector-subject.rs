@@ -1655,7 +1655,7 @@ pub(crate) fn run_inheritance_fixture() {
         color_resolution::{EMPTY_INPUT, to_color},
         css_enums::keyword,
         property_metadata::{property_id_from_name, property_initial_value, property_is_inherited},
-        style_compute::{absolute_length_to_px, initial_value_handle},
+        style_compute::{absolute_length_to_px, initial_value_handle, px_length_unit},
         style_value::{RetainedStyleValueData, StyleValueData},
     };
 
@@ -1688,7 +1688,13 @@ pub(crate) fn run_inheritance_fixture() {
         "<div id=\"kw\"><span id=\"kw-inherit\"></span><span id=\"kw-initial\"></span>",
         "<span id=\"kw-unset\"></span><span id=\"kw-current\"></span></div>",
         "<div id=\"bad\"><span id=\"bad-leaf\"></span><span id=\"bad-own\"></span></div>",
-        "<div id=\"pct\"><span id=\"pct-leaf\"></span></div></section>",
+        "<div id=\"pct\"><span id=\"pct-leaf\"></span></div>",
+        "<div id=\"ctx-mix\"><span id=\"ctx-mix-leaf\"></span></div>",
+        "<div id=\"ctx-lightdark\"><span id=\"ctx-lightdark-leaf\"></span></div>",
+        "<div id=\"ctx-system\"><span id=\"ctx-system-leaf\"></span></div>",
+        "<div id=\"ctx-mix-system\"><span id=\"ctx-mix-system-leaf\"></span></div>",
+        "<div id=\"ctx-ok\"></div>",
+        "<div id=\"abs\"><span id=\"abs-leaf\"></span></div></section>",
         "<p id=\"outside\">outside</p>"
     )]);
     let dom = &parser.dom;
@@ -1734,7 +1740,19 @@ pub(crate) fn run_inheritance_fixture() {
         "#bad { color:var(--brand); font-size:2em; width:10cqw;",
         " margin-left:calc(1em + 2px) }",
         "#bad-own { color:#0000ff; font-size:10px }",
-        "#pct { font-size:150% }"
+        "#pct { font-size:150% }",
+        // Contextual colors: nested currentColor, light-dark() and system
+        // colors must not be admitted against fabricated EMPTY_INPUT
+        // defaults (currentColor BLACK, scheme Light).
+        "#ctx-mix { color:color-mix(in srgb, currentColor 50%, #0000ff) }",
+        "#ctx-lightdark { color:light-dark(#123456, #abcdef) }",
+        "#ctx-system { color:canvas }",
+        "#ctx-mix-system { color:color-mix(in srgb, canvas 50%, #ff0000) }",
+        // A genuinely context-independent color-mix stays admitted.
+        "#ctx-ok { color:color-mix(in srgb, #ff0000 50%, #0000ff 50%) }",
+        // Absolute lengths in non-px units normalize to computed px.
+        "#abs { font-size:1in; width:2.54cm; margin-left:72pt }",
+        "#abs-leaf { width:inherit; margin-left:inherit }"
     );
     let property = |name: &[u8]| property_id_from_name(name).unwrap();
     let value = |id: &str, name: &[u8]| computed(dom, node_for(id), css, property(name), 0);
@@ -1849,6 +1867,51 @@ pub(crate) fn run_inheritance_fixture() {
     assert_eq!(px("bad-own", b"font-size"), 10.0);
     assert!(value("pct", b"font-size").is_none(), "percentage font-size refused");
     assert!(value("pct-leaf", b"font-size").is_none(), "inheriting percentage font-size refused");
+
+    // Contextual explicit colors are refused, not resolved against
+    // fabricated defaults, and the refusal propagates to descendants that
+    // would inherit them (they do not fall back to #outer's color or to
+    // initial). Bare color:currentColor above stays admitted via the
+    // genuine decision, and a context-independent color-mix still resolves.
+    for (id, leaf, what) in [
+        ("ctx-mix", "ctx-mix-leaf", "nested currentColor in color-mix"),
+        ("ctx-lightdark", "ctx-lightdark-leaf", "light-dark()"),
+        ("ctx-system", "ctx-system-leaf", "system color"),
+        ("ctx-mix-system", "ctx-mix-system-leaf", "system color nested in color-mix"),
+    ] {
+        assert!(value(id, b"color").is_none(), "{what} refused");
+        assert!(value(leaf, b"color").is_none(), "inheriting refused {what} refused");
+    }
+    assert_eq!(rgba("ctx-ok"), [128, 0, 128, 255], "context-independent color-mix admitted");
+
+    // Absolute lengths publish normalized to px (1in = 96px oracle, via the
+    // original absolute_length_to_px), and inheritance carries the px form:
+    // font-size inherits to the leaf, width/margin reach it via `inherit`.
+    for (id, name) in [
+        ("abs", b"font-size".as_slice()),
+        ("abs", b"width"),
+        ("abs", b"margin-left"),
+        ("abs-leaf", b"font-size"),
+        ("abs-leaf", b"width"),
+        ("abs-leaf", b"margin-left"),
+    ] {
+        match data(id, name).data() {
+            StyleValueData::Length { value, unit } => {
+                assert_eq!(
+                    *unit,
+                    px_length_unit(),
+                    "{id} {} normalized to px unit",
+                    String::from_utf8_lossy(name)
+                );
+                assert!(
+                    (*value - 96.0).abs() < 1e-9,
+                    "{id} {} is 96px, got {value}",
+                    String::from_utf8_lossy(name)
+                );
+            }
+            _ => panic!("expected normalized length for {id}"),
+        }
+    }
     // Properties outside the admitted profile are refused, not resolved.
     assert!(value("leaf", b"display").is_none(), "unadmitted property refused");
 

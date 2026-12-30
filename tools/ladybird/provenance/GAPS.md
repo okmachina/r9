@@ -1843,7 +1843,18 @@ visibility, direction and writing-mode reach nested descendants, a
 descendant winner overrides, `inherit`/`initial`/`unset` and
 `color: currentColor` follow the upstream decision (including `inherit`
 of non-inherited width/margin and root `inherit` falling back to
-initial), and non-inherited width/margin do not leak. Admission fails
+initial), and non-inherited width/margin do not leak. Explicit colors are
+admitted only in genuinely context-independent forms (upstream
+`value_depends_on_current_color` / `value_depends_on_color_scheme` must
+both be false, on top of resolving with no context): `to_color` against an
+empty input is not used as an admission oracle, since pinned upstream
+defaults absent currentColor to black and absent scheme to light, so
+nested currentColor (e.g. in color-mix), system colors and light-dark()
+are refused until a real scheme/currentColor context is supplied; bare
+`color: currentColor` alone is admitted, via the genuine decision's
+inheritance. Admitted absolute lengths are normalized to px through the
+original `absolute_length_to_px` (1in = 96px) before publication, so
+inheritance carries computed px, not the specified unit. Admission fails
 closed for `var()`, font-relative/percentage/calc font sizes, container
 units and properties outside the admitted longhand set; descendants
 inheriting a refused value are refused rather than reset to initial,
