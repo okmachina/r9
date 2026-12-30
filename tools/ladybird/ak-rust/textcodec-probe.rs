@@ -133,3 +133,21 @@ unsafe extern "C" fn r9_skia_png_check_readback(bytes: *const u8, length: usize)
 extern "C" fn r9_gfx_probe_open_fd() -> i32 {
     r9_native::open(c"#c/pid", r9_native::OREAD)
 }
+
+// The fixture requires an actual child exit with the native C abort status,
+// not a fake successful thread/wait or merely a returned error. Each
+// deliberately aborting callback runs in its own disposable address space.
+#[unsafe(no_mangle)]
+extern "C" fn r9_gfx_expect_c_abort(mode: u32, callback: extern "C" fn(u32)) -> bool {
+    let pid = r9_native::fork();
+    if pid < 0 {
+        return false;
+    }
+    if pid == 0 {
+        callback(mode);
+        r9_native::exits("unsupported Skia operation returned");
+    }
+    r9_native::wait().is_some_and(|wait| {
+        wait.pid == pid && wait.msg() == format!("stdgfx {pid}: C abort").as_bytes()
+    })
+}

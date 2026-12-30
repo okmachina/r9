@@ -13,6 +13,9 @@ extern "C" bool r9_png_check_readback(u8 const*, size_t);
 extern "C" int r9_gfx_probe_open_fd();
 extern "C" bool r9_skia_raster_render(u32*, size_t);
 extern "C" bool r9_skia_png_check_readback(u8 const*, size_t);
+extern "C" bool r9_skia_executor_check();
+extern "C" void r9_skia_unsupported_runtime(u32);
+extern "C" bool r9_gfx_expect_c_abort(u32, void (*)(u32));
 
 static void expect(bool test, char const* message)
 {
@@ -102,6 +105,11 @@ extern "C" int r9_mixed_main(int, char const* const*)
 {
     check_path();
     check_skia();
+    expect(r9_skia_executor_check(), "actual Skia immediate executor and semaphore counter");
+    for (u32 mode = 0; mode < 6; ++mode)
+        expect(r9_gfx_expect_c_abort(mode, r9_skia_unsupported_runtime),
+            "Skia unavailable runtime must terminate child");
+    puts("r9 actual Skia runtime: immediate executor, semaphore fast path and unsupported child aborts ok");
     int fd = r9_gfx_probe_open_fd();
     expect(fd >= 0, "native descriptor open");
     expect(close(fd) == 0, "mixed native close success");

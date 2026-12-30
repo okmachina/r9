@@ -72,7 +72,9 @@ assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
 assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(temporary)], text=True)
 symbols = subprocess.check_output(["nm", "-C", str(temporary)], text=True)
 for symbol in ("Gfx::PNGWriter::encode(", "Gfx::Bitmap::create_wrapper(", "png_rust_encode", "r9_png_check_readback", "SkRasterPipeline::run(",
-               "SkRasterPipeline::appendLoadDst(", "r9_skia_raster_render", "r9_skia_png_check_readback"):
+               "SkRasterPipeline::appendLoadDst(", "r9_skia_raster_render", "r9_skia_png_check_readback",
+               "r9_skia_executor_check", "r9_skia_unsupported_runtime",
+               "SkExecutor::GetDefault()", "SkSemaphore::try_wait()"):
     assert symbol in symbols, f"genuine graphics symbol missing: {symbol}"
 assert sum(line.split()[-1:] == ["close"] and " U " not in line for line in symbols.splitlines()) == 1
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols

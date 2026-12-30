@@ -90,6 +90,53 @@ def build(compiler, output, ladybird_source):
         replace_once(source / "include/private/base/SkFeatures.h",
                      "!defined(SK_BUILD_FOR_UNIX) && !defined(SK_BUILD_FOR_MAC)",
                      "!defined(SK_BUILD_FOR_UNIX) && !defined(SK_BUILD_FOR_MAC) && !defined(SK_BUILD_FOR_R9)")
+        # Keep the upstream atomic semaphore fast path and immediate
+        # executor. Thread creation or a blocking semaphore call cannot
+        # make progress in this explicitly single-threaded profile;
+        # terminate rather than pretend to create a thread or wake a waiter.
+        replace_once(source / "src/base/SkSemaphore.cpp",
+                     "#if defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)",
+                     """#if defined(SK_BUILD_FOR_R9)
+    #include <cstdlib>
+    struct SkSemaphore::OSSemaphore {
+        void signal(int) { std::abort(); }
+        void wait() { std::abort(); }
+    };
+#elif defined(SK_BUILD_FOR_MAC) || defined(SK_BUILD_FOR_IOS)""")
+        executor = source / "src/core/SkExecutor.cpp"
+        replace_once(executor, "#include <thread>",
+                     """#if !defined(SK_BUILD_FOR_R9)
+#include <thread>
+#else
+#include <cstdlib>
+#endif""")
+        replace_once(executor, "#if defined(SK_BUILD_FOR_WIN)\n    #include",
+                     "#if defined(SK_BUILD_FOR_R9)\n"
+                     "// Real native thread pool support is not available yet.\n"
+                     "#elif defined(SK_BUILD_FOR_WIN)\n    #include")
+        # Leave the actual default/trivial executor and every other
+        # upstream target unchanged; explicitly reject thread factories.
+        original = executor.read_text()
+        anchor = "// We'll always push_back() new work, but pop from the front of deques or the back of SkTArray."
+        if original.count(anchor) != 1:
+            raise ValueError("unexpected pinned SkExecutor implementation")
+        prefix, _, threaded = original.partition(anchor)
+        executor.write_text(prefix + "#if !defined(SK_BUILD_FOR_R9)\n" + anchor + threaded + """
+#else
+std::unique_ptr<SkExecutor> SkExecutor::MakeFIFOThreadPool(int, bool) {
+    std::abort();
+}
+std::unique_ptr<SkExecutor> SkExecutor::MakeLIFOThreadPool(int, bool) {
+    std::abort();
+}
+std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListFIFOThreadPool(int, int, bool) {
+    std::abort();
+}
+std::unique_ptr<SkExecutor> SkExecutor::MakeMultiListLIFOThreadPool(int, int, bool) {
+    std::abort();
+}
+#endif
+""")
         cxx = [compiler, "--driver-mode=g++"]
         resource = subprocess.check_output(cxx + ["-print-resource-dir"], text=True).strip()
         flags = ["--target=aarch64-unknown-none", "-ffreestanding", "-nostdinc", "-nostdinc++",
@@ -97,20 +144,26 @@ def build(compiler, output, ladybird_source):
                  "-isystem", str(root / "tools/ladybird/cabi/include"), "-I" + str(source),
                  "-DSK_BUILD_FOR_R9=1", "-DNDEBUG", "-DSKIA_IMPLEMENTATION=1",
                  "-DSKCMS_DISABLE_HSW", "-DSKCMS_DISABLE_SKX", "-std=c++20",
+                 # libc++ explicitly documents this user customization.
+                 # The native profile lacks a complete variadic diagnostic
+                 # runtime; retain the fatal abort rather than link one.
+                 "-D_LIBCPP_VERBOSE_ABORT(...)=__builtin_abort()",
                  "-fno-exceptions", "-fno-rtti", "-fno-stack-protector",
                  "-fPIC", "-fvisibility=hidden", "-fvisibility-inlines-hidden",
                  "-ffp-contract=off", "-O2", "-ffunction-sections", "-fdata-sections", "-Werror"]
         # Source closure selected from the actual pinned GN raster-only
-        # target. No SkCanvas/SkSurface, GPU, font, thread or OS-file port.
+        # target. No SkCanvas/SkSurface, GPU, font, native thread pool or OS-file port.
         files = ["src/core/SkRasterPipeline.cpp", "src/core/SkOpts.cpp",
                  "src/base/SkArenaAlloc.cpp", "src/base/SkMalloc.cpp",
                  "src/base/SkSafeMath.cpp", "src/base/SkContainers.cpp",
                  "src/base/SkLog.cpp", "src/base/SkDebug.cpp",
-                 "src/core/SkImageInfo.cpp", "modules/skcms/skcms.cc",
+                 "src/core/SkImageInfo.cpp", "src/base/SkSemaphore.cpp", "src/core/SkExecutor.cpp",
+                 "modules/skcms/skcms.cc",
                  "modules/skcms/src/skcms_TransformBaseline.cc",
                  "src/ports/SkMemory_malloc.cpp", "src/ports/SkLog_stdio.cpp"]
         objects = []
-        for i, file in enumerate([source / name for name in files] + [here / "skia-raster-probe.cpp"]):
+        for i, file in enumerate([source / name for name in files] + [here / "skia-raster-probe.cpp",
+                                                                   here / "skia-executor-probe.cpp"]):
             obj = scratch / f"{i}-{file.name}.o"
             subprocess.run(cxx + flags + ["-c", str(file), "-o", str(obj)], check=True)
             objects.append(str(obj))
@@ -120,7 +173,9 @@ def build(compiler, output, ladybird_source):
         symbols = subprocess.check_output(["nm", "-C", str(tmp)], text=True)
         for symbol in ("SkRasterPipeline::run(", "SkRasterPipeline::appendConstantColor(",
                        "SkRasterPipeline::appendLoadDst(", "SkRasterPipeline::appendStore(",
-                       "SkOpts::start_pipeline_lowp", "r9_skia_raster_render"):
+                       "SkOpts::start_pipeline_lowp", "r9_skia_raster_render",
+                       "SkSemaphore::try_wait()", "SkExecutor::GetDefault()",
+                       "r9_skia_executor_check", "r9_skia_unsupported_runtime"):
             if symbol not in symbols:
                 raise ValueError(f"missing actual Skia symbol: {symbol}")
         tmp.replace(output)
