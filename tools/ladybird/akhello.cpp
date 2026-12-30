@@ -64,6 +64,12 @@
 // (CMakeLists.txt); pseudo-element name/category table only, no CSS
 // parser, CSSOM or style computation yet.
 #include <LibWeb/CSS/PseudoElement.h>
+// LibWeb CSS TransformFunctions (#288): generated/LibWeb/CSS/
+// TransformFunctions.h is a build product of the pinned upstream
+// generator over vendored TransformFunctions.json (CMakeLists.txt);
+// header-only TransformFunction enum, no CSS parser, CSSOM, style
+// computation or transform application yet.
+#include <LibWeb/CSS/TransformFunctions.h>
 #include <LibGC/Cell.h>
 #include <LibGC/Member.h>
 #include <LibGC/NanBoxedValue.h>
@@ -1110,6 +1116,43 @@ extern "C" void main(int, char const* const*)
             "PseudoElement is_highlight wrong");
     }
     print_line("akhello: LibWeb CSS PseudoElement ok (generated PseudoElement.h/cpp, no parser/CSSOM/layout)");
+    // LibWeb CSS TransformFunctions (#288): generated header-only
+    // TransformFunction enum from the pinned generator +
+    // TransformFunctions.json (21 entries at the pin, in JSON
+    // order). Every enumerator is asserted at its ordinal, which
+    // also pins the generator's first-letter title-casing of the
+    // camelCase names (matrix3d -> Matrix3d, translateX ->
+    // TranslateX, rotate3d -> Rotate3d). This is not transform
+    // support: the JSON parameter metadata is not generated into
+    // C++ upstream, and no CSS parser, CSSOM, style computation,
+    // layout or transform application runs.
+    {
+        using Web::CSS::TransformFunction;
+        TransformFunction const in_order[] = {
+            TransformFunction::Matrix,      TransformFunction::Matrix3d,
+            TransformFunction::Perspective, TransformFunction::Translate,
+            TransformFunction::Translate3d, TransformFunction::TranslateX,
+            TransformFunction::TranslateY,  TransformFunction::TranslateZ,
+            TransformFunction::Scale,       TransformFunction::Scale3d,
+            TransformFunction::ScaleX,      TransformFunction::ScaleY,
+            TransformFunction::ScaleZ,      TransformFunction::Rotate,
+            TransformFunction::Rotate3d,    TransformFunction::RotateX,
+            TransformFunction::RotateY,     TransformFunction::RotateZ,
+            TransformFunction::Skew,        TransformFunction::SkewX,
+            TransformFunction::SkewY,
+        };
+        expect(sizeof(in_order) / sizeof(in_order[0]) == 21,
+            "TransformFunction count wrong");
+        for (int i = 0; i < 21; ++i)
+            expect(static_cast<int>(in_order[i]) == i,
+                "TransformFunction ordinal order wrong");
+        expect(TransformFunction::Matrix != TransformFunction::Matrix3d
+                && TransformFunction::Translate != TransformFunction::Translate3d
+                && TransformFunction::Rotate != TransformFunction::Rotate3d
+                && TransformFunction::SkewX != TransformFunction::SkewY,
+            "TransformFunction enumerators not distinct");
+    }
+    print_line("akhello: LibWeb CSS TransformFunctions ok (generated TransformFunctions.h, no parser/CSSOM/layout)");
 
     {
         // LibThreading (#214): upstream AK::Mutex (errorcheck) —
