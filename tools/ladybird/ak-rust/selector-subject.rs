@@ -1301,6 +1301,69 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Actual pinned effects and animation longhand payloads.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r##"#main {opacity:.4; filter:blur(3px) drop-shadow(1px -2px 4px currentColor) hue-rotate(90deg) brightness(125%) url("#fx"); backdrop-filter:grayscale(.5); mix-blend-mode:multiply; isolation:isolate; box-shadow:inset 2px 3px 4px 5px #123456, -1px 2px currentColor; clip:rect(1px, auto, 5px, 0px);
+                          animation-name:slide, fade; animation-composition:add, replace; animation-delay:1s, -200ms; animation-direction:alternate, reverse; animation-duration:2s, 3s; animation-fill-mode:both, forwards; animation-iteration-count:2, infinite; animation-play-state:paused, running; animation-timeline:--scroll, auto; animation-range-start:entry 20%; animation-range-end:exit 90%; animation-timing-function:ease-in, linear; scroll-timeline-name:--scroll; scroll-timeline-axis:inline; timeline-scope:--scroll; view-timeline-name:--view; view-timeline-axis:block; view-timeline-inset:10% auto; transition-property:opacity, transform; transition-duration:2s, 3s; transition-timing-function:ease-out, linear; transition-delay:0s, 1s; transition-behavior:allow-discrete, normal}
+                       #other {opacity:.8; filter:none; backdrop-filter:none; mix-blend-mode:normal; isolation:auto; box-shadow:none; clip:auto; transition-duration:0s; transition-delay:0s}
+                       #layout-a {transition-duration:0s, 0s; transition-delay:0s; filter:blur(2em)}"##;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            let value = winner(id, &[(css, Author, 0)], property)
+                .or_else(|| winner("main", &[(css, Author, 0)], property))
+                .unwrap_or_else(|| {
+                    panic!("missing parsed property {}", String::from_utf8_lossy(name))
+                });
+            (property, RetainedStyleValueData::from_arc(value))
+        };
+        let effects: [&[u8]; 7] = [
+            b"opacity",
+            b"filter",
+            b"backdrop-filter",
+            b"mix-blend-mode",
+            b"isolation",
+            b"box-shadow",
+            b"clip",
+        ];
+        let animation: [&[u8]; 23] = [
+            b"animation-name",
+            b"animation-composition",
+            b"animation-delay",
+            b"animation-direction",
+            b"animation-duration",
+            b"animation-fill-mode",
+            b"animation-iteration-count",
+            b"animation-play-state",
+            b"animation-timeline",
+            b"animation-range-start",
+            b"animation-range-end",
+            b"animation-timing-function",
+            b"scroll-timeline-name",
+            b"scroll-timeline-axis",
+            b"timeline-scope",
+            b"view-timeline-name",
+            b"view-timeline-axis",
+            b"view-timeline-inset",
+            b"transition-property",
+            b"transition-duration",
+            b"transition-timing-function",
+            b"transition-delay",
+            b"transition-behavior",
+        ];
+        crate::css::computed_values::verify_effects_animation_publication(
+            effects.map(|name| input("main", name)),
+            effects.map(|name| input("other", name)),
+            input("layout-a", b"filter").1,
+            animation.map(|name| input("main", name)),
+            animation.map(|name| input("other", name)),
+            animation.map(|name| input("layout-a", name)),
+        );
+        println!(
+            "r9 actual retained effects and animation groups: original lowering and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

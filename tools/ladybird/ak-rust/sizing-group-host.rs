@@ -2579,3 +2579,315 @@ pub(crate) fn verify_inherited_svg_text_publication(
         "r9 inherited SVG and text native trailing slots: svg={INHERITED_SVG_VALUE_COUNT} text={INHERITED_TEXT_VALUE_COUNT}"
     );
 }
+
+const EFFECTS_VALUE_COUNT: usize = count_group_slots(group_index::EFFECTS);
+const ANIMATION_VALUE_COUNT: usize = count_group_slots(group_index::ANIMATION);
+
+pub(crate) fn verify_effects_animation_publication(
+    effects: [(u16, RetainedStyleValueData); 7],
+    effects_alt: [(u16, RetainedStyleValueData); 7],
+    unsupported_filter: RetainedStyleValueData,
+    animation: [(u16, RetainedStyleValueData); 23],
+    animation_zero: [(u16, RetainedStyleValueData); 23],
+    animation_multi_zero: [(u16, RetainedStyleValueData); 23],
+) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT,
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the owner keeps its registered typed payload alive.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::EFFECTS;
+    assert_eq!(EFFECTS_VALUE_COUNT, 0);
+    for (property, _) in &effects {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(!trailing_slot(g, *property));
+    }
+    // The original lowering expects already computed absolute filter lengths.
+    // This narrow fixture rejects an unresolved blur before that boundary.
+    let admits = |filter: &StyleValueData| match filter {
+        StyleValueData::Keyword { keyword: k } => *k == keyword::NONE,
+        StyleValueData::ValueList { values, .. } => {
+            values.as_slice().iter().all(|item| match item.data() {
+                StyleValueData::Filter { kind: 0, value, .. } => {
+                    length_px_unrounded(value.data(), None).is_some()
+                }
+                StyleValueData::Filter { .. } | StyleValueData::Url { .. } => true,
+                _ => false,
+            })
+        }
+        _ => false,
+    };
+    assert!(admits(effects[1].1.data()));
+    assert!(admits(effects_alt[1].1.data()));
+    assert!(!admits(unsupported_filter.data()));
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, EffectsValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, EffectsValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut effects = effects;
+    let witness = StyleValueArc::new(effects[1].1.data().clone());
+    effects[1].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let input = ColorResolutionInput {
+        current_color: Some(Rgba {
+            r: 0xab,
+            g: 0xcd,
+            b: 0xef,
+            a: 255,
+        }),
+        ..EMPTY_INPUT
+    };
+    let mut built = EffectsValues::initial();
+    fill_effects_fixture(&FixtureLonghands(&effects), &input, &mut built);
+    let mut alt = EffectsValues::initial();
+    fill_effects_fixture(&FixtureLonghands(&effects_alt), &input, &mut alt);
+    assert!(
+        alt.filter.operations.as_slice().is_empty()
+            && alt.backdrop_filter.operations.as_slice().is_empty()
+    );
+    assert!(alt.box_shadows.as_slice().is_empty() && !alt.clip_is_rect);
+    assert!(alt.clip_edges.iter().all(|edge| edge.is_auto));
+    assert!(!built.layout_inputs_equal(&alt));
+    let mut paint = built.clone();
+    paint.opacity = alt.opacity;
+    paint.opacity_style_value = alt.opacity_style_value.clone();
+    assert!(built != paint && built.layout_inputs_equal(&paint));
+    drop(paint);
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), EFFECTS_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    let current = borrow(&copy).values::<EffectsValues>();
+    let previous = borrow(&shared).values::<EffectsValues>();
+    assert_ne!(
+        current.filter.operations.pointer,
+        previous.filter.operations.pointer
+    );
+    assert_ne!(
+        current.backdrop_filter.operations.pointer,
+        previous.backdrop_filter.operations.pointer
+    );
+    assert_ne!(current.box_shadows.pointer, previous.box_shadows.pointer);
+    drop(shared);
+    let actual = borrow(&copy).values::<EffectsValues>();
+    let base = std::ptr::from_ref(actual) as usize;
+    for (idx, field) in [
+        &actual.opacity_style_value,
+        &actual.filter_style_value,
+        &actual.backdrop_filter_style_value,
+        &actual.mix_blend_mode_style_value,
+        &actual.isolation_style_value,
+        &actual.box_shadow_style_value,
+        &actual.clip_style_value,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, group, offset) = EFFECTS_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| *id == effects[idx].0)
+            .unwrap();
+        assert_eq!(*group, g);
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+        assert!(field.data() == Some(effects[idx].1.data()));
+    }
+    let px = CssPixels::from_integer;
+    assert_eq!(actual.opacity, 0.4);
+    assert_eq!(
+        actual.mix_blend_mode,
+        enums::keyword_to_mix_blend_mode(keyword::MULTIPLY).unwrap()
+    );
+    assert_eq!(
+        actual.isolation,
+        enums::keyword_to_isolation(keyword::ISOLATE).unwrap()
+    );
+    let ops = actual.filter.operations.as_slice();
+    assert_eq!(ops.len(), 5);
+    assert_eq!(ops[0].kind, 0);
+    assert_eq!(ops[0].amount, 3.0);
+    assert_eq!(ops[1].kind, 1);
+    assert_eq!(ops[1].shadow_offset_x, px(1).raw_value());
+    assert_eq!(ops[1].shadow_offset_y, px(-2).raw_value());
+    assert_eq!(ops[1].shadow_radius, px(4).raw_value());
+    assert_eq!(ops[1].shadow_color, 0xffab_cdef);
+    assert_eq!(ops[2].kind, 2);
+    assert_eq!(ops[2].amount, 90.0);
+    assert_eq!(ops[3].kind, 3);
+    assert_eq!(ops[3].amount, 1.25);
+    assert_eq!(ops[4].kind, 4);
+    assert!(ops[4].url_value.data().is_some());
+    let backdrop = actual.backdrop_filter.operations.as_slice();
+    assert_eq!(backdrop.len(), 1);
+    assert_eq!(backdrop[0].kind, 3);
+    assert_eq!(backdrop[0].amount, 0.5);
+    let shadows = actual.box_shadows.as_slice();
+    assert_eq!(shadows.len(), 2);
+    assert!(shadows[0].is_inner());
+    assert_eq!(shadows[0].offset_x, px(2).raw_value());
+    assert_eq!(shadows[0].offset_y, px(3).raw_value());
+    assert_eq!(shadows[0].blur_radius, px(4).raw_value());
+    assert_eq!(shadows[0].spread_distance, px(5).raw_value());
+    assert_eq!(shadows[0].color.resolve(0), 0xff12_3456);
+    assert!(!shadows[1].is_inner());
+    assert_eq!(shadows[1].color, StyleColor::CURRENT_COLOR);
+    assert!(actual.clip_is_rect);
+    assert_eq!(actual.clip_edges[0].value, 1.0);
+    assert!(actual.clip_edges[1].is_auto);
+    assert_eq!(actual.clip_edges[2].value, 5.0);
+    assert_eq!(actual.clip_edges[3].value, 0.0);
+    drop(effects);
+    assert!(actual.filter.filter_list.data() == Some(&witness));
+    assert!(actual.filter_style_value.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::ANIMATION;
+    assert_eq!(ANIMATION_VALUE_COUNT, 23);
+    for (property, _) in &animation {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, AnimationValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, AnimationValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    assert!(
+        borrow(&initial)
+            .values::<AnimationValues>()
+            .transition_delay_and_duration_are_single_zero
+    );
+    let mut animation = animation;
+    let witness = StyleValueArc::new(animation[0].1.data().clone());
+    animation[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation), &mut built);
+    let mut zero = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation_zero), &mut zero);
+    let mut multi = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation_multi_zero), &mut multi);
+    assert!(!built.transition_delay_and_duration_are_single_zero);
+    assert!(zero.transition_delay_and_duration_are_single_zero);
+    assert!(!multi.transition_delay_and_duration_are_single_zero);
+    assert!(!built.layout_inputs_equal(&zero));
+    assert!(!zero.layout_inputs_equal(&multi));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), ANIMATION_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    drop(shared);
+    let actual = borrow(&copy).values::<AnimationValues>();
+    let fields = [
+        &actual.animation_name,
+        &actual.animation_composition,
+        &actual.animation_delay,
+        &actual.animation_direction,
+        &actual.animation_duration,
+        &actual.animation_fill_mode,
+        &actual.animation_iteration_count,
+        &actual.animation_play_state,
+        &actual.animation_timeline,
+        &actual.animation_range_start,
+        &actual.animation_range_end,
+        &actual.animation_timing_function,
+        &actual.scroll_timeline_name,
+        &actual.scroll_timeline_axis,
+        &actual.timeline_scope,
+        &actual.view_timeline_name,
+        &actual.view_timeline_axis,
+        &actual.view_timeline_inset,
+        &actual.transition_property,
+        &actual.transition_duration,
+        &actual.transition_timing_function,
+        &actual.transition_delay,
+        &actual.transition_behavior,
+    ];
+    for (field, (_, supplied)) in fields.into_iter().zip(&animation) {
+        assert!(field.data() == Some(supplied.data()));
+    }
+    assert!(
+        matches!(actual.animation_name.data(),Some(StyleValueData::ValueList{values,..}) if values.as_slice().len()==2)
+    );
+    assert!(
+        matches!(actual.transition_duration.data(),Some(StyleValueData::ValueList{values,..}) if values.as_slice().len()==2)
+    );
+    drop(animation);
+    drop(animation_zero);
+    drop(animation_multi_zero);
+    drop(zero);
+    drop(multi);
+    assert!(actual.animation_name.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!(
+        "r9 effects and animation native trailing slots: effects={EFFECTS_VALUE_COUNT} animation={ANIMATION_VALUE_COUNT}"
+    );
+}

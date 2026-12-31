@@ -2021,3 +2021,25 @@ Font selection, general cascade normalization, full StyleGroups and
 trailing-value assembly, formatting/SVG painting and page rendering
 are not implemented by this fixture. No new IPC or visual surface;
 existing actual native guest screenshot artifacts remain mandatory.
+
+
+### Native retained effects and animation groups (#391)
+
+Stage the pinned original EffectsValues and AnimationValues, their
+initial values, retained filter and shadow lists, payload layout equality,
+allocator/share/clone/release, and original compound lowerers. The three
+generic effects field mappings are projected directly from the pinned
+descriptors; all animation and transition handle assignments and the
+single-zero-time fact use original code. The native fixture consumes
+parsed cascade winners for blur, drop-shadow with resolved currentColor,
+hue-rotate, brightness, retained URL, backdrop grayscale, box shadows
+including inset and lazy currentColor, clip rectangle, opacity, blend
+and isolation, animation names/timing/ranges/timelines and transition
+lists. An unresolved font-relative blur is refused before lowering.
+It asserts 0/23 original trailing slots, all seven effects handle
+offsets, equal default/parent sharing, paint-only opacity comparison,
+unequal layout inputs, deep filter/shadow list copies, canonical retained
+fields, single-zero versus multiple-zero transitions and final release.
+The fixture does not execute filters, animation timelines, transitions,
+full StyleGroups assembly or page layout/paint. No new visual surface
+or IPC; existing native PR screenshot artifacts remain mandatory.

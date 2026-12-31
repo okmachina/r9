@@ -34,10 +34,10 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL, EffectsValues, AnimationValues, ComputedFilterOperation, RetainedComputedFilterOperationList, ComputedFilter, ComputedClipEdge};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};\n"
-        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload};\n"
+        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload, RectPayload};\n"
         "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
         + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
         + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
@@ -45,7 +45,7 @@ def select(source):
         + between(ownership, "/// A handle to the calculated style value wrapping", "impl ComputedAspectRatio {")
         + between(ownership, "impl Clone for ComputedLengthPercentageOrAuto {", "macro_rules! impl_computed_payload_clone_and_eq")
         + between(ownership, "impl Clone for SurroundValues {", "retained_list!(RetainedTextDecorationLineList")
-        + between(ownership, "retained_list!(RetainedTextDecorationLineList", "retained_list!(RetainedComputedFilterOperationList")
+        + between(ownership, "retained_list!(RetainedTextDecorationLineList", "retained_list!(RetainedWillChangePropertyList")
         + between(ownership, "retained_list!(RetainedWillChangePropertyList", "retained_list!(\n    RetainedComputedShadowList")
         + between(ownership, "impl ComputedAspectRatio {", "impl SVGResetValues {")
         + between(ownership, "macro_rules! impl_computed_payload_clone_and_eq {", "impl Clone for SurroundValues {")
@@ -57,13 +57,14 @@ def select(source):
         + between(ownership, "impl_computed_payload_clone_and_eq!(MiscInteractionValues {", "impl Clone for FontValues {")
         + between(ownership, "fn implicit_will_change_layout_inputs_equal(", "macro_rules! impl_style_group_read_whole_by_layout")
         + between(ownership, "macro_rules! impl_style_group_read_whole_by_layout", "impl_style_group_read_whole_by_layout!(")
-        + "impl_style_group_read_whole_by_layout!(SVGResetValues, InheritedSVGValues);\n"
+        + "impl_style_group_read_whole_by_layout!(SVGResetValues, InheritedSVGValues, AnimationValues);\n"
         + between(ownership, "/// Builds the complete text-decoration reset group", "/// Builds the complete surround group")
         + between(ownership, "macro_rules! impl_style_group_unread_by_layout", "/// Both payloads must be live payloads of the group's type.")
         + between(ownership, "impl ContentValues {", "/// https://drafts.csswg.org/css-fonts/#first-available-font")
         + between(ownership, "impl AnchorValues {", "impl InheritedUIValues {")
-        + between(ownership, "retained_list!(RetainedPositionAreaList, u8);", "impl_computed_payload_clone_and_eq!(EffectsValues {")
-        + between(ownership, "impl InheritedUIValues {", "impl AnimationValues {")
+        + between(ownership, "retained_list!(RetainedPositionAreaList, u8);", "impl_computed_payload_clone_and_eq!(InheritedUIValues {")
+        + between(ownership, "impl InheritedUIValues {", "impl MaskValues {")
+        + between(ownership, "impl EffectsValues {", "impl AnchorValues {")
         + between(ownership, "impl InheritedListTableValues {", "impl ComputedOverflowClipMarginSide {")
         + between(ownership, "impl ComputedOverflowClipMarginSide {", "impl MiscInteractionValues {")
         + between(ownership, "retained_list!(\n    RetainedComputedShadowList", "impl_computed_payload_clone_and_eq!(BorderValues {")
@@ -134,6 +135,12 @@ def select(source):
         return "".join(code)
     svg_generic = projected_fields("INHERITED_SVG", "InheritedSVGValues", "INHERITED_LIST_TABLE")
     text_generic = projected_fields("INHERITED_TEXT", "InheritedTextValues", "INHERITED_UI")
+    effects = between(builder, "    let (filter_operations, filter_list) = lower_filter_operations", "// --- Border lowering")
+    effects_prefix, effects_fields = split_fill(effects, "EffectsValues")
+    effects_generic = projected_fields("EFFECTS", "EffectsValues", "MISC_LAYOUT")
+    animation = between(builder, "    let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));\n    let is_single_zero_time", "/// The element's own resolved color")
+    animation_prefix, animation_fields = split_fill(animation, "AnimationValues")
+
     # Only the fixture's longhand lookup and publication wrapper differ.
     # Preserve the upstream field mappings, keyword dispatch and nested fallback extraction.
     values += (
@@ -172,6 +179,16 @@ def select(source):
         + "fn fill_inherited_text_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, payload: &mut InheritedTextValues) {\n"
         + text_prefix + text_generic + text_fields + "    fill_inherited_text_colors(values, input, payload);\n}\n"
     )
+    values += (
+        "\nuse libweb_css_parser::css::table_group_builder::angle_degrees;\n"
+        + between(builder, "/// The C++ number_from_style_value", "fn value_contains_percentage(")
+        + between(builder, "/// Lowers one filter property", "fn lower_shadow_layers(").replace("&LonghandSource", "&FixtureLonghands<'_>")
+        + between(builder, "fn lower_clip_edge(", "/// Builds the complete effects payload")
+        + "fn fill_effects_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, payload: &mut EffectsValues) {\n"
+        + effects_prefix + effects_generic + effects_fields + "}\n"
+        + "fn fill_animation_fixture(values: &FixtureLonghands<'_>, payload: &mut AnimationValues) {\n"
+        + animation_prefix + animation_fields + "}\n"
+    )
     views = (
         header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, ComputedLengthPercentageOrAuto, ComputedGap};\n"
         "use super::css_pixels::CssPixels;\n"
@@ -181,7 +198,7 @@ def select(source):
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// Layout of the non-inherited SVG geometry and painting properties.", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The animation and transition computed values.") + between("computed_value_types.rs", "/// One computed shadow layer", "#[repr(C)]\n#[derive(Clone, Copy, PartialEq)]\npub struct ComputedClipEdge") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// Layout of the non-inherited SVG geometry and painting properties.", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The mask computed values.") + between("computed_value_types.rs", "/// One paint-ready CSS filter operation.", "#[repr(C)]\npub struct RetainedPositionAreaList") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }
