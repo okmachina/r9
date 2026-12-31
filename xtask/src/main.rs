@@ -2569,6 +2569,39 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual StyleGroups: shared sets, rare facts, custom environment and copy-on-write ok"
+                } else {
+                    "r9 actual StyleGroups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native StyleGroups shared-set guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual StyleGroups upstream writer and ownership tests: four passed"
+                } else {
+                    "r9 actual StyleGroups upstream writer and ownership tests: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native upstream style writer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual GroupValuesWriter: parsed typed values, fit-content sentinel and restored seed ok"
+                } else {
+                    "r9 actual GroupValuesWriter: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native computed typed-value writer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"

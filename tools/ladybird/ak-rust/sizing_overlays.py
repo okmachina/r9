@@ -16,6 +16,12 @@ DIGESTS = {
     "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
     "custom_properties.rs": "b1ee9e93da7dc9751af3b09f61e62149d60bb04e48049db4e3155531ac6bdc44",
     "style/custom_property_cascade.rs": "a7cad29bbf95ec6dd0f33ab81f86d5ca64e6aa7c15e6a28f856f7b21ce13129d",
+    "style/pipeline/records.rs": "5824e51fd0bce71a288c27c8f513cd2a8d075dc5b3ddcc0b47f2173fb47714de",
+    "style/animations.rs": "fe93be75d07bb192b4fbaacb6184ca7de380d5045b1023313eba7f269f28dee0",
+    "style/input_types.rs": "5e9248b54550632a7297ccef6065f2c0ae76432ee094db66f191706b3b902263",
+    "style/tree.rs": "715e4cdf53f7246b77c5d2dedd5c6a359f5852c54b2e64f46b28da96a72544fb",
+    "style/pipeline/rule_store/identities.rs": "9873f93bf85e0351d5c53740d0ad9608090d014d88aa780a6a216b3ab245b030",
+
 }
 
 def select(source):
@@ -37,7 +43,7 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL, EffectsValues, AnimationValues, ComputedFilterOperation, RetainedComputedFilterOperationList, ComputedFilter, ComputedClipEdge, ComputedResolvedTransform, RetainedComputedResolvedTransformList, TransformValues, GridValues, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind, ComputedGridTrackList, ComputedGridPlacement, ComputedGridPlacementKind, ComputedGridArea, RetainedGridTrackEntryList, RetainedGridNameIndexList, RetainedGridAreaList, GRID_NO_INDEX, FontValues};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL, EffectsValues, AnimationValues, ComputedFilterOperation, RetainedComputedFilterOperationList, ComputedFilter, ComputedClipEdge, ComputedResolvedTransform, RetainedComputedResolvedTransformList, TransformValues, GridValues, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind, ComputedGridTrackList, ComputedGridPlacement, ComputedGridPlacementKind, ComputedGridArea, RetainedGridTrackEntryList, RetainedGridNameIndexList, RetainedGridAreaList, GRID_NO_INDEX, FontValues, InheritedBits, ResetBits, StyleBits};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};\n"
         "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload, RectPayload, CalculatedPayload, TransformationPayload, PositionPayload, GridTrackEntryKind, RetainedGridTrackEntry, GridTrackPlacementPayload, GridTrackSizeListPayload, GridTemplateAreaPayload};\n"
@@ -264,7 +270,43 @@ pub(crate) fn verify_native_custom_property_reads() {
 """
 
     )
+    # Real style facts and default/share assembly. This restricted native
+    # profile never samples derived animations; keep the actual source group
+    # representation and leave unsupported animation samples out of it.
+    records = "style/pipeline/records.rs"
+    rare = (
+        header + "use std::{borrow::Cow,sync::Arc};\nuse crate::css::computed_values::GroupValueFacts;\nuse crate::css::style_value::RetainedStyleValueData;\nuse crate::css::style::input_types::StyleEnvironment;\nuse crate::css::style_compute::RootFontReads;\nuse crate::css::style::tree::TreeScopeID;\nuse crate::css::style::animations::DeclarationScope;\nuse super::rule_store::CustomDeclaration;\n"
+        + between(records, "/// The pseudo-elements of an element that generate a box", "    /// The pseudo-elements `records` style, by kind.")
+        + between(records, "    /// The bits of the kinds, `1 << kind` each", "/// The custom properties the children of an element inherit.")
+        + between(records, "/// The custom properties the children of an element inherit.", "// NB: Every element with a style of its own holds one of these")
+        + between(records, "/// The scopes an element's winning `animation-name` and `position-try-fallbacks`", "/// What a record of a sample of the animations")
+        + "const _: () = assert!(size_of::<RareStyleFacts>() == 120);\nconst _: () = assert!(size_of::<GroupValueFacts>() == 32);\n"
+        + Path(__file__).with_name("style-record-host.rs").read_text()
+    )
+    old = """    /// What the animations of the element sampled over the source, where the derived record is a
+    /// sample of them.
+    pub(in super::super) sample: Option<Box<Sample>>,
+"""
+    assert rare.count(old) == 1
+    rare = rare.replace(old, "").replace("Box::new(Self { groups, sample: None })", "Box::new(Self { groups })")
+    flags = between("computed_longhand_table.rs", "use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID", "/// The recorded specified value of `property` among `values`").replace(", property_is_inherited};", "};")
+    flags += between("computed_longhand_table.rs", "pub(crate) const DEPENDS_ON_VIEWPORT_METRICS:", "#[cfg(test)]")
+    environment = between("style/input_types.rs", "/// Parts of the document's environment an element's style", "/// The inputs the host published since the last transaction")
+    declaration_scope = between("style/animations.rs", "/// The tree scope an `animation-name` declaration", "/// One style scope's `@keyframes`")
+    tree_scope = between("style/tree.rs", "define_id! {\n    /// Identity of a tree scope", "/// A pseudo-element kind")
+    declaration = between("style/pipeline/rule_store/identities.rs", "/// One custom property a declaration block declares.", "/// Immutable identity of a declaration block")
+    currentcolor = (
+        header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
+        + between(builder, "/// The groups that hold plain `currentcolor`", "/// The computed color `data` is, as a group holds it")
+    )
     return {
+        Path("style/pipeline/records.rs"): rare.encode(),
+        Path("computed_longhand_table.rs"): flags.encode(),
+        Path("style/native_environment.rs"): environment.encode(),
+        Path("style/animations.rs"): (header + "use super::tree::TreeScopeID;\n" + declaration_scope).encode(),
+        Path("style/tree-scope.rs"): tree_scope.encode(),
+        Path("style/pipeline/custom-declaration.rs"): (header + "use crate::css::style::StyleAtomID;\nuse libweb_css_parser::css::{declaration_block::DeclarationEntry,style::cascade::CascadeOperator};\n"+declaration).encode(),
+        Path("table_group_builder.rs"): currentcolor.encode(),
         Path("custom_properties.rs"): custom.encode(),
         Path("style/custom_property_cascade.rs"): custom_reads.encode(),
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),

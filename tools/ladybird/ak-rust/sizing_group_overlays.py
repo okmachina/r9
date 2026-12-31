@@ -47,8 +47,41 @@ def select(original):
     share += between("/// The payload `built` can share", "/// Destroys and deallocates a payload whose reference count")
     share += between("pub(crate) fn release_group_payload(", "/// The computed values the group of `payload`")
     share += between("/// Shares one group's default payload", "impl ComputedSize {")
-    held = between("/// A group, with a reference to it.", "    /// A new group holding a copy of the payload")
-    held += "}\n\n" + between("impl Drop for HeldGroup {", "impl<'a> SeedGroups<'a>")
+    # Admit the native shared group sets and full original writer. The
+    # nonnative C++ host pointer-view accessor is not part of this profile.
+    style_sets = between("/// The index of a computed-value style group", "/// A live payload of the style group")
+    a = style_sets.index("    /// The group, as its payload type `T`, borrowed.")
+    b = style_sets.index("}\n\n/// Where a style keeps one of its groups", a)
+    style_sets = style_sets[:a] + style_sets[b:]
+    style_sets = between("/// Whether two payloads of the group at `group_index` hold the same values.", "/// Whether a layered image property") + style_sets
+    group_access = between("/// The computed values the group of `payload`, a payload of the group at `group_index`, holds, in", "/// The bytes of the computed values the group")
+    group_access += between("/// The computed value of `property` in the groups", "/// Clamps a border box size")
+    assembly = between("/// The groups an element's values start from: those of its parent's style", "/// One decoded write into a scratch payload")
+    # Run four complete upstream writer/ownership unit tests as ordinary
+    # native guest functions; the original test-only harness is not linked.
+    writer_tests = between("    fn changing_a_record_preserves_other_records_with_the_same_bit_and_the_initial_style()", "    #[test]\n    fn payload_lifecycle")
+    writer_tests = writer_tests.replace("    #[test]\n", "")
+    # Mechanical lint update for the pinned newer compiler: these last
+    # test-only uses consume their already-owned values.
+    for old, new in (
+        ("writer.set(property_id::COLOR, color.clone());", "writer.set(property_id::COLOR, color);"),
+        ("writer.set(property_id::WIDTH, initial_width.clone());", "writer.set(property_id::WIDTH, initial_width);"),
+    ):
+        assert writer_tests.count(old) == 2
+        prefix, suffix = writer_tests.rsplit(old, 1)
+        writer_tests = prefix + new + suffix
+
+    writer_tests += """
+pub(crate) fn verify_native_upstream_style_writer_tests() {
+    changing_a_record_preserves_other_records_with_the_same_bit_and_the_initial_style();
+    each_group_reads_just_its_own_writes_after_sorting();
+    group_values_share_the_seed_groups_holding_the_same_values();
+    computed_groups_release_what_no_style_adopted();
+    println!("r9 actual StyleGroups upstream writer and ownership tests: four passed");
+}
+"""
+
+
     builder = between("// Layout only needs the position keyword,", "/// Interns a complete non-inherited SVG geometry") + between("/// Builds the complete surround group", "/// Builds the box group") + between("/// Builds the box group", "/// Builds the complete sizing group") + between("/// Builds the complete sizing group", "#[cfg(test)]\nmod tests")
     typed = between("const PAYLOAD_TYPED_LONGHANDS:", "/// The longhands whose computed value a handle")
     typed = typed.replace("use crate::css::property_metadata::property_id as p;",
@@ -130,9 +163,9 @@ def select(original):
     layout += between("    pub(crate) fn get() -> &'static Self {", "    /// The longhands that may read a value")
     layout_impl = between("impl GroupValueLayout {", "/// The recorded specified value of a longhand")
     layout += layout_impl[layout_impl.index("    const fn compute() -> Self {"):layout_impl.index("    /// A logical alias that holds no value of its own reads")]
-    layout += between("    fn place_of(&self, property: u16)", "/// The recorded specified value of a longhand")
+    layout += between("    /// A logical alias that holds no value of its own reads", "/// The recorded specified value of a longhand")
     group_facts = between("/// The recorded specified value of a longhand", "/// The groups an element's values start from:")
-    value_reader = between("/// The computed value at `place` of `group`", "/// Whether the groups `first` and `second`, payloads")
+
     full_layout_test = between("    fn every_longhand_has_one_place_among_the_group_values()", "    #[test]\n    fn changing_a_record_preserves_other_records")
     full_layout_test = full_layout_test.replace("    fn every_longhand_has_one_place_among_the_group_values()", "pub(crate) fn run_full_group_layout_fixture()")
     full_layout_test = full_layout_test.replace("        use crate::css::computed_longhand_table::LONGHAND_COUNT;\n", "")
@@ -146,8 +179,8 @@ def select(original):
     return ("\nuse std::alloc::{Layout, alloc, dealloc};\nuse std::ffi::c_void;\n"
             "use std::sync::atomic::{AtomicUsize, Ordering};\n"
             "use libweb_css_parser::css::table_group_builder::group_index;\n"
-            "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord};\n"
+            "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord,computed_group_output_mask};\n"
             f"const SIZING_TYPED_SLOTS: usize = {count[0]};\n"
             f"const SURROUND_TYPED_SLOTS: usize = {surround_count[0]};\n"
-            + typed + handles + membership + flow + home + longhand_ids + places + layout + group_facts + value_reader + full_layout_test + dispatch + type_ops + alloc + trait + ref + share + held + builder
+            + typed + handles + membership + flow + home + longhand_ids + places + layout + group_facts + full_layout_test + dispatch + type_ops + alloc + trait + style_sets + ref + share + group_access + assembly + writer_tests + builder
             + Path(__file__).with_name("sizing-group-host.rs").read_text())

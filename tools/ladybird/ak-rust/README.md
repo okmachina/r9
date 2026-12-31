@@ -920,3 +920,19 @@ this restricted projection. Original GroupValueFacts is also retained,
 including currentcolor-dependent specified values, group read masks, and
 publication comparisons. These are genuine data/ownership prerequisites to
 full StyleGroups, not a second cascade or a rendered web page.
+
+
+The static native style projection now constructs the original StyleGroups
+(56-byte host-facing representation), original RareStyleFacts (120 bytes),
+DefaultGroups, shared inherited/rare/visual sets, ComputedGroups, and
+GroupValuesWriter. The original ownership and copy-on-write paths operate on
+the actual native 22 group payloads, custom-property environment, and
+computed longhand flags. The guest exercises four original upstream writer
+and reference-lifetime tests and parsed fit-content() round-trip through the
+actual typed-value sentinel, without a synthetic computed-style map.
+The nonnative host pointer-view accessor is not staged. The derived-source
+record retains genuine groups but omits its optional animation sample
+in this static-only projection; sampled styles and the full catalog/layout
+drive are not available, and no animation sample or fake value is produced.
+This is live native style assembly, not yet fully built paint payloads,
+font-backed style computation, or a rendered web page.

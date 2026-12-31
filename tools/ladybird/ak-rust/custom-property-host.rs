@@ -1,45 +1,47 @@
+use libweb_css_parser::css::parser::syntax_parser::ParsedRulePayload;
+use libweb_css_parser::css::{
+    css_tokenizer::TokenizerInput,
+    parser::{syntax_parser::parse_shared_stylesheet, value_parser::ParseContext},
+};
+fn parsed(source: &str, parent: Option<Arc<CustomPropertyStore>>) -> Arc<CustomPropertyStore> {
+    let context = ParseContext::default();
+    let sheet = parse_shared_stylesheet(TokenizerInput::Latin1(source.as_bytes()), Some(&context));
+    let root = sheet.roots.as_slice()[0];
+    let ParsedRulePayload::Style { declaration_block, .. } =
+        &sheet.rules.as_slice()[root as usize].payload
+    else {
+        panic!("expected a parsed style rule");
+    };
+    let declarations = declaration_block.custom_properties();
+    let held: Vec<_> = declarations
+        .iter()
+        .map(|property| {
+            (
+                Utf16FlyString::from_utf16(property.name.units()),
+                property.declaration.important,
+                RetainedStyleValueData::from_arc(property.declaration.value.clone()),
+            )
+        })
+        .collect();
+    assert!(!held.is_empty());
+    let pointers = held
+        .iter()
+        .map(|(name, important, value)| (name.raw_identity(), *important, value.pointer().cast()))
+        .collect();
+    // SAFETY: All names and retained values are live until cascaded_child
+    // has retained them; the returned store must outlive this parser.
+    unsafe { CustomPropertyStore::cascaded_child(parent, pointers) }
+}
+
+pub(crate) fn native_style_custom_store() -> Arc<CustomPropertyStore> {
+    parsed("p { --native: 12px; }", None)
+}
+
 // Exercise actual parsed declarations, not synthetic CSS values or a shadow
 // custom-property map. No registry or var() evaluation is claimed here.
 pub(crate) fn verify_native_custom_property_store() {
-    use libweb_css_parser::css::parser::syntax_parser::ParsedRulePayload;
-    use libweb_css_parser::css::{
-        css_tokenizer::TokenizerInput,
-        parser::{syntax_parser::parse_shared_stylesheet, value_parser::ParseContext},
-    };
     fn name(text: &str) -> Utf16FlyString {
         Utf16FlyString::from_utf16(&text.encode_utf16().collect::<Vec<_>>())
-    }
-    fn parsed(source: &str, parent: Option<Arc<CustomPropertyStore>>) -> Arc<CustomPropertyStore> {
-        let context = ParseContext::default();
-        let sheet =
-            parse_shared_stylesheet(TokenizerInput::Latin1(source.as_bytes()), Some(&context));
-        let root = sheet.roots.as_slice()[0];
-        let ParsedRulePayload::Style { declaration_block, .. } =
-            &sheet.rules.as_slice()[root as usize].payload
-        else {
-            panic!("expected a parsed style rule");
-        };
-        let declarations = declaration_block.custom_properties();
-        let held: Vec<_> = declarations
-            .iter()
-            .map(|property| {
-                (
-                    Utf16FlyString::from_utf16(property.name.units()),
-                    property.declaration.important,
-                    RetainedStyleValueData::from_arc(property.declaration.value.clone()),
-                )
-            })
-            .collect();
-        assert!(!held.is_empty());
-        let pointers = held
-            .iter()
-            .map(|(name, important, value)| {
-                (name.raw_identity(), *important, value.pointer().cast())
-            })
-            .collect();
-        // SAFETY: All names and retained values are live until cascaded_child
-        // has retained them; the returned store must outlive this parser.
-        unsafe { CustomPropertyStore::cascaded_child(parent, pointers) }
     }
     let a = name("--a");
     let b = name("--b");

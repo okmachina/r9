@@ -109,8 +109,8 @@ pub(crate) fn verify_group_publication(values: [&RetainedStyleValueData; 6]) {
         let actual = value_at(sizing_ref(&copy), place);
         // The upstream typed fit-content payload retains its argument;
         // GroupValuesWriter publishes the original computed function into
-        // TYPED_VALUES_SLOT on full style assembly. This fixture has no
-        // writer yet, so distinguish that projection from a full readback.
+        // TYPED_VALUES_SLOT on full style assembly. This individual
+        // group lacks the slot's list; the writer fixture below verifies it.
         if property == p::MIN_HEIGHT {
             let StyleValueData::Function(function) = expected.data() else {
                 panic!("expected the authored fit-content function");
@@ -120,6 +120,7 @@ pub(crate) fn verify_group_publication(values: [&RetainedStyleValueData; 6]) {
             assert!(actual.data() == expected.data(), "typed longhand {property}");
         }
     }
+    verify_native_style_writer(values);
     let patched_pointer = unsafe {
         patch_group_payload::<SizingValues>(
             group_index::SIZING,
@@ -3695,5 +3696,137 @@ pub(crate) fn verify_native_group_value_facts() {
     assert!(held.difference(&changed).is_some());
     println!(
         "r9 actual group value facts: retained currentcolor sources, exact dependency reads and equality ok"
+    );
+}
+
+// The actual shared StyleGroups sets are independent of a rendered page.
+// Verify ownership, real custom/rare facts, and copy-on-write boundaries.
+pub(crate) fn verify_native_shared_style_sets() {
+    let defaults = DefaultGroups::default();
+    let base = defaults.groups();
+    assert_eq!(size_of::<StyleGroups>(), 56);
+    let all = (1 << group_index::COUNT) - 1;
+    let clone = base.clone();
+    assert_eq!(base.shared_group_mask(&clone), all);
+    assert!(base.shares_inherited_groups_with(&clone));
+    assert!(base.shares_reset_groups_with(&clone));
+    let pointers = base.pointers();
+    // SAFETY: every original pointer is kept live by defaults.
+    let fresh =
+        unsafe { StyleGroups::retained_sharing(&pointers, StyleBits::INITIAL, &[Some(base)]) };
+    assert!(fresh.shares_inherited_groups_with(base));
+    assert!(fresh.shares_reset_groups_with(base));
+    assert!(fresh.holds_the_same_groups_as(base));
+
+    let store = crate::css::custom_properties::native_style_custom_store();
+    let with_custom = clone.with_custom_properties(Some(&store));
+    assert!(!with_custom.shares_inherited_groups_with(base));
+    assert!(with_custom.shares_reset_groups_with(base));
+    assert!(std::sync::Arc::ptr_eq(with_custom.custom_properties().unwrap(), &store));
+    assert!(base.custom_properties().is_none());
+
+    let (facts, declarations) = crate::css::style::pipeline::records::native_style_rare_fixture();
+    let with_facts =
+        with_custom.clone().with_rare_facts(facts.clone(), Some(declarations.clone()), &[]);
+    assert!(std::sync::Arc::ptr_eq(with_facts.rare_facts().unwrap(), &facts));
+    assert!(std::sync::Arc::ptr_eq(with_facts.custom_declarations().unwrap(), &declarations));
+    assert!(!with_facts.shares_reset_groups_with(&with_custom));
+    assert!(with_facts.shares_inherited_groups_with(&with_custom));
+    let shared =
+        with_custom.with_rare_facts(facts, Some(declarations), &[Some(with_facts.rare_set())]);
+    assert!(shared.shares_reset_groups_with(&with_facts));
+    assert!(shared.shares_inherited_groups_with(&with_facts));
+    assert!(base.rare_facts().is_none());
+    assert_eq!(shared.shared_group_mask(base), all);
+
+    // A write to one group in the inherited set must not mutate either shared
+    // sibling, and may hold the other group payloads without cloning them.
+    let mut changed = shared.clone();
+    let group = group_index::INHERITED_LIST_TABLE;
+    // SAFETY: this is the canonical list/table payload at that index.
+    unsafe {
+        changed.write_group::<InheritedListTableValues>(group, |payload| {
+            payload.border_spacing_horizontal = 17;
+        });
+    };
+    assert_eq!(
+        changed
+            .group(StyleGroupIndex::new(group))
+            .values::<InheritedListTableValues>()
+            .border_spacing_horizontal,
+        17
+    );
+    assert_ne!(
+        base.group(StyleGroupIndex::new(group))
+            .values::<InheritedListTableValues>()
+            .border_spacing_horizontal,
+        17
+    );
+    assert_eq!(changed.shared_group_mask(base), all & !(1 << group));
+    assert!(changed.shares_reset_groups_with(&shared));
+    assert!(!changed.shares_inherited_groups_with(&shared));
+    assert!(shared.holds_equal_payloads_as(&with_facts));
+    drop(changed);
+    let weak = std::sync::Arc::downgrade(&store);
+    drop(store);
+    assert!(weak.upgrade().is_some());
+    drop(shared);
+    drop(with_facts);
+    assert!(weak.upgrade().is_none());
+    println!(
+        "r9 actual StyleGroups: shared sets, rare facts, custom environment and copy-on-write ok"
+    );
+}
+
+fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    let defaults = DefaultGroups::default();
+    with_default_seed(&defaults, |seed| {
+        let properties =
+            [p::WIDTH, p::MIN_WIDTH, p::MAX_WIDTH, p::HEIGHT, p::MIN_HEIGHT, p::MAX_HEIGHT];
+        let mut writer = GroupValuesWriter::seeded_for_child(
+            seed,
+            seed,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        for (property, value) in properties.into_iter().zip(values) {
+            writer.set(property, value.clone());
+        }
+        let (written, ..) = writer.finish(&[seed]);
+        let assembled = written.into_groups();
+        for (property, expected) in properties.into_iter().zip(values) {
+            assert!(assembled.value(property).data() == expected.data());
+        }
+        // Crucially, the actual typed writer retains the fit-content()
+        // wrapper rather than reading back the inner typed size argument.
+        assert!(matches!(assembled.value(p::MIN_HEIGHT).data(), StyleValueData::Function(_)));
+        let group = assembled.group(StyleGroupIndex::new(group_index::SIZING));
+        assert!(group.group_values()[TYPED_VALUES_SLOT].optional_data().is_some());
+        assert_eq!(
+            assembled.shared_group_mask(defaults.groups()),
+            ((1 << group_index::COUNT) - 1) & !(1 << group_index::SIZING)
+        );
+        let inherited = GroupValueFacts::empty();
+        let parent = GroupSeed::new(&assembled, &inherited);
+        let mut restored = GroupValuesWriter::seeded_for_child(
+            parent,
+            parent,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        restored.set(
+            p::MIN_HEIGHT,
+            RetainedStyleValueData::shared_keyword(crate::css::css_enums::keyword::AUTO).clone(),
+        );
+        restored.set(p::MIN_HEIGHT, values[4].clone());
+        let (restored, ..) = restored.finish(&[parent]);
+        assert!(restored.hold_the_seed(group_index::SIZING, group.as_ptr()));
+    });
+    println!(
+        "r9 actual GroupValuesWriter: parsed typed values, fit-content sentinel and restored seed ok"
     );
 }
