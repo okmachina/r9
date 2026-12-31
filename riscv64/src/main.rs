@@ -28,6 +28,9 @@ pub extern "C" fn main9(hartid: usize, dtb_ptr: usize) -> ! {
     println!("r9 from the Internet");
     println!("Domain0 Boot HART = {hartid}");
     println!("DTB found at: {dtb_ptr:#x}");
+    port::allocator::check_unlink();
+    port::allocator::check_misc_reuse();
+    println!("quickfit misc unlink regression: ok");
 
     #[cfg(not(test))]
     sbi::shutdown();

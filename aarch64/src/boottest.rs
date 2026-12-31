@@ -36,6 +36,9 @@ pub fn gic() {
 /// Run the other tests, with the clock started and IRQs unmasked, panicking
 /// if one fails.
 pub fn run() {
+    port::allocator::check_unlink();
+    port::allocator::check_misc_reuse();
+    println!("quickfit misc unlink regression: ok");
     test_clock();
     test_ticks();
     test_one_shot_timer();

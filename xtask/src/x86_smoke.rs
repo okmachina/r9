@@ -11,8 +11,9 @@ use super::{Result, SMOKE_TIMEOUT};
 
 const BREAKPOINT: &str = "trap BP";
 const PROGRAM_ENTRY: &str = "x86-64 userspace: program-entry ABI verified";
-const CHECKPOINTS: [&str; 14] = [
+const CHECKPOINTS: [&str; 15] = [
     "r9 from the Internet",
+    "quickfit misc unlink regression: ok",
     "x86-64 boot memory: allocation round trip passed",
     "x86-64 userspace: installed allocated ELF mappings",
     "in a thread",

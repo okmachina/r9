@@ -12,6 +12,7 @@ use super::{Result, SMOKE_TIMEOUT};
 const BANNER: &str = "r9 from the Internet";
 const BOOT_HART: &str = "Domain0 Boot HART = 0";
 const DTB: &str = "DTB found at: 0x";
+const QUICKFIT: &str = "quickfit misc unlink regression: ok";
 const TRANSCRIPT_LINES: usize = 80;
 
 pub(super) fn run(cmd: Command) -> Result<()> {
@@ -68,6 +69,8 @@ fn check_boot(mut cmd: Command, timeout: Duration) -> Result<()> {
                     return Err("invalid device tree address".into());
                 }
                 3
+            } else if line == QUICKFIT {
+                4
             } else {
                 continue;
             };
@@ -90,7 +93,7 @@ fn check_boot(mut cmd: Command, timeout: Duration) -> Result<()> {
         if !status.success() {
             return Err(format!("QEMU exited with {status}").into());
         }
-        if stage != 3 {
+        if stage != 4 {
             return Err("QEMU exited before all boot checkpoints".into());
         }
         Ok(())
@@ -112,7 +115,7 @@ mod tests {
     use super::*;
 
     const GOOD: &str =
-        "printf '%s\r\n' 'r9 from the Internet' 'Domain0 Boot HART = 0' 'DTB found at: 0x8fe00000'";
+        "printf '%s\r\n' 'r9 from the Internet' 'Domain0 Boot HART = 0' 'DTB found at: 0x8fe00000' 'quickfit misc unlink regression: ok'";
 
     fn check(script: &str, timeout: Duration) -> Result<()> {
         let mut command = Command::new("sh");

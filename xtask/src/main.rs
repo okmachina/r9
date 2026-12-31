@@ -1898,6 +1898,8 @@ impl SmokeStep {
                 "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
                 fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
             ))
+        } else if !has("quickfit misc unlink regression: ok") {
+            Some("the guest QuickFit misc list regression did not pass".to_string())
         } else if !has("user thread pointer context: ok") {
             Some("the guest thread pointer fork/yield/exec regression did not pass".to_string())
         } else if !has("rfmem thread smoke: ok") {
