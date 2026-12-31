@@ -971,6 +971,8 @@ name = "libgfx_rust"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.2",
  "ladybird_build_support",
  "liballocator",
  "libcompress_rust",

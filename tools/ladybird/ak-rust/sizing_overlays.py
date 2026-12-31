@@ -13,6 +13,15 @@ DIGESTS = {
     "table_group_builder.rs": "f6d3acc37954e08bcd8af49c0cdd9e82252a72f4a822e26f8acebfb0af9d3702",
     "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
     "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
+    "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
+    "custom_properties.rs": "b1ee9e93da7dc9751af3b09f61e62149d60bb04e48049db4e3155531ac6bdc44",
+    "style/custom_property_cascade.rs": "a7cad29bbf95ec6dd0f33ab81f86d5ca64e6aa7c15e6a28f856f7b21ce13129d",
+    "style/pipeline/records.rs": "5824e51fd0bce71a288c27c8f513cd2a8d075dc5b3ddcc0b47f2173fb47714de",
+    "style/animations.rs": "fe93be75d07bb192b4fbaacb6184ca7de380d5045b1023313eba7f269f28dee0",
+    "style/input_types.rs": "5e9248b54550632a7297ccef6065f2c0ae76432ee094db66f191706b3b902263",
+    "style/tree.rs": "715e4cdf53f7246b77c5d2dedd5c6a359f5852c54b2e64f46b28da96a72544fb",
+    "style/pipeline/rule_store/identities.rs": "9873f93bf85e0351d5c53740d0ad9608090d014d88aa780a6a216b3ab245b030",
+
 }
 
 def select(source):
@@ -34,10 +43,10 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL, EffectsValues, AnimationValues, ComputedFilterOperation, RetainedComputedFilterOperationList, ComputedFilter, ComputedClipEdge, ComputedResolvedTransform, RetainedComputedResolvedTransformList, TransformValues, GridValues, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind, ComputedGridTrackList, ComputedGridPlacement, ComputedGridPlacementKind, ComputedGridArea, RetainedGridTrackEntryList, RetainedGridNameIndexList, RetainedGridAreaList, GRID_NO_INDEX, FontValues, InheritedBits, ResetBits, StyleBits};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};\n"
-        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload};\n"
+        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload, RectPayload, CalculatedPayload, TransformationPayload, PositionPayload, GridTrackEntryKind, RetainedGridTrackEntry, GridTrackPlacementPayload, GridTrackSizeListPayload, GridTemplateAreaPayload};\n"
         "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
         + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
         + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
@@ -45,7 +54,7 @@ def select(source):
         + between(ownership, "/// A handle to the calculated style value wrapping", "impl ComputedAspectRatio {")
         + between(ownership, "impl Clone for ComputedLengthPercentageOrAuto {", "macro_rules! impl_computed_payload_clone_and_eq")
         + between(ownership, "impl Clone for SurroundValues {", "retained_list!(RetainedTextDecorationLineList")
-        + between(ownership, "retained_list!(RetainedTextDecorationLineList", "retained_list!(RetainedComputedFilterOperationList")
+        + between(ownership, "retained_list!(RetainedTextDecorationLineList", "retained_list!(RetainedWillChangePropertyList")
         + between(ownership, "retained_list!(RetainedWillChangePropertyList", "retained_list!(\n    RetainedComputedShadowList")
         + between(ownership, "impl ComputedAspectRatio {", "impl SVGResetValues {")
         + between(ownership, "macro_rules! impl_computed_payload_clone_and_eq {", "impl Clone for SurroundValues {")
@@ -54,20 +63,23 @@ def select(source):
         + between(ownership, "impl MaskValues {", "impl ContentValues {")
         + between(ownership, "impl SVGResetValues {", "impl TransformValues {")
         + between(ownership, "impl MiscInteractionValues {", "impl FontValues {")
+        + between(ownership, "impl FontValues {", "// Layout only needs the position keyword,")
+        + between(ownership, "impl Clone for FontValues {", "retained_list!(RetainedPositionAreaList, u8);")
         + between(ownership, "impl_computed_payload_clone_and_eq!(MiscInteractionValues {", "impl Clone for FontValues {")
         + between(ownership, "fn implicit_will_change_layout_inputs_equal(", "macro_rules! impl_style_group_read_whole_by_layout")
         + between(ownership, "macro_rules! impl_style_group_read_whole_by_layout", "impl_style_group_read_whole_by_layout!(")
-        + "impl_style_group_read_whole_by_layout!(SVGResetValues, InheritedSVGValues);\n"
+        + "impl_style_group_read_whole_by_layout!(SVGResetValues, InheritedSVGValues, AnimationValues, TransformValues, GridValues);\n"
         + between(ownership, "/// Builds the complete text-decoration reset group", "/// Builds the complete surround group")
         + between(ownership, "macro_rules! impl_style_group_unread_by_layout", "/// Both payloads must be live payloads of the group's type.")
         + between(ownership, "impl ContentValues {", "/// https://drafts.csswg.org/css-fonts/#first-available-font")
         + between(ownership, "impl AnchorValues {", "impl InheritedUIValues {")
-        + between(ownership, "retained_list!(RetainedPositionAreaList, u8);", "impl_computed_payload_clone_and_eq!(EffectsValues {")
-        + between(ownership, "impl InheritedUIValues {", "impl AnimationValues {")
+        + between(ownership, "retained_list!(RetainedPositionAreaList, u8);", "impl_computed_payload_clone_and_eq!(InheritedUIValues {")
+        + between(ownership, "impl InheritedUIValues {", "impl MaskValues {")
+        + between(ownership, "impl TransformValues {", "impl AnchorValues {")
         + between(ownership, "impl InheritedListTableValues {", "impl ComputedOverflowClipMarginSide {")
         + between(ownership, "impl ComputedOverflowClipMarginSide {", "impl MiscInteractionValues {")
         + between(ownership, "retained_list!(\n    RetainedComputedShadowList", "impl_computed_payload_clone_and_eq!(BorderValues {")
-        + between(ownership, "impl_computed_payload_clone_and_eq!(InheritedUIValues {", "retained_list!(RetainedComputedResolvedTransformList")
+        + between(ownership, "impl_computed_payload_clone_and_eq!(InheritedUIValues {", "/// Expands `$body` once per style group")
         + between(ownership, "/// The codes of one word of bits a style holds beside its groups, by field.", "/// Where one longhand's computed value lives:")
     )
     builder = "table_group_builder.rs"
@@ -134,6 +146,16 @@ def select(source):
         return "".join(code)
     svg_generic = projected_fields("INHERITED_SVG", "InheritedSVGValues", "INHERITED_LIST_TABLE")
     text_generic = projected_fields("INHERITED_TEXT", "InheritedTextValues", "INHERITED_UI")
+    effects = between(builder, "    let (filter_operations, filter_list) = lower_filter_operations", "// --- Border lowering")
+    effects_prefix, effects_fields = split_fill(effects, "EffectsValues")
+    effects_generic = projected_fields("EFFECTS", "EffectsValues", "MISC_LAYOUT")
+    animation = between(builder, "    let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));\n    let is_single_zero_time", "/// The element's own resolved color")
+    animation_prefix, animation_fields = split_fill(animation, "AnimationValues")
+    transform = between(builder, "    let retained = |property: u16| -> ComputedStyleValueHandle {", "/// The shared prefix of every color style value variant.")
+    transform_prefix, transform_fields = split_fill(transform, "TransformValues")
+    transform_generic = projected_fields("TRANSFORM", "TransformValues", "MASK")
+
+
     # Only the fixture's longhand lookup and publication wrapper differ.
     # Preserve the upstream field mappings, keyword dispatch and nested fallback extraction.
     values += (
@@ -172,6 +194,39 @@ def select(source):
         + "fn fill_inherited_text_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, payload: &mut InheritedTextValues) {\n"
         + text_prefix + text_generic + text_fields + "    fill_inherited_text_colors(values, input, payload);\n}\n"
     )
+    values += (
+        "\nuse libweb_css_parser::css::table_group_builder::angle_degrees;\n"
+        + between(builder, "/// The C++ number_from_style_value", "fn value_contains_percentage(")
+        + between(builder, "/// Lowers one filter property", "fn lower_shadow_layers(").replace("&LonghandSource", "&FixtureLonghands<'_>")
+        + between(builder, "fn lower_clip_edge(", "/// Builds the complete effects payload")
+        + "fn fill_effects_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, payload: &mut EffectsValues) {\n"
+        + effects_prefix + effects_generic + effects_fields + "}\n"
+        + "fn fill_animation_fixture(values: &FixtureLonghands<'_>, payload: &mut AnimationValues) {\n"
+        + animation_prefix + animation_fields + "}\n"
+    )
+    values += (
+        "\nuse libgfx_rust::trigonometry;\n"
+        "use libweb_css_parser::css::table_group_builder::{transform_angle_radians,TRANSFORM_PARAMETER_ANGLE,TRANSFORM_PARAMETER_LENGTH,TRANSFORM_PARAMETER_LENGTH_NONE,TRANSFORM_PARAMETER_LENGTH_PERCENTAGE,TRANSFORM_PARAMETER_NUMBER,TRANSFORM_PARAMETER_NUMBER_PERCENTAGE};\n"
+        + between(builder, "fn value_contains_percentage(", "/// The matrix of a <transform-function> value")
+        + between(builder, "fn resolves_without_a_box(", "/// Builds the complete transform payload in Rust").replace("&LonghandSource", "&FixtureLonghands<'_>").replace("pub(super) fn fill_transform_functions", "fn fill_transform_functions")
+        + "fn fill_transform_fixture(values: &FixtureLonghands<'_>, payload: &mut TransformValues) {\n"
+        + transform_prefix + transform_generic + transform_fields + "}\n"
+    )
+    grid = between(builder, "/// The name table, name-index spans", "// --- Transform and effects lowering")
+    # The pinned upstream all-initial shortcut omits the tenth property,
+    # fit-tolerance (#394). Native reproduction proved fit-only shares the
+    # default and loses its value. Add that one missing check explicitly.
+    old_grid_properties = "const GRID_PROPERTIES: [u16; 9] = ["
+    old_grid_tail = "        property_id::GRID_ROW_END,\n    ];"
+    assert grid.count(old_grid_properties) == 1 and grid.count(old_grid_tail) == 1
+    grid = grid.replace(old_grid_properties, "const GRID_PROPERTIES: [u16; 10] = [")
+    grid = grid.replace(old_grid_tail, "        property_id::GRID_ROW_END,\n        property_id::FIT_TOLERANCE,\n    ];")
+    values += (
+        between("computed_longhand_table.rs", "use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID", "pub(crate) fn is_current_color_keyword").replace("use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_is_inherited};\nuse crate::css::style_value::{RetainedStyleValueData, StyleValueData};\n", "use libweb_css_parser::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID,LAST_LONGHAND_PROPERTY_ID};\n")
+        + "\nuse std::collections::HashMap;\n"
+        "use libweb_css_parser::css::calc::{resolve_calculated_flex_without_context,resolve_calculated_integer_without_context};\n"
+        + grid.replace("&LonghandSource", "&FixtureLonghands<'_>").replace("crate::css::css_string::CssString", "libweb_css_parser::css::css_string::CssString")
+    )
     views = (
         header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, ComputedLengthPercentageOrAuto, ComputedGap};\n"
         "use super::css_pixels::CssPixels;\n"
@@ -179,9 +234,122 @@ def select(source):
         "use std::ffi::c_void;\n\n"
         + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "struct SyncComputedSize(")
     )
+    # Native store ownership, lookup, inheritance-chain compression and
+    # overlay algorithms are the actual upstream code. Registry-aware CSS
+    # registration and substitution are outside this closure.
+    custom = (
+        header + "use ak::Utf16FlyString;\nuse std::cell::RefCell;\nuse std::ffi::c_void;\nuse std::sync::{Arc, Weak};\nuse smallvec::SmallVec;\nuse libweb_css_parser::css::thin_slice::ThinSlice;\nuse crate::css::style_value::{RetainedStyleValueData, StyleValueData};\n"
+        + between("custom_properties.rs", "const MAX_ANCESTOR_COUNT:", "pub(crate) trait Utf16SliceExt")
+        + between("custom_properties.rs", "#[derive(Clone)]\npub(crate) struct CustomPropertyEntry", "pub struct CustomPropertyRegistry")
+        + between("custom_properties.rs", "impl CustomPropertyStore {", "    /// What a child inherits of the store, over")
+        + between("custom_properties.rs", "    /// The entries the store declares itself", "    /// What a child inherits of this store:")
+        + between("custom_properties.rs", "    /// Whether `other` declares the custom properties the store does", "    /// Whether a child inherits every entry of this store.")
+        + between("custom_properties.rs", "    pub(crate) fn value_matches(", "const MAX_SUBSTITUTED_TOKEN_COUNT:")
+        + Path(__file__).with_name("custom-property-host.rs").read_text()
+    )
+    custom_reads = (
+        header + "use std::sync::Arc;\n"
+        + between("style/custom_property_cascade.rs", "/// Custom property names, sorted and without duplicates.", "/// Add the custom properties a written value reads")
+        + between("style/custom_property_cascade.rs", "pub(super) fn sorted_custom_property_names(", "/// Whether a written value substitutes `inherit()`")
+        + """
+pub(crate) fn verify_native_custom_property_reads() {
+    fn name(value: &str) -> Arc<[u16]> {
+        value.encode_utf16().collect::<Vec<_>>().into()
+    }
+    let first = name("--a");
+    let second = name("--b");
+    let other = name("--c");
+    let named = LonghandCustomPropertyReads::new(vec![second.clone(), first.clone(), second.clone()], false);
+    assert!(named.read_any_of(|name| name == first.as_ref()));
+    assert!(!named.read_any_of(|name| name == other.as_ref()));
+    let LonghandCustomPropertyReads::Named(names) = named else { panic!("expected named reads") };
+    assert_eq!(names.as_ref(), &[first, second]);
+    assert!(LonghandCustomPropertyReads::new(Vec::new(), true).read_any_of(|_| false));
+    assert!(!LonghandCustomPropertyReads::new(Vec::new(), false).read_any_of(|_| true));
+}
+"""
+
+    )
+    # Real style facts and default/share assembly. This restricted native
+    # profile never samples derived animations; keep the actual source group
+    # representation and leave unsupported animation samples out of it.
+    records = "style/pipeline/records.rs"
+    rare = (
+        header + "use std::{borrow::Cow,sync::Arc};\nuse crate::css::computed_values::GroupValueFacts;\nuse crate::css::style_value::RetainedStyleValueData;\nuse crate::css::style::input_types::StyleEnvironment;\nuse crate::css::style_compute::RootFontReads;\nuse crate::css::style::tree::TreeScopeID;\nuse crate::css::style::animations::DeclarationScope;\nuse super::rule_store::CustomDeclaration;\n"
+        + between(records, "/// The pseudo-elements of an element that generate a box", "    /// The pseudo-elements `records` style, by kind.")
+        + between(records, "    /// The bits of the kinds, `1 << kind` each", "/// The custom properties the children of an element inherit.")
+        + between(records, "/// The custom properties the children of an element inherit.", "// NB: Every element with a style of its own holds one of these")
+        + between(records, "/// The scopes an element's winning `animation-name` and `position-try-fallbacks`", "/// What a record of a sample of the animations")
+        + "const _: () = assert!(size_of::<RareStyleFacts>() == 120);\nconst _: () = assert!(size_of::<GroupValueFacts>() == 32);\n"
+        + Path(__file__).with_name("style-record-host.rs").read_text()
+    )
+    old = """    /// What the animations of the element sampled over the source, where the derived record is a
+    /// sample of them.
+    pub(in super::super) sample: Option<Box<Sample>>,
+"""
+    assert rare.count(old) == 1
+    rare = rare.replace(old, "").replace("Box::new(Self { groups, sample: None })", "Box::new(Self { groups })")
+    flags = between("computed_longhand_table.rs", "use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID", "/// The recorded specified value of `property` among `values`").replace(", property_is_inherited};", "};")
+    flags += between("computed_longhand_table.rs", "pub(crate) const DEPENDS_ON_VIEWPORT_METRICS:", "#[cfg(test)]")
+    environment = between("style/input_types.rs", "/// Parts of the document's environment an element's style", "/// The inputs the host published since the last transaction")
+    declaration_scope = between("style/animations.rs", "/// The tree scope an `animation-name` declaration", "/// One style scope's `@keyframes`")
+    tree_scope = between("style/tree.rs", "define_id! {\n    /// Identity of a tree scope", "/// A pseudo-element kind")
+    declaration = between("style/pipeline/rule_store/identities.rs", "/// One custom property a declaration block declares.", "/// Immutable identity of a declaration block")
+    # Use the original table-backed source for GroupValues. The host
+    # ViewLonghands/AnimatedOverlay variant is not admitted on r9 yet.
+    static_source = between(builder, "/// Where a group build reads", "/// Whether `property` is a margin longhand")
+    a = static_source.index("    /// An element's longhands,")
+    b = static_source.index("    /// The element's computed values by group", a)
+    static_source = static_source[:a] + static_source[b:]
+    a = static_source.index("            Self::Longhands {")
+    b = static_source.index("            Self::Values { values, reads }", a)
+    static_source = static_source[:a] + static_source[b:]
+    # Retain the actual property read/column-rule mapping and masked
+    # read assertion; host animation and view-derived facts are excluded.
+    a = static_source.index("    fn animated_overlay(")
+    static_source = static_source[:a] + "}\n"
+    static_source = static_source.replace("    fn value(", "    pub(super) fn value(")
+    native_colors = between(builder, "/// The C++ Color::value() bit layout.", "/// The groups that hold plain `currentcolor`") + between(builder, "/// Resolve a computed color for a field", "/// Build a group whose descriptors account for all its fields.")
+    effects_builder = between(builder, "/// Builds the complete effects payload in Rust.", "// --- Border lowering")
+    effects_builder = effects_builder.replace("fn build_effects_group(", "fn build_native_effects_group(")
+    # Use the same original lowering functions, with the real static source
+    # in place of the prior fixture-only adapter. Avoid duplicating lowering.
+    effects_builder = effects_builder.replace("values: &LonghandSource", "values: &crate::css::table_group_builder::LonghandSource")
+    # Both callers use precisely the same source read operations.
+    values = values.replace("fn lower_filter_operations(\n    values: &FixtureLonghands<'_>,", "fn lower_filter_operations(\n    values: &impl NativeLonghandRead,")
+    values = values.replace("fn lower_shadow_layers(values: &FixtureLonghands<'_>,", "fn lower_shadow_layers(values: &impl NativeLonghandRead,")
+    values += effects_builder
+    native_builders = (
+        between(builder, "/// The comma-separated computed items of a repeatable-list property", "fn keyword_of(data:")
+        + between(builder, "/// Builds the background group from retained canonical computed values.", "/// Builds the border group from layout-facing side facts")
+        + between(builder, "/// Builds the content group from its canonical values without leaving Rust.", "// --- Inherited UI, inherited text")
+        + between(builder, "/// Builds the complete inherited SVG payload in Rust.", "/// Builds the inherited list group")
+        + between(builder, "/// Builds the complete inherited text payload in Rust.", "/// Builds the misc layout group")
+    )
+    native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
+    # The SVG payload builders use the same pinned lowerers for fixture and
+    # actual computed values; the text spacing helpers take the font-size input.
+    for name in ("lower_svg_paint", "lower_svg_length_percentage_or_number"):
+        values = values.replace(f"fn {name}(values: &FixtureLonghands<'_>,", f"fn {name}(values: &impl NativeLonghandRead,")
+    values += native_builders
+    currentcolor = (
+        header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
+        + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
+        + static_source + native_colors
+        + between(builder, "/// The groups that hold plain `currentcolor`", "/// The computed color `data` is, as a group holds it")
+    )
     return {
+        Path("style/pipeline/records.rs"): rare.encode(),
+        Path("computed_longhand_table.rs"): flags.encode(),
+        Path("style/native_environment.rs"): environment.encode(),
+        Path("style/animations.rs"): (header + "use super::tree::TreeScopeID;\n" + declaration_scope).encode(),
+        Path("style/tree-scope.rs"): tree_scope.encode(),
+        Path("style/pipeline/custom-declaration.rs"): (header + "use crate::css::style::StyleAtomID;\nuse libweb_css_parser::css::{declaration_block::DeclarationEntry,style::cascade::CascadeOperator};\n"+declaration).encode(),
+        Path("table_group_builder.rs"): currentcolor.encode(),
+        Path("custom_properties.rs"): custom.encode(),
+        Path("style/custom_property_cascade.rs"): custom_reads.encode(),
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// Layout of the non-inherited SVG geometry and painting properties.", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The animation and transition computed values.") + between("computed_value_types.rs", "/// One computed shadow layer", "#[repr(C)]\n#[derive(Clone, Copy, PartialEq)]\npub struct ComputedClipEdge") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "pub const GRID_NO_INDEX", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The mask computed values.") + between("computed_value_types.rs", "/// One transform function lowered for paint.", "#[repr(C)]\npub struct RetainedPositionAreaList") + between("computed_value_types.rs", "/// Canonical inherited font values", "pub const GRID_NO_INDEX").replace(".style_value()", ".data()") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }

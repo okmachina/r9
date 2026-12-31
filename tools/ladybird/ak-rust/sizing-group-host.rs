@@ -100,6 +100,27 @@ pub(crate) fn verify_group_publication(values: [&RetainedStyleValueData; 6]) {
     assert!(view.height.is_auto());
     assert_eq!(view.min_height.to_px(px(200)), px(30));
     assert!(view.max_height.is_none());
+    // Read the actual retained typed values through the original complete
+    // computed longhand place table rather than only through field access.
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    for (property, expected) in [p::WIDTH, p::MIN_WIDTH, p::MAX_WIDTH, p::HEIGHT, p::MIN_HEIGHT, p::MAX_HEIGHT].into_iter().zip(values) {
+        let place = GroupValueLayout::get().place(LonghandID::new(property));
+        assert_eq!(place.group(), group_index::SIZING);
+        let actual = value_at(sizing_ref(&copy), place);
+        // The upstream typed fit-content payload retains its argument;
+        // GroupValuesWriter publishes the original computed function into
+        // TYPED_VALUES_SLOT on full style assembly. This individual
+        // group lacks the slot's list; the writer fixture below verifies it.
+        if property == p::MIN_HEIGHT {
+            let StyleValueData::Function(function) = expected.data() else {
+                panic!("expected the authored fit-content function");
+            };
+            assert!(actual.data() == function.value.data());
+        } else {
+            assert!(actual.data() == expected.data(), "typed longhand {property}");
+        }
+    }
+    verify_native_style_writer(values);
     let patched_pointer = unsafe {
         patch_group_payload::<SizingValues>(
             group_index::SIZING,
@@ -277,6 +298,115 @@ pub(crate) fn verify_surround_publication(values: [RetainedStyleValueData; 12]) 
     assert_eq!(v.padding.left.to_px(px(200)), px(8));
     assert!(v.position_anchor.pointer.is_null());
     assert!(v.top_anchor_inset.pointer.is_null());
+    // Feed real retained cascade values to the original positioning equation.
+    use crate::layout::axis_equation::{
+        AutoMarginOverflow, AxisEquation, AxisSolution, resolve_margin_or_auto,
+    };
+    use crate::layout::collapsed_margins::CollapsedMargins;
+    let basis = px(200);
+    let resolve = |value| resolve_margin_or_auto(value, basis);
+    let horizontal = AxisEquation {
+        containing_block_size: basis,
+        start: resolve(&v.inset.left),
+        end: resolve(&v.inset.right),
+        margin_start: resolve(&v.margin.left),
+        margin_end: resolve(&v.margin.right),
+        borders_and_paddings: v.padding.left.to_px(basis) + v.padding.right.to_px(basis),
+    };
+    assert!(horizontal.has_both_insets());
+    assert_eq!(horizontal.stretch_fit_size(), px(148));
+    assert_eq!(horizontal.unresolved().margin_end, px(0));
+    let no_static = || panic!("specified inset must not read static position");
+    let no_overflow = || panic!("single auto margin must not consult overflow direction");
+    assert_eq!(
+        horizontal.solve(px(40), no_static, no_overflow),
+        AxisSolution {
+            start: px(5),
+            end: px(20),
+            margin_start: px(9),
+            margin_end: px(108),
+        }
+    );
+    let vertical = AxisEquation {
+        containing_block_size: basis,
+        start: resolve(&v.inset.top),
+        end: resolve(&v.inset.bottom),
+        margin_start: resolve(&v.margin.top),
+        margin_end: resolve(&v.margin.bottom),
+        borders_and_paddings: v.padding.top.to_px(basis) + v.padding.bottom.to_px(basis),
+    };
+    assert!(!vertical.has_both_insets());
+    assert_eq!(
+        vertical.solve(px(40), no_static, no_overflow),
+        AxisSolution {
+            start: px(45),
+            end: px(60),
+            margin_start: px(-3),
+            margin_end: px(16),
+        }
+    );
+    let both_auto = AxisEquation {
+        margin_start: None,
+        margin_end: None,
+        ..horizontal
+    };
+    for (overflow, expected) in [
+        (AutoMarginOverflow::HighSide, (px(0), px(-43))),
+        (AutoMarginOverflow::LowSide, (px(-43), px(0))),
+        (
+            AutoMarginOverflow::Split,
+            (
+                CssPixels::from_raw(px(-43).raw_value() / 2),
+                CssPixels::from_raw(px(-43).raw_value() / 2),
+            ),
+        ),
+    ] {
+        let solved = both_auto.solve(px(200), no_static, || overflow);
+        assert_eq!((solved.margin_start, solved.margin_end), expected);
+    }
+    let static_case = AxisEquation {
+        start: None,
+        end: None,
+        ..both_auto
+    };
+    assert_eq!(
+        static_case.solve(px(40), || px(15), no_overflow),
+        AxisSolution {
+            start: px(15),
+            end: px(127),
+            margin_start: px(0),
+            margin_end: px(0),
+        }
+    );
+    let overconstrained = AxisEquation {
+        margin_end: Some(px(2)),
+        ..horizontal
+    };
+    assert_eq!(
+        overconstrained.solve(px(200), no_static, no_overflow),
+        AxisSolution {
+            start: px(5),
+            end: px(20),
+            margin_start: px(9),
+            margin_end: px(2),
+        }
+    );
+    let margins = CollapsedMargins::default()
+        .with_margin(v.margin.top.to_px(basis))
+        .with_margin(v.margin.bottom.to_px(basis));
+    assert_eq!(margins.collapsed_margin(), px(13));
+    let quirky = margins.with_margin_of_box(px(30), true);
+    assert_eq!(quirky.collapsed_margin(), px(27));
+    assert_eq!(quirky.collapsed_margin_without_quirky_margins(), px(13));
+    let other = CollapsedMargins::default()
+        .with_margin(px(-12))
+        .with_margin(px(20));
+    assert_eq!(quirky.collapsed_with(other).collapsed_margin(), px(18));
+    assert_eq!(other.collapsed_with(quirky).collapsed_margin(), px(18));
+    assert_eq!(quirky.rise_of_reads_above_box(other), px(19));
+    println!(
+        "r9 actual layout axis equation and collapsed margins: parsed auto, percent, overflow and quirks ok"
+    );
     drop(copied);
     drop(initial);
 }
@@ -516,6 +646,90 @@ pub(crate) fn verify_alignment_publication(
     assert!(actual.row_gap.is_normal());
     assert_eq!(actual.row_gap.to_px(px(200)), px(0));
 
+    use crate::layout::box_alignment::{
+        self, AxisDirections, AxisEdge, ContentKeyword, OverflowSafety, SelfKeyword, SelfPosition,
+    };
+    box_alignment::run_original_tests();
+    let directions = AxisDirections {
+        flex_start_is_low: true,
+        self_start_is_low: true,
+        ..AxisDirections::of(false, Some(true))
+    };
+    let (keyword, safety) = SelfKeyword::align_items_of(actual);
+    let align = keyword.resolve(safety, directions);
+    assert_eq!(
+        align.position_for(px(16), OverflowSafety::Unsafe),
+        SelfPosition::Edge(AxisEdge::Center)
+    );
+    assert_eq!(
+        align.position_for(px(-16), OverflowSafety::Unsafe),
+        SelfPosition::Edge(AxisEdge::End)
+    );
+    let (keyword, safety) = SelfKeyword::justify_self_of(actual, None);
+    assert_eq!(
+        keyword
+            .resolve(safety, directions)
+            .position_for(px(-16), OverflowSafety::Safe),
+        SelfPosition::Edge(AxisEdge::Start)
+    );
+    assert!(SelfKeyword::align_self_is_last_baseline(actual, None));
+    let initial_values = borrow(&initial).values::<AlignmentValues>();
+    assert_eq!(
+        SelfKeyword::align_self_of(initial_values, None),
+        (SelfKeyword::Normal, OverflowSafety::Default)
+    );
+    assert_eq!(
+        SelfKeyword::justify_self_of(initial_values, None),
+        (SelfKeyword::Normal, OverflowSafety::Default)
+    );
+    assert_eq!(
+        SelfKeyword::align_self_of(initial_values, Some(actual)),
+        (SelfKeyword::Center, OverflowSafety::Safe)
+    );
+    assert_eq!(
+        SelfKeyword::justify_self_of(initial_values, Some(actual)),
+        (SelfKeyword::Center, OverflowSafety::Safe)
+    );
+    let (keyword, safety) = SelfKeyword::align_self_of(actual, None);
+    assert_eq!(
+        keyword.resolve(safety, directions).position,
+        SelfPosition::Edge(AxisEdge::End)
+    );
+    let (keyword, safety) = ContentKeyword::justify_content_of(actual);
+    assert_eq!(
+        keyword
+            .resolve(safety, directions)
+            .offset(px(20), OverflowSafety::Safe),
+        px(0)
+    );
+    assert_eq!(
+        box_alignment::block_container_content_alignment(actual)
+            .offset(px(20), OverflowSafety::Unsafe),
+        px(20)
+    );
+    let space = CssPixels::from_raw(101);
+    let distribution = ContentKeyword::SpaceBetween
+        .resolve(OverflowSafety::Default, directions)
+        .distributed_space(space, 4);
+    assert_eq!(distribution.space_before(0), px(0));
+    assert_eq!(distribution.space_before(3), space);
+    assert_eq!(
+        (0..3)
+            .map(|i| distribution.space_after(i).raw_value())
+            .sum::<i32>(),
+        101
+    );
+    let around = ContentKeyword::SpaceAround.resolve(OverflowSafety::Default, directions);
+    assert_eq!(
+        around
+            .for_free_space(px(-12), OverflowSafety::Unsafe)
+            .offset(px(-12), OverflowSafety::Unsafe),
+        px(-12)
+    );
+    assert_eq!(around.distributed_space(px(-12), 3).space_before(2), px(0));
+    println!(
+        "r9 actual layout box alignment: upstream cases, real payload, safe overflow and fixed-point shares ok"
+    );
     drop(copied);
     println!("r9 alignment group native trailing slots: {ALIGNMENT_VALUE_COUNT}");
 }
@@ -1060,6 +1274,24 @@ impl FixtureLonghands<'_> {
     }
 }
 
+// The original lowerers are shared by fixture and real GroupValues reads.
+trait NativeLonghandRead {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData;
+    fn value(&self, property: u16) -> Option<&StyleValueData> {
+        self.handle(property).optional_data()
+    }
+}
+impl NativeLonghandRead for FixtureLonghands<'_> {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData {
+        FixtureLonghands::handle(self, property)
+    }
+}
+impl NativeLonghandRead for crate::css::table_group_builder::LonghandSource<'_> {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData {
+        crate::css::table_group_builder::LonghandSource::handle(self, property)
+    }
+}
+
 pub(crate) fn verify_content_anchor_publication(
     content: [(u16, RetainedStyleValueData); 4],
     content_alt: RetainedStyleValueData,
@@ -1136,27 +1368,21 @@ pub(crate) fn verify_content_anchor_publication(
     let witness = StyleValueArc::new(content[0].1.data().clone());
     let source = RetainedStyleValueData::from_arc(witness.clone());
     built.content = ComputedStyleValueHandle::from_retained(&source);
-    let first = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    let mut content = content;
+    content[0].1 = source.clone();
+    let first = native_retained_group(g, &content, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, build_content_group);
+    assert!(borrowed(&first).values::<ContentValues>() == &built);
+    // Original constraint-only descriptor path must share the default
+    // without allocating a scratch payload when all four values are initial.
+    let empty = content.each_ref().map(|(id, _)| (*id, libweb_css_parser::css::style_compute::initial_value_handle(*id).clone()));
+    let default_again = native_retained_group(g, &empty, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, build_content_group);
+    assert_eq!(default_again.as_ptr(), initial.as_ptr());
+    drop(default_again);
+
     assert_ne!(first.as_ptr(), initial.as_ptr());
     assert_eq!(borrowed(&first).group_values().len(), CONTENT_VALUE_COUNT);
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrowed(&first)),
-                    default: borrowed(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(g, &content, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, GroupShares { parent: Some(borrowed(&first)), default: borrowed(&initial) }, build_content_group);
+    drop(built);
     assert_eq!(shared.as_ptr(), first.as_ptr());
     let changed = unsafe {
         HeldGroup::adopt(
@@ -1502,27 +1728,13 @@ pub(crate) fn verify_text_mask_publication(
     fill_mask_fixture(&FixtureLonghands(&mask), &mut built);
     assert!(built != *borrow(&initial).values::<MaskValues>());
     assert!(built.layout_inputs_equal(borrow(&initial).values::<MaskValues>()));
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    let owned = native_retained_group(g, &mask, &EMPTY_INPUT, defaults, build_mask_group);
+    assert!(borrow(&owned).values::<MaskValues>() == &built);
+
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), MASK_VALUE_COUNT);
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(g, &mask, &EMPTY_INPUT, GroupShares { parent: Some(borrow(&owned)), default: borrow(&initial) }, build_mask_group);
+    drop(built);
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -1565,6 +1777,7 @@ pub(crate) fn verify_text_mask_publication(
     println!(
         "r9 text reset and mask native trailing slots: text={TEXT_RESET_VALUE_COUNT} mask={MASK_VALUE_COUNT}"
     );
+    println!("r9 actual descriptor retained groups: content, mask and repeating background clip ok");
 }
 
 // Materialized scalar facts intentionally come only from the admitted
@@ -2260,30 +2473,36 @@ pub(crate) fn verify_inherited_svg_text_publication(
     assert!(alt.stroke_dasharray.as_slice().is_empty());
     assert!(!alt.has_dominant_baseline);
     assert!(!built.layout_inputs_equal(&alt));
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    // Publish through the real GroupValuesWriter and upstream descriptor
+    // builder; keep independent fixture field mapping as a parity oracle.
+    let owned = native_retained_group(g, &svg, &EMPTY_INPUT, defaults, build_inherited_svg_group);
+    assert!(borrow(&owned).values::<InheritedSVGValues>() == &built);
+    let other = native_retained_group(
+        g,
+        &svg_alt,
+        &EMPTY_INPUT,
+        defaults,
+        build_inherited_svg_group,
+    );
+    assert!(borrow(&other).values::<InheritedSVGValues>() == &alt);
+    assert_ne!(other.as_ptr(), owned.as_ptr());
+    drop(other);
+    drop(built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(
         borrow(&owned).group_values().len(),
         INHERITED_SVG_VALUE_COUNT
     );
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        g,
+        &svg,
+        &EMPTY_INPUT,
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            ..defaults
+        },
+        build_inherited_svg_group,
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2452,30 +2671,30 @@ pub(crate) fn verify_inherited_svg_text_publication(
     paint_only.color = 0xff00_0000;
     assert!(built != paint_only && built.layout_inputs_equal(&paint_only));
     drop(paint_only);
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    // Publish through the real GroupValuesWriter and upstream descriptor
+    // builder; keep independent fixture field mapping as a parity oracle.
+    let owned = native_retained_group(g, &text, &input, defaults, build_inherited_text_group);
+    assert!(borrow(&owned).values::<InheritedTextValues>() == &built);
+    let other = native_retained_group(g, &text_alt, &input, defaults, build_inherited_text_group);
+    assert!(borrow(&other).values::<InheritedTextValues>() == &alt);
+    assert_ne!(other.as_ptr(), owned.as_ptr());
+    drop(other);
+    drop(built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(
         borrow(&owned).group_values().len(),
         INHERITED_TEXT_VALUE_COUNT
     );
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        g,
+        &text,
+        &input,
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            ..defaults
+        },
+        build_inherited_text_group,
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2575,7 +2794,1194 @@ pub(crate) fn verify_inherited_svg_text_publication(
     assert!(!StyleValueArc::is_unique(&text_witness));
     drop(copy);
     assert!(StyleValueArc::is_unique(&text_witness));
+    println!("r9 actual descriptor inherited SVG and text: canonical values and ownership ok");
     println!(
         "r9 inherited SVG and text native trailing slots: svg={INHERITED_SVG_VALUE_COUNT} text={INHERITED_TEXT_VALUE_COUNT}"
     );
+}
+
+const EFFECTS_VALUE_COUNT: usize = count_group_slots(group_index::EFFECTS);
+const ANIMATION_VALUE_COUNT: usize = count_group_slots(group_index::ANIMATION);
+
+pub(crate) fn verify_effects_animation_publication(
+    effects: [(u16, RetainedStyleValueData); 7],
+    effects_alt: [(u16, RetainedStyleValueData); 7],
+    unsupported_filter: RetainedStyleValueData,
+    animation: [(u16, RetainedStyleValueData); 23],
+    animation_zero: [(u16, RetainedStyleValueData); 23],
+    animation_multi_zero: [(u16, RetainedStyleValueData); 23],
+) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT,
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the owner keeps its registered typed payload alive.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::EFFECTS;
+    assert_eq!(EFFECTS_VALUE_COUNT, 0);
+    for (property, _) in &effects {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(!trailing_slot(g, *property));
+    }
+    // The original lowering expects already computed absolute filter lengths.
+    // This narrow fixture rejects an unresolved blur before that boundary.
+    let admits = |filter: &StyleValueData| match filter {
+        StyleValueData::Keyword { keyword: k } => *k == keyword::NONE,
+        StyleValueData::ValueList { values, .. } => {
+            values.as_slice().iter().all(|item| match item.data() {
+                StyleValueData::Filter { kind: 0, value, .. } => {
+                    length_px_unrounded(value.data(), None).is_some()
+                }
+                StyleValueData::Filter { .. } | StyleValueData::Url { .. } => true,
+                _ => false,
+            })
+        }
+        _ => false,
+    };
+    assert!(admits(effects[1].1.data()));
+    assert!(admits(effects_alt[1].1.data()));
+    assert!(!admits(unsupported_filter.data()));
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, EffectsValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, EffectsValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut effects = effects;
+    let witness = StyleValueArc::new(effects[1].1.data().clone());
+    effects[1].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let input = ColorResolutionInput {
+        current_color: Some(Rgba {
+            r: 0xab,
+            g: 0xcd,
+            b: 0xef,
+            a: 255,
+        }),
+        ..EMPTY_INPUT
+    };
+    let mut built = EffectsValues::initial();
+    fill_effects_fixture(&FixtureLonghands(&effects), &input, &mut built);
+    let mut alt = EffectsValues::initial();
+    fill_effects_fixture(&FixtureLonghands(&effects_alt), &input, &mut alt);
+    let owned = verify_native_descriptor_effects(&effects, &effects_alt, &input, &built, &alt);
+    assert!(
+        alt.filter.operations.as_slice().is_empty()
+            && alt.backdrop_filter.operations.as_slice().is_empty()
+    );
+    assert!(alt.box_shadows.as_slice().is_empty() && !alt.clip_is_rect);
+    assert!(alt.clip_edges.iter().all(|edge| edge.is_auto));
+    assert!(!built.layout_inputs_equal(&alt));
+    let mut paint = built.clone();
+    paint.opacity = alt.opacity;
+    paint.opacity_style_value = alt.opacity_style_value.clone();
+    assert!(built != paint && built.layout_inputs_equal(&paint));
+    drop(paint);
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), EFFECTS_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    let current = borrow(&copy).values::<EffectsValues>();
+    let previous = borrow(&shared).values::<EffectsValues>();
+    assert_ne!(
+        current.filter.operations.pointer,
+        previous.filter.operations.pointer
+    );
+    assert_ne!(
+        current.backdrop_filter.operations.pointer,
+        previous.backdrop_filter.operations.pointer
+    );
+    assert_ne!(current.box_shadows.pointer, previous.box_shadows.pointer);
+    drop(shared);
+    let actual = borrow(&copy).values::<EffectsValues>();
+    let base = std::ptr::from_ref(actual) as usize;
+    for (idx, field) in [
+        &actual.opacity_style_value,
+        &actual.filter_style_value,
+        &actual.backdrop_filter_style_value,
+        &actual.mix_blend_mode_style_value,
+        &actual.isolation_style_value,
+        &actual.box_shadow_style_value,
+        &actual.clip_style_value,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, group, offset) = EFFECTS_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| *id == effects[idx].0)
+            .unwrap();
+        assert_eq!(*group, g);
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+        assert!(field.data() == Some(effects[idx].1.data()));
+    }
+    let px = CssPixels::from_integer;
+    assert_eq!(actual.opacity, 0.4);
+    assert_eq!(
+        actual.mix_blend_mode,
+        enums::keyword_to_mix_blend_mode(keyword::MULTIPLY).unwrap()
+    );
+    assert_eq!(
+        actual.isolation,
+        enums::keyword_to_isolation(keyword::ISOLATE).unwrap()
+    );
+    let ops = actual.filter.operations.as_slice();
+    assert_eq!(ops.len(), 5);
+    assert_eq!(ops[0].kind, 0);
+    assert_eq!(ops[0].amount, 3.0);
+    assert_eq!(ops[1].kind, 1);
+    assert_eq!(ops[1].shadow_offset_x, px(1).raw_value());
+    assert_eq!(ops[1].shadow_offset_y, px(-2).raw_value());
+    assert_eq!(ops[1].shadow_radius, px(4).raw_value());
+    assert_eq!(ops[1].shadow_color, 0xffab_cdef);
+    assert_eq!(ops[2].kind, 2);
+    assert_eq!(ops[2].amount, 90.0);
+    assert_eq!(ops[3].kind, 3);
+    assert_eq!(ops[3].amount, 1.25);
+    assert_eq!(ops[4].kind, 4);
+    assert!(ops[4].url_value.data().is_some());
+    let backdrop = actual.backdrop_filter.operations.as_slice();
+    assert_eq!(backdrop.len(), 1);
+    assert_eq!(backdrop[0].kind, 3);
+    assert_eq!(backdrop[0].amount, 0.5);
+    let shadows = actual.box_shadows.as_slice();
+    assert_eq!(shadows.len(), 2);
+    assert!(shadows[0].is_inner());
+    assert_eq!(shadows[0].offset_x, px(2).raw_value());
+    assert_eq!(shadows[0].offset_y, px(3).raw_value());
+    assert_eq!(shadows[0].blur_radius, px(4).raw_value());
+    assert_eq!(shadows[0].spread_distance, px(5).raw_value());
+    assert_eq!(shadows[0].color.resolve(0), 0xff12_3456);
+    assert!(!shadows[1].is_inner());
+    assert_eq!(shadows[1].color, StyleColor::CURRENT_COLOR);
+    assert!(actual.clip_is_rect);
+    assert_eq!(actual.clip_edges[0].value, 1.0);
+    assert!(actual.clip_edges[1].is_auto);
+    assert_eq!(actual.clip_edges[2].value, 5.0);
+    assert_eq!(actual.clip_edges[3].value, 0.0);
+    drop(effects);
+    assert!(actual.filter.filter_list.data() == Some(&witness));
+    assert!(actual.filter_style_value.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::ANIMATION;
+    assert_eq!(ANIMATION_VALUE_COUNT, 23);
+    for (property, _) in &animation {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, AnimationValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, AnimationValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    assert!(
+        borrow(&initial)
+            .values::<AnimationValues>()
+            .transition_delay_and_duration_are_single_zero
+    );
+    let mut animation = animation;
+    let witness = StyleValueArc::new(animation[0].1.data().clone());
+    animation[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation), &mut built);
+    let mut zero = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation_zero), &mut zero);
+    let mut multi = AnimationValues::initial();
+    fill_animation_fixture(&FixtureLonghands(&animation_multi_zero), &mut multi);
+    assert!(!built.transition_delay_and_duration_are_single_zero);
+    assert!(zero.transition_delay_and_duration_are_single_zero);
+    assert!(!multi.transition_delay_and_duration_are_single_zero);
+    assert!(!built.layout_inputs_equal(&zero));
+    assert!(!zero.layout_inputs_equal(&multi));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), ANIMATION_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    drop(shared);
+    let actual = borrow(&copy).values::<AnimationValues>();
+    let fields = [
+        &actual.animation_name,
+        &actual.animation_composition,
+        &actual.animation_delay,
+        &actual.animation_direction,
+        &actual.animation_duration,
+        &actual.animation_fill_mode,
+        &actual.animation_iteration_count,
+        &actual.animation_play_state,
+        &actual.animation_timeline,
+        &actual.animation_range_start,
+        &actual.animation_range_end,
+        &actual.animation_timing_function,
+        &actual.scroll_timeline_name,
+        &actual.scroll_timeline_axis,
+        &actual.timeline_scope,
+        &actual.view_timeline_name,
+        &actual.view_timeline_axis,
+        &actual.view_timeline_inset,
+        &actual.transition_property,
+        &actual.transition_duration,
+        &actual.transition_timing_function,
+        &actual.transition_delay,
+        &actual.transition_behavior,
+    ];
+    for (field, (_, supplied)) in fields.into_iter().zip(&animation) {
+        assert!(field.data() == Some(supplied.data()));
+    }
+    assert!(
+        matches!(actual.animation_name.data(),Some(StyleValueData::ValueList{values,..}) if values.as_slice().len()==2)
+    );
+    assert!(
+        matches!(actual.transition_duration.data(),Some(StyleValueData::ValueList{values,..}) if values.as_slice().len()==2)
+    );
+    drop(animation);
+    drop(animation_zero);
+    drop(animation_multi_zero);
+    drop(zero);
+    drop(multi);
+    assert!(actual.animation_name.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!(
+        "r9 effects and animation native trailing slots: effects={EFFECTS_VALUE_COUNT} animation={ANIMATION_VALUE_COUNT}"
+    );
+}
+
+const TRANSFORM_VALUE_COUNT: usize = count_group_slots(group_index::TRANSFORM);
+
+pub(crate) fn verify_transform_publication(
+    values: [(u16, RetainedStyleValueData); 15],
+    alt: [(u16, RetainedStyleValueData); 15],
+    unsupported: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::{
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: The owner keeps its registered typed payload live.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::TRANSFORM;
+    assert_eq!(TRANSFORM_VALUE_COUNT, 15);
+    for (property, _) in &values {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    // Use the exact upstream context-independent resolution predicate.
+    // Direct percentage translations are admitted but retained, not baked.
+    let admits_function = |data: &StyleValueData| {
+        let StyleValueData::Transformation(transformation) = data else {
+            return false;
+        };
+        let TransformationPayload {
+            transform_function,
+            values,
+            matrix_values,
+            ..
+        } = &**transformation;
+        let values = if matrix_values.as_slice().is_empty() {
+            values.as_slice()
+        } else {
+            matrix_values.as_slice()
+        };
+        let parameters =
+            super::serialize::TRANSFORM_FUNCTION_PARAMETER_TYPES[*transform_function as usize];
+        values.iter().enumerate().all(|(index, value)| {
+            let param = parameters[index];
+            let data = value.data();
+            (param == TRANSFORM_PARAMETER_LENGTH_PERCENTAGE
+                && matches!(data, StyleValueData::Percentage { .. }))
+                || resolves_without_a_box(param, data)
+        })
+    };
+    let admits = |data: &StyleValueData| match data {
+        StyleValueData::Keyword { keyword: k } => *k == keyword::NONE,
+        StyleValueData::ValueList { values, .. } => values
+            .as_slice()
+            .iter()
+            .all(|value| admits_function(value.data())),
+        StyleValueData::Transformation(..) => admits_function(data),
+        _ => false,
+    };
+    for idx in [0, 5, 6, 7] {
+        assert!(admits(values[idx].1.data()));
+        assert!(admits(alt[idx].1.data()));
+    }
+    assert!(!admits(unsupported.data()));
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, TransformValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, TransformValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut values = values;
+    let witness = StyleValueArc::new(values[0].1.data().clone());
+    values[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = TransformValues::initial();
+    fill_transform_fixture(&FixtureLonghands(&values), &mut built);
+    let mut none = TransformValues::initial();
+    fill_transform_fixture(&FixtureLonghands(&alt), &mut none);
+    assert!(none.resolved_transforms.as_slice().is_empty());
+    assert!(none.transformations.data().is_none());
+    assert!(
+        none.rotate.data().is_none()
+            && none.translate.data().is_none()
+            && none.scale.data().is_none()
+    );
+    assert!(!none.has_perspective && !none.has_offset_path);
+    assert!(!built.layout_inputs_equal(&none));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), TRANSFORM_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<TransformValues>()
+            .resolved_transforms
+            .pointer,
+        borrow(&shared)
+            .values::<TransformValues>()
+            .resolved_transforms
+            .pointer
+    );
+    drop(shared);
+    let actual = borrow(&copy).values::<TransformValues>();
+    let transforms = actual.resolved_transforms.as_slice();
+    assert_eq!(transforms.len(), 10);
+    // Individual translate/rotate/scale precede the transform list.
+    assert!(transforms[0].is_translate);
+    assert!(matches!(
+        transforms[0].x_percentage.data(),
+        Some(StyleValueData::Percentage { value: 10.0 })
+    ));
+    assert_eq!(transforms[0].y_px, 5.0);
+    assert_eq!(transforms[0].z_px, 2.0);
+    assert!(transforms[0].y_percentage.data().is_none());
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.0001, "matrix value {a} != {b}");
+    assert!(!transforms[1].is_translate);
+    near(transforms[1].matrix[0], 0.0);
+    near(transforms[1].matrix[1], -1.0);
+    near(transforms[1].matrix[4], 1.0);
+    near(transforms[1].matrix[5], 0.0);
+    assert_eq!(transforms[2].matrix[0], 2.0);
+    assert_eq!(transforms[2].matrix[5], 3.0);
+    assert!(transforms[3].is_translate);
+    assert!(matches!(
+        transforms[3].x_percentage.data(),
+        Some(StyleValueData::Percentage { value: 20.0 })
+    ));
+    assert!(!transforms[4].is_translate);
+    assert_eq!(transforms[4].matrix[3], 4.0);
+    assert_eq!(transforms[4].matrix[7], 5.0);
+    assert_eq!(transforms[4].matrix[11], 6.0);
+    assert_eq!(
+        transforms[5].matrix,
+        [
+            1.0, 3.0, 0.0, 5.0, 2.0, 4.0, 0.0, 6.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0
+        ]
+    );
+    near(transforms[6].matrix[1], -1.0);
+    near(transforms[7].matrix[1], 1.0);
+    // Perspective's CSS rendering clamp uses 1px for depths below 1px.
+    assert_eq!(transforms[8].matrix[14], -1.0);
+    assert_eq!(transforms[9].matrix[0], 2.0);
+    assert_eq!(transforms[9].matrix[5], 2.0);
+    assert_eq!(
+        actual.transform_box,
+        enums::keyword_to_transform_box(keyword::CONTENT_BOX).unwrap()
+    );
+    assert_eq!(
+        actual.transform_style,
+        enums::keyword_to_transform_style(keyword::PRESERVE_3D).unwrap()
+    );
+    assert_eq!(
+        actual.backface_visibility,
+        enums::keyword_to_backface_visibility(keyword::HIDDEN).unwrap()
+    );
+    assert!(matches!(
+        actual.transform_origin_x.data(),
+        Some(StyleValueData::Percentage { value: 25.0 })
+    ));
+    assert!(matches!(
+        actual.transform_origin_y.data(),
+        Some(StyleValueData::Percentage { value: 75.0 })
+    ));
+    assert!(matches!(
+        actual.transform_origin_z.data(),
+        Some(StyleValueData::Length { value: 4.0, .. })
+    ));
+    assert!(actual.has_perspective);
+    assert_eq!(
+        actual.perspective_px,
+        CssPixels::from_integer(200).raw_value()
+    );
+    assert!(matches!(
+        actual.perspective_origin_x.data(),
+        Some(StyleValueData::Percentage { value: 20.0 })
+    ));
+    assert!(matches!(
+        actual.perspective_origin_y.data(),
+        Some(StyleValueData::Percentage { value: 80.0 })
+    ));
+    assert!(actual.has_offset_path);
+    for (idx, field) in [
+        (0, &actual.transformations),
+        (5, &actual.translate),
+        (6, &actual.rotate),
+        (7, &actual.scale),
+        (10, &actual.offset_path),
+        (11, &actual.offset_distance),
+        (12, &actual.offset_position),
+        (13, &actual.offset_anchor),
+        (14, &actual.offset_rotate),
+    ] {
+        assert!(field.data() == Some(values[idx].1.data()));
+    }
+    drop(values);
+    assert!(actual.transformations.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 transform group native trailing slots: {TRANSFORM_VALUE_COUNT}");
+}
+
+const GRID_VALUE_COUNT: usize = count_group_slots(group_index::GRID);
+
+pub(crate) fn verify_grid_publication(
+    grid: [(u16, RetainedStyleValueData); 10],
+    subgrid: [(u16, RetainedStyleValueData); 10],
+    fit_only: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::property_metadata::{
+        property_is_inherited, property_style_group_index,
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: The owner keeps its registered typed payload live.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::GRID;
+    assert_eq!(GRID_VALUE_COUNT, 10);
+    for (property, _) in &grid {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial = unsafe { HeldGroup::adopt(g, publish_group_payload(g, GridValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let initial_values = std::array::from_fn::<_, 10, _>(|idx| {
+        let property = grid[idx].0;
+        (
+            property,
+            super::style_compute::initial_value_handle(property).clone(),
+        )
+    });
+    // #394: a noninitial fit-tolerance must not share the default even
+    // when every other grid property is initial.
+    let mut fit = initial_values.clone();
+    fit[9].1 = fit_only;
+    let fit_ptr = build_grid_group(&FixtureLonghands(&fit), defaults);
+    assert!(!fit_ptr.is_null());
+    assert_ne!(
+        fit_ptr,
+        initial.as_ptr(),
+        "fit-tolerance-only retains its authored value"
+    );
+    let fit_group = unsafe { HeldGroup::adopt(g, fit_ptr) };
+    assert!(
+        borrow(&fit_group)
+            .values::<GridValues>()
+            .fit_tolerance_style_value
+            .data()
+            == Some(fit[9].1.data())
+    );
+    assert!(
+        borrow(&fit_group)
+            .values::<GridValues>()
+            .fit_tolerance_style_value
+            .data()
+            .and_then(keyword_of)
+            == Some(keyword::INFINITE)
+    );
+    drop(fit_group);
+    let default_ptr = build_grid_group(&FixtureLonghands(&initial_values), defaults);
+    assert_eq!(default_ptr, initial.as_ptr());
+    let same = unsafe { HeldGroup::adopt(g, default_ptr) };
+    drop(same);
+    let mut grid = grid;
+    let witness = StyleValueArc::new(grid[0].1.data().clone());
+    grid[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let ptr = build_grid_group(&FixtureLonghands(&grid), defaults);
+    assert!(!ptr.is_null());
+    let owned = unsafe { HeldGroup::adopt(g, ptr) };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), GRID_VALUE_COUNT);
+    let shared_ptr = build_grid_group(
+        &FixtureLonghands(&grid),
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            default: borrow(&initial),
+        },
+    );
+    assert_eq!(shared_ptr, owned.as_ptr());
+    let shared = unsafe { HeldGroup::adopt(g, shared_ptr) };
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    let actual = borrow(&copy).values::<GridValues>();
+    let previous = borrow(&shared).values::<GridValues>();
+    assert_ne!(actual.entries.pointer, previous.entries.pointer);
+    assert_ne!(actual.name_indices.pointer, previous.name_indices.pointer);
+    assert_ne!(actual.areas.pointer, previous.areas.pointer);
+    assert_ne!(actual.names.raws().as_ptr(), previous.names.raws().as_ptr());
+    drop(shared);
+    let actual = borrow(&copy).values::<GridValues>();
+    let name =
+        |index: u32| String::from_utf16_lossy(&actual.names.as_slice()[index as usize].to_utf16());
+    let raws = actual.names.raws();
+    for (idx, raw) in raws.iter().enumerate() {
+        assert!(!raws[..idx].contains(raw));
+    }
+    fn chain(grid: &GridValues, list: ComputedGridTrackList) -> Vec<&ComputedGridTrackEntry> {
+        let mut result = Vec::new();
+        let mut index = list.first_entry;
+        while index != GRID_NO_INDEX {
+            assert!(
+                result.len() < grid.entries.as_slice().len(),
+                "grid track sibling cycle"
+            );
+            let entry = &grid.entries.as_slice()[index as usize];
+            result.push(entry);
+            index = entry.next_sibling;
+        }
+        result
+    }
+    let columns = chain(actual, actual.template_columns);
+    let sizes: Vec<_> = columns
+        .iter()
+        .copied()
+        .filter(|entry| entry.kind != ComputedGridTrackEntryKind::LineNames as u8)
+        .collect();
+    assert_eq!(sizes.len(), 3);
+    assert_eq!(sizes[0].kind, ComputedGridTrackEntryKind::TrackSize as u8);
+    assert!(!sizes[0].size.is_flex);
+    assert!(matches!(
+        sizes[0].size.size.value.data(),
+        Some(StyleValueData::Length { value: 10.0, .. })
+    ));
+    assert_eq!(sizes[1].kind, ComputedGridTrackEntryKind::MinMax as u8);
+    assert!(matches!(
+        sizes[1].min_size.size.value.data(),
+        Some(StyleValueData::Length { value: 20.0, .. })
+    ));
+    assert!(sizes[1].max_size.is_flex);
+    assert_eq!(sizes[1].max_size.flex_factor, 1.0);
+    assert_eq!(sizes[2].kind, ComputedGridTrackEntryKind::Repeat as u8);
+    assert_eq!(sizes[2].repeat_type, 2);
+    assert_eq!(sizes[2].repeat_count, 2);
+    let repeated = chain(actual, sizes[2].repeat_list);
+    assert!(repeated.iter().any(
+        |entry| entry.kind == ComputedGridTrackEntryKind::TrackSize as u8
+            && entry.size.is_flex
+            && entry.size.flex_factor == 2.0
+    ));
+    let line_names = |entry: &ComputedGridTrackEntry| {
+        actual.name_indices.as_slice()
+            [entry.name_index_start..entry.name_index_start + entry.name_index_count]
+            .iter()
+            .map(|i| name(*i))
+            .collect::<Vec<_>>()
+    };
+    assert!(repeated.iter().any(
+        |entry| entry.kind == ComputedGridTrackEntryKind::LineNames as u8
+            && line_names(entry) == ["r"]
+    ));
+    let a_indices: Vec<_> = columns
+        .iter()
+        .filter(|entry| entry.kind == ComputedGridTrackEntryKind::LineNames as u8)
+        .flat_map(|entry| {
+            actual.name_indices.as_slice()
+                [entry.name_index_start..entry.name_index_start + entry.name_index_count]
+                .iter()
+                .copied()
+        })
+        .filter(|idx| name(*idx) == "a")
+        .collect();
+    assert_eq!(a_indices.len(), 2);
+    assert_eq!(a_indices[0], a_indices[1]);
+    let rows = chain(actual, actual.template_rows);
+    let auto = rows
+        .iter()
+        .find(|entry| entry.kind == ComputedGridTrackEntryKind::Repeat as u8)
+        .unwrap();
+    assert_eq!(auto.repeat_type, 1);
+    assert_eq!(auto.repeat_count, 0);
+    let auto_cols = chain(actual, actual.auto_columns);
+    let minmax = auto_cols
+        .iter()
+        .find(|entry| entry.kind == ComputedGridTrackEntryKind::MinMax as u8)
+        .unwrap();
+    assert_eq!(minmax.max_size.flex_factor, 2.0);
+    assert!(chain(actual, actual.auto_rows).iter().any(|entry| matches!(
+        entry.size.size.value.data(),
+        Some(StyleValueData::Length { value: 12.0, .. })
+    )));
+    let area = actual
+        .areas
+        .as_slice()
+        .iter()
+        .find(|area| name(area.name_index) == "header")
+        .unwrap();
+    assert_eq!(
+        [
+            area.row_start,
+            area.row_end,
+            area.column_start,
+            area.column_end
+        ],
+        [0, 1, 0, 2]
+    );
+    assert_eq!(name(area.implicit_start_name_index), "header-start");
+    assert_eq!(name(area.implicit_end_name_index), "header-end");
+    assert_eq!(actual.areas.as_slice().len(), 3);
+    assert_eq!(
+        actual.column_start.kind,
+        ComputedGridPlacementKind::Line as u8
+    );
+    assert!(actual.column_start.has_line_number && actual.column_start.has_name);
+    assert_eq!(actual.column_start.line_number, 2);
+    assert_eq!(name(actual.column_start.name_index), "a");
+    assert_eq!(
+        actual.column_end.kind,
+        ComputedGridPlacementKind::Span as u8
+    );
+    assert_eq!(actual.column_end.line_number, 2);
+    assert_eq!(name(actual.column_end.name_index), "b");
+    assert_eq!(name(actual.row_start.name_index), "header");
+    assert_eq!(actual.row_start.name_index, area.name_index);
+    assert_eq!(actual.row_end.line_number, -1);
+    let fields = [
+        &actual.grid_template_columns_style_value,
+        &actual.grid_template_rows_style_value,
+        &actual.grid_auto_columns_style_value,
+        &actual.grid_auto_rows_style_value,
+        &actual.grid_template_areas_style_value,
+        &actual.grid_column_start_style_value,
+        &actual.grid_column_end_style_value,
+        &actual.grid_row_start_style_value,
+        &actual.grid_row_end_style_value,
+        &actual.fit_tolerance_style_value,
+    ];
+    for (field, (_, supplied)) in fields.into_iter().zip(&grid) {
+        assert!(field.data() == Some(supplied.data()));
+    }
+    let sub_ptr = build_grid_group(&FixtureLonghands(&subgrid), defaults);
+    assert!(!sub_ptr.is_null());
+    let sub = unsafe { HeldGroup::adopt(g, sub_ptr) };
+    let sub = borrow(&sub).values::<GridValues>();
+    assert!(sub.template_columns.is_subgrid && sub.template_columns.preserves_line_name_sets);
+    assert!(!actual.layout_inputs_equal(sub));
+    // Original placement-copy helper re-interns names into a differently
+    // ordered arena, rather than copying naked indices.
+    let mut remapped = sub.clone();
+    copy_grid_placements(actual, &mut remapped);
+    let remapped_name = |index: u32| {
+        String::from_utf16_lossy(&remapped.names.as_slice()[index as usize].to_utf16())
+    };
+    assert_eq!(remapped_name(remapped.column_start.name_index), "a");
+    assert_eq!(remapped_name(remapped.column_end.name_index), "b");
+    assert_eq!(remapped_name(remapped.row_start.name_index), "header");
+    drop(remapped);
+    drop(grid);
+    assert!(actual.grid_template_columns_style_value.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 grid group native trailing slots: {GRID_VALUE_COUNT}");
+}
+
+// No renderer may use the unbound default font as a real font. This is the
+// original seed allocation before the font computer has published a cascade.
+pub(crate) fn verify_complete_default_group_allocation() {
+    let count = |group: &HeldGroup| {
+        refcount_of(group.as_ptr(), payload_align(group.group)).load(Ordering::Acquire)
+    };
+    for group in 0..group_index::COUNT {
+        // SAFETY: The allocator and original default constructor use the same
+        // canonical group layout, and the new allocation owns one reference.
+        let original = unsafe {
+            let payload = allocate_payload(group, 1);
+            default_construct(group, payload);
+            HeldGroup::adopt(group, payload.cast_const())
+        };
+        // SAFETY: original owns a live payload of exactly this group.
+        let view = unsafe { GroupPayloadRef::new(group, original.as_ptr()) }.unwrap();
+        assert_eq!(view.group_values().len(), usize::from(GroupValueLayout::get().counts[group]));
+        assert!(view.group_values().iter().all(|value| value.optional_data().is_none()));
+        assert_eq!(count(&original), 1);
+        // SAFETY: The original is alive and is a payload of this group.
+        let copy = unsafe { HeldGroup::adopt(group, clone_group_payload(group, original.as_ptr()).cast_const()) };
+        // SAFETY: copy owns the freshly cloned payload until it is dropped.
+        let copied_view = unsafe { GroupPayloadRef::new(group, copy.as_ptr()) }.unwrap();
+        assert_ne!(copy.as_ptr(), original.as_ptr());
+        assert!(view.equals(copied_view));
+        let shared = view.held();
+        assert_eq!(count(&original), 2);
+        drop(original);
+        assert_eq!(count(&shared), 1);
+        if group == group_index::FONT {
+            let font = copied_view.values::<FontValues>();
+            assert_eq!(font.font_size_for_lengths(), 16.0);
+            assert!(font.first_available_font().is_none());
+            assert!(font.frozen_font_list.is_null());
+            assert_eq!(font.line_height_used(), crate::css::css_pixels::CssPixels::from_raw(0));
+        }
+        drop(copy);
+        drop(shared);
+    }
+    println!("r9 actual complete native default group allocation: all 22 payloads clone and release");
+}
+
+pub(crate) fn verify_native_group_value_facts() {
+    use libweb_css_parser::css::{css_enums::keyword, property_metadata::property_id as p};
+    let current = RetainedStyleValueData::shared_keyword(keyword::CURRENTCOLOR);
+    let initial = GroupValueFacts::empty();
+    assert_eq!(initial.effective_zoom(), 1.0);
+    assert_eq!(initial.effective_color_scheme(), -1);
+    assert!(initial.inheritance_dependent_values().next().is_none());
+    let values = [
+        InheritanceDependentValue {
+            property: p::BORDER_TOP_COLOR,
+            value: current.clone(),
+            read_by_groups: true,
+        },
+        InheritanceDependentValue {
+            property: p::BACKGROUND_COLOR,
+            value: current.clone(),
+            read_by_groups: false,
+        },
+    ];
+    let held = GroupValueFacts {
+        inheritance_dependent_values: Some(std::sync::Arc::from(values.clone())),
+        read_in_place_bits: read_in_place_bit(p::BORDER_TOP_COLOR),
+        current_color_groups: 1 << group_index::BORDER,
+        ..initial
+    };
+    let copy = held.clone();
+    assert!(held.has_identical_inheritance_sources(&copy));
+    assert!(held.publication_equals(&copy));
+    assert_eq!(held.difference(&copy), None);
+    assert_eq!(held.current_color_groups(), 1 << group_index::BORDER);
+    assert_eq!(held.value_read_in_place(p::BORDER_TOP_COLOR).unwrap().pointer(), current.pointer());
+    assert!(held.value_read_in_place(p::BACKGROUND_COLOR).is_none());
+    let read = held
+        .values_read_in_place(
+            GroupValueLayout::get().reads_of(group_index::BORDER),
+            GroupValueLayout::get().read_groups_of(group_index::BORDER),
+        )
+        .map(|(property, _)| property)
+        .collect::<Vec<_>>();
+    assert_eq!(read, vec![p::BORDER_TOP_COLOR]);
+    assert!(
+        held.values_read_in_place(
+            GroupValueLayout::get().reads_of(group_index::BACKGROUND),
+            GroupValueLayout::get().read_groups_of(group_index::BACKGROUND),
+        )
+        .next()
+        .is_none()
+    );
+    let reversed = GroupValueFacts {
+        inheritance_dependent_values: Some(std::sync::Arc::from([
+            values[1].clone(),
+            values[0].clone(),
+        ])),
+        ..held
+    };
+    assert!(held.publication_equals(&reversed));
+    assert!(!held.has_identical_inheritance_sources(&reversed));
+    let changed = GroupValueFacts { effective_zoom: 1.25, ..held.clone() };
+    assert!(!held.publication_equals(&changed));
+    assert!(held.difference(&changed).is_some());
+    println!(
+        "r9 actual group value facts: retained currentcolor sources, exact dependency reads and equality ok"
+    );
+}
+
+// The actual shared StyleGroups sets are independent of a rendered page.
+// Verify ownership, real custom/rare facts, and copy-on-write boundaries.
+pub(crate) fn verify_native_shared_style_sets() {
+    let defaults = DefaultGroups::default();
+    let base = defaults.groups();
+    assert_eq!(size_of::<StyleGroups>(), 56);
+    let all = (1 << group_index::COUNT) - 1;
+    let clone = base.clone();
+    assert_eq!(base.shared_group_mask(&clone), all);
+    assert!(base.shares_inherited_groups_with(&clone));
+    assert!(base.shares_reset_groups_with(&clone));
+    let pointers = base.pointers();
+    // SAFETY: every original pointer is kept live by defaults.
+    let fresh =
+        unsafe { StyleGroups::retained_sharing(&pointers, StyleBits::INITIAL, &[Some(base)]) };
+    assert!(fresh.shares_inherited_groups_with(base));
+    assert!(fresh.shares_reset_groups_with(base));
+    assert!(fresh.holds_the_same_groups_as(base));
+
+    let store = crate::css::custom_properties::native_style_custom_store();
+    let with_custom = clone.with_custom_properties(Some(&store));
+    assert!(!with_custom.shares_inherited_groups_with(base));
+    assert!(with_custom.shares_reset_groups_with(base));
+    assert!(std::sync::Arc::ptr_eq(with_custom.custom_properties().unwrap(), &store));
+    assert!(base.custom_properties().is_none());
+
+    let (facts, declarations) = crate::css::style::pipeline::records::native_style_rare_fixture();
+    let with_facts =
+        with_custom.clone().with_rare_facts(facts.clone(), Some(declarations.clone()), &[]);
+    assert!(std::sync::Arc::ptr_eq(with_facts.rare_facts().unwrap(), &facts));
+    assert!(std::sync::Arc::ptr_eq(with_facts.custom_declarations().unwrap(), &declarations));
+    assert!(!with_facts.shares_reset_groups_with(&with_custom));
+    assert!(with_facts.shares_inherited_groups_with(&with_custom));
+    let shared =
+        with_custom.with_rare_facts(facts, Some(declarations), &[Some(with_facts.rare_set())]);
+    assert!(shared.shares_reset_groups_with(&with_facts));
+    assert!(shared.shares_inherited_groups_with(&with_facts));
+    assert!(base.rare_facts().is_none());
+    assert_eq!(shared.shared_group_mask(base), all);
+
+    // A write to one group in the inherited set must not mutate either shared
+    // sibling, and may hold the other group payloads without cloning them.
+    let mut changed = shared.clone();
+    let group = group_index::INHERITED_LIST_TABLE;
+    // SAFETY: this is the canonical list/table payload at that index.
+    unsafe {
+        changed.write_group::<InheritedListTableValues>(group, |payload| {
+            payload.border_spacing_horizontal = 17;
+        });
+    };
+    assert_eq!(
+        changed
+            .group(StyleGroupIndex::new(group))
+            .values::<InheritedListTableValues>()
+            .border_spacing_horizontal,
+        17
+    );
+    assert_ne!(
+        base.group(StyleGroupIndex::new(group))
+            .values::<InheritedListTableValues>()
+            .border_spacing_horizontal,
+        17
+    );
+    assert_eq!(changed.shared_group_mask(base), all & !(1 << group));
+    assert!(changed.shares_reset_groups_with(&shared));
+    assert!(!changed.shares_inherited_groups_with(&shared));
+    assert!(shared.holds_equal_payloads_as(&with_facts));
+    drop(changed);
+    let weak = std::sync::Arc::downgrade(&store);
+    drop(store);
+    assert!(weak.upgrade().is_some());
+    drop(shared);
+    drop(with_facts);
+    assert!(weak.upgrade().is_none());
+    println!(
+        "r9 actual StyleGroups: shared sets, rare facts, custom environment and copy-on-write ok"
+    );
+}
+
+fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    let defaults = DefaultGroups::default();
+    with_default_seed(&defaults, |seed| {
+        let properties =
+            [p::WIDTH, p::MIN_WIDTH, p::MAX_WIDTH, p::HEIGHT, p::MIN_HEIGHT, p::MAX_HEIGHT];
+        let mut writer = GroupValuesWriter::seeded_for_child(
+            seed,
+            seed,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        for (property, value) in properties.into_iter().zip(values) {
+            writer.set(property, value.clone());
+        }
+        let (written, ..) = writer.finish(&[seed]);
+        let assembled = written.into_groups();
+        for (property, expected) in properties.into_iter().zip(values) {
+            assert!(assembled.value(property).data() == expected.data());
+        }
+        // Crucially, the actual typed writer retains the fit-content()
+        // wrapper rather than reading back the inner typed size argument.
+        assert!(matches!(assembled.value(p::MIN_HEIGHT).data(), StyleValueData::Function(_)));
+        let group = assembled.group(StyleGroupIndex::new(group_index::SIZING));
+        assert!(group.group_values()[TYPED_VALUES_SLOT].optional_data().is_some());
+        assert_eq!(
+            assembled.shared_group_mask(defaults.groups()),
+            ((1 << group_index::COUNT) - 1) & !(1 << group_index::SIZING)
+        );
+        let inherited = GroupValueFacts::empty();
+        let parent = GroupSeed::new(&assembled, &inherited);
+        let mut restored = GroupValuesWriter::seeded_for_child(
+            parent,
+            parent,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        restored.set(
+            p::MIN_HEIGHT,
+            RetainedStyleValueData::shared_keyword(crate::css::css_enums::keyword::AUTO).clone(),
+        );
+        restored.set(p::MIN_HEIGHT, values[4].clone());
+        let (restored, ..) = restored.finish(&[parent]);
+        assert!(restored.hold_the_seed(group_index::SIZING, group.as_ptr()));
+    });
+    println!(
+        "r9 actual GroupValuesWriter: parsed typed values, fit-content sentinel and restored seed ok"
+    );
+}
+
+// Construct real computed longhands and run the upstream descriptor gather
+// and specialized effect builder, not the fixture's direct field mapping.
+fn verify_native_descriptor_effects(
+    primary: &[(u16, RetainedStyleValueData); 7],
+    alternate: &[(u16, RetainedStyleValueData); 7],
+    input: &ColorResolutionInput,
+    expected: &EffectsValues,
+    expected_alt: &EffectsValues,
+) -> HeldGroup {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::LonghandSource;
+    let defaults = DefaultGroups::default();
+    let group = group_index::EFFECTS;
+    let shares =
+        GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+    let published = with_default_seed(&defaults, |seed| {
+        let build = |entries: &[(u16, RetainedStyleValueData); 7], shares| {
+            let mut writer = GroupValuesWriter::seeded_for_child(
+                seed,
+                seed,
+                std::iter::empty(),
+                LonghandTableFlags::empty(),
+                0,
+            );
+            for (property, value) in entries {
+                writer.set(*property, value.clone());
+            }
+            let (written, ..) = writer.finish(&[seed]);
+            let source = LonghandSource::Values {
+                values: &written,
+                reads: Some(GroupValueLayout::get().reads_of(group)),
+            };
+            for (property, value) in entries {
+                assert!(source.handle(*property).data() == value.data());
+            }
+            let pointer = build_native_effects_group(&source, input, 0, shares);
+            assert!(!pointer.is_null());
+            // SAFETY: upstream group builder gives the caller one live reference.
+            unsafe { HeldGroup::adopt(group, pointer) }
+        };
+        let original = build(primary, shares);
+        let original_ref = unsafe { GroupPayloadRef::new(group, original.as_ptr()).unwrap() };
+        assert!(original_ref.values::<EffectsValues>() == expected);
+        let shared = build(primary, GroupShares { parent: Some(original_ref), ..shares });
+        assert_eq!(shared.as_ptr(), original.as_ptr());
+        let other = build(alternate, shares);
+        let other_ref = unsafe { GroupPayloadRef::new(group, other.as_ptr()).unwrap() };
+        assert!(other_ref.values::<EffectsValues>() == expected_alt);
+        assert_ne!(original.as_ptr(), other.as_ptr());
+        original
+    });
+    println!(
+        "r9 actual descriptor GroupBuilder: real computed effects, masks and parent sharing ok"
+    );
+    published
+}
+
+// All admitted longhands enter the genuine computed group writer, and the
+// existing descriptor paths may only read values named by their upstream mask.
+fn native_retained_group<'a>(
+    group: usize,
+    entries: &[(u16, RetainedStyleValueData)],
+    input: &ColorResolutionInput,
+    shares: GroupShares<'a>,
+    builder: impl FnOnce(
+        &crate::css::table_group_builder::LonghandSource<'_>,
+        &ColorResolutionInput,
+        u8,
+        GroupShares<'a>,
+    ) -> *const c_void,
+) -> HeldGroup {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::LonghandSource;
+    let defaults = DefaultGroups::default();
+    with_default_seed(&defaults, |seed| {
+        let mut writer = GroupValuesWriter::seeded_for_child(
+            seed,
+            seed,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        for (property, value) in entries {
+            writer.set(*property, value.clone());
+        }
+        let (written, ..) = writer.finish(&[seed]);
+        let source = LonghandSource::Values {
+            values: &written,
+            reads: Some(GroupValueLayout::get().reads_of(group)),
+        };
+        for (property, value) in entries {
+            assert!(source.unmapped_handle(*property).data() == value.data());
+        }
+        let pointer = builder(&source, input, 0, shares);
+        assert!(!pointer.is_null());
+        // SAFETY: the genuine builder returns one live owned group reference.
+        unsafe { HeldGroup::adopt(group, pointer) }
+    })
+}
+
+pub(crate) fn verify_native_background_descriptor(values: [(u16, RetainedStyleValueData); 10]) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT, css_enums::background_box,
+        property_metadata::property_id as p,
+    };
+    let group = group_index::BACKGROUND;
+    let defaults = DefaultGroups::default();
+    let shares =
+        GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+    let mut values = values;
+    let witness = StyleValueArc::new(values[1].1.data().clone());
+    values[1].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let first = native_retained_group(group, &values, &EMPTY_INPUT, shares, build_background_group);
+    // SAFETY: first owns the group allocation for the whole borrow.
+    let view = unsafe { GroupPayloadRef::new(group, first.as_ptr()).unwrap() };
+    let actual = view.values::<BackgroundValues>();
+    assert_eq!(actual.background_color.resolve(0xff00_0000), 0xff34_5678);
+    // Three image layers repeat the two clip values; the final layer uses
+    // the first clip (not the last specified clip).
+    assert_eq!(actual.background_color_clip, background_box::CONTENT_BOX);
+    let handles = [
+        (p::BACKGROUND_COLOR, &actual.background_color_style_value),
+        (p::BACKGROUND_IMAGE, &actual.background_image),
+        (p::BACKGROUND_ATTACHMENT, &actual.background_attachment),
+        (p::BACKGROUND_BLEND_MODE, &actual.background_blend_mode),
+        (p::BACKGROUND_CLIP, &actual.background_clip),
+        (p::BACKGROUND_ORIGIN, &actual.background_origin),
+        (p::BACKGROUND_POSITION_X, &actual.background_position_x),
+        (p::BACKGROUND_POSITION_Y, &actual.background_position_y),
+        (p::BACKGROUND_REPEAT, &actual.background_repeat),
+        (p::BACKGROUND_SIZE, &actual.background_size),
+    ];
+    for (id, handle) in handles {
+        let expected = &values.iter().find(|(property, _)| *property == id).unwrap().1;
+        assert!(handle.data() == Some(expected.data()));
+    }
+    let shared = native_retained_group(
+        group,
+        &values,
+        &EMPTY_INPUT,
+        GroupShares { parent: Some(view), ..shares },
+        build_background_group,
+    );
+    assert_eq!(shared.as_ptr(), first.as_ptr());
+    drop(first);
+    drop(values);
+    // SAFETY: shared owns the group allocation.
+    let view = unsafe { GroupPayloadRef::new(group, shared.as_ptr()).unwrap() };
+    assert!(view.values::<BackgroundValues>().background_image.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(shared);
+    assert!(StyleValueArc::is_unique(&witness));
 }

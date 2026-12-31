@@ -10,6 +10,7 @@ and the property-metadata path adapted to the restricted profile.
 """
 from hashlib import sha256
 from pathlib import Path
+import re
 import shutil
 import tempfile
 
@@ -24,6 +25,10 @@ DIGESTS = {
     "fork_vec.rs": "622218d78a8a7cc5ae5777914f59d249ca35f70d4a88ad7b94d52d2a7e7c543c",
     "layout/tree_shape.rs": "118f5cbec2511c064d9277a4a86580d65e61de111477ca563726d4303d50c639",
     "cow_column.rs": "d98cd64a947f83c283d5e05a8ebaad236ea4e892d2db790db25c3e4065b9c355",
+    "css/computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
+    "layout/box_alignment.rs": "27d789f92709d344f1005cc03f79e26b05dd591a5cf074c087a6dbd9d2c05dd8",
+    "layout/block_formatting_context.rs": "c0f5f4831f4a4c35dfda36133f7ccab38794f4a84e2eedaf910a194f6455ff86",
+    "layout/abspos_engine.rs": "b2b4bdf0747c908cc4aabbe3141fdc82ded10f9368bfccf10a58694c0e1001dc",
     "layout/geometry.rs": "a3e6359bf373a38a9119937d174745c63fa9ed7054b5cff02d23f5e141db2d75",
     "layout/replaced_sizing.rs": "0ab1aa8ca0c680d7393c75fccfa958ad3df66bdbea605f2d90490294c62e6570",
     "layout/used_values.rs": "85249938e252ed4952c0690eac48be38c01d3aa258e97c0edfddacd341adbecc",
@@ -94,9 +99,49 @@ def select(source):
         + decision
         + (Path(__file__).with_name("inherited-host.rs")).read_text()
     )
+    # Keep the original alignment keyword resolution and fixed-point share
+    # arithmetic. The restricted profile borrows the actual published
+    # AlignmentValues payload instead of an as-yet unavailable full style view.
+    # The view getters here are field reads; no keyword mapping is rewritten.
+    alignment = originals["layout/box_alignment.rs"]
+    alignment = alignment[:alignment.index("/// How a table cell aligns")]
+    alignment += between("layout/box_alignment.rs", "/// https://drafts.csswg.org/css-align-3/#distribution-values\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum ContentDistribution", "#[cfg(test)]")
+    alignment = alignment.replace("use super::*;", "use super::*;\nuse crate::css::computed_value_types::{AlignmentValues, OVERFLOW_ALIGNMENT_SAFE, OVERFLOW_ALIGNMENT_UNSAFE};\nuse libweb_css_parser::css::css_enums::{align_content, align_items, align_self, justify_content, justify_items, justify_self, webkit_box_align, webkit_box_pack};")
+    alignment = alignment.replace("ComputedValuesView<'_>", "&AlignmentValues")
+    getters = between("css/computed_value_views.rs", "    alignment: {\n        webkit_box_orient:", "\n}\n\nmacro_rules! reference_accessors")
+    def direct_alignment_field(match):
+        subject, name = match.groups()
+        if not re.search(rf"^        {name}: (?:u8|bool) => {name},$", getters, re.MULTILINE):
+            raise ValueError(f"non-direct pinned alignment accessor: {name}")
+        return f"{subject}.{name}"
+    alignment = re.sub(r"\b(style|container_style)\.((?:align_|justify_|webkit_box_)[a-z_]+)\(\)", direct_alignment_field, alignment)
+    # Run the original four independent unit tests inside the native guest.
+    tests = originals["layout/box_alignment.rs"].split("#[cfg(test)]\nmod tests {", 1)[1].rsplit("}", 1)[0]
+    names = re.findall(r"    #\[test\]\n    fn ([a-z_]+)\(", tests)
+    if len(names) != 4:
+        raise ValueError("unexpected pinned alignment unit tests")
+    alignment += "\nmod upstream_native_tests {" + tests.replace("    #[test]\n", "") + "\n    pub(super) fn run() {\n" + "".join(f"        {name}();\n" for name in names) + "    }\n}\n"
+    alignment += "\npub(crate) fn run_original_tests() { upstream_native_tests::run(); }\n"
+    margins = between("layout/block_formatting_context.rs", "/// Margins that collapse together", "/// The margins that collapse into the block-start margin")
+    for method in ("with_margin", "with_margin_of_box", "collapsed_with", "collapsed_margin", "collapsed_margin_without_quirky_margins"):
+        old = f"    fn {method}("
+        if margins.count(old) != 1:
+            raise ValueError(f"unexpected pinned margin method {method}")
+        margins = margins.replace(old, f"    pub(crate) fn {method}(")
+    margins = margins.replace("pub(super) fn rise_of_reads_above_box", "pub(crate) fn rise_of_reads_above_box")
+    abspos = "type AutoPx = Option<CssPixels>;\n\n" + between("layout/abspos_engine.rs", "fn resolve_margin_or_auto(", "impl AbsposEngine<'_> {\n    fn auto_margin_overflow")
+    abspos = abspos.replace("fn resolve_margin_or_auto(", "pub(crate) fn resolve_margin_or_auto(")
+    for method in ("has_both_insets", "stretch_fit_size", "unresolved", "solve"):
+        old = f"    fn {method}("
+        if abspos.count(old) != 1:
+            raise ValueError(f"unexpected pinned abspos method {method}")
+        abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\n",
         "layout/inherited_values.rs": inherited,
+        "layout/box_alignment.rs": alignment,
+        "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
+        "layout/axis_equation.rs": header + "use super::*;\nuse crate::css::computed_value_types::ComputedLengthPercentageOrAuto;\n" + abspos,
         "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
         "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
 // The computed sizing fixture explicitly refuses unresolved anchor input.

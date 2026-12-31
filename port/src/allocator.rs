@@ -436,8 +436,12 @@ impl QuickFit {
     where
         F: Fn(&Header) -> bool,
     {
+        // Keep ownership of the actual head. Advancing the returned head
+        // while searching loses preceding nodes; worse, a non-head hit
+        // would leave the detached node in both lists.
+        let mut current = list;
         let mut prev: Option<NonNull<Header>> = None;
-        while let Some(mut node) = list {
+        while let Some(mut node) = current {
             let node = unsafe { node.as_mut() };
             if predicate(node) {
                 let next = node.next.take();
@@ -450,7 +454,7 @@ impl QuickFit {
                 return (NonNull::new(node), list);
             }
             prev = NonNull::new(node);
-            list = node.next;
+            current = node.next;
         }
         (None, list)
     }
@@ -471,6 +475,70 @@ impl QuickFit {
         k = k.wrapping_mul(0xc4ceb9fe1a85ec53);
         (k >> 33) % NUM_HASH_BUCKETS
     }
+}
+
+/// Checks the actual list operation without allocating from the global
+/// allocator. This is usable even on early boots with no heap users.
+pub fn check_unlink() {
+    let mut first = Header::new(NonNull::dangling(), 100, 8, None);
+    let mut middle = Header::new(NonNull::dangling(), 200, 8, None);
+    let mut last = Header::new(NonNull::dangling(), 300, 8, None);
+    let first_ptr = NonNull::new(&raw mut first).unwrap();
+    let middle_ptr = NonNull::new(&raw mut middle).unwrap();
+    let last_ptr = NonNull::new(&raw mut last).unwrap();
+    first.next = Some(middle_ptr);
+    middle.next = Some(last_ptr);
+    let (missing, head) = QuickFit::unlink(Some(first_ptr), |node| node.size == 400);
+    assert_eq!(missing, None);
+    assert_eq!(head, Some(first_ptr));
+    let (matched, head) = QuickFit::unlink(head, |node| node.size == 200);
+    assert_eq!(matched, Some(middle_ptr));
+    assert_eq!(head, Some(first_ptr));
+    assert_eq!(first.next, Some(last_ptr));
+    assert_eq!(middle.next, None);
+    let (matched, head) = QuickFit::unlink(head, |node| node.size == 300);
+    assert_eq!(matched, Some(last_ptr));
+    assert_eq!(head, Some(first_ptr));
+    assert_eq!(first.next, None);
+    assert_eq!(last.next, None);
+}
+
+/// Exercise the real QuickFit list transitions in an isolated bounded arena.
+/// Used by host tests and the architecture boot smokes. The arena is
+/// allocated once and freed by its actual layout after QuickFit is done.
+pub fn check_misc_reuse() {
+    let arena_layout = Layout::from_size_align(1 << 17, 4096).unwrap();
+    // SAFETY: this layout is nonzero and valid. The arena is owned until
+    // the local QuickFit is dropped; no block escapes from this function.
+    let arena = unsafe { alloc::alloc::alloc(arena_layout) };
+    assert!(!arena.is_null());
+    {
+        // SAFETY: the entire aligned allocation is exclusively owned here.
+        let block = unsafe { Block::new_from_raw_parts(arena, arena_layout.size()) };
+        let mut q = QuickFit::new(BumpAlloc::new(block));
+        let small = Layout::from_size_align(20 * 1024, 8).unwrap();
+        let large = Layout::from_size_align(32 * 1024, 8).unwrap();
+        let bigger = Layout::from_size_align(40 * 1024, 8).unwrap();
+        let a = q.malloc(small);
+        let b = q.malloc(large);
+        assert!(!a.is_null() && !b.is_null() && a != b);
+        // A is the too-small head; B is a first-fit non-head match.
+        q.free(b, large);
+        q.free(a, small);
+        // A complete miss must leave the list intact when allocating from
+        // the tail. Afterward removing B must preserve A as the head.
+        let c = q.malloc(bigger);
+        assert!(!c.is_null() && c != a && c != b);
+        for _ in 0..3 {
+            assert_eq!(q.malloc(large), b, "misc non-head block lost after search");
+            assert_eq!(q.malloc(small), a, "misc list head lost after removal");
+            q.free(b, large);
+            q.free(a, small);
+        }
+        q.free(c, bigger);
+    }
+    // SAFETY: the arena allocation and its original layout are unchanged.
+    unsafe { alloc::alloc::dealloc(arena, arena_layout) };
 }
 
 #[cfg(not(test))]
@@ -538,6 +606,16 @@ mod tests {
 
     #[repr(C, align(4096))]
     struct Arena([u8; 1 << 17]);
+
+    #[test]
+    fn misc_miss_and_non_head_reuse_preserve_distinct_blocks() {
+        check_misc_reuse();
+    }
+
+    #[test]
+    fn unlink_middle_and_miss_preserve_head_and_detach_only_the_match() {
+        check_unlink();
+    }
 
     #[test]
     fn a_large_block_from_the_tail_is_freed_to_the_misc_list() {

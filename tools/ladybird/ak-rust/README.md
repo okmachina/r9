@@ -897,3 +897,77 @@ Rust is preferred for the small native C ABI adapters; HarfBuzz's
 large upstream OpenType algorithms remain original C++ rather than
 being rewritten or approximated. The Ladybird Rust font integration
 and native 9P font resource contract are separate dependencies.
+
+
+The baseline computed-style group fixture now constructs all 22 original
+payloads with the actual default constructor and canonical allocation layout,
+including the original FontValues clone/equality/metric readers. It verifies
+empty trailing slots, independent deep copies, reference counts and final
+release in the native seeded guest. The unbound initial font is explicitly
+not a usable resolved font; its upstream empty cascade is never presented as
+a browser font or used for layout. Full StyleGroups assembly and the private
+9P-backed font authority are still separate integration dependencies.
+
+
+The native style prerequisite also retains the actual original custom-property
+environment and its Arc-owned declaration chains. Real parsed custom
+declarations enter the original sorted ThinSlice store; guest tests cover
+source retention, declaration order and importance, inherited shadowing,
+bounded chain compression, unresolved variable identity, and ownership of
+sampled/following-font overlay values. Registry-dependent inheritance and
+substitution, keyframe sampling, and the full style record remain outside
+this restricted projection. Original GroupValueFacts is also retained,
+including currentcolor-dependent specified values, group read masks, and
+publication comparisons. These are genuine data/ownership prerequisites to
+full StyleGroups, not a second cascade or a rendered web page.
+
+
+The static native style projection now constructs the original StyleGroups
+(56-byte host-facing representation), original RareStyleFacts (120 bytes),
+DefaultGroups, shared inherited/rare/visual sets, ComputedGroups, and
+GroupValuesWriter. The original ownership and copy-on-write paths operate on
+the actual native 22 group payloads, custom-property environment, and
+computed longhand flags. The guest exercises four original upstream writer
+and reference-lifetime tests and parsed fit-content() round-trip through the
+actual typed-value sentinel, without a synthetic computed-style map.
+The nonnative host pointer-view accessor is not staged. The derived-source
+record retains genuine groups but omits its optional animation sample
+in this static-only projection; sampled styles and the full catalog/layout
+drive are not available, and no animation sample or fake value is produced.
+This is live native style assembly, not yet fully built paint payloads,
+font-backed style computation, or a rendered web page.
+
+The native static profile also stages the actual descriptor table,
+GroupFieldPoke, ScratchPayload and GroupBuilder from pinned Ladybird, and the
+GroupValues-backed LonghandSource with its original per-group read-mask guard
+and column-rule value mapping. The complete upstream effects-group builder
+now receives the parsed retained longhands via the real GroupValuesWriter;
+the former fixture lowering is used only as a parity check and the native
+descriptor-built payload is used by the downstream paint-value and ownership
+assertions. The native proof covers distinct effect sets, specialized fills,
+same-parent sharing and independent release. Other descriptor-driven groups
+and the full computed-style/layout drive are not yet enabled; the host
+ViewLonghands/AnimatedOverlay variant and sampled animations remain outside
+the admitted static profile. No new visual output is claimed.
+
+The original descriptor/specialized builders for content, mask and background
+also read the complete canonical parsed longhands from the native
+GroupValuesWriter and its per-group read mask. The content all-initial
+constraint-only path shares the default allocation; the noninitial content
+and mask groups use the real published payload in their generated-content,
+handle-offset and last-release tests. The background group uses the original
+repeatable-list logic, including a three-image/two-clip case whose final
+layer reuses the first clip, verifies all ten canonical retained handles,
+and proves same-parent sharing and destruction. No image fetch, layer paint,
+generated-content boxes or rendering is claimed by this slice.
+
+The real descriptor and specialized inherited SVG/text group builders also
+consume normalized parsed values from GroupValuesWriter with original read
+masks. Both primary and alternate payloads match the prior direct fixture
+lowering and are distinct; native repeat builds share the parent. The
+published groups drive the existing SVG paint/dash and text spacing/color
+assertions, retained handle offsets, deep clone and final-release checks.
+Text input is restricted to resolvable font-size-relative lengths; unsupported
+glyph-relative spacing is rejected before building, rather than supplying
+invented font metrics. These are retained native style payloads, not glyph
+layout or SVG rendering.

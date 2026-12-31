@@ -79,7 +79,19 @@ pub(crate) mod component_matching;
     result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena,css_pixels};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
     result.update(select_cascade(source))
     result.update(select_sizing(source))
-    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string,property_metadata};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
+    result[Path("style/mod.rs")] += b"pub(crate) mod native_environment;\npub(crate) mod animations;\n"
+    result[Path("style/mod.rs")] = result[Path("style/mod.rs")].replace(b"pub use super::element_kind::ElementDeclarationKind;", b"pub use super::element_kind::ElementDeclarationKind;\n    pub use super::native_environment::StyleEnvironment;")
+    result[Path("style/tree.rs")] += result.pop(Path("style/tree-scope.rs"))
+    # Reuse the already-pinned upstream ID macro in the tree module.
+    result[Path("style/tree.rs")] = b"use super::pipeline::rule_store::define_id;\n" + result[Path("style/tree.rs")]
+    result[Path("style/pipeline/rule_store.rs")] += result.pop(Path("style/pipeline/custom-declaration.rs"))
+    result[Path("style/pipeline/rule_store.rs")] += b"\npub(crate) use define_id;\n"
+    result[Path("style/pipeline/mod.rs")] += b"pub(crate) mod records;\npub(crate) use records::{RareSetFacts,RareStyleFacts,CustomDeclarations};\n"
+    result[Path("mod.rs")] += b"pub(crate) mod computed_longhand_table;\npub(crate) mod table_group_builder;\npub(crate) use libweb_css_parser::css::declaration_block;\n"
+
+    result[Path("style/mod.rs")] += b"pub(crate) mod custom_property_cascade;\n"
+    result[Path("mod.rs")] += b"pub(crate) mod custom_properties;\n"
+    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string,property_metadata,color_resolution};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
     return result
 
 def stage(source, destination):
@@ -153,6 +165,25 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated sizing group closure accepted")
         stage(root, out)
+        generated_store = out / "custom_properties.rs"
+        generated_store.write_bytes(generated_store.read_bytes() + b"\n")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated custom property store accepted")
+        stage(root, out)
+        custom_original = root / SIZING_ROOT / "custom_properties.rs"
+        custom_data = custom_original.read_bytes()
+        custom_original.write_bytes(custom_data + b"\n")
+        try:
+            select(root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified upstream custom property store accepted")
+        custom_original.write_bytes(custom_data)
         sizing_original = root / SIZING_ROOT / "computed_values.rs"
         original_data = sizing_original.read_bytes()
         sizing_original.write_bytes(original_data + b"\n")

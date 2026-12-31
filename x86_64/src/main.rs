@@ -55,6 +55,8 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     let current_mach = unsafe { dat::Mach::current_address() };
     assert_eq!(current_mach, core::ptr::from_mut(mach).addr());
     println!("x86-64 boot: CPU-local Mach verified");
+    port::allocator::check_unlink();
+    println!("quickfit misc unlink regression: ok");
     boot_memory::check_allocator();
     // SAFETY: this is the bootstrap CPU on the node0 tables, with IRQs masked.
     let probe_space = unsafe { boot_probe::install(mach) };

@@ -7,6 +7,7 @@ from replay_overlays import apply_replay_overlays
 from css_overlays import apply_css_overlays, prepare_foldhash
 from selector_overlays import stage as stage_selector
 from layout_overlays import stage as stage_layout
+from font_overlays import MODULES as FONT_MODULES, stage as stage_fonts
 
 source = pathlib.Path(sys.argv[1])
 native = pathlib.Path(sys.argv[2]).resolve()
@@ -77,6 +78,8 @@ parity = source / "r9-unicode-id-parity"
 name = "r9_ak_probe"
 version = "0.1.0"
 edition = "2024"
+[features]
+font-cascade-probe = []
 [dependencies]
 ak = {{ path = "../AK/Rust" }}
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
@@ -383,9 +386,15 @@ wire_path.write_text(wire[:wire.index(attach_tests)] +
 gfx = source / "Libraries/LibGfx/Rust"
 original_manifest = (gfx / "Cargo.toml").read_text()
 assert 'name = "libgfx_rust"' in original_manifest and 'png = "0.18"' in original_manifest
-(gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[dependencies]
+(gfx / "Cargo.toml").write_text(original_manifest.split('[features]')[0] + '''[features]
+default = []
+# Retain the original cfg name; the native build never enables CoreText.
+core-text = []
+[dependencies]
 ak = { path = "../../../AK/Rust" }
 liballocator = { path = "../../LibAllocator" }
+foldhash = "0.2"
+hashbrown = { version = "0.17.1", default-features = false }
 libcompress_rust = { path = "../../LibCompress/Rust" }
 libipc_rust = { path = "../../LibIPC/Rust", default-features = false, features = ["r9-data-only"] }
 png = "0.18"
@@ -400,9 +409,11 @@ assert original_lib.count("pub mod png_encoder;") == 1
 (gfx / "src/lib.rs").write_text(original_lib.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
     + ''.join(f'pub mod {name};\n' for name in ('bsp_tree', 'color', 'corner_radii', 'filter', 'geometry', 'image_frame', 'matrix', 'paint_enums', 'path', 'png_encoder', 'trigonometry', 'sfnt', 'woff', 'woff2'))
+    + ''.join((f'pub mod {name};\n' if f'pub mod {name};' in original_lib else f'mod {name};\n') for name in FONT_MODULES)
     + 'mod ipc;\n'
     + '#[allow(dead_code, reason = "SIMD operations used by not-yet-enabled paths and text modules")]\nmod simd;\n'
     + ''.join(f'pub use {name}::*;\n' for name in ('color', 'corner_radii', 'geometry', 'matrix', 'paint_enums')))
+stage_fonts(source)
 # Original OpenType container decoders: visibility and a mechanical loop
 # lint update only, no changed decoding or platform font service.
 replace(gfx / "src/woff.rs", "pub(crate) fn unpack<", "pub fn unpack<")
@@ -700,7 +711,7 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\n")
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\nmod font_cascade_probe;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
 (mixed / "src/font_unpack_probe.rs").write_bytes((here / "font-unpack-probe.rs").read_bytes())
@@ -721,7 +732,7 @@ stage_layout(source, mixed / "src")
 (mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
 (mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())
 for file in ("fontsrv-codec", "fontsrv-native-face", "fontsrv-classic-server",
-             "fontsrv-runner", "fontsrv-client", "fontsrv-service"):
+             "fontsrv-runner", "fontsrv-client", "fontsrv-service", "font-cascade-probe"):
     (mixed / "src" / (file.replace("-", "_") + ".rs")).write_bytes((here / (file + ".rs")).read_bytes())
 jetstream = native.parent.parent / "vendor/jetstream/components"
 
@@ -729,6 +740,9 @@ jetstream = native.parent.parent / "vendor/jetstream/components"
 name = "r9_ak_textcodec"
 version = "0.1.0"
 edition = "2024"
+[features]
+default = ["font-cascade-probe"]
+font-cascade-probe = []
 [lib]
 crate-type = ["staticlib"]
 [dependencies]

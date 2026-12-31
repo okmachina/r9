@@ -2021,3 +2021,161 @@ Font selection, general cascade normalization, full StyleGroups and
 trailing-value assembly, formatting/SVG painting and page rendering
 are not implemented by this fixture. No new IPC or visual surface;
 existing actual native guest screenshot artifacts remain mandatory.
+
+
+### Native retained effects and animation groups (#391)
+
+Stage the pinned original EffectsValues and AnimationValues, their
+initial values, retained filter and shadow lists, payload layout equality,
+allocator/share/clone/release, and original compound lowerers. The three
+generic effects field mappings are projected directly from the pinned
+descriptors; all animation and transition handle assignments and the
+single-zero-time fact use original code. The native fixture consumes
+parsed cascade winners for blur, drop-shadow with resolved currentColor,
+hue-rotate, brightness, retained URL, backdrop grayscale, box shadows
+including inset and lazy currentColor, clip rectangle, opacity, blend
+and isolation, animation names/timing/ranges/timelines and transition
+lists. An unresolved font-relative blur is refused before lowering.
+It asserts 0/23 original trailing slots, all seven effects handle
+offsets, equal default/parent sharing, paint-only opacity comparison,
+unequal layout inputs, deep filter/shadow list copies, canonical retained
+fields, single-zero versus multiple-zero transitions and final release.
+The fixture does not execute filters, animation timelines, transitions,
+full StyleGroups assembly or page layout/paint. No new visual surface
+or IPC; existing native PR screenshot artifacts remain mandatory.
+
+
+### Native retained transform group (#392)
+
+Stage the pinned original TransformValues, ComputedResolvedTransform,
+retained list/initial values, original transform functions, matrix math
+using LibGfx trigonometry, original per-axis lowering and three generic
+descriptor enum mappings. The native fixture consumes actual parsed
+cascade winners for individual translate/rotate/scale followed by the
+transform list in original order, box-relative percentage translation
+retained rather than resolved against an imaginary box, 3D translation,
+matrix row ordering, rotate/skew and subpixel perspective clamp, origin,
+perspective and motion-path handles. The restricted caller invokes the
+original no-box resolution predicate and rejects an unresolved em
+translation, allowing direct percentage axes to remain retained. Tests
+cover the 15 original trailing slots, default/parent sharing, unequal
+layout inputs, deep transform-list copy and final retained release.
+No complete transformation accumulation against actual layout geometry,
+motion-path execution, full StyleGroups assembly, new visual surface or
+page rendering; existing native screenshot artifacts remain required.
+
+
+### Native retained grid group and track arena (#393, #394)
+
+Stage the pinned original GridValues and indexed track/name/area/placement
+types, allocation, sharing, clone/release, the original complete grid
+builder and placement-copy remapping. Parsed authored cascade winners
+exercise named explicit lines with interned identity, fixed px/flex,
+minmax, fixed and auto-fill repeats, auto tracks, named areas with original
+implicit names and zero-based half-open bounds, line/span/negative
+placements and subgrid with preserved line names. The native fixture
+checks ten original trailing slots, all canonical retained handles,
+default/parent sharing, deep arena clone, name remap and final release.
+The original pinned all-initial shortcut omitted fit-tolerance (#394):
+native baseline reproduced a fit-tolerance-only noninitial value
+incorrectly sharing default. The digest-checked extraction explicitly
+adds FIT_TOLERANCE to that exact nine-entry list; the modified native
+regression requires a distinct payload retaining the authored value,
+while all ten genuinely initial values share default.
+No actual grid layout/track sizing algorithm, full StyleGroups assembly,
+new visual output or page rendering; existing native screenshot
+artifacts remain required.
+
+
+### Native layout-axis equations, margin collapse and box alignment (#396)
+
+Stage the digest-pinned upstream absolute positioning AxisEquation and
+CollapsedMargins arithmetic, the original box alignment keyword/overflow
+and fixed-point share distribution algorithms, and four original
+alignment tests in the guest. Only direct scalar view getters are
+projected onto the actual retained AlignmentValues payload, checked
+against the pinned upstream accessor declarations. Drive the native
+positioning and margin-collapse algorithms with real parsed/cascaded
+SurroundValues, including percentage, auto and negative margins,
+padding, static-position fallback, both-autos overflow and overconstraint.
+The alignment fixture reads genuine published values, including the
+initial child/parent auto fallback and reversed start, safe overflow and
+rounding remainder. Both seeded and rejected-unseeded outcomes are
+mandatory native smoke markers. No full fragment/formatting-context run,
+computed style integration, anchor resolution, font selection or new
+page screenshot is claimed; earlier pixel fixtures remain mandatory.
+
+
+### Native font type closure and complete computed longhand places (#395, #321)
+
+Compile pinned LibGfx Font, FrozenFontListRef, Typeface, face, HarfBuzz,
+metrics, cascade and shaping modules. Native FontData is immutable owned
+bytes in the trusted fontsrv process, not LibCore anonymous shared memory
+or a host-font/file-transfer transport. Original WOFF/SFNT and face
+construction remain, with the existing 10 MiB output cap. The actual
+FiraCode font fixture in fontsrv verifies real 12pt/18pt ascent, descent,
+x-/cap-height and zero advance against the pinned SFNT tables, same
+request cache identity, independent size, original frozen cascade
+retention and final release. The seeded run is mandatory; unseeded
+construction refuses before using the random-dependent font code.
+Process-local identity, observer and recent-font queue preserve the
+original RustProcessState ownership contract. The C++ rasterizer-data
+destructor remains original. No native CoreText/platform font discovery,
+new font IPC, webfont admission or client-side parsing is introduced.
+
+The original complete GroupValueLayout and LonghandPlace, including the
+actual FontValues type representation, now supply the retained group
+allocation counts and value lookups. The original exhaustive upstream
+longhand-placement test runs in native seeded QEMU. It checks allocation
+counts, 68 original retained handle offsets, the typed fields, bit
+ownership and read masks across all 22 groups; actual typed sizing
+values are read back through the original value_at method. The
+fit-content argument is correctly projected by the typed payload. The
+subsequent native GroupValuesWriter now publishes its complete function
+into TYPED_VALUES_SLOT and builds real shared StyleGroups records, including
+custom-property and rare facts. This still does not publish browser
+FontValues: a real, private JetStream 9P-facing font resource contract is
+needed before the browser uses font-backed style. No full page render
+or new visual output; all existing screenshots remain required.
+
+
+### Descriptor-driven static group build (#395)
+
+The pinned original general descriptor table, scratch allocation,
+GroupFieldPoke and GroupBuilder are compiled with the real native
+GroupValues-backed LonghandSource. Its per-group read guards use the
+original GroupValueLayout; the host ViewLonghands/AnimatedOverlay variant
+is not staged. The actual effects builder reads retained normalized CSS
+from GroupValuesWriter, uses the canonical descriptors and fills complex
+filter/shadow/clip values using the same original lowerers as the prior
+fixture. The native payload now drives its ownership/paint-value
+assertions; the earlier direct fixture supplies only parity evidence.
+Both distinct value sets and parent reuse are tested. Other general
+descriptor paths, the static full-style drive, computed font authority
+and sampled animations remain follow-ups. This is not page rendering.
+
+### Native retained content, mask and background builders (#395)
+
+The original descriptor-driven content, mask and background builders now
+consume real GroupValues through the native masked LonghandSource. Tests
+exercise the constraint-only default content path, specialized retained
+content and mask fields, repeated background-layer clip selection and all ten
+background handles, with parent sharing and reference lifetimes. The
+content and mask native payloads enter the existing ownership/offset
+assertions. The original descriptor table and builder are retained rather
+than translated into new matching or layout code. Actual generated-content
+boxes, image load and layer paint, the other descriptor groups and full
+computed style/formatting context remain separate gaps.
+
+### Native inherited SVG and text descriptor builders (#395)
+
+Retain the complete original specialized group builders and descriptor
+field handling. The actual GroupValuesWriter backed read masks feed
+canonical parsed SVG and text longhands, including currentColor, fallback
+URL paint, dash lists, marker ownership, spacing and text shadows. Native
+tests compare two value sets against the previous direct fixture path,
+assert parent sharing and deep ownership, and use the new native payload
+in the existing downstream assertions. Text accepts only admitted
+font-size-relative/absolute spacing; glyph-relative lengths still require
+the real font authority and are rejected before building. Full SVG and
+text layout/paint, general style compute and remaining groups are gaps.

@@ -27,7 +27,8 @@ rust_ffi = require(generated / "LibGfx/RustFFI.h").read_text()
 assert "cbindgen:0.29.2" in rust_ffi.replace(" ", "")
 assert "PNGEncodeOptions" in rust_ffi and "png_rust_encode" in rust_ffi
 for relative in ["LibGfx/ImageFormats/PNGWriter.cpp", "LibGfx/ImageFormats/PNGWriter.h",
-                 "LibMediaCodecs/Color/CodingIndependentCodePoints.cpp", "LibMediaCodecs/Color/CodingIndependentCodePoints.h"]:
+                 "LibMediaCodecs/Color/CodingIndependentCodePoints.cpp", "LibMediaCodecs/Color/CodingIndependentCodePoints.h",
+                 "LibGfx/RasterizerData.cpp", "LibGfx/RasterizerData.h"]:
     assert filecmp.cmp(here / "ladybird/Libraries" / relative, source / "Libraries" / relative, shallow=False), relative
 output = args.output.resolve()
 objects = output.parent / "gfx" / "obj"
@@ -46,7 +47,7 @@ for path in [generated, here / "libcore_shim", here / "libthreading_shim", ak_he
     flags.append("-I" + str(path))
 sources = [here / "ak-rust/gfx-probe.cpp", here / "ladybird/Libraries/LibGfx/ImageFormats/PNGWriter.cpp",
            here / "ladybird/Libraries/LibGfx/Bitmap.cpp", here / "ladybird/Libraries/LibGfx/Point.cpp", here / "ladybird/Libraries/LibGfx/Rect.cpp",
-           here / "ladybird/Libraries/LibGfx/Size.cpp", here / "ladybird/Libraries/LibCore/AnonymousBuffer.cpp", here / "ladybird/Libraries/LibCore/Handle.cpp",
+           here / "ladybird/Libraries/LibGfx/Size.cpp", here / "ladybird/Libraries/LibGfx/RasterizerData.cpp", here / "ladybird/Libraries/LibCore/AnonymousBuffer.cpp", here / "ladybird/Libraries/LibCore/Handle.cpp",
            here / "libcore_shim/libcore_shim.cpp", here / "libthreading_shim/libthreading_shim.cpp",
            here / "ak_shim.cpp", here / "ak_fly_shim.cpp", here / "cxx_runtime.cpp",
            here / "ak-rust/css-string-ffi.cpp"]
@@ -108,7 +109,7 @@ headers = subprocess.check_output(["readelf", "-h", "-l", str(server_tmp)], text
 assert "EXEC" in headers and "AArch64" in headers and "LOAD" in headers
 assert "NEEDED" not in subprocess.check_output(["readelf", "-d", str(server_tmp)], text=True)
 symbols = subprocess.check_output(["nm", "-C", str(server_tmp)], text=True)
-for symbol in ("r9_fontsrv_main", "r9_classic_subfont", "r9_classic_face_info", "hb_font_draw_glyph", "SkCanvas::drawPath(", "jetstream_9p::core::decode_tframe"):
+for symbol in ("r9_fontsrv_main", "ladybird_gfx_process_next_font_id", "font_rust_unref", "ladybird_gfx_rasterizer_data_destroy", "r9_classic_subfont", "r9_classic_face_info", "hb_font_draw_glyph", "SkCanvas::drawPath(", "jetstream_9p::core::decode_tframe"):
     assert symbol in symbols, f"missing native fontsrv symbol: {symbol}"
 assert "IPC::Transport::" not in symbols and "IPC::Connection::" not in symbols
 server_tmp.replace(server)

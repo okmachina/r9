@@ -1898,6 +1898,8 @@ impl SmokeStep {
                 "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
                 fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
             ))
+        } else if !has("quickfit misc unlink regression: ok") {
+            Some("the guest QuickFit misc list regression did not pass".to_string())
         } else if !has("user thread pointer context: ok") {
             Some("the guest thread pointer fork/yield/exec regression did not pass".to_string())
         } else if !has("rfmem thread smoke: ok") {
@@ -2169,6 +2171,17 @@ impl SmokeStep {
             )
         {
             Some("actual native font raster guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual LibGfx Font and FrozenFontListRef: Fira metrics, cache and final release ok"
+                } else {
+                    "r9 actual LibGfx Font and FrozenFontListRef: unseeded rejected before font construction"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("native fontsrv actual font cascade guest proof did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
@@ -2456,6 +2469,173 @@ impl SmokeStep {
             )
         {
             Some("actual native retained inherited SVG and text groups guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual retained effects and animation groups: original lowering and ownership ok"
+                } else {
+                    "r9 actual retained effects and animation groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native retained effects and animation groups guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual retained transform group: original matrices, percentage axes and ownership ok"
+                } else {
+                    "r9 actual retained transform group: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native retained transform group guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual retained grid group: indexed tracks, areas, placements and ownership ok"
+                } else {
+                    "r9 actual retained grid group: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native retained grid group guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual layout axis equation and collapsed margins: parsed auto, percent, overflow and quirks ok"
+                } else {
+                    "r9 actual layout axis equation and collapsed margins: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native layout axis equation and margin collapse guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual layout box alignment: upstream cases, real payload, safe overflow and fixed-point shares ok"
+                } else {
+                    "r9 actual layout box alignment: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native layout box alignment guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual complete GroupValueLayout: all longhands, 68 retained handles and 22 groups ok"
+                } else {
+                    "r9 actual complete GroupValueLayout: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native complete computed longhand layout guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual complete native default group allocation: all 22 payloads clone and release"
+                } else {
+                    "r9 actual complete native default group allocation: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native complete default computed group allocation guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual custom property store: parsed values, inheritance, bounded chains and overlay ownership ok"
+                } else {
+                    "r9 actual custom property store: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native custom property store guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual group value facts: retained currentcolor sources, exact dependency reads and equality ok"
+                } else {
+                    "r9 actual group value facts: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native computed group value facts guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual StyleGroups: shared sets, rare facts, custom environment and copy-on-write ok"
+                } else {
+                    "r9 actual StyleGroups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native StyleGroups shared-set guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual StyleGroups upstream writer and ownership tests: four passed"
+                } else {
+                    "r9 actual StyleGroups upstream writer and ownership tests: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native upstream style writer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual GroupValuesWriter: parsed typed values, fit-content sentinel and restored seed ok"
+                } else {
+                    "r9 actual GroupValuesWriter: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native computed typed-value writer guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual descriptor GroupBuilder: real computed effects, masks and parent sharing ok"
+                } else {
+                    "r9 actual descriptor GroupBuilder: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native descriptor group builder guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual descriptor retained groups: content, mask and repeating background clip ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native retained descriptor groups guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual descriptor inherited SVG and text: canonical values and ownership ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some(
+                "actual native inherited SVG/text descriptor builders did not complete".to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {

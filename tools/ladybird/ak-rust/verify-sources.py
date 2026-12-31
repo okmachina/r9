@@ -15,6 +15,7 @@ from selector_overlays import DIGESTS, ROOT, verify as verify_selector, self_tes
 from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT
 from sizing_overlays import DIGESTS as SIZING_DIGESTS, ROOT as SIZING_ROOT
 from layout_overlays import DIGESTS as LAYOUT_DIGESTS, ROOT as LAYOUT_ROOT, verify as verify_layout, self_test as layout_self_test
+from font_overlays import MODULES as FONT_MODULES, ROOT as FONT_ROOT, transform as font_transform
 
 
 def expected_files():
@@ -30,6 +31,11 @@ def expected_files():
     ):
         paths[gfx + "src/" + path] = ()
     paths[gfx + "src/woff.rs"] = (b"fn unpack<",)
+    for module in FONT_MODULES:
+        paths[str(FONT_ROOT / (module + ".rs"))] = ()
+    paths["Libraries/LibGfx/RustProcessState.cpp"] = ()
+    paths["Libraries/LibGfx/RasterizerData.cpp"] = ()
+    paths["Libraries/LibGfx/RasterizerData.h"] = ()
     for fixture in (
         "LibGfx/test-inputs/woff/valid.woff",
         "LibGfx/test-inputs/woff/decompressed_table_too_long.woff",
@@ -128,6 +134,7 @@ def verify_sources(archive, prefix, source, expected, whole_prefixes=()):
             if relative in OVERLAYS:
                 original = OVERLAYS[relative](original)
             original = css_transform(relative, original)
+            original = font_transform(relative, original)
             if (source / relative).read_bytes() != original:
                 raise ValueError(f"pinned source differs: {relative}")
     missing = sorted(wanted.keys() - seen)
