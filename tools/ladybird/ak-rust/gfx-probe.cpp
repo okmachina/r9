@@ -272,6 +272,8 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual layout box alignment: unseeded rejected before parsing");
         puts("r9 actual complete GroupValueLayout: unseeded rejected before parsing");
         puts("r9 actual complete native default group allocation: unseeded rejected before parsing");
+        puts("r9 actual custom property store: unseeded rejected before parsing");
+        puts("r9 actual group value facts: unseeded rejected before parsing");
         puts("r9 actual inherited computed values: unseeded rejected before parsing");
     }
 

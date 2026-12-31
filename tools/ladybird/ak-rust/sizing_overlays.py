@@ -14,6 +14,8 @@ DIGESTS = {
     "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
     "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
     "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
+    "custom_properties.rs": "b1ee9e93da7dc9751af3b09f61e62149d60bb04e48049db4e3155531ac6bdc44",
+    "style/custom_property_cascade.rs": "a7cad29bbf95ec6dd0f33ab81f86d5ca64e6aa7c15e6a28f856f7b21ce13129d",
 }
 
 def select(source):
@@ -226,7 +228,45 @@ def select(source):
         "use std::ffi::c_void;\n\n"
         + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "struct SyncComputedSize(")
     )
+    # Native store ownership, lookup, inheritance-chain compression and
+    # overlay algorithms are the actual upstream code. Registry-aware CSS
+    # registration and substitution are outside this closure.
+    custom = (
+        header + "use ak::Utf16FlyString;\nuse std::cell::RefCell;\nuse std::ffi::c_void;\nuse std::sync::{Arc, Weak};\nuse smallvec::SmallVec;\nuse libweb_css_parser::css::thin_slice::ThinSlice;\nuse crate::css::style_value::{RetainedStyleValueData, StyleValueData};\n"
+        + between("custom_properties.rs", "const MAX_ANCESTOR_COUNT:", "pub(crate) trait Utf16SliceExt")
+        + between("custom_properties.rs", "#[derive(Clone)]\npub(crate) struct CustomPropertyEntry", "pub struct CustomPropertyRegistry")
+        + between("custom_properties.rs", "impl CustomPropertyStore {", "    /// What a child inherits of the store, over")
+        + between("custom_properties.rs", "    /// The entries the store declares itself", "    /// What a child inherits of this store:")
+        + between("custom_properties.rs", "    /// Whether `other` declares the custom properties the store does", "    /// Whether a child inherits every entry of this store.")
+        + between("custom_properties.rs", "    pub(crate) fn value_matches(", "const MAX_SUBSTITUTED_TOKEN_COUNT:")
+        + Path(__file__).with_name("custom-property-host.rs").read_text()
+    )
+    custom_reads = (
+        header + "use std::sync::Arc;\n"
+        + between("style/custom_property_cascade.rs", "/// Custom property names, sorted and without duplicates.", "/// Add the custom properties a written value reads")
+        + between("style/custom_property_cascade.rs", "pub(super) fn sorted_custom_property_names(", "/// Whether a written value substitutes `inherit()`")
+        + """
+pub(crate) fn verify_native_custom_property_reads() {
+    fn name(value: &str) -> Arc<[u16]> {
+        value.encode_utf16().collect::<Vec<_>>().into()
+    }
+    let first = name("--a");
+    let second = name("--b");
+    let other = name("--c");
+    let named = LonghandCustomPropertyReads::new(vec![second.clone(), first.clone(), second.clone()], false);
+    assert!(named.read_any_of(|name| name == first.as_ref()));
+    assert!(!named.read_any_of(|name| name == other.as_ref()));
+    let LonghandCustomPropertyReads::Named(names) = named else { panic!("expected named reads") };
+    assert_eq!(names.as_ref(), &[first, second]);
+    assert!(LonghandCustomPropertyReads::new(Vec::new(), true).read_any_of(|_| false));
+    assert!(!LonghandCustomPropertyReads::new(Vec::new(), false).read_any_of(|_| true));
+}
+"""
+
+    )
     return {
+        Path("custom_properties.rs"): custom.encode(),
+        Path("style/custom_property_cascade.rs"): custom_reads.encode(),
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
         Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "pub const GRID_NO_INDEX", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The mask computed values.") + between("computed_value_types.rs", "/// One transform function lowered for paint.", "#[repr(C)]\npub struct RetainedPositionAreaList") + between("computed_value_types.rs", "/// Canonical inherited font values", "pub const GRID_NO_INDEX").replace(".style_value()", ".data()") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),

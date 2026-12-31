@@ -3632,3 +3632,68 @@ pub(crate) fn verify_complete_default_group_allocation() {
     }
     println!("r9 actual complete native default group allocation: all 22 payloads clone and release");
 }
+
+pub(crate) fn verify_native_group_value_facts() {
+    use libweb_css_parser::css::{css_enums::keyword, property_metadata::property_id as p};
+    let current = RetainedStyleValueData::shared_keyword(keyword::CURRENTCOLOR);
+    let initial = GroupValueFacts::empty();
+    assert_eq!(initial.effective_zoom(), 1.0);
+    assert_eq!(initial.effective_color_scheme(), -1);
+    assert!(initial.inheritance_dependent_values().next().is_none());
+    let values = [
+        InheritanceDependentValue {
+            property: p::BORDER_TOP_COLOR,
+            value: current.clone(),
+            read_by_groups: true,
+        },
+        InheritanceDependentValue {
+            property: p::BACKGROUND_COLOR,
+            value: current.clone(),
+            read_by_groups: false,
+        },
+    ];
+    let held = GroupValueFacts {
+        inheritance_dependent_values: Some(std::sync::Arc::from(values.clone())),
+        read_in_place_bits: read_in_place_bit(p::BORDER_TOP_COLOR),
+        current_color_groups: 1 << group_index::BORDER,
+        ..initial
+    };
+    let copy = held.clone();
+    assert!(held.has_identical_inheritance_sources(&copy));
+    assert!(held.publication_equals(&copy));
+    assert_eq!(held.difference(&copy), None);
+    assert_eq!(held.current_color_groups(), 1 << group_index::BORDER);
+    assert_eq!(held.value_read_in_place(p::BORDER_TOP_COLOR).unwrap().pointer(), current.pointer());
+    assert!(held.value_read_in_place(p::BACKGROUND_COLOR).is_none());
+    let read = held
+        .values_read_in_place(
+            GroupValueLayout::get().reads_of(group_index::BORDER),
+            GroupValueLayout::get().read_groups_of(group_index::BORDER),
+        )
+        .map(|(property, _)| property)
+        .collect::<Vec<_>>();
+    assert_eq!(read, vec![p::BORDER_TOP_COLOR]);
+    assert!(
+        held.values_read_in_place(
+            GroupValueLayout::get().reads_of(group_index::BACKGROUND),
+            GroupValueLayout::get().read_groups_of(group_index::BACKGROUND),
+        )
+        .next()
+        .is_none()
+    );
+    let reversed = GroupValueFacts {
+        inheritance_dependent_values: Some(std::sync::Arc::from([
+            values[1].clone(),
+            values[0].clone(),
+        ])),
+        ..held
+    };
+    assert!(held.publication_equals(&reversed));
+    assert!(!held.has_identical_inheritance_sources(&reversed));
+    let changed = GroupValueFacts { effective_zoom: 1.25, ..held.clone() };
+    assert!(!held.publication_equals(&changed));
+    assert!(held.difference(&changed).is_some());
+    println!(
+        "r9 actual group value facts: retained currentcolor sources, exact dependency reads and equality ok"
+    );
+}

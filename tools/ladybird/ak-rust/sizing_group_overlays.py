@@ -131,6 +131,7 @@ def select(original):
     layout_impl = between("impl GroupValueLayout {", "/// The recorded specified value of a longhand")
     layout += layout_impl[layout_impl.index("    const fn compute() -> Self {"):layout_impl.index("    /// A logical alias that holds no value of its own reads")]
     layout += between("    fn place_of(&self, property: u16)", "/// The recorded specified value of a longhand")
+    group_facts = between("/// The recorded specified value of a longhand", "/// The groups an element's values start from:")
     value_reader = between("/// The computed value at `place` of `group`", "/// Whether the groups `first` and `second`, payloads")
     full_layout_test = between("    fn every_longhand_has_one_place_among_the_group_values()", "    #[test]\n    fn changing_a_record_preserves_other_records")
     full_layout_test = full_layout_test.replace("    fn every_longhand_has_one_place_among_the_group_values()", "pub(crate) fn run_full_group_layout_fixture()")
@@ -148,5 +149,5 @@ def select(original):
             "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord};\n"
             f"const SIZING_TYPED_SLOTS: usize = {count[0]};\n"
             f"const SURROUND_TYPED_SLOTS: usize = {surround_count[0]};\n"
-            + typed + handles + membership + flow + home + longhand_ids + places + layout + value_reader + full_layout_test + dispatch + type_ops + alloc + trait + ref + share + held + builder
+            + typed + handles + membership + flow + home + longhand_ids + places + layout + group_facts + value_reader + full_layout_test + dispatch + type_ops + alloc + trait + ref + share + held + builder
             + Path(__file__).with_name("sizing-group-host.rs").read_text())

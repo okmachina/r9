@@ -907,3 +907,16 @@ release in the native seeded guest. The unbound initial font is explicitly
 not a usable resolved font; its upstream empty cascade is never presented as
 a browser font or used for layout. Full StyleGroups assembly and the private
 9P-backed font authority are still separate integration dependencies.
+
+
+The native style prerequisite also retains the actual original custom-property
+environment and its Arc-owned declaration chains. Real parsed custom
+declarations enter the original sorted ThinSlice store; guest tests cover
+source retention, declaration order and importance, inherited shadowing,
+bounded chain compression, unresolved variable identity, and ownership of
+sampled/following-font overlay values. Registry-dependent inheritance and
+substitution, keyframe sampling, and the full style record remain outside
+this restricted projection. Original GroupValueFacts is also retained,
+including currentcolor-dependent specified values, group read masks, and
+publication comparisons. These are genuine data/ownership prerequisites to
+full StyleGroups, not a second cascade or a rendered web page.
