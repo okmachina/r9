@@ -837,9 +837,11 @@ fn smoke_timeout(std_smoke: bool) -> Duration {
 /// must list the shell and themselves; then the environment in /env,
 /// and cd into it to read a variable by its relative name, and cd /
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
-/// then serving and mounting /bin and chmod through it; and
+/// then serving and mounting /bin, exec'ing echo through the
+/// mount (#114: a mounted executable's segment reads are 9P RPCs),
+/// and chmod through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 91] = [
+const SHELL_INPUT: [&[u8]; 92] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -973,6 +975,7 @@ const SHELL_INPUT: [&[u8]; 91] = [
     // must refuse on the kernel device letter (#191).
     b"cabismoke nonblock-mount\r",
     b"ls /bin\r",
+    b"/bin/echo mounted exec ok\r",
     b"chmod 600 /bin/echo\r",
     b"chmod 600 '#s/boot'\r",
     b"\x04",
@@ -1160,7 +1163,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 159] = [
+const SERVE_OUTPUT: [&str; 161] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1355,6 +1358,8 @@ const SERVE_OUTPUT: [&str; 159] = [
     "sh",
     "sleep",
     "unmount",
+    "% /bin/echo mounted exec ok",
+    "mounted exec ok",
     "% chmod 600 /bin/echo",
     "chmod: '/bin/echo' not supported",
     "% chmod 600 '#s/boot'",

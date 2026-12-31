@@ -91,6 +91,26 @@ pub struct Header {
     pub phnum: usize,
 }
 
+impl Header {
+    /// The program headers' byte length, checked against a file of
+    /// `file_len` bytes: the whole extent `phoff..phoff + phnum *
+    /// PHDR_SIZE` must lie within the file, with checked arithmetic
+    /// throughout, so a caller reading them from a file validates the
+    /// extent before any I/O at an offset the file merely claims, and
+    /// allocates at most `MAX_PHNUM * PHDR_SIZE` bytes for them.
+    pub fn phdr_len(&self, file_len: usize) -> Result<usize, ElfError> {
+        if self.phnum > MAX_PHNUM {
+            return Err(ElfError::PhdrsOutOfRange);
+        }
+        let len = self.phnum.checked_mul(PHDR_SIZE).ok_or(ElfError::PhdrsOutOfRange)?;
+        let end = self.phoff.checked_add(len).ok_or(ElfError::PhdrsOutOfRange)?;
+        if end > file_len {
+            return Err(ElfError::PhdrsOutOfRange);
+        }
+        Ok(len)
+    }
+}
+
 /// A validated executable image: its program headers, checked against
 /// the file's length, so every segment's file bytes are within it.
 pub struct Elf<'a> {
@@ -148,13 +168,8 @@ pub fn parse(image: &[u8]) -> Result<Elf<'_>, ElfError> {
 /// Validate `image` for the explicitly selected machine.
 pub fn parse_for(image: &[u8], machine: Machine) -> Result<Elf<'_>, ElfError> {
     let header = parse_header(image, machine)?;
-    let phdrs = header
-        .phoff
-        .checked_add(header.phnum * PHDR_SIZE)
-        .and_then(|end| image.get(header.phoff..end))
-        .ok_or(ElfError::PhdrsOutOfRange)?
-        .as_chunks::<PHDR_SIZE>()
-        .0;
+    let phdr_len = header.phdr_len(image.len())?;
+    let phdrs = image[header.phoff..header.phoff + phdr_len].as_chunks::<PHDR_SIZE>().0;
     parse_phdrs(header, phdrs, image.len())
 }
 
@@ -208,9 +223,7 @@ pub fn parse_phdrs<'a>(
     phdrs: &'a [[u8; PHDR_SIZE]],
     file_len: usize,
 ) -> Result<Elf<'a>, ElfError> {
-    if phdrs.len() != header.phnum
-        || header.phoff.checked_add(header.phnum * PHDR_SIZE).is_none_or(|end| end > file_len)
-    {
+    if phdrs.len() != header.phnum || header.phdr_len(file_len).is_err() {
         return Err(ElfError::PhdrsOutOfRange);
     }
     let mut prev_end = 0;
@@ -453,6 +466,35 @@ mod tests {
         let mut many = ELFTEST[..EHDR_SIZE].to_vec();
         many[56..58].copy_from_slice(&((MAX_PHNUM + 1) as u16).to_le_bytes());
         assert_eq!(header(&many).err(), Some(ElfError::PhdrsOutOfRange));
+    }
+
+    #[test]
+    fn phdr_extent_is_checked_against_the_file_before_any_read() {
+        // What sysexec validates before reading program headers from
+        // a file it doesn't hold: the extent, not just the count.
+        let hdr = header(&ELFTEST[..EHDR_SIZE]).expect("header");
+        let len = hdr.phnum * PHDR_SIZE;
+        assert_eq!(hdr.phdr_len(hdr.phoff + len), Ok(len), "exact fit");
+        assert_eq!(hdr.phdr_len(hdr.phoff + len - 1), Err(ElfError::PhdrsOutOfRange), "short");
+        for (phoff, phnum, file_len, what) in [
+            (usize::MAX, 1, ELFTEST.len(), "a huge phoff"),
+            (usize::MAX - PHDR_SIZE + 1, 1, usize::MAX, "phoff + extent wraps"),
+            (ELFTEST.len(), 1, ELFTEST.len(), "phoff at the end, headers past it"),
+            (ELFTEST.len() + 1, 0, ELFTEST.len(), "phoff past the end, no headers"),
+            (0, MAX_PHNUM, MAX_PHNUM * PHDR_SIZE - 1, "the most headers, a byte short"),
+        ] {
+            let bad = Header { phoff, phnum, ..hdr };
+            assert_eq!(bad.phdr_len(file_len), Err(ElfError::PhdrsOutOfRange), "{what}");
+        }
+        // No headers at the very end is a valid (if useless) extent;
+        // parse_phdrs then refuses it for want of a text segment.
+        let none = Header { phoff: ELFTEST.len(), phnum: 0, ..hdr };
+        assert_eq!(none.phdr_len(ELFTEST.len()), Ok(0));
+        // A header claiming a huge phoff is refused by parse_phdrs
+        // too, however many header bytes the caller hands it.
+        let huge = Header { phoff: usize::MAX, ..hdr };
+        let phdrs: &[[u8; PHDR_SIZE]] = ELFTEST[hdr.phoff..hdr.phoff + len].as_chunks().0;
+        assert_eq!(parse_phdrs(huge, phdrs, ELFTEST.len()).err(), Some(ElfError::PhdrsOutOfRange));
     }
 
     #[test]

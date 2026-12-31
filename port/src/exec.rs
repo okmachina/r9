@@ -47,20 +47,35 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     let c = open_name(&name, OEXEC, &pgrp, &dot)?;
     let max = A::USTKTOP - A::USTKSIZE - PAGE_SIZE_4K - A::UTZERO;
     let length = usize::try_from(c.length()).unwrap_or(usize::MAX);
-    if length > max {
+    if length < elf::EHDR_SIZE || length > max {
         return Err(EBADEXEC.into());
     }
     let mut ehdr = [0; elf::EHDR_SIZE];
     read_exact(&c, 0, &mut ehdr)?;
     let header = elf::header(&ehdr).map_err(|_| EBADEXEC)?;
-    let mut phdr_bytes = vec![0; header.phnum * elf::PHDR_SIZE];
+    // The program headers' extent is validated against the file's
+    // length, with checked arithmetic, before any read at the offset
+    // the header claims: a mounted executable is untrusted, and its
+    // phoff may be huge or wrap.  The buffer is bounded by
+    // MAX_PHNUM and allocated fallibly, so a header the heap can't
+    // hold is Enovmem, not an allocation panic.
+    let phdr_len = header.phdr_len(length).map_err(|_| EBADEXEC)?;
+    let mut phdr_bytes = Vec::new();
+    phdr_bytes.try_reserve_exact(phdr_len).map_err(|_| ENOVMEM)?;
+    phdr_bytes.resize(phdr_len, 0);
     read_exact(&c, header.phoff, &mut phdr_bytes)?;
     let phdrs: &[[u8; elf::PHDR_SIZE]] = phdr_bytes.as_chunks().0;
     let elf = elf::parse_phdrs(header, phdrs, length).map_err(|_| EBADEXEC)?;
     layout::<A>(&elf)?;
     tls_stack::<A>(elf.tls())?;
     let Some(args) = copy_argv::<A>(argv) else {
-        drop((phdr_bytes, name));
+        // bad_address exits through pexit, which never unwinds this
+        // stack, so every transient reference held here is released
+        // explicitly first: the executable channel (not yet the
+        // text channel, so this drop closes it, clunking a mounted
+        // fid in this process's context), and the pgrp and dot
+        // clones (the process's own are close_on_exit's to drop).
+        drop((phdr_bytes, name, c, pgrp, dot));
         bad_address::<A>()
     };
     let args = args?;
@@ -76,12 +91,19 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
     // SAFETY: up is the running process, and only its own syscalls, one
     // at a time, use its table entry.
     unsafe { (*up).info.set_text_chan(Some(c.clone())) };
-    // What's left in the kernel is freed before a failure exits.
+    // What's left in the kernel is freed before a failure exits:
+    // pexit never unwinds this stack, so the transient references
+    // are released explicitly.  Dropping the local executable
+    // channel, pgrp and dot clones only decrements them — the
+    // process holds its own (the text channel set above, its pgrp
+    // and its dot) — and close_on_exit, in pexit, drops those last
+    // references in this process's context, clunking a mounted
+    // executable's fid rather than leaking it on the dead stack.
     let r = {
         let argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
         exec_from::<A>(&elf, &mut |offset, buf| read_exact(&c, offset, buf), &name, &argv)
     };
-    drop((args, phdr_bytes, name));
+    drop((args, phdr_bytes, name, c, pgrp, dot));
     match r {
         Ok(regs) => Ok(regs),
         Err(err) => pexit::<A>(err.as_bytes()),
@@ -90,12 +112,18 @@ pub(crate) fn sysexec<A: ProcArch>(name: String, argv: usize) -> Result<UserRegs
 
 /// Fill `buf` with the file `c`'s bytes at `offset`, reading through its
 /// device until it's full: a short file is Ebadexec, as a truncated image
-/// is, and a device error is its own.
+/// is, and a device error is its own.  The offset arithmetic is checked
+/// and a read that reports more bytes than it was given room for — a
+/// malformed mounted peer's Rread count, say — is Ebadexec too, never
+/// trusted into the buffer's accounting.
 fn read_exact(c: &Arc<Chan>, offset: usize, buf: &mut [u8]) -> crate::Result<()> {
     let mut done = 0;
     while done < buf.len() {
-        let n = c.dev().read(c, &mut buf[done..], (offset + done) as u64)? as usize;
-        if n == 0 {
+        let at = offset.checked_add(done).ok_or(EBADEXEC)?;
+        let at = u64::try_from(at).map_err(|_| EBADEXEC)?;
+        let n = c.dev().read(c, &mut buf[done..], at)?;
+        let n = usize::try_from(n).map_err(|_| EBADEXEC)?;
+        if n == 0 || n > buf.len() - done {
             return Err(EBADEXEC);
         }
         done += n;
@@ -351,8 +379,16 @@ fn load_from<A: ProcArch>(
     read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
 ) -> crate::Result<(usize, Vec<UserSegment>)> {
     let bss = layout::<A>(elf)?;
+    // One bounded, reusable page of scratch for every segment page,
+    // allocated fallibly and dropped on every exit from here: each
+    // page's file bytes are read into it outside any kmap, since a
+    // mounted executable's read is a 9P RPC that may sleep, and a
+    // temporary per-CPU kmap slot must not be held across it.
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(PAGE_SIZE_4K).map_err(|_| ENOVMEM)?;
+    scratch.resize(PAGE_SIZE_4K, 0);
     for seg in elf.segments() {
-        load_segment::<A>(&seg, read_at)?;
+        load_segment::<A>(&seg, &mut scratch, read_at)?;
     }
     set_bss::<A>(bss);
     Ok((elf.entry(), segments(elf, bss)))
@@ -405,31 +441,30 @@ fn layout<A: MMU>(elf: &Elf) -> crate::Result<VirtRange> {
 }
 
 /// Map each page `seg` touches, holding its file bytes, read with
-/// `read_at`, and zero elsewhere.
+/// `read_at` into `scratch`, and zero elsewhere.  A page's bytes are
+/// read before its page is allocated and mapped: the read may block
+/// (a mounted executable's 9P RPC), so it happens outside `A::kmap`,
+/// whose temporary per-CPU slots are few and must not be retained
+/// across sleeping I/O — concurrent execs from a slow mount would
+/// exhaust them and panic the next kmap user.  The mapping is taken
+/// only to zero the page and copy the staged bytes in, and a failed
+/// read has allocated nothing to clean up.
 fn load_segment<A: MMU>(
     seg: &Segment,
+    scratch: &mut [u8],
     read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let start = seg.vaddr & !(PAGE_SIZE_4K - 1);
     let end = (seg.vaddr + seg.memsz).next_multiple_of(PAGE_SIZE_4K);
-    let file_end = seg.vaddr + seg.filesz;
     for va in (start..end).step_by(PAGE_SIZE_4K) {
+        let range = stage_page(seg, va, scratch, read_at)?;
         let pa = allocate_physpage().map_err(|_| ENOVMEM)?;
-        let filled = A::kmap(pa, |p| {
+        A::kmap(pa, |p| {
             // SAFETY: p maps the whole of the newly allocated page, which
             // nothing else refers to.
             let page = unsafe { core::slice::from_raw_parts_mut(p, PAGE_SIZE_4K) };
-            page.fill(0);
-            let (lo, hi) = (va.max(seg.vaddr), (va + PAGE_SIZE_4K).min(file_end));
-            if lo < hi {
-                read_at(seg.offset + (lo - seg.vaddr), &mut page[lo - va..hi - va])?;
-            }
-            Ok(())
+            fill_page(page, &range, scratch);
         });
-        if let Err(err) = filled {
-            free_physpage(pa).expect("load: couldn't free an unmapped page");
-            return Err(err);
-        }
         A::put(va, pa, seg.perm).map_err(|err| {
             free_physpage(pa).expect("load: couldn't free an unmapped page");
             match err {
@@ -439,6 +474,34 @@ fn load_segment<A: MMU>(
         })?;
     }
     Ok(())
+}
+
+/// Read the file bytes of the page at `va` in `seg` into the start of
+/// `scratch` (a page of it), and return the range of the page they
+/// belong in, empty for a page past the file bytes.  This is the
+/// potentially blocking half of loading a page, kept apart from the
+/// kmap half so it never runs with a mapping held.
+fn stage_page(
+    seg: &Segment,
+    va: usize,
+    scratch: &mut [u8],
+    read_at: &mut dyn FnMut(usize, &mut [u8]) -> crate::Result<()>,
+) -> crate::Result<core::ops::Range<usize>> {
+    debug_assert!(scratch.len() >= PAGE_SIZE_4K);
+    let file_end = seg.vaddr + seg.filesz;
+    let (lo, hi) = (va.max(seg.vaddr), (va + PAGE_SIZE_4K).min(file_end));
+    if lo >= hi {
+        return Ok(0..0);
+    }
+    read_at(seg.offset + (lo - seg.vaddr), &mut scratch[..hi - lo])?;
+    Ok(lo - va..hi - va)
+}
+
+/// Zero `page` and copy the staged bytes in `scratch` into `range`:
+/// the whole of what loading a page does inside its kmap.
+fn fill_page(page: &mut [u8], range: &core::ops::Range<usize>, scratch: &[u8]) {
+    page.fill(0);
+    page[range.clone()].copy_from_slice(&scratch[..range.len()]);
 }
 
 #[cfg(test)]
@@ -662,6 +725,107 @@ mod tests {
         // Past the end is a truncated image.
         assert_eq!(read_exact(&c, 99, &mut buf[..2]), Err(EBADEXEC));
         assert_eq!(read_exact(&c, 100, &mut buf[..1]), Err(EBADEXEC));
+    }
+
+    /// A device whose read reports `REPORT` bytes whatever room it
+    /// was given, as a malformed mounted peer's Rread count would.
+    struct Lying<const REPORT: u64>;
+
+    impl<const REPORT: u64> crate::dev::Dev for Lying<REPORT> {
+        fn dc(&self) -> char {
+            'L'
+        }
+        fn attach(&self, _spec: &str) -> crate::Result<Arc<Chan>> {
+            unreachable!()
+        }
+        fn walk(&self, _c: &Arc<Chan>, _elems: &[&str]) -> crate::Result<Arc<Chan>> {
+            unreachable!()
+        }
+        fn open(&self, _c: &Arc<Chan>, _omode: u32) -> crate::Result<Arc<Chan>> {
+            unreachable!()
+        }
+        fn read(&self, _c: &Arc<Chan>, buf: &mut [u8], _offset: u64) -> crate::Result<u64> {
+            let n = usize::try_from(REPORT).unwrap_or(usize::MAX).min(buf.len());
+            buf[..n].fill(b'x');
+            Ok(REPORT)
+        }
+        fn write(&self, _c: &Arc<Chan>, _buf: &[u8], _offset: u64) -> crate::Result<u64> {
+            unreachable!()
+        }
+        fn close(&self, _c: &Chan) {}
+    }
+
+    #[test]
+    fn read_exact_refuses_an_overreported_read() {
+        let qid = crate::chan::Qid { path: 0, kind: 0 };
+        let mut buf = [0; 8];
+        // One byte more than the buffer, and a count that doesn't
+        // fit a usize at all: both Ebadexec, neither trusted.
+        let c = Chan::opened(&Lying::<9>, qid, 0, 100);
+        assert_eq!(read_exact(&c, 0, &mut buf), Err(EBADEXEC), "overreported by one");
+        let c = Chan::opened(&Lying::<{ u64::MAX }>, qid, 0, 100);
+        assert_eq!(read_exact(&c, 0, &mut buf), Err(EBADEXEC), "a huge count");
+        // Exactly the buffer is a full read, not an overreport.
+        let c = Chan::opened(&Lying::<8>, qid, 0, 100);
+        read_exact(&c, 0, &mut buf).expect("exactly full");
+        assert_eq!(buf, [b'x'; 8]);
+    }
+
+    #[test]
+    fn read_exact_checks_its_offset_arithmetic() {
+        // A one-byte-at-a-time device: the second read's offset
+        // would wrap past usize::MAX, so it is refused before the
+        // device is asked again.
+        let qid = crate::chan::Qid { path: 0, kind: 0 };
+        let c = Chan::opened(&Lying::<1>, qid, 0, 100);
+        let mut buf = [0; 2];
+        assert_eq!(read_exact(&c, usize::MAX, &mut buf), Err(EBADEXEC));
+        assert_eq!(buf, [b'x', 0], "only the first byte was read");
+    }
+
+    #[test]
+    fn stage_and_fill_a_page_without_a_mapping_held() {
+        // The two halves of loading a page: stage_page reads into
+        // scratch (the blocking half, outside any kmap), fill_page
+        // zeroes and copies (the whole kmap half).  A segment
+        // starting mid-page, its file bytes ending mid-page, then a
+        // bss-only page reusing the same scratch.
+        let seg = Segment {
+            vaddr: 0x10_800,
+            memsz: 0x1800,
+            offset: 0x800,
+            filesz: 0x900,
+            perm: Perm::Data,
+        };
+        let mut scratch = vec![0xee; PAGE_SIZE_4K];
+        let reads = core::cell::RefCell::new(Vec::new());
+        let mut read_at = |offset: usize, buf: &mut [u8]| {
+            reads.borrow_mut().push((offset, buf.len()));
+            buf.fill(b'y');
+            Ok(())
+        };
+        let range = stage_page(&seg, 0x10_000, &mut scratch, &mut read_at).expect("stage");
+        assert_eq!(range, 0x800..0x1000);
+        assert_eq!(*reads.borrow(), [(0x800, 0x800)]);
+        let mut page = [0xff; PAGE_SIZE_4K];
+        fill_page(&mut page, &range, &scratch);
+        assert!(page[..0x800].iter().all(|&b| b == 0), "zero before the segment");
+        assert!(page[0x800..].iter().all(|&b| b == b'y'), "the file bytes");
+        // The next page holds the last 0x100 file bytes, then bss:
+        // the reused scratch's stale bytes past them must not leak.
+        let range = stage_page(&seg, 0x11_000, &mut scratch, &mut read_at).expect("stage");
+        assert_eq!(range, 0..0x100);
+        assert_eq!(*reads.borrow(), [(0x800, 0x800), (0x1000, 0x100)]);
+        fill_page(&mut page, &range, &scratch);
+        assert!(page[..0x100].iter().all(|&b| b == b'y'));
+        assert!(page[0x100..].iter().all(|&b| b == 0), "bss is zero, not stale scratch");
+        // A page wholly past the file bytes reads nothing.
+        let range = stage_page(&seg, 0x12_000, &mut scratch, &mut read_at).expect("stage");
+        assert_eq!(range, 0..0);
+        assert_eq!(reads.borrow().len(), 2, "no read for a bss page");
+        // A failed read is the error, with nothing staged to copy.
+        let err = stage_page(&seg, 0x10_000, &mut scratch, &mut |_, _| Err(EBADEXEC));
+        assert_eq!(err, Err(EBADEXEC));
     }
 
     #[test]
