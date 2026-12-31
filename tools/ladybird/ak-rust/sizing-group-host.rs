@@ -327,6 +327,7 @@ const BOX_VALUE_COUNT: usize = count_group_slots(group_index::BOX);
 const ALIGNMENT_VALUE_COUNT: usize = count_group_slots(group_index::ALIGNMENT);
 const BORDER_VALUE_COUNT: usize = count_group_slots(group_index::BORDER);
 const BACKGROUND_VALUE_COUNT: usize = count_group_slots(group_index::BACKGROUND);
+const MISC_LAYOUT_VALUE_COUNT: usize = count_group_slots(group_index::MISC_LAYOUT);
 const fn box_trailing_slot(property: u16) -> bool {
     trailing_slot(group_index::BOX, property)
 }
@@ -1564,4 +1565,299 @@ pub(crate) fn verify_text_mask_publication(
     println!(
         "r9 text reset and mask native trailing slots: text={TEXT_RESET_VALUE_COUNT} mask={MASK_VALUE_COUNT}"
     );
+}
+
+// Materialized scalar facts intentionally come only from the admitted
+// fixture. Original MiscLayoutValues construction, appearance compat
+// normalization, retention and layout-vs-paint equality run below; the
+// general C++ misc-layout materializer does not.
+pub(crate) fn verify_misc_layout_publication(values: [RetainedStyleValueData; 30]) {
+    use super::computed_value_types::StyleColor;
+    use libweb_css_parser::css::{
+        color_resolution::{EMPTY_INPUT, Rgba, to_color},
+        css_enums::{
+            appearance, background_box, box_decoration_break, break_between, break_inside,
+            column_fill, column_span, content_visibility, keyword, keyword_to_appearance,
+            keyword_to_box_decoration_break, keyword_to_break_between, keyword_to_break_inside,
+            keyword_to_column_fill, keyword_to_column_span, keyword_to_content_visibility,
+            keyword_to_line_style, keyword_to_object_fit, keyword_to_outline_style,
+            keyword_to_rule_break, keyword_to_rule_overlap, line_style, object_fit, outline_style,
+            rule_break, rule_overlap,
+        },
+        css_pixels::CssPixels,
+        style_compute::px_length_unit,
+        style_value::{value_depends_on_color_scheme, value_depends_on_current_color},
+    };
+    let [
+        column_span_value,
+        break_before_value,
+        break_after_value,
+        break_inside_value,
+        column_rule_style_value,
+        box_decoration_break_value,
+        column_fill_value,
+        appearance_value,
+        outline_style_value,
+        object_fit_value,
+        column_height_value,
+        outline_color_value,
+        outline_width_value,
+        column_rule_color_value,
+        column_rule_width_value,
+        outline_offset_value,
+        object_position_value,
+        shape_threshold_value,
+        shape_margin_value,
+        shape_outside_value,
+        content_visibility_value,
+        overflow_clip_margin_top_value,
+        column_rule_break_value,
+        row_rule_break_value,
+        rule_overlap_value,
+        row_rule_color_value,
+        row_rule_style_value,
+        row_rule_width_value,
+        changed_outline_color_value,
+        changed_outline_width_value,
+    ] = values;
+    let enum_of = |value: &RetainedStyleValueData, convert: fn(u16) -> Option<u8>| {
+        let StyleValueData::Keyword { keyword } = value.data() else {
+            panic!("misc-layout keyword winner");
+        };
+        convert(*keyword).expect("misc-layout keyword maps to its enum")
+    };
+    let color = |value: &RetainedStyleValueData| {
+        if matches!(value.data(), StyleValueData::Keyword { keyword } if *keyword == keyword::CURRENTCOLOR)
+        {
+            return StyleColor::CURRENT_COLOR;
+        }
+        assert!(!value_depends_on_color_scheme(value.data()));
+        assert!(!value_depends_on_current_color(value.data()));
+        let Rgba { r, g, b, a } =
+            to_color(value.data(), &EMPTY_INPUT).expect("absolute fixture color");
+        // Exact C++ Color::value() byte order, inverse of pinned Rgba::from_packed.
+        StyleColor::rgba(u32::from_le_bytes([b, g, r, a]))
+    };
+    let px = |value: &RetainedStyleValueData| {
+        let StyleValueData::Length { value, unit } = value.data() else {
+            panic!("misc-layout px length winner");
+        };
+        assert_eq!(*unit, px_length_unit());
+        assert!(*value >= 0.0 && value.fract() == 0.0);
+        CssPixels::from_integer(*value as i64)
+    };
+    let group = group_index::MISC_LAYOUT;
+    fn borrowed(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        assert_eq!(owned.group, group_index::MISC_LAYOUT);
+        // SAFETY: owned retains a live payload of its registered type.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let count = |owned: &HeldGroup| {
+        refcount_of(owned.as_ptr(), payload_align(group)).load(Ordering::Acquire)
+    };
+    let initial = unsafe {
+        HeldGroup::adopt(group, publish_group_payload(group, MiscLayoutValues::initial()))
+    };
+    let defaults = GroupShares { parent: None, default: borrowed(&initial) };
+    let default_share = unsafe {
+        HeldGroup::adopt(
+            group,
+            share_or_publish_group_payload(group, MiscLayoutValues::initial(), defaults),
+        )
+    };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    assert_eq!(count(&initial), 1);
+    let initial_values = borrowed(&initial).values::<MiscLayoutValues>();
+    assert_eq!(initial_values.column_span, column_span::NONE);
+    assert_eq!(initial_values.break_before, break_between::AUTO);
+    assert_eq!(initial_values.outline_color, StyleColor::CURRENT_COLOR);
+    assert_eq!(initial_values.outline_width, CssPixels::from_integer(3));
+    assert_eq!(initial_values.content_visibility, content_visibility::VISIBLE);
+    assert!(!initial_values.overflow_clip_margin.top.has_visual_box);
+
+    let shape_witness = StyleValueArc::new(shape_outside_value.data().clone());
+    let shape_source = RetainedStyleValueData::from_arc(shape_witness.clone());
+    let mut built = MiscLayoutValues::initial();
+    built.column_span = enum_of(&column_span_value, keyword_to_column_span);
+    built.break_before = enum_of(&break_before_value, keyword_to_break_between);
+    built.break_after = enum_of(&break_after_value, keyword_to_break_between);
+    built.break_inside = enum_of(&break_inside_value, keyword_to_break_inside);
+    built.column_rule_style = enum_of(&column_rule_style_value, keyword_to_line_style);
+    built.box_decoration_break =
+        enum_of(&box_decoration_break_value, keyword_to_box_decoration_break);
+    built.column_fill = enum_of(&column_fill_value, keyword_to_column_fill);
+    // The original builder's compat normalization: computed_appearance stays
+    // raw, appearance normalizes compat keywords to auto.
+    built.computed_appearance = enum_of(&appearance_value, keyword_to_appearance);
+    built.appearance = match built.computed_appearance {
+        appearance::SEARCHFIELD
+        | appearance::TEXTAREA
+        | appearance::PUSH_BUTTON
+        | appearance::SLIDER_HORIZONTAL
+        | appearance::CHECKBOX
+        | appearance::RADIO
+        | appearance::SQUARE_BUTTON
+        | appearance::MENULIST
+        | appearance::LISTBOX
+        | appearance::METER
+        | appearance::PROGRESS_BAR
+        | appearance::BUTTON => appearance::AUTO,
+        other => other,
+    };
+    built.outline_style = enum_of(&outline_style_value, keyword_to_outline_style);
+    built.object_fit = enum_of(&object_fit_value, keyword_to_object_fit);
+    built.column_height = ComputedSize::from_data(&column_height_value);
+    built.outline_color = color(&outline_color_value);
+    built.outline_width = px(&outline_width_value);
+    built.column_rule_color = color(&column_rule_color_value);
+    built.column_rule_width = px(&column_rule_width_value);
+    built.outline_offset = px(&outline_offset_value);
+    built.outline_offset_style_value =
+        ComputedStyleValueHandle::from_retained(&outline_offset_value);
+    let StyleValueData::Position(position) = object_position_value.data() else {
+        panic!("object-position winner is a position value");
+    };
+    let position_offset = |edge: &RetainedStyleValueData| {
+        let StyleValueData::Edge { offset, .. } = edge.data() else {
+            panic!("object-position component is an edge value");
+        };
+        ComputedStyleValueHandle::from_retained(offset)
+    };
+    built.object_position_x = position_offset(&position.edge_x);
+    built.object_position_y = position_offset(&position.edge_y);
+    let StyleValueData::OpacityValue { value: threshold } = shape_threshold_value.data() else {
+        panic!("shape-image-threshold alpha winner");
+    };
+    let StyleValueData::Number { value: threshold } = threshold.data() else {
+        panic!("shape-image-threshold number winner");
+    };
+    built.shape_image_threshold = *threshold;
+    built.shape_margin = ComputedStyleValueHandle::from_retained(&shape_margin_value);
+    built.shape_outside = ComputedStyleValueHandle::from_retained(&shape_source);
+    built.content_visibility = enum_of(&content_visibility_value, keyword_to_content_visibility);
+    let StyleValueData::OverflowClipMargin { has_visual_box, visual_box, offset } =
+        overflow_clip_margin_top_value.data()
+    else {
+        panic!("overflow-clip-margin-top winner");
+    };
+    built.overflow_clip_margin.top = ComputedOverflowClipMarginSide {
+        has_visual_box: *has_visual_box,
+        visual_box: *visual_box,
+        offset: px(offset),
+    };
+    built.column_rules.color = ComputedStyleValueHandle::from_retained(&column_rule_color_value);
+    built.column_rules.style = ComputedStyleValueHandle::from_retained(&column_rule_style_value);
+    built.column_rules.width = ComputedStyleValueHandle::from_retained(&column_rule_width_value);
+    built.column_rules.rule_break = enum_of(&column_rule_break_value, keyword_to_rule_break);
+    built.row_rules.color = ComputedStyleValueHandle::from_retained(&row_rule_color_value);
+    built.row_rules.style = ComputedStyleValueHandle::from_retained(&row_rule_style_value);
+    built.row_rules.width = ComputedStyleValueHandle::from_retained(&row_rule_width_value);
+    built.row_rules.rule_break = enum_of(&row_rule_break_value, keyword_to_rule_break);
+    built.rule_overlap = enum_of(&rule_overlap_value, keyword_to_rule_overlap);
+
+    // Paint-only fields (outline/column-rule color, gap rules, rule overlap)
+    // keep layout-input equality; a layout field change breaks it.
+    let mut paint_changed = built.clone();
+    paint_changed.outline_color = color(&changed_outline_color_value);
+    paint_changed.rule_overlap = rule_overlap::ROW_OVER_COLUMN;
+    // Independently vary a gap-rule handle (column width 2px -> row width 3px).
+    paint_changed.column_rules.width =
+        ComputedStyleValueHandle::from_retained(&row_rule_width_value);
+    assert!(built != paint_changed);
+    assert!(built.layout_inputs_equal(&paint_changed));
+    drop(paint_changed);
+    let mut width_changed = built.clone();
+    width_changed.outline_width = px(&changed_outline_width_value);
+    assert!(!built.layout_inputs_equal(&width_changed));
+    drop(width_changed);
+
+    let owned = unsafe {
+        HeldGroup::adopt(group, share_or_publish_group_payload(group, built.clone(), defaults))
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrowed(&owned).group_values().len(), MISC_LAYOUT_VALUE_COUNT);
+    assert!(borrowed(&owned).group_values().iter().all(|value| value.optional_data().is_none()));
+    let shared = unsafe {
+        HeldGroup::adopt(
+            group,
+            share_or_publish_group_payload(
+                group,
+                built,
+                GroupShares { parent: Some(borrowed(&owned)), default: borrowed(&initial) },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    assert_eq!(count(&owned), 2);
+    drop(owned);
+    assert_eq!(count(&shared), 1);
+    let copy = unsafe {
+        HeldGroup::adopt(group, clone_group_payload(group, shared.as_ptr()).cast_const())
+    };
+    assert_ne!(copy.as_ptr(), shared.as_ptr());
+    assert!(borrowed(&copy).equals(borrowed(&shared)));
+    drop(shared);
+    drop(shape_source);
+    drop(shape_outside_value);
+    drop(object_position_value);
+    drop(outline_offset_value);
+    let actual = borrowed(&copy).values::<MiscLayoutValues>();
+    assert_eq!(actual.column_span, column_span::ALL);
+    assert_eq!(actual.break_before, break_between::PAGE);
+    assert_eq!(actual.break_after, break_between::AVOID);
+    assert_eq!(actual.break_inside, break_inside::AVOID);
+    assert_eq!(actual.column_rule_style, line_style::DASHED);
+    assert_eq!(actual.box_decoration_break, box_decoration_break::CLONE);
+    assert_eq!(actual.column_fill, column_fill::AUTO);
+    assert_eq!(actual.computed_appearance, appearance::CHECKBOX);
+    assert_eq!(actual.appearance, appearance::AUTO);
+    assert!(!actual.native_appearance_disabled);
+    assert_eq!(actual.user_agent_margin_sides, 0);
+    assert_eq!(actual.outline_style, outline_style::DOTTED);
+    assert_eq!(actual.object_fit, object_fit::COVER);
+    assert_eq!(
+        actual.column_height.to_px(CssPixels::from_integer(200)),
+        CssPixels::from_integer(120)
+    );
+    assert_eq!(actual.outline_color.resolve(0xff00_0000), 0xff12_3456);
+    assert_eq!(actual.outline_width, CssPixels::from_integer(5));
+    assert_eq!(actual.column_rule_color, StyleColor::CURRENT_COLOR);
+    assert_eq!(actual.column_rule_color.resolve(0xffab_cdef), 0xffab_cdef);
+    assert_eq!(actual.column_rule_width, CssPixels::from_integer(2));
+    assert_eq!(actual.outline_offset, CssPixels::from_integer(4));
+    assert!(actual.outline_offset_style_value.data().is_some());
+    assert!(matches!(
+        actual.object_position_x.data(),
+        Some(StyleValueData::Percentage { value: 25.0 })
+    ));
+    assert!(matches!(
+        actual.object_position_y.data(),
+        Some(StyleValueData::Percentage { value: 75.0 })
+    ));
+    assert_eq!(actual.shape_image_threshold, 0.25);
+    assert!(actual.shape_margin.data() == Some(shape_margin_value.data()));
+    assert_eq!(actual.content_visibility, content_visibility::AUTO);
+    assert!(actual.overflow_clip_margin.top.has_visual_box);
+    assert_eq!(actual.overflow_clip_margin.top.visual_box, background_box::CONTENT_BOX);
+    assert_eq!(actual.overflow_clip_margin.top.offset, CssPixels::from_integer(8));
+    assert!(!actual.overflow_clip_margin.left.has_visual_box);
+    assert_eq!(actual.column_rules.rule_break, rule_break::INTERSECTION);
+    assert_eq!(actual.row_rules.rule_break, rule_break::NONE);
+    assert_eq!(actual.rule_overlap, rule_overlap::COLUMN_OVER_ROW);
+    assert!(actual.column_rules.color.data() == Some(column_rule_color_value.data()));
+    assert!(actual.column_rules.style.data() == Some(column_rule_style_value.data()));
+    assert!(actual.column_rules.width.data() == Some(column_rule_width_value.data()));
+    assert!(actual.row_rules.color.data() == Some(row_rule_color_value.data()));
+    assert!(actual.row_rules.style.data() == Some(row_rule_style_value.data()));
+    assert!(actual.row_rules.width.data() == Some(row_rule_width_value.data()));
+    assert!(actual.column_rules.inset_cap_start.data().is_some());
+    assert!(!StyleValueArc::is_unique(&shape_witness));
+    assert!(actual.shape_outside.data() == Some(&shape_witness));
+    drop(copy);
+    assert!(
+        StyleValueArc::is_unique(&shape_witness),
+        "last misc-layout group release must retire shape-outside"
+    );
+    println!("r9 misc-layout group native trailing slots: {MISC_LAYOUT_VALUE_COUNT}");
 }

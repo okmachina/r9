@@ -1954,3 +1954,22 @@ deep list cloning, retained source lifetime and final release. This is not
 actual decoration, mask painting, white-space trimming, hit testing, full
 StyleGroups assembly or page layout. No new visual output or IPC; actual
 guest screenshot artifacts remain required.
+
+### Native retained misc-layout group (#376)
+
+Original pinned MiscLayoutValues, ComputedOverflowClipMargin and
+ComputedGapRules, the initial constructor, clone/equality and the original
+layout-input comparison (outline/column-rule color, gap rules and rule
+overlap paint-only) run through the original group allocation, sharing,
+cloning and release. The restricted fixture supplies actual cascade
+winners for admitted keyword, explicit px, context-independent color and
+lazy currentColor facts, appearance compat normalization (checkbox
+computed, auto appearance), object-position edge split, overflow-clip
+margin, retained shape-outside/shape-margin and column/row gap-rule
+handles; it is not the C++ full payload materializer. It asserts initial
+and parent sharing, paint-only changes preserving layout equality but an
+outline-width change breaking it, and retained clone/readback/final
+release after source values drop. Trailing slots from the original slot
+projection are allocated, not full materializer-populated. No general
+fragmentation, multicol, shape layout, painting, layout tree, new visual
+output or IPC; existing actual guest screenshots remain mandatory.

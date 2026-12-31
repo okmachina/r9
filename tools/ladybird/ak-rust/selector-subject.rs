@@ -1112,6 +1112,53 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Actual native misc-layout group typed payload, using genuine cascade
+    // winners for admitted keyword/color/px and retained shape/rule values.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "p {column-span:none; outline-width:1px} #main {column-span:all; break-before:page; break-after:avoid; break-inside:avoid; column-rule-style:dashed; box-decoration-break:clone; column-fill:auto; appearance:checkbox; outline-style:dotted; object-fit:cover; column-height:120px; outline-color:#123456; outline-width:5px; column-rule-color:currentColor; column-rule-width:2px; outline-offset:4px; object-position:25% 75%; shape-image-threshold:0.25; shape-margin:6px; shape-outside:circle(50%); content-visibility:auto; overflow-clip-margin-top:content-box 8px; column-rule-break:intersection; row-rule-break:none; rule-overlap:column-over-row; row-rule-color:#fedcba; row-rule-style:solid; row-rule-width:3px} #other {outline-color:#fedcba; outline-width:9px}";
+        let inputs: [(&str, &[u8]); 30] = [
+            ("main", b"column-span"),
+            ("main", b"break-before"),
+            ("main", b"break-after"),
+            ("main", b"break-inside"),
+            ("main", b"column-rule-style"),
+            ("main", b"box-decoration-break"),
+            ("main", b"column-fill"),
+            ("main", b"appearance"),
+            ("main", b"outline-style"),
+            ("main", b"object-fit"),
+            ("main", b"column-height"),
+            ("main", b"outline-color"),
+            ("main", b"outline-width"),
+            ("main", b"column-rule-color"),
+            ("main", b"column-rule-width"),
+            ("main", b"outline-offset"),
+            ("main", b"object-position"),
+            ("main", b"shape-image-threshold"),
+            ("main", b"shape-margin"),
+            ("main", b"shape-outside"),
+            ("main", b"content-visibility"),
+            ("main", b"overflow-clip-margin-top"),
+            ("main", b"column-rule-break"),
+            ("main", b"row-rule-break"),
+            ("main", b"rule-overlap"),
+            ("main", b"row-rule-color"),
+            ("main", b"row-rule-style"),
+            ("main", b"row-rule-width"),
+            ("other", b"outline-color"),
+            ("other", b"outline-width"),
+        ];
+        crate::css::computed_values::verify_misc_layout_publication(inputs.map(|(id, name)| {
+            RetainedStyleValueData::from_arc(
+                winner(id, &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap(),
+            )
+        }));
+        println!(
+            "r9 actual retained misc-layout group: appearance, breaks, outline, shape and gap rules ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
