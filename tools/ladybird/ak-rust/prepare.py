@@ -78,6 +78,8 @@ parity = source / "r9-unicode-id-parity"
 name = "r9_ak_probe"
 version = "0.1.0"
 edition = "2024"
+[features]
+font-cascade-probe = []
 [dependencies]
 ak = {{ path = "../AK/Rust" }}
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
@@ -738,6 +740,9 @@ jetstream = native.parent.parent / "vendor/jetstream/components"
 name = "r9_ak_textcodec"
 version = "0.1.0"
 edition = "2024"
+[features]
+default = ["font-cascade-probe"]
+font-cascade-probe = []
 [lib]
 crate-type = ["staticlib"]
 [dependencies]

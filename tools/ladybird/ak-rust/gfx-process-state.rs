@@ -90,6 +90,9 @@ pub unsafe extern "C" fn ladybird_gfx_process_keep_recent_font(
     state.next = (index + 1) % state.fonts.len();
     old.0
 }
+// Only the mixed native fontsrv regression drains this ring explicitly;
+// stdak owns the shared process state but never runs the font cascade probe.
+#[cfg(feature = "font-cascade-probe")]
 pub(crate) fn release_recent_fonts() {
     let fonts = {
         let mut state = RECENT.lock().unwrap();
@@ -123,6 +126,7 @@ pub extern "C" fn ladybird_gfx_process_install_font_database(database: *const c_
             .is_ok()
     );
 }
+#[cfg(feature = "font-cascade-probe")]
 pub(crate) fn clear_font_observer() {
     *OBSERVER.lock().unwrap() = None;
 }
