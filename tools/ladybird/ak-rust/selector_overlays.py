@@ -13,6 +13,7 @@ import tempfile
 from cascade_overlays import DIGESTS as CASCADE_DIGESTS, ROOT as CASCADE_ROOT, select as select_cascade
 from pathlib import Path
 from sizing_overlays import DIGESTS as SIZING_DIGESTS, ROOT as SIZING_ROOT, select as select_sizing
+from inherited_overlays import DIGESTS as INHERITED_DIGESTS, ROOT as INHERITED_ROOT, select as select_inherited
 
 ROOT = Path("Libraries/LibWeb/Rust/src/css/style")
 DIGESTS = {
@@ -79,7 +80,8 @@ pub(crate) mod component_matching;
     result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena,css_pixels};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
     result.update(select_cascade(source))
     result.update(select_sizing(source))
-    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
+    result.update(select_inherited(source))
+    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\npub(crate) mod inherited;\npub(crate) mod inherited_host;\n"
     return result
 
 def stage(source, destination):
@@ -115,6 +117,10 @@ def self_test(source):
             path = root / SIZING_ROOT / name
             path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / SIZING_ROOT / name, path)
+        for name in INHERITED_DIGESTS:
+            path = root / INHERITED_ROOT / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / INHERITED_ROOT / name, path)
         out = root / "closure"
         stage(root, out)
         verify(root, out)
@@ -153,6 +159,33 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated sizing group closure accepted")
         stage(root, out)
+        generated = out / "inherited.rs"
+        generated.write_bytes(generated.read_bytes() + b"\n")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated inherited closure accepted")
+        stage(root, out)
+        (out / "inherited_host.rs").write_bytes(b"tamper")
+        try:
+            verify(root, out)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified generated inherited host accepted")
+        stage(root, out)
+        inherited_original = root / INHERITED_ROOT / "css/style_compute.rs"
+        original_data = inherited_original.read_bytes()
+        inherited_original.write_bytes(original_data + b"\n")
+        try:
+            select(root)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("modified upstream inherited source accepted")
+        inherited_original.write_bytes(original_data)
         sizing_original = root / SIZING_ROOT / "computed_values.rs"
         original_data = sizing_original.read_bytes()
         sizing_original.write_bytes(original_data + b"\n")

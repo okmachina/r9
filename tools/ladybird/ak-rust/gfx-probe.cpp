@@ -26,6 +26,7 @@ extern "C" bool r9_actual_font_unpack();
 extern "C" int r9_css_parse_probe();
 extern "C" int r9_selector_match_probe();
 extern "C" int r9_cascade_match_probe();
+extern "C" int r9_inherited_match_probe();
 extern "C" bool r9_classic_font_client(u32*, size_t);
 extern "C" bool r9_fontsrv_png_check(u8 const*, size_t, u32 const*, size_t);
 extern "C" bool r9_actual_font_raster(u32*, size_t);
@@ -248,6 +249,11 @@ extern "C" int r9_mixed_main(int, char const* const*)
     puts(cascade == 1
         ? "r9 actual retained sizing group: upstream publication, sharing, clone and release ok"
         : "r9 actual retained sizing group: unseeded rejected before parsing");
+    auto inherited = r9_inherited_match_probe();
+    expect(inherited == css, "native inherited computed values fixture entropy and result");
+    puts(inherited == 1
+        ? "r9 actual inherited computed values: ancestor values, overrides, keywords and non-inherited initials down parsed DOM ok"
+        : "r9 actual inherited computed values: unseeded rejected before parsing");
     if (cascade == 0) {
         puts("r9 actual CSS cascade paint: unseeded rejected before parsing");
         puts("r9 actual CSS layout primitives: unseeded rejected before parsing");

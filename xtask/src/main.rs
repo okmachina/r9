@@ -2365,6 +2365,17 @@ impl SmokeStep {
             Some("actual native retained alignment style group guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual inherited computed values: ancestor values, overrides, keywords and non-inherited initials down parsed DOM ok"
+                } else {
+                    "r9 actual inherited computed values: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native inherited computed values guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual SkSurface/SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )

@@ -331,15 +331,90 @@ pub(crate) fn run_selector_fixture() {
     assert!(parser.finish().0 > 8);
 }
 
+fn node_by_id(dom: &Dom, id: &str) -> usize {
+    dom.nodes
+        .iter()
+        .enumerate()
+        .find_map(|(node, _)| {
+            let (_, attrs) = html_parts(dom, node)?;
+            attrs
+                .iter()
+                .any(|a| unqualified(a, "id") && a.value.iter().copied().eq(id.encode_utf16()))
+                .then_some(node)
+        })
+        .unwrap()
+}
+
+// The real cascade winner for one element and longhand, from real parsed
+// declarations matched by the genuine selector evaluator and decided by
+// the original pinned longhand winner/rollback implementation. Finite
+// fixture placement (origin/layer ranks) comes from the caller, as in the
+// cascade fixture; no retained rule store is synthesized.
+fn cascade_winner(
+    dom: &Dom,
+    node: usize,
+    sources: &[(&str, crate::css::cascaded_properties::CascadeOrigin, u64)],
+    property: u16,
+) -> Option<libweb_css_parser::css::style_value_arc::StyleValueArc> {
+    use crate::css::style::{
+        cascade::{CascadePriority, ElementAttachment, PriorityInputs},
+        pipeline::restricted_longhand::choose,
+    };
+
+    let sheets: Vec<_> = sources
+        .iter()
+        .map(|(css, _, _)| {
+            parse_shared_stylesheet(
+                TokenizerInput::Latin1(css.as_bytes()),
+                Some(&ParseContext::default()),
+            )
+        })
+        .collect();
+    let mut blocks = Vec::new();
+    let mut values = Vec::new();
+    for (sheet_rank, (sheet, &(_, origin, layer_rank))) in sheets.iter().zip(sources).enumerate() {
+        for (rule_rank, &root) in sheet.roots.as_slice().iter().enumerate() {
+            let ParsedRulePayload::Style { selectors: Some(selectors), declaration_block } =
+                &sheet.rules.as_slice()[root as usize].payload
+            else {
+                panic!("unsupported rule")
+            };
+            let list = sheet.selectors.list(selectors.0);
+            let spec = list
+                .iter()
+                .filter_map(|selector| match match_node(dom, node, selector) {
+                    Ok(true) => Some(selector.specificity()),
+                    Ok(false) => None,
+                    Err(_) => panic!("unsupported selector"),
+                })
+                .max();
+            let Some(specificity) = spec else { continue };
+            let declarations = declaration_block.properties();
+            let priorities = [false, true].map(|important| {
+                CascadePriority::new(PriorityInputs {
+                    origin,
+                    important,
+                    context_depth: 0,
+                    element_attachment: ElementAttachment::Rule,
+                    layer_rank,
+                    specificity,
+                    scope_proximity: 0,
+                    sheet_rank: sheet_rank as u64,
+                    rule_rank: rule_rank as u64,
+                })
+            });
+            blocks.push((declarations.entries(), priorities));
+            values.push(declarations.values());
+        }
+    }
+    choose(&blocks, property).map(|(block, index)| values[block][index].clone())
+}
+
 // Finite fixture placement comes from this harness, not from parsed @layer or
 // a full retained rule store. Only real parsed declarations and matched DOM
 // selectors enter the exact upstream longhand winner/rollback function.
 pub(crate) fn run_cascade_fixture() {
     use crate::css::cascaded_properties::CascadeOrigin::{self, *};
-    use crate::css::style::{
-        cascade::{CascadePriority, ElementAttachment, PriorityInputs},
-        pipeline::restricted_longhand::choose,
-    };
     use libweb_css_parser::css::{
         property_metadata::property_id_from_name,
         style_compute::{FfiFontMetrics, FfiLengthResolutionContext, absolutize_length},
@@ -349,69 +424,10 @@ pub(crate) fn run_cascade_fixture() {
         r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
     ]);
     let dom = &parser.dom;
-    let node_for = |id: &str| {
-        dom.nodes
-            .iter()
-            .enumerate()
-            .find_map(|(node, _)| {
-                let (_, attrs) = html_parts(dom, node)?;
-                attrs
-                    .iter()
-                    .any(|a| unqualified(a, "id") && a.value.iter().copied().eq(id.encode_utf16()))
-                    .then_some(node)
-            })
-            .unwrap()
-    };
+    let node_for = |id: &str| node_by_id(dom, id);
     let width = property_id_from_name(b"width").unwrap();
-    let context = ParseContext::default();
     let winner = |id: &str, sources: &[(&str, CascadeOrigin, u64)], property: u16| {
-        let node = node_for(id);
-        let sheets: Vec<_> = sources
-            .iter()
-            .map(|(css, _, _)| {
-                parse_shared_stylesheet(TokenizerInput::Latin1(css.as_bytes()), Some(&context))
-            })
-            .collect();
-        let mut blocks = Vec::new();
-        let mut values = Vec::new();
-        for (sheet_rank, (sheet, &(_, origin, layer_rank))) in
-            sheets.iter().zip(sources).enumerate()
-        {
-            for (rule_rank, &root) in sheet.roots.as_slice().iter().enumerate() {
-                let ParsedRulePayload::Style { selectors: Some(selectors), declaration_block } =
-                    &sheet.rules.as_slice()[root as usize].payload
-                else {
-                    panic!("unsupported rule")
-                };
-                let list = sheet.selectors.list(selectors.0);
-                let spec = list
-                    .iter()
-                    .filter_map(|selector| match match_node(dom, node, selector) {
-                        Ok(true) => Some(selector.specificity()),
-                        Ok(false) => None,
-                        Err(_) => panic!("unsupported selector"),
-                    })
-                    .max();
-                let Some(specificity) = spec else { continue };
-                let declarations = declaration_block.properties();
-                let priorities = [false, true].map(|important| {
-                    CascadePriority::new(PriorityInputs {
-                        origin,
-                        important,
-                        context_depth: 0,
-                        element_attachment: ElementAttachment::Rule,
-                        layer_rank,
-                        specificity,
-                        scope_proximity: 0,
-                        sheet_rank: sheet_rank as u64,
-                        rule_rank: rule_rank as u64,
-                    })
-                });
-                blocks.push((declarations.entries(), priorities));
-                values.push(declarations.values());
-            }
-        }
-        choose(&blocks, property).map(|(block, index)| values[block][index].clone())
+        cascade_winner(dom, node_for(id), sources, property)
     };
     let compute_with = |id: &str,
                         sources: &[(&str, CascadeOrigin, u64)],
@@ -1628,6 +1644,263 @@ pub(crate) fn run_cascade_fixture() {
         println!(
             "r9 actual layout box generation: cascaded display, principal kinds and insertion facts ok"
         );
+    }
+    assert!(parser.finish().0 > 4);
+}
+
+// Inherited computed values down the real parsed DOM (#366). Cascade
+// winners come from the genuine selector evaluator + longhand winner
+// algorithm above; every inherit/initial/unset decision is the original
+// pinned `longhand_decision` over the pinned inherited-property range,
+// every initial value is the pinned parser's parsed initial handle, and
+// font-size computation is the original pinned `compute_font_size`. This
+// fixture only walks the parsed tree parent-before-child and supplies each
+// element's parent computed values, as the upstream drive's snapshot read
+// does. No StyleGroups, layout tree or rendered page is claimed.
+pub(crate) fn run_inherited_fixture() {
+    use crate::css::cascaded_properties::CascadeOrigin::Author;
+    use crate::css::inherited_host::{Source, computed_font_size_px, is_font_size, resolve};
+    use libweb_css_parser::css::color_resolution::{EMPTY_INPUT, Rgba, to_color};
+    use libweb_css_parser::css::css_enums::keyword_from_ascii_case_insensitive;
+    use libweb_css_parser::css::property_metadata::{
+        property_id_from_name, property_initial_value, property_is_inherited,
+    };
+    use libweb_css_parser::css::style_compute::px_length_unit;
+    use libweb_css_parser::css::style_value::{RetainedStyleValueData, StyleValueData};
+    use std::collections::HashMap;
+
+    // The pinned metadata itself: which of these longhands inherit, and
+    // what their initial values are.
+    let property = |name: &[u8]| property_id_from_name(name).unwrap();
+    let (color, font_size, visibility, direction, writing_mode, width, margin_left) = (
+        property(b"color"),
+        property(b"font-size"),
+        property(b"visibility"),
+        property(b"direction"),
+        property(b"writing-mode"),
+        property(b"width"),
+        property(b"margin-left"),
+    );
+    for (id, inherited, initial) in [
+        (color, true, "canvastext"),
+        (font_size, true, "medium"),
+        (visibility, true, "visible"),
+        (direction, true, "ltr"),
+        (writing_mode, true, "horizontal-tb"),
+        (width, false, "auto"),
+        (margin_left, false, "0"),
+        (property(b"background-color"), false, "transparent"),
+    ] {
+        assert_eq!(property_is_inherited(id), inherited);
+        assert_eq!(property_initial_value(id), initial);
+    }
+    let properties = [color, font_size, visibility, direction, writing_mode, width, margin_left];
+
+    let parser = parse(&[
+        r#"<!doctype html><section id="outer"><div id="mid"><p id="leaf">x</p><p id="override">y</p></div><div id="branch"><span id="twig">z</span></div></section><aside id="plain"><span id="plain-child">w</span></aside><div id="kw"><span id="kw-inherit"></span><span id="kw-initial"></span><span id="kw-unset"></span></div>"#,
+    ]);
+    let dom = &parser.dom;
+    assert!(dom.nodes.iter().all(|node| {
+        !matches!(
+            node.kind,
+            Kind::Element {
+                namespace_: RustFfiHtmlNamespace::MathMl
+                    | RustFfiHtmlNamespace::Svg
+                    | RustFfiHtmlNamespace::Other,
+                ..
+            } | Kind::ShadowRoot { .. }
+                | Kind::DocumentFragment
+        )
+    }));
+    let css = "#outer {color:#123456; font-size:20px; visibility:hidden; direction:rtl; \
+               writing-mode:vertical-rl; width:44px; margin-left:7px} \
+               #mid {font-size:150%; width:inherit} \
+               #override {color:#fcba03; font-size:0.5em; visibility:visible; \
+               width:inherit; margin-left:unset} \
+               #branch {color:unset; font-size:larger; direction:initial; visibility:inherit} \
+               #plain {color:currentColor} \
+               #kw {color:#25804b; width:33px; font-size:10px} \
+               #kw-inherit {color:inherit; width:inherit; font-size:inherit} \
+               #kw-initial {color:initial; width:initial; font-size:initial} \
+               #kw-unset {color:unset; width:unset; font-size:unset}";
+    let sources = [(css, Author, 0)];
+
+    // Computed values per element, filled parent-before-child over the
+    // actual parsed tree. The root element has no parent computed style,
+    // so inherited properties there take their initial values.
+    let mut computed: HashMap<(usize, u16), (Source, RetainedStyleValueData)> = HashMap::new();
+    let root = dom
+        .node(dom.document)
+        .children
+        .iter()
+        .copied()
+        .find(|&node| html_parts(dom, node).is_some())
+        .expect("parsed root element");
+    let mut stack = vec![(root, None::<usize>)];
+    while let Some((node, parent)) = stack.pop() {
+        // The parent's computed font-size is the inheritance basis; at the
+        // root the initial size (medium at the 16px default) is.
+        let parent_font_px =
+            parent.map_or(16.0, |parent| match computed[&(parent, font_size)].1.data() {
+                StyleValueData::Length { value, unit } => {
+                    assert_eq!(*unit, px_length_unit());
+                    *value
+                }
+                _ => panic!("computed font-size is a pixel length"),
+            });
+        for &id in &properties {
+            let winner =
+                cascade_winner(dom, node, &sources, id).map(RetainedStyleValueData::from_arc);
+            let parent_value = parent.map(|parent| &computed[&(parent, id)].1);
+            let (source, value) = resolve(winner.as_ref(), id, parent_value)
+                .expect("fixture cascaded values are resolved");
+            let value = if is_font_size(id) {
+                // Descendants inherit the computed pixel size, not the
+                // specified percentage/keyword/em that produced it.
+                let px = computed_font_size_px(value.data(), parent_font_px, 16.0)
+                    .expect("fixture font-size computes");
+                RetainedStyleValueData::from_owned(StyleValueData::Length {
+                    value: px,
+                    unit: px_length_unit(),
+                })
+            } else {
+                value.clone_retained()
+            };
+            computed.insert((node, id), (source, value));
+        }
+        for &child in dom.node(node).children.iter().rev() {
+            if html_parts(dom, child).is_some() {
+                stack.push((child, Some(node)));
+            }
+        }
+    }
+
+    let get = |id: &str, property: u16| &computed[&(node_by_id(dom, id), property)];
+    let source_of = |id: &str, property: u16| get(id, property).0;
+    let rgba_of = |id: &str| to_color(get(id, color).1.data(), &EMPTY_INPUT);
+    let keyword_of = |id: &str, property: u16| match get(id, property).1.data() {
+        StyleValueData::Keyword { keyword } => *keyword,
+        _ => panic!("computed keyword for {id}"),
+    };
+    let keyword = |name: &str| {
+        keyword_from_ascii_case_insensitive(&name.encode_utf16().collect::<Vec<_>>())
+            .expect("known CSS keyword")
+    };
+    let font_px_of = |id: &str| match get(id, font_size).1.data() {
+        StyleValueData::Length { value, .. } => *value,
+        _ => panic!("computed font-size length for {id}"),
+    };
+    let length_px_of = |id: &str, property: u16| match get(id, property).1.data() {
+        StyleValueData::Length { value, unit } => {
+            assert_eq!(*unit, px_length_unit(), "{id}");
+            *value
+        }
+        _ => panic!("computed length for {id}"),
+    };
+
+    // Ancestor-declared inherited values reach nested descendants, sharing
+    // the ancestor's retained value rather than copying it.
+    assert_eq!(source_of("outer", color), Source::Cascaded);
+    assert_eq!(rgba_of("outer"), Some(Rgba { r: 18, g: 52, b: 86, a: 255 }));
+    for id in ["mid", "leaf", "branch", "twig"] {
+        assert_eq!(source_of(id, color), Source::Inherited, "{id}");
+        assert_eq!(rgba_of(id), Some(Rgba { r: 18, g: 52, b: 86, a: 255 }), "{id}");
+        assert_eq!(get(id, color).1.pointer(), get("outer", color).1.pointer(), "{id}");
+    }
+    assert_eq!(font_px_of("outer"), 20.0);
+    assert_eq!(source_of("mid", font_size), Source::Cascaded);
+    assert_eq!(font_px_of("mid"), 30.0); // 150% of the inherited 20px
+    assert_eq!(source_of("leaf", font_size), Source::Inherited);
+    assert_eq!(font_px_of("leaf"), 30.0);
+    assert_eq!(font_px_of("branch"), 24.0); // larger: 20px * 6/5
+    assert_eq!(source_of("twig", font_size), Source::Inherited);
+    assert_eq!(font_px_of("twig"), 24.0);
+    for id in ["mid", "leaf", "branch", "twig"] {
+        assert_eq!(keyword_of(id, visibility), keyword("hidden"), "{id}");
+        assert_eq!(keyword_of(id, writing_mode), keyword("vertical-rl"), "{id}");
+    }
+    assert_eq!(keyword_of("leaf", direction), keyword("rtl"));
+    // direction:initial on the branch overrides the inherited rtl, and
+    // the twig then inherits the branch's computed ltr.
+    assert_eq!(source_of("branch", direction), Source::Initial);
+    assert_eq!(keyword_of("branch", direction), keyword("ltr"));
+    assert_eq!(source_of("twig", direction), Source::Inherited);
+    assert_eq!(keyword_of("twig", direction), keyword("ltr"));
+
+    // A descendant winner overrides the inherited value.
+    assert_eq!(source_of("override", color), Source::Cascaded);
+    assert_eq!(rgba_of("override"), Some(Rgba { r: 252, g: 186, b: 3, a: 255 }));
+    assert_eq!(font_px_of("override"), 15.0); // 0.5em of the inherited 30px
+    assert_eq!(keyword_of("override", visibility), keyword("visible"));
+    assert_eq!(keyword_of("override", direction), keyword("rtl"));
+
+    // Non-inherited properties do not leak: width/margin-left set on the
+    // ancestor are initial on descendants without a winner, while an
+    // explicit `inherit` still takes the parent's computed value and
+    // `unset` on a non-inherited property is its initial value.
+    assert_eq!(length_px_of("outer", width), 44.0);
+    assert_eq!(source_of("mid", width), Source::Inherited);
+    assert_eq!(length_px_of("mid", width), 44.0);
+    assert_eq!(source_of("leaf", width), Source::Initial);
+    assert_eq!(keyword_of("leaf", width), keyword("auto"));
+    assert_eq!(source_of("override", width), Source::Inherited);
+    assert_eq!(length_px_of("override", width), 44.0);
+    assert_eq!(length_px_of("outer", margin_left), 7.0);
+    for id in ["mid", "leaf", "override", "twig"] {
+        assert_eq!(source_of(id, margin_left), Source::Initial, "{id}");
+        // The initial margin is the parsed `0` from the pinned metadata.
+        assert!(
+            matches!(get(id, margin_left).1.data(), StyleValueData::Length { value, .. } if *value == 0.0),
+            "{id}"
+        );
+    }
+
+    // inherit/initial/unset keywords, per the pinned decision.
+    assert_eq!(rgba_of("kw-inherit"), Some(Rgba { r: 37, g: 128, b: 75, a: 255 }));
+    assert_eq!(length_px_of("kw-inherit", width), 33.0);
+    assert_eq!(font_px_of("kw-inherit"), 10.0);
+    assert_eq!(source_of("kw-initial", color), Source::Initial);
+    assert_eq!(keyword_of("kw-initial", color), keyword("canvastext"));
+    assert_eq!(keyword_of("kw-initial", width), keyword("auto"));
+    assert_eq!(font_px_of("kw-initial"), 16.0); // initial medium at the default
+    assert_eq!(source_of("kw-unset", color), Source::Inherited);
+    assert_eq!(rgba_of("kw-unset"), Some(Rgba { r: 37, g: 128, b: 75, a: 255 }));
+    assert_eq!(source_of("kw-unset", width), Source::Initial);
+    assert_eq!(keyword_of("kw-unset", width), keyword("auto"));
+    assert_eq!(source_of("kw-unset", font_size), Source::Inherited);
+    assert_eq!(font_px_of("kw-unset"), 10.0);
+
+    // color:currentColor resolves to the inherited color; with no
+    // ancestor declaration that is the initial canvastext, and the child
+    // inherits that computed value.
+    assert_eq!(source_of("plain", color), Source::Inherited);
+    assert_eq!(keyword_of("plain", color), keyword("canvastext"));
+    assert_eq!(keyword_of("plain-child", color), keyword("canvastext"));
+    assert_eq!(font_px_of("plain-child"), 16.0);
+    assert_eq!(keyword_of("plain-child", visibility), keyword("visible"));
+    assert_eq!(keyword_of("plain-child", direction), keyword("ltr"));
+    assert_eq!(keyword_of("plain-child", writing_mode), keyword("horizontal-tb"));
+
+    // Unresolved and font-dependent inputs fail closed: a var() winner is
+    // refused by the resolver, and font-sizes needing a container, a real
+    // font metric or the root size do not compute in this profile, while
+    // a calc() against the inherited size does.
+    let leaf = node_by_id(dom, "leaf");
+    let unresolved = cascade_winner(dom, leaf, &[("#leaf {color:var(--brand)}", Author, 0)], color)
+        .map(RetainedStyleValueData::from_arc)
+        .expect("parsed var() winner");
+    assert!(matches!(unresolved.data(), StyleValueData::Unresolved { .. }));
+    assert!(resolve(Some(&unresolved), color, Some(&get("mid", color).1)).is_none());
+    for (css, expected) in [
+        ("#leaf {font-size:calc(50% + 2px)}", Some(17.0)),
+        ("#leaf {font-size:calc(10cqw + 2px)}", None),
+        ("#leaf {font-size:2ex}", None),
+        ("#leaf {font-size:2rem}", None),
+        ("#leaf {font-size:10vw}", None),
+    ] {
+        let winner = cascade_winner(dom, leaf, &[(css, Author, 0)], font_size)
+            .expect("parsed font-size winner");
+        assert_eq!(computed_font_size_px(&winner, 30.0, 16.0), expected, "{css}");
     }
     assert!(parser.finish().0 > 4);
 }

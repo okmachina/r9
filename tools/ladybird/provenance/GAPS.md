@@ -1828,3 +1828,40 @@ This is the upstream baseline fallback, not actual baseline layout; cross
 property computation and full group-set/materializer/layout remain separate.
 The trailing slots are allocated, not populated by the complete materializer.
 No new IPC or rendered webpage; existing actual guest screenshots required.
+
+### Inherited computed values down the parsed DOM (#366)
+
+Audit: the full style computation drive in the pinned
+`Libraries/LibWeb/Rust/src/css/style_compute.rs` (cascade store, highlight
+pseudo-elements, logical-alias pairing, zoom, absolutization) is not
+separable, but the decision it calls for every longhand is:
+`longhand_decision` (no winner + inherited property, `inherit`, `unset`,
+and `currentColor` on `color`) plus `value_is_initial_or_unset`, and
+`compute_font_size` with its absolute/relative-size helpers. Those exact
+ranges are digest-staged unchanged (same pinned file and digest the layout
+overlay stages `display_of` from; only visibility and crate paths adapted).
+The inherited-property range (`property_is_inherited`) and parsed initial
+values (`initial_value_handle`, `property_initial_value`) come from the
+already-linked pinned parser crate, not a copy. Translate-vs-vendor: the
+upstream originals are already Rust, so they are staged as-is; the only new
+code is the restricted host adapter and fixture, mirroring how the cascade
+host supplies rule blocks to the original winner algorithm.
+
+The native guest fixture walks the real parsed DOM parent-before-child,
+feeding real cascade winners (genuine selector matching + longhand
+winner/rollback) and each parent's computed values into that decision.
+It asserts ancestor color/font-size/visibility/direction/writing-mode
+reaching nested descendants (sharing the ancestor's retained color value),
+descendant winners overriding, `inherit`/`initial`/`unset` per property
+kind, `color:currentColor` taking the inherited color, font-size
+percentage/`em`/`larger`/`calc()` computing against the inherited size
+before descendants inherit the pixel result, and non-inherited
+width/margin-left staying initial on descendants (explicit `inherit`
+excepted). Unresolved `var()` winners are refused, and font-sizes needing
+a container, a real font metric (ex/ch/lh), the root size or the viewport
+fail closed rather than being approximated; the 16px default behind
+absolute-size keywords/`medium` is an explicit fixture input, not a
+selected font. No full StyleGroups/NodeData, logical-alias inheritance,
+custom-property substitution, zoom, layout or rendered page is claimed;
+existing guest screenshots remain required and no new visual output is
+asserted. No new IPC.
