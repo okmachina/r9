@@ -1998,3 +1998,26 @@ materialization, view-transition class/touch-action runtime, SVG layout
 or painting, animation, actual scroll/input behavior, and a rendered page
 remain outside scope. No new IPC or visual output; existing real guest PNG
 artifacts remain mandatory.
+
+
+### Native retained inherited SVG and text groups (#387)
+
+The pinned original InheritedSVGValues and InheritedTextValues, their
+nested paint, dash, shadow and text types, initial constructors, layout
+comparison and retained ownership run in the native guest. The original
+specialized group-compound lowering and helpers are extracted by exact
+digest-pinned ranges, with the original generic descriptor field
+mappings projected to the typed fixture. Parsed cascade winners exercise
+URL paint with currentColor fallback, absolute paint, marker handles,
+numeric/length/percentage dashes, one- and two-keyword paint order,
+resolved opacity, text shadows and color, text edge/underline/indent,
+font-size-relative spacing, autospace, numeric and length tab-size.
+The restricted fixture accepts explicit font size, not invented glyph
+metrics: it rejects spacing requiring unprovided metrics or missing
+length context. The native fixture checks 18/22 trailing slots, all
+eight exact handle offsets, default/parent sharing, unequal layout
+inputs, paint-only comparison, deep cloning and final retained release.
+Font selection, general cascade normalization, full StyleGroups and
+trailing-value assembly, formatting/SVG painting and page rendering
+are not implemented by this fixture. No new IPC or visual surface;
+existing actual native guest screenshot artifacts remain mandatory.

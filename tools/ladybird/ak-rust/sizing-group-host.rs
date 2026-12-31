@@ -2193,3 +2193,389 @@ pub(crate) fn verify_svg_interaction_publication(
         "r9 SVG reset and interaction native trailing slots: svg={SVG_RESET_VALUE_COUNT} interaction={MISC_INTERACTION_VALUE_COUNT}"
     );
 }
+
+const INHERITED_SVG_VALUE_COUNT: usize = count_group_slots(group_index::INHERITED_SVG);
+const INHERITED_TEXT_VALUE_COUNT: usize = count_group_slots(group_index::INHERITED_TEXT);
+
+pub(crate) fn verify_inherited_svg_text_publication(
+    svg: [(u16, RetainedStyleValueData); 21],
+    svg_alt: [(u16, RetainedStyleValueData); 21],
+    text: [(u16, RetainedStyleValueData); 27],
+    text_alt: [(u16, RetainedStyleValueData); 27],
+    unsupported_spacing: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT,
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+        style_compute::{FfiFontMetrics, FfiLengthResolutionContext},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the owner keeps its registered typed payload alive.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::INHERITED_SVG;
+    assert_eq!(INHERITED_SVG_VALUE_COUNT, 18);
+    for (property, _) in &svg {
+        assert!(property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert_eq!(
+            trailing_slot(g, *property),
+            !INHERITED_SVG_HANDLE_OFFSETS
+                .iter()
+                .any(|(id, _, _)| id == property)
+        );
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, InheritedSVGValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, InheritedSVGValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut svg = svg;
+    let witness = StyleValueArc::new(svg[2].1.data().clone());
+    svg[2].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = InheritedSVGValues::initial();
+    fill_inherited_svg_fixture(&FixtureLonghands(&svg), &EMPTY_INPUT, &mut built);
+    let mut alt = InheritedSVGValues::initial();
+    fill_inherited_svg_fixture(&FixtureLonghands(&svg_alt), &EMPTY_INPUT, &mut alt);
+    assert_eq!(alt.fill.kind, SVG_PAINT_NONE);
+    assert_eq!(
+        alt.paint_order,
+        [
+            enums::paint_order::STROKE,
+            enums::paint_order::FILL,
+            enums::paint_order::MARKERS
+        ]
+    );
+    assert_eq!(alt.paint_order_serialization_length, 1);
+    assert!(alt.stroke_dasharray.as_slice().is_empty());
+    assert!(!alt.has_dominant_baseline);
+    assert!(!built.layout_inputs_equal(&alt));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(
+        borrow(&owned).group_values().len(),
+        INHERITED_SVG_VALUE_COUNT
+    );
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<InheritedSVGValues>()
+            .stroke_dasharray
+            .pointer,
+        borrow(&shared)
+            .values::<InheritedSVGValues>()
+            .stroke_dasharray
+            .pointer
+    );
+    drop(shared);
+    let actual = borrow(&copy).values::<InheritedSVGValues>();
+    let base = std::ptr::from_ref(actual) as usize;
+    for (idx, field) in [
+        (2, &actual.marker_start),
+        (3, &actual.marker_mid),
+        (4, &actual.marker_end),
+    ] {
+        let (_, group, offset) = INHERITED_SVG_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| *id == svg[idx].0)
+            .unwrap();
+        assert_eq!(*group, g);
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+        assert!(field.data() == Some(svg[idx].1.data()));
+    }
+    assert_eq!(actual.fill.kind, SVG_PAINT_URL);
+    assert!(
+        actual.fill.has_color
+            && actual.fill.color == StyleColor::CURRENT_COLOR
+            && actual.fill.url.data().is_some()
+    );
+    assert_eq!(actual.stroke.kind, SVG_PAINT_COLOR);
+    assert_eq!(actual.stroke.color.resolve(0), 0xff12_3456);
+    assert_eq!(actual.fill_opacity, 0.25);
+    assert_eq!(actual.stroke_opacity, 0.75);
+    assert_eq!(actual.stroke_miterlimit, 5.0);
+    assert_eq!(
+        actual.paint_order,
+        [
+            enums::paint_order::MARKERS,
+            enums::paint_order::STROKE,
+            enums::paint_order::FILL
+        ]
+    );
+    assert_eq!(actual.paint_order_serialization_length, 2);
+    assert!(!actual.paint_order_is_normal);
+    assert!(actual.has_dominant_baseline);
+    let dashes = actual.stroke_dasharray.as_slice();
+    assert_eq!(dashes.len(), 3);
+    assert!(dashes[0].is_number && dashes[0].number == 2.0);
+    assert!(matches!(
+        dashes[1].value.data(),
+        Some(StyleValueData::Length { value: 3.0, .. })
+    ));
+    assert!(matches!(
+        dashes[2].value.data(),
+        Some(StyleValueData::Percentage { value: 25.0 })
+    ));
+    assert!(matches!(
+        actual.stroke_dashoffset.data(),
+        Some(StyleValueData::Length { value: 4.0, .. })
+    ));
+    assert!(matches!(
+        actual.stroke_width.data(),
+        Some(StyleValueData::Percentage { value: 15.0 })
+    ));
+    drop(svg);
+    drop(svg_alt);
+    drop(alt);
+    assert!(actual.marker_start.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::INHERITED_TEXT;
+    assert_eq!(INHERITED_TEXT_VALUE_COUNT, 22);
+    for (property, _) in &text {
+        assert!(property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert_eq!(
+            trailing_slot(g, *property),
+            !INHERITED_TEXT_HANDLE_OFFSETS
+                .iter()
+                .any(|(id, _, _)| id == property)
+        );
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, InheritedTextValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, InheritedTextValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    // Trusted font-size input only. No ascent/glyph metrics used by these properties.
+    let metrics = FfiFontMetrics::new(20.0, [0.0; 3], 0.0);
+    let length =
+        FfiLengthResolutionContext::new((800.0, 600.0), (metrics, false), (metrics, true), true);
+    let mut text = text;
+    let text_witness = StyleValueArc::new(text[13].1.data().clone());
+    text[13].1 = RetainedStyleValueData::from_arc(text_witness.clone());
+    let color = to_color(text[1].1.data(), &EMPTY_INPUT).unwrap();
+    let input = ColorResolutionInput {
+        current_color: Some(color),
+        current_color_value: Some(text[1].1.data()),
+        length: Some(&length),
+        ..EMPTY_INPUT
+    };
+    // This restricted fixture admits only spacing/underline units that
+    // need no real font metrics beyond font size. Reject unresolved ch,
+    // ex, etc. rather than inventing glyph data. The production builder
+    // above is unchanged; this is the fixture caller's admitted profile.
+    let admits = |values: &FixtureLonghands<'_>, input: &ColorResolutionInput| {
+        input.length.is_some()
+            && [
+                property_id::WORD_SPACING,
+                property_id::LETTER_SPACING,
+                property_id::TEXT_UNDERLINE_OFFSET,
+            ]
+            .into_iter()
+            .all(|p| match values.value(p) {
+                Some(StyleValueData::Keyword { keyword: k }) => {
+                    *k == keyword::NORMAL || *k == keyword::AUTO
+                }
+                Some(StyleValueData::Length { unit, .. }) => {
+                    *unit == super::style_compute::px_length_unit()
+                        || *unit == super::style_compute::em_length_unit()
+                }
+                Some(StyleValueData::Percentage { .. }) => true,
+                _ => false,
+            })
+    };
+    assert!(admits(&FixtureLonghands(&text), &input));
+    assert!(admits(&FixtureLonghands(&text_alt), &input));
+    assert!(!admits(&FixtureLonghands(&text), &EMPTY_INPUT));
+    let mut rejected = text.clone();
+    rejected[24].1 = unsupported_spacing;
+    assert!(!admits(&FixtureLonghands(&rejected), &input));
+    drop(rejected);
+    let mut built = InheritedTextValues::initial();
+    fill_inherited_text_fixture(&FixtureLonghands(&text), &input, &mut built);
+    let mut alt = InheritedTextValues::initial();
+    fill_inherited_text_fixture(&FixtureLonghands(&text_alt), &input, &mut alt);
+    let px = CssPixels::from_integer;
+    assert_eq!(alt.tab_size_length, px(6));
+    assert!(!alt.tab_size_is_number);
+    assert!(alt.text_underline_offset.is_auto);
+    assert_eq!(alt.text_underline_offset.used_value, px(2));
+    assert!(alt.text_shadow.as_slice().is_empty());
+    assert_eq!(alt.word_spacing, px(0));
+    assert_eq!(alt.letter_spacing, px(0));
+    assert_eq!(alt.text_autospace, 0);
+    assert!(!built.layout_inputs_equal(&alt));
+    let mut paint_only = built.clone();
+    paint_only.color = 0xff00_0000;
+    assert!(built != paint_only && built.layout_inputs_equal(&paint_only));
+    drop(paint_only);
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(
+        borrow(&owned).group_values().len(),
+        INHERITED_TEXT_VALUE_COUNT
+    );
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<InheritedTextValues>()
+            .text_shadow
+            .pointer,
+        borrow(&shared)
+            .values::<InheritedTextValues>()
+            .text_shadow
+            .pointer
+    );
+    drop(shared);
+    let actual = borrow(&copy).values::<InheritedTextValues>();
+    let base = std::ptr::from_ref(actual) as usize;
+    for (idx, field) in [
+        (13, &actual.text_emphasis_style),
+        (14, &actual.text_emphasis_position),
+        (22, &actual.block_ellipsis),
+        (23, &actual.word_spacing_style_value),
+        (24, &actual.letter_spacing_style_value),
+    ] {
+        let (_, group, offset) = INHERITED_TEXT_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| *id == text[idx].0)
+            .unwrap();
+        assert_eq!(*group, g);
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+        assert!(field.data() == Some(text[idx].1.data()));
+    }
+    assert_eq!(actual.color, 0xffab_cdef);
+    assert_eq!(actual.webkit_text_fill_color, actual.color);
+    assert!(actual.webkit_text_fill_color_is_current_color);
+    assert_eq!(actual.webkit_text_stroke_width, 2.0);
+    assert_eq!(
+        actual.webkit_text_stroke_color.resolve(actual.color),
+        0xff12_3456
+    );
+    assert_eq!(
+        actual.text_emphasis_color.resolve(actual.color),
+        0xff45_6789
+    );
+    let shadows = actual.text_shadow.as_slice();
+    assert_eq!(shadows.len(), 2);
+    assert_eq!(shadows[0].offset_x, px(1).raw_value());
+    assert_eq!(shadows[0].offset_y, px(2).raw_value());
+    assert_eq!(shadows[0].blur_radius, px(3).raw_value());
+    assert_eq!(shadows[0].color, StyleColor::CURRENT_COLOR);
+    assert_eq!(shadows[1].offset_x, px(-2).raw_value());
+    assert_eq!(shadows[1].color.resolve(actual.color), 0xff34_5678);
+    assert_eq!(actual.word_spacing, px(2));
+    assert_eq!(actual.letter_spacing, px(4));
+    assert_eq!(actual.text_underline_offset.used_value, px(2));
+    assert!(!actual.text_underline_offset.is_auto);
+    assert!(actual.text_indent.each_line && actual.text_indent.hanging);
+    assert!(matches!(
+        actual.text_indent.length_percentage.data(),
+        Some(StyleValueData::Percentage { value: 12.0 })
+    ));
+    assert!(actual.tab_size_is_number);
+    assert_eq!(actual.tab_size_number, 4.0);
+    assert_eq!(
+        actual.text_transform,
+        enums::keyword_to_text_transform(keyword::UPPERCASE).unwrap()
+    );
+    assert_eq!(
+        actual.line_break,
+        enums::keyword_to_line_break(keyword::STRICT).unwrap()
+    );
+    assert_eq!(
+        actual.overflow_wrap,
+        enums::keyword_to_overflow_wrap(keyword::ANYWHERE).unwrap()
+    );
+    assert_eq!(
+        actual.text_box_edge.over,
+        enums::keyword_to_text_box_edge_over(keyword::CAP).unwrap()
+    );
+    assert_eq!(
+        actual.text_box_edge.under,
+        enums::keyword_to_text_box_edge_under(keyword::ALPHABETIC).unwrap()
+    );
+    assert_ne!(actual.text_underline_position.horizontal, 0);
+    assert_ne!(actual.text_underline_position.vertical, 0);
+    assert_eq!(actual.orphans, 3);
+    assert_eq!(actual.widows, 4);
+    assert_eq!(
+        actual.text_autospace,
+        super::computed_value_types::text_autospace::IDEOGRAPH_ALPHA
+            | super::computed_value_types::text_autospace::PUNCTUATION
+    );
+    drop(text);
+    drop(text_alt);
+    drop(alt);
+    assert!(actual.text_emphasis_style.data() == Some(&text_witness));
+    assert!(!StyleValueArc::is_unique(&text_witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&text_witness));
+    println!(
+        "r9 inherited SVG and text native trailing slots: svg={INHERITED_SVG_VALUE_COUNT} text={INHERITED_TEXT_VALUE_COUNT}"
+    );
+}
