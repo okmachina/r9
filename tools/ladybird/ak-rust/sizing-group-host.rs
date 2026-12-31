@@ -285,10 +285,10 @@ pub(crate) fn verify_surround_publication(values: [RetainedStyleValueData; 12]) 
 // BOX only. The original home/mapping/bit-field logic and both original
 // property tables supply all exclusions. No offsets for unadmitted types
 // are fabricated. BOX has no typed sentinel.
-const fn box_trailing_slot(property: u16) -> bool {
+const fn trailing_slot(group: usize, property: u16) -> bool {
     if maps_in_every_flow(property)
         || StyleBitField::of(property).is_some()
-        || home(property) != group_index::BOX
+        || home(property) != group
     {
         return false;
     }
@@ -309,12 +309,12 @@ const fn box_trailing_slot(property: u16) -> bool {
     true
 }
 
-const fn count_box_slots() -> usize {
+const fn count_group_slots(group: usize) -> usize {
     use libweb_css_parser::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID};
     let mut property = FIRST_LONGHAND_PROPERTY_ID;
     let mut count = 0;
     while property <= LAST_LONGHAND_PROPERTY_ID {
-        if box_trailing_slot(property) {
+        if trailing_slot(group, property) {
             count += 1;
         }
         property += 1;
@@ -323,7 +323,11 @@ const fn count_box_slots() -> usize {
     count
 }
 
-const BOX_VALUE_COUNT: usize = count_box_slots();
+const BOX_VALUE_COUNT: usize = count_group_slots(group_index::BOX);
+const ALIGNMENT_VALUE_COUNT: usize = count_group_slots(group_index::ALIGNMENT);
+const fn box_trailing_slot(property: u16) -> bool {
+    trailing_slot(group_index::BOX, property)
+}
 const fn box_value_count() -> usize {
     BOX_VALUE_COUNT
 }
@@ -415,4 +419,100 @@ pub(crate) fn verify_box_publication(
     drop(copy);
     assert!(StyleValueArc::is_unique(&witness));
     println!("r9 box group native trailing slots: {BOX_VALUE_COUNT}");
+}
+
+// Genuine full alignment-group builder, receiving the upstream parsed
+// computed-keyword/length forms and admitted scalar values.
+pub(crate) fn verify_alignment_publication(
+    source_values: [RetainedStyleValueData; 14],
+    factors: [f64; 3],
+    ordering: [i32; 2],
+) {
+    use libweb_css_parser::css::{
+        css_enums::{align_content, align_items, align_self, flex_direction, flex_wrap, justify_content, justify_items, justify_self, keyword, webkit_box_align, webkit_box_orient, webkit_box_pack},
+        css_pixels::CssPixels,
+    };
+    use super::computed_value_types::{OVERFLOW_ALIGNMENT_SAFE, OVERFLOW_ALIGNMENT_UNSAFE};
+    let group = group_index::ALIGNMENT;
+    let px = CssPixels::from_integer;
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        assert_eq!(owned.group, group_index::ALIGNMENT);
+        // SAFETY: owned keeps the payload live and immutable.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let count = |owned: &HeldGroup| refcount_of(owned.as_ptr(), payload_align(group)).load(Ordering::Acquire);
+    let initial = unsafe { HeldGroup::adopt(group, publish_group_payload(group, AlignmentValues::initial())) };
+    assert!(borrow(&initial).values::<AlignmentValues>().column_gap.is_normal());
+    assert_eq!(borrow(&initial).values::<AlignmentValues>().flex_direction, flex_direction::ROW);
+    let make = |input: [&RetainedStyleValueData; 14], parent: GroupShares<'_>| {
+        let [orient, webkit_align, pack, direction, wrap, basis, ac, ai, aself, jc, ji, js, col, row] = input;
+        let [grow, shrink, webkit_flex] = factors;
+        let [order, ordinal] = ordering;
+        rust_build_alignment_group(group, orient, webkit_align, pack, direction, wrap, basis,
+            grow, shrink, webkit_flex, order, ordinal, ac, ai, aself, jc, ji, js, col, row, parent)
+    };
+    let values = source_values.each_ref();
+    assert_eq!(ALIGNMENT_VALUE_COUNT, 19);
+    let defaults = GroupShares { parent: None, default: borrow(&initial) };
+    let mut rejected = values;
+    rejected[3] = RetainedStyleValueData::shared_keyword(keyword::HIDDEN);
+    assert!(make(rejected, defaults).is_null(), "original builder must reject invalid direction");
+    let owned = unsafe { HeldGroup::adopt(group, make(values, defaults)) };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), ALIGNMENT_VALUE_COUNT);
+    assert!(borrow(&owned).group_values().iter().all(|value| value.optional_data().is_none()));
+    let shared = unsafe { HeldGroup::adopt(group, make(values, GroupShares { parent: Some(borrow(&owned)), default: borrow(&initial) })) };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    assert_eq!(count(&owned), 2);
+    drop(owned);
+    let copied = unsafe { HeldGroup::adopt(group, clone_group_payload(group, shared.as_ptr()).cast_const()) };
+    assert_ne!(copied.as_ptr(), shared.as_ptr());
+    assert!(borrow(&copied).equals(borrow(&shared)));
+    drop(shared);
+    // Another genuine builder test for content and exact last-release of a retained gap.
+    let witness = StyleValueArc::new(values[12].data().clone());
+    let gap = RetainedStyleValueData::from_arc(witness.clone());
+    let mut content_inputs = values;
+    content_inputs[5] = RetainedStyleValueData::shared_keyword(keyword::CONTENT);
+    content_inputs[12] = &gap;
+    let retained = unsafe { HeldGroup::adopt(group, make(content_inputs, defaults)) };
+    drop(gap);
+    assert!(borrow(&retained).values::<AlignmentValues>().flex_basis.is_content);
+    assert!(!StyleValueArc::is_unique(&witness));
+    assert_eq!(borrow(&retained).values::<AlignmentValues>().column_gap.to_px(px(400)), px(44));
+    drop(retained);
+    assert!(StyleValueArc::is_unique(&witness));
+    drop(source_values);
+    let actual = borrow(&copied).values::<AlignmentValues>();
+    assert_eq!(actual.webkit_box_orient, webkit_box_orient::VERTICAL);
+    assert_eq!(actual.webkit_box_align, webkit_box_align::START);
+    assert_eq!(actual.webkit_box_pack, webkit_box_pack::END);
+    assert_eq!(actual.flex_direction, flex_direction::COLUMN_REVERSE);
+    assert_eq!(actual.flex_wrap, flex_wrap::WRAP_REVERSE);
+    assert_eq!([actual.flex_grow, actual.flex_shrink, actual.webkit_box_flex], [2.5, 0.5, 1.5]);
+    assert_eq!([actual.order, actual.webkit_box_ordinal_group], [-2, 3]);
+    assert!(!actual.flex_basis.is_content);
+    assert_eq!(actual.flex_basis.size.to_px(px(200)), px(50));
+    assert_eq!(actual.flex_basis.size.to_px(px(400)), px(100));
+    assert_eq!(actual.align_content, align_content::BASELINE);
+    assert!(actual.align_content_is_last_baseline);
+    assert_eq!(actual.align_content_overflow, OVERFLOW_ALIGNMENT_SAFE);
+    assert_eq!(actual.align_items, align_items::CENTER);
+    assert_eq!(actual.align_items_overflow, OVERFLOW_ALIGNMENT_SAFE);
+    assert_eq!(actual.align_self, align_self::SELF_END);
+    assert!(actual.align_self_is_last_baseline);
+    assert_eq!(actual.align_self_overflow, OVERFLOW_ALIGNMENT_SAFE);
+    assert_eq!(actual.justify_content, justify_content::END);
+    assert_eq!(actual.justify_content_overflow, OVERFLOW_ALIGNMENT_UNSAFE);
+    assert_eq!(actual.justify_items, justify_items::CENTER);
+    assert_eq!(actual.justify_items_overflow, OVERFLOW_ALIGNMENT_SAFE);
+    assert_eq!(actual.justify_self, justify_self::END);
+    assert_eq!(actual.justify_self_overflow, OVERFLOW_ALIGNMENT_UNSAFE);
+    assert_eq!(actual.column_gap.to_px(px(200)), px(24));
+    assert_eq!(actual.column_gap.to_px(px(400)), px(44));
+    assert!(actual.row_gap.is_normal());
+    assert_eq!(actual.row_gap.to_px(px(200)), px(0));
+
+    drop(copied);
+    println!("r9 alignment group native trailing slots: {ALIGNMENT_VALUE_COUNT}");
 }

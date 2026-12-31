@@ -1811,3 +1811,20 @@ and flow/zoom with retained input dropped. Inheritance down the DOM (#366)
 and cross-property computed-value resolution remain separate. No complete
 StyleGroups/NodeData/formatting context, IPC change or new visual output.
 Existing real guest screenshots remain required.
+
+### Retained flex and alignment group (#370)
+
+The genuine pinned Rust AlignmentValues, ComputedFlexBasis, ComputedGap,
+initial values, alignment position/baseline/overflow helpers and
+rust_build_alignment_group run through original group allocation and ownership.
+The original group-slot projection accounts for 19 trailing retained slots
+at this pin. The native fixture supplies 19 actual cascade inputs including
+legacy flex fields, numeric flex factors and order, percent basis, normal
+and calculated gaps, safe/unsafe and last-baseline fallback alignment.
+It verifies the original builder returns null for an invalid direction,
+parent sharing, independent clone, retained lazy readback after inputs
+drop at two containing bases, plus content basis and final gap handle release.
+This is the upstream baseline fallback, not actual baseline layout; cross
+property computation and full group-set/materializer/layout remain separate.
+The trailing slots are allocated, not populated by the complete materializer.
+No new IPC or rendered webpage; existing actual guest screenshots required.
