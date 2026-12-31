@@ -1222,6 +1222,85 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Original inherited SVG and text materialization. Font size is an
+    // explicit fixture input; no font selection or layout is being simulated.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r##"#main {fill:url("#paint") currentColor; stroke:#123456; marker-start:url("#start"); marker-mid:none; marker-end:url("#end"); fill-rule:evenodd; clip-rule:nonzero; fill-opacity:.25; stroke-opacity:.75; stroke-linecap:round; stroke-linejoin:bevel; stroke-dasharray:2 3px 25%; stroke-dashoffset:4; stroke-miterlimit:5; stroke-width:15%; color-interpolation:linearRGB; color-interpolation-filters:sRGB; paint-order:markers stroke; text-anchor:middle; dominant-baseline:middle; shape-rendering:crispEdges; -webkit-font-smoothing:antialiased; color:#abcdef; -webkit-text-fill-color:currentColor; -webkit-text-stroke-color:#123456; -webkit-text-stroke-width:2px; text-shadow:1px 2px 3px currentColor,-2px 4px #345678; text-justify:inter-word; -webkit-text-security:disc; text-transform:uppercase; text-wrap-style:balance; text-autospace:ideograph-alpha punctuation; text-decoration-skip-ink:none; text-underline-position:under left; text-emphasis-style:filled dot; text-emphasis-position:under right; text-emphasis-color:#456789; text-box-edge:cap alphabetic; text-underline-offset:10%; text-indent:12% hanging each-line; tab-size:4; line-break:strict; overflow-wrap:anywhere; block-ellipsis:auto; word-spacing:10%; letter-spacing:.2em; orphans:3; widows:4}
+                     #other {paint-order:stroke; fill:none; stroke-dasharray:none; dominant-baseline:auto; tab-size:6px; text-underline-offset:auto; text-shadow:none; letter-spacing:normal; word-spacing:normal; text-box-edge:auto; text-autospace:no-autospace} #layout-a {letter-spacing:2ch}"##;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            let value = winner(id, &[(css, Author, 0)], property)
+                .or_else(|| winner("main", &[(css, Author, 0)], property))
+                .unwrap_or_else(|| {
+                    panic!("missing parsed property {}", String::from_utf8_lossy(name))
+                });
+            (property, RetainedStyleValueData::from_arc(value))
+        };
+        let svg: [&[u8]; 21] = [
+            b"fill",
+            b"stroke",
+            b"marker-start",
+            b"marker-mid",
+            b"marker-end",
+            b"fill-rule",
+            b"clip-rule",
+            b"fill-opacity",
+            b"stroke-opacity",
+            b"stroke-linecap",
+            b"stroke-linejoin",
+            b"stroke-dasharray",
+            b"stroke-dashoffset",
+            b"stroke-miterlimit",
+            b"stroke-width",
+            b"color-interpolation",
+            b"color-interpolation-filters",
+            b"paint-order",
+            b"text-anchor",
+            b"dominant-baseline",
+            b"shape-rendering",
+        ];
+        let text: [&[u8]; 27] = [
+            b"-webkit-font-smoothing",
+            b"color",
+            b"-webkit-text-fill-color",
+            b"-webkit-text-stroke-color",
+            b"-webkit-text-stroke-width",
+            b"text-shadow",
+            b"text-justify",
+            b"-webkit-text-security",
+            b"text-transform",
+            b"text-wrap-style",
+            b"text-autospace",
+            b"text-decoration-skip-ink",
+            b"text-underline-position",
+            b"text-emphasis-style",
+            b"text-emphasis-position",
+            b"text-emphasis-color",
+            b"text-box-edge",
+            b"text-underline-offset",
+            b"text-indent",
+            b"tab-size",
+            b"line-break",
+            b"overflow-wrap",
+            b"block-ellipsis",
+            b"word-spacing",
+            b"letter-spacing",
+            b"orphans",
+            b"widows",
+        ];
+        crate::css::computed_values::verify_inherited_svg_text_publication(
+            svg.map(|name| input("main", name)),
+            svg.map(|name| input("other", name)),
+            text.map(|name| input("main", name)),
+            text.map(|name| input("other", name)),
+            input("layout-a", b"letter-spacing").1,
+        );
+        println!(
+            "r9 actual retained inherited SVG and text groups: original lowering and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
