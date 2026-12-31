@@ -1936,3 +1936,21 @@ Actual counter numbering, generated pseudo-element insertion, anchor
 resolution/placement, full style-group assembly, page layout and painting
 remain outstanding. No new IPC or visual output; existing actual guest
 screenshots remain mandatory.
+
+### Native retained text-reset and mask groups (#383)
+
+The pinned Rust TextResetValues and MaskValues types, initial constructors,
+retained decoration list, clone/equality and shared payload allocation/release
+run natively. The original table_group_builder text-reset lowering (including
+its color helper), complete text-reset publication helper and mask handle
+assignments are staged from digest-pinned source; only the fixture's complete
+longhand lookup and mask publication wrapper are adapted. Actual parsed DOM/CSS
+cascade winners exercise decoration lines, auto/from-font/length thickness,
+lazy currentColor and white-space-trim, plus the canonical mask longhands and
+all 16 original handle offsets. Both groups use the original paint-only
+layout-input equality; changes produce distinct groups without changing layout
+inputs. The fixture asserts exact trailing slots, default and equal sharing,
+deep list cloning, retained source lifetime and final release. This is not
+actual decoration, mask painting, white-space trimming, hit testing, full
+StyleGroups assembly or page layout. No new visual output or IPC; actual
+guest screenshot artifacts remain required.

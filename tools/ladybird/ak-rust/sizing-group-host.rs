@@ -1320,3 +1320,248 @@ pub(crate) fn verify_content_anchor_publication(
         "r9 content/anchor group native trailing slots: content={CONTENT_VALUE_COUNT} anchor={ANCHOR_VALUE_COUNT}"
     );
 }
+
+const TEXT_RESET_VALUE_COUNT: usize = count_group_slots(group_index::TEXT_RESET);
+const MASK_VALUE_COUNT: usize = count_group_slots(group_index::MASK);
+
+pub(crate) fn verify_text_mask_publication(
+    text: [(u16, RetainedStyleValueData); 5],
+    text_font: [(u16, RetainedStyleValueData); 5],
+    text_auto: [(u16, RetainedStyleValueData); 5],
+    mask: [(u16, RetainedStyleValueData); 16],
+) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT,
+        css_enums::{text_decoration_line, text_decoration_style},
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the original owner keeps a registered payload live.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::TEXT_RESET;
+    for (property, _) in &text {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    assert_eq!(TEXT_RESET_VALUE_COUNT, 5);
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, TextResetValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let auto = unsafe {
+        HeldGroup::adopt(
+            g,
+            build_text_reset_fixture(&FixtureLonghands(&text_auto), &EMPTY_INPUT, defaults),
+        )
+    };
+    assert_eq!(auto.as_ptr(), initial.as_ptr());
+    let auto_values = borrow(&auto).values::<TextResetValues>();
+    assert_eq!(
+        auto_values.text_decoration_thickness_kind,
+        text_decoration_thickness_kind::AUTO
+    );
+    assert!(auto_values.text_decoration_thickness.data().is_none());
+    assert!(auto_values.text_decoration_lines.as_slice().is_empty());
+    drop(auto);
+    let font = unsafe {
+        HeldGroup::adopt(
+            g,
+            build_text_reset_fixture(&FixtureLonghands(&text_font), &EMPTY_INPUT, defaults),
+        )
+    };
+    let font_values = borrow(&font).values::<TextResetValues>();
+    assert_eq!(
+        font_values.text_decoration_thickness_kind,
+        text_decoration_thickness_kind::FROM_FONT
+    );
+    assert!(font_values.text_decoration_thickness.data().is_none());
+    assert_eq!(
+        font_values.text_decoration_lines.as_slice(),
+        &[text_decoration_line::OVERLINE]
+    );
+    assert_eq!(
+        font_values.text_decoration_color.resolve(0xff00_0000),
+        0xff12_3456
+    );
+    assert!(font_values.white_space_trim_discard_inner);
+    assert!(!font_values.white_space_trim_discard_before);
+    assert!(!font_values.white_space_trim_discard_after);
+
+    let mut text = text;
+    let thickness = StyleValueArc::new(text[1].1.data().clone());
+    text[1].1 = RetainedStyleValueData::from_arc(thickness.clone());
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            build_text_reset_fixture(&FixtureLonghands(&text), &EMPTY_INPUT, defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), TEXT_RESET_VALUE_COUNT);
+    assert!(borrow(&owned).values::<TextResetValues>() != font_values);
+    assert!(
+        borrow(&owned)
+            .values::<TextResetValues>()
+            .layout_inputs_equal(font_values)
+    );
+    drop(font);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            build_text_reset_fixture(
+                &FixtureLonghands(&text),
+                &EMPTY_INPUT,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<TextResetValues>()
+            .text_decoration_lines
+            .pointer,
+        borrow(&shared)
+            .values::<TextResetValues>()
+            .text_decoration_lines
+            .pointer
+    );
+    drop(shared);
+    drop(text);
+    let actual = borrow(&copy).values::<TextResetValues>();
+    assert_eq!(
+        actual.text_decoration_lines.as_slice(),
+        &[
+            text_decoration_line::UNDERLINE,
+            text_decoration_line::LINE_THROUGH
+        ]
+    );
+    assert_eq!(
+        actual.text_decoration_thickness_kind,
+        text_decoration_thickness_kind::LENGTH_PERCENTAGE
+    );
+    assert!(actual.text_decoration_thickness.data() == Some(&thickness));
+    assert!(
+        matches!(actual.text_decoration_thickness.data(), Some(StyleValueData::Length { value, .. }) if *value == 3.0)
+    );
+    assert_eq!(actual.text_decoration_style, text_decoration_style::WAVY);
+    assert_eq!(actual.text_decoration_color, StyleColor::CURRENT_COLOR);
+    assert_eq!(
+        actual.text_decoration_color.resolve(0xffab_cdef),
+        0xffab_cdef
+    );
+    assert!(actual.white_space_trim_discard_before && actual.white_space_trim_discard_after);
+    assert!(!actual.white_space_trim_discard_inner);
+    assert!(!StyleValueArc::is_unique(&thickness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&thickness));
+
+    let g = group_index::MASK;
+    assert_eq!(MASK_VALUE_COUNT, 0);
+    let mut mask = mask;
+    for (property, _) in &mask {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(
+            !trailing_slot(g, *property),
+            "mask property is a canonical handle"
+        );
+        assert!(
+            MASK_HANDLE_OFFSETS
+                .iter()
+                .any(|(id, group, _)| id == property && *group == g)
+        );
+    }
+    let initial = unsafe { HeldGroup::adopt(g, publish_group_payload(g, MaskValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let equal = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, MaskValues::initial(), defaults),
+        )
+    };
+    assert_eq!(equal.as_ptr(), initial.as_ptr());
+    drop(equal);
+    let witness = StyleValueArc::new(mask[0].1.data().clone());
+    mask[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = MaskValues::initial();
+    fill_mask_fixture(&FixtureLonghands(&mask), &mut built);
+    assert!(built != *borrow(&initial).values::<MaskValues>());
+    assert!(built.layout_inputs_equal(borrow(&initial).values::<MaskValues>()));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), MASK_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    drop(shared);
+    // Both the original offset table and original materializer agree on every handle.
+    let actual = borrow(&copy).values::<MaskValues>();
+    let fields = [
+        &actual.mask_image,
+        &actual.mask_type,
+        &actual.clip_path,
+        &actual.mask_mode,
+        &actual.mask_repeat,
+        &actual.mask_position,
+        &actual.mask_clip,
+        &actual.mask_origin,
+        &actual.mask_size,
+        &actual.mask_composite,
+        &actual.mask_border_source,
+        &actual.mask_border_slice,
+        &actual.mask_border_width,
+        &actual.mask_border_outset,
+        &actual.mask_border_repeat,
+        &actual.mask_border_mode,
+    ];
+    let base = std::ptr::from_ref(actual) as usize;
+    for ((property, source), field) in mask.iter().zip(fields) {
+        assert!(field.data() == Some(source.data()));
+        let (_, _, offset) = MASK_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| id == property)
+            .unwrap();
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+    }
+    drop(mask);
+    assert!(borrow(&copy).values::<MaskValues>().mask_image.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!(
+        "r9 text reset and mask native trailing slots: text={TEXT_RESET_VALUE_COUNT} mask={MASK_VALUE_COUNT}"
+    );
+}
