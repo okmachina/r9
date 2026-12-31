@@ -839,9 +839,10 @@ fn smoke_timeout(std_smoke: bool) -> Duration {
 /// back; then the dup device: ls /fd and a redirect through /fd/1;
 /// then serving and mounting /bin, exec'ing echo through the
 /// mount (#114: a mounted executable's segment reads are 9P RPCs),
-/// and chmod through it; and
+/// the mounted-exec failure cleanup regression, and chmod
+/// through it; and
 /// ^D, the shell's end of file.
-const SHELL_INPUT: [&[u8]; 92] = [
+const SHELL_INPUT: [&[u8]; 93] = [
     b"factor 21\r",
     // At once, as the console's read returns at most a line: the shell reads
     // "cat", and cat the rest, each line echoed as it arrives, before cat
@@ -976,6 +977,11 @@ const SHELL_INPUT: [&[u8]; 92] = [
     b"cabismoke nonblock-mount\r",
     b"ls /bin\r",
     b"/bin/echo mounted exec ok\r",
+    // Mounted-exec failure cleanup (#114): fixture serves a 9P
+    // tree whose executable's segment read fails past exec's
+    // point of no return (twice), then with an invalid argv,
+    // asserting each child exits and the opened fid is clunked.
+    b"fixture exec-cleanup\r",
     b"chmod 600 /bin/echo\r",
     b"chmod 600 '#s/boot'\r",
     b"\x04",
@@ -1163,7 +1169,7 @@ const ENV_OUTPUT: [&str; 25] = [
 /// and chmod of the service, which prints nothing, and then the
 /// kernel's report of the shell's exit after its last prompt.  The
 /// server and the mount print nothing.
-const SERVE_OUTPUT: [&str; 161] = [
+const SERVE_OUTPUT: [&str; 166] = [
     "% ls /net",
     "tcp/",
     "udp/",
@@ -1360,6 +1366,11 @@ const SERVE_OUTPUT: [&str; 161] = [
     "unmount",
     "% /bin/echo mounted exec ok",
     "mounted exec ok",
+    "% fixture exec-cleanup",
+    "exec cleanup segment failure 1: child exited, opened fid clunked",
+    "exec cleanup segment failure 2: child exited, opened fid clunked",
+    "exec cleanup invalid argv: child exited, opened fid clunked",
+    "exec cleanup: ok (3 opens, 2 segment failures, 3 opened-fid clunks)",
     "% chmod 600 /bin/echo",
     "chmod: '/bin/echo' not supported",
     "% chmod 600 '#s/boot'",

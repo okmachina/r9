@@ -8,3 +8,4 @@ default-target = "aarch64-unknown-none"
 
 [dependencies]
 r9-libc = { path = "../libc" }
+r9-sys = { path = "../../sys" }

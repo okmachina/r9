@@ -8,7 +8,11 @@
 //! device.  The packet and response logic is pure, tested on the
 //! host; main.rs is the file I/O.  The 9P frame builders for the
 //! fid-access regression live here too, hand-rolled so the check
-//! does not share the server's codec.
+//! does not share the server's codec, as does the exec-cleanup
+//! regression's 9P server (#114): a tree whose one file is a
+//! valid ELF header and program header over a segment the server
+//! refuses to read, so a mounted exec fails past its point of no
+//! return and the opened fid's Tclunk is observable.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -207,6 +211,369 @@ pub fn reply(frame_bytes: &[u8]) -> Option<(u8, u16, Option<String>)> {
     Some((ty, tag, error))
 }
 
+/// Tversion, offering `msize` and 9P2000.
+pub fn tversion(tag: u16, msize: u32) -> Vec<u8> {
+    let mut body = msize.to_le_bytes().to_vec();
+    p9_string(&mut body, "9P2000");
+    frame(100, tag, &body)
+}
+
+/// Tstat `fid`.
+pub fn tstat(tag: u16, fid: u32) -> Vec<u8> {
+    frame(124, tag, &fid.to_le_bytes())
+}
+
+/// The exec-cleanup file's length, as its stat reports it: the
+/// header page and the segment page, so the ELF header, the
+/// program-header extent and the segment's file extent are all
+/// within the file the kernel validates before exec commits.
+pub const EXECFAIL_LEN: u64 = 8192;
+/// Where the one PT_LOAD segment's file bytes start, and where
+/// this server starts refusing reads: the header and program
+/// headers read fine, the segment read — past exec's point of
+/// no return — fails.
+pub const EXECFAIL_SEGMENT_OFFSET: u64 = 4096;
+
+/// The exec-cleanup file's first bytes: an ELF64 header and one
+/// program header, a valid static aarch64 ET_EXEC whose text
+/// segment is the file's second page at UTZERO (0x10000, where
+/// r9 user programs load), entry at its start.  The rest of the
+/// header page reads as zeroes.  Only the segment read fails,
+/// so the failure is the loader's, not the parser's.
+pub fn execfail_header() -> [u8; 120] {
+    let mut image = [0u8; 120];
+    image[..4].copy_from_slice(b"\x7fELF");
+    image[4] = 2; // ELFCLASS64
+    image[5] = 1; // ELFDATA2LSB
+    image[6] = 1; // EV_CURRENT
+    let put16 = |image: &mut [u8; 120], at: usize, value: u16| {
+        image[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    };
+    let put32 = |image: &mut [u8; 120], at: usize, value: u32| {
+        image[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    let put64 = |image: &mut [u8; 120], at: usize, value: u64| {
+        image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    put16(&mut image, 16, 2); // ET_EXEC
+    put16(&mut image, 18, 183); // AArch64
+    put32(&mut image, 20, 1); // EV_CURRENT
+    put64(&mut image, 24, 0x1_0000); // entry, in the text segment
+    put64(&mut image, 32, 64); // phoff, right after the header
+    put16(&mut image, 52, 64); // ehsize
+    put16(&mut image, 54, 56); // phentsize
+    put16(&mut image, 56, 1); // phnum
+    // The one program header, at 64: PT_LOAD, R+X, the file's
+    // second page at UTZERO, file and memory size one page.
+    put32(&mut image, 64, 1); // PT_LOAD
+    put32(&mut image, 68, 5); // PF_R | PF_X
+    put64(&mut image, 72, EXECFAIL_SEGMENT_OFFSET); // offset
+    put64(&mut image, 80, 0x1_0000); // vaddr
+    put64(&mut image, 88, 0x1_0000); // paddr
+    put64(&mut image, 96, 4096); // filesz
+    put64(&mut image, 104, 4096); // memsz
+    put64(&mut image, 112, 4096); // align
+    image
+}
+
+/// Which file of the exec-cleanup tree a fid stands on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecFailNode {
+    Root,
+    BadExec,
+}
+
+impl ExecFailNode {
+    /// The node's qid: type, version, path, as 9P lays it out.
+    fn qid(self) -> [u8; 13] {
+        let (ty, path): (u8, u64) = match self {
+            ExecFailNode::Root => (0x80, 1),    // QTDIR
+            ExecFailNode::BadExec => (0x00, 2), // QTFILE
+        };
+        let mut qid = [0u8; 13];
+        qid[0] = ty;
+        qid[5..13].copy_from_slice(&path.to_le_bytes());
+        qid
+    }
+
+    /// The node's stat record, as convD2M lays it out: size,
+    /// type, dev, qid, mode, times, length, and the names.
+    fn stat(self) -> Vec<u8> {
+        let (mode, length, name): (u32, u64, &str) = match self {
+            ExecFailNode::Root => (0x8000_0000 | 0o555, 0, "/"),
+            ExecFailNode::BadExec => (0o555, EXECFAIL_LEN, "badexec"),
+        };
+        let mut record = Vec::new();
+        record.extend_from_slice(&[0, 0]); // size, filled in below
+        record.extend_from_slice(&u16::from(b'M').to_le_bytes());
+        record.extend_from_slice(&0u32.to_le_bytes()); // dev
+        record.extend_from_slice(&self.qid());
+        record.extend_from_slice(&mode.to_le_bytes());
+        record.extend_from_slice(&0u32.to_le_bytes()); // atime
+        record.extend_from_slice(&0u32.to_le_bytes()); // mtime
+        record.extend_from_slice(&length.to_le_bytes());
+        for text in [name, "eve", "eve", "eve"] {
+            p9_string(&mut record, text);
+        }
+        let size = (record.len() - 2) as u16;
+        record[..2].copy_from_slice(&size.to_le_bytes());
+        record
+    }
+}
+
+/// One fid of the exec-cleanup tree: where it stands, and
+/// whether it was opened — the opened fid is the one exec holds
+/// as its text channel, whose Tclunk the regression asserts.
+struct ExecFailFid {
+    fid: u32,
+    node: ExecFailNode,
+    opened: bool,
+}
+
+/// The exec-cleanup 9P server (#114), pure: `dispatch` takes one
+/// T-frame and returns the R-frame and the events it observed,
+/// as lines for the harness.  It serves a root holding one file,
+/// `badexec` (see `execfail_header`), refusing reads at the
+/// segment offset with "permission denied" — a string devmnt
+/// maps back to itself, so the exec'ing child's exit names it.
+/// Hand-rolled, as the fid-access frames are, so the guest check
+/// speaks 9P the kernel must decode, not a shared codec.
+pub struct ExecFailServer {
+    msize: u32,
+    fids: Vec<ExecFailFid>,
+    /// Topens of `badexec`, refused segment reads, and Tclunks
+    /// of an opened `badexec` fid, over the server's life.
+    pub opens: u32,
+    pub segment_failures: u32,
+    pub opened_clunks: u32,
+}
+
+impl Default for ExecFailServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExecFailServer {
+    pub fn new() -> ExecFailServer {
+        ExecFailServer {
+            msize: 8192 + 24,
+            fids: Vec::new(),
+            opens: 0,
+            segment_failures: 0,
+            opened_clunks: 0,
+        }
+    }
+
+    /// The counts, as the harness's summary line.
+    pub fn summary(&self) -> String {
+        format!(
+            "opens={} segment-failures={} opened-clunks={}",
+            self.opens, self.segment_failures, self.opened_clunks
+        )
+    }
+
+    fn fid(&self, fid: u32) -> Option<&ExecFailFid> {
+        self.fids.iter().find(|f| f.fid == fid)
+    }
+
+    /// Answer one T-frame, with the events it observed.  Events
+    /// are returned for the caller to report before it writes
+    /// the reply, so a harness that sees the exec'ing child exit
+    /// already holds the Tclunk event that preceded the exit.
+    pub fn dispatch(&mut self, request: &[u8]) -> (Vec<u8>, Vec<String>) {
+        let mut events = Vec::new();
+        let reply = self.answer(request, &mut events);
+        (reply, events)
+    }
+
+    fn answer(&mut self, request: &[u8], events: &mut Vec<String>) -> Vec<u8> {
+        if request.len() < 7 {
+            let mut body = Vec::new();
+            p9_string(&mut body, "bad 9P frame");
+            return frame(107, 0, &body);
+        }
+        let tag = u16::from_le_bytes([request[5], request[6]]);
+        let body = &request[7..];
+        let error = |message: &str| {
+            let mut body = Vec::new();
+            p9_string(&mut body, message);
+            frame(107, tag, &body)
+        };
+        // A little reader over the body, refusing to run off it.
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let slice = body.get(at..at + n)?;
+            at += n;
+            Some(slice)
+        };
+        let u32_at = |slice: &[u8]| u32::from_le_bytes(slice.try_into().expect("4 bytes"));
+        match request[4] {
+            100 => {
+                // Tversion: msize, version.  Negotiate down to
+                // what r9's mount offers at most, MAXRPC.
+                let Some(msize) = take(4).map(u32_at) else { return error("bad Tversion") };
+                let Some(version) = take_string(body, &mut at) else {
+                    return error("bad Tversion");
+                };
+                if version != "9P2000" || msize < 24 {
+                    return error("bad 9P2000 version");
+                }
+                self.msize = msize.min(8192 + 24);
+                let mut reply = self.msize.to_le_bytes().to_vec();
+                p9_string(&mut reply, "9P2000");
+                frame(101, tag, &reply)
+            }
+            104 => {
+                // Tattach: fid, afid, uname, aname.
+                let Some(fid) = take(4).map(u32_at) else { return error("bad Tattach") };
+                if self.fid(fid).is_some() {
+                    return error("fid in use");
+                }
+                self.fids.push(ExecFailFid { fid, node: ExecFailNode::Root, opened: false });
+                frame(105, tag, &ExecFailNode::Root.qid())
+            }
+            110 => {
+                // Twalk: fid, newfid, nwname, names.
+                let (Some(fid), Some(newfid), Some(count)) = (
+                    take(4).map(u32_at),
+                    take(4).map(u32_at),
+                    take(2).map(|s| u16::from_le_bytes(s.try_into().expect("2 bytes"))),
+                ) else {
+                    return error("bad Twalk");
+                };
+                let Some(start) = self.fid(fid).map(|f| f.node) else {
+                    return error("bad fid");
+                };
+                if newfid != fid && self.fid(newfid).is_some() {
+                    return error("fid in use");
+                }
+                let mut node = start;
+                let mut qids = Vec::new();
+                for _ in 0..count {
+                    let Some(name) = take_string(body, &mut at) else {
+                        return error("bad Twalk");
+                    };
+                    let next = match (node, name.as_str()) {
+                        (ExecFailNode::Root, "badexec") => ExecFailNode::BadExec,
+                        (_, "..") => ExecFailNode::Root,
+                        _ => break,
+                    };
+                    node = next;
+                    qids.extend_from_slice(&node.qid());
+                }
+                if qids.is_empty() && count > 0 {
+                    return error("file does not exist");
+                }
+                if qids.len() / 13 == count as usize {
+                    match self.fids.iter_mut().find(|f| f.fid == newfid) {
+                        Some(slot) => {
+                            slot.node = node;
+                            slot.opened = false;
+                        }
+                        None => self.fids.push(ExecFailFid { fid: newfid, node, opened: false }),
+                    }
+                }
+                let mut reply = ((qids.len() / 13) as u16).to_le_bytes().to_vec();
+                reply.extend_from_slice(&qids);
+                frame(111, tag, &reply)
+            }
+            112 => {
+                // Topen: fid, mode.  Exec opens OEXEC, which
+                // devmnt folds to OREAD; refuse a write open.
+                let (Some(fid), Some(mode)) = (take(4).map(u32_at), take(1)) else {
+                    return error("bad Topen");
+                };
+                if mode[0] & 3 == 1 {
+                    return error("permission denied");
+                }
+                let Some(slot) = self.fids.iter_mut().find(|f| f.fid == fid) else {
+                    return error("bad fid");
+                };
+                if slot.opened {
+                    return error("fid already opened");
+                }
+                slot.opened = true;
+                let node = slot.node;
+                if node == ExecFailNode::BadExec {
+                    self.opens += 1;
+                }
+                let mut reply = node.qid().to_vec();
+                reply.extend_from_slice(&(self.msize - 24).to_le_bytes());
+                frame(113, tag, &reply)
+            }
+            116 => {
+                // Tread: fid, offset, count.
+                let (Some(fid), Some(offset), Some(count)) = (
+                    take(4).map(u32_at),
+                    take(8).map(|s| u64::from_le_bytes(s.try_into().expect("8 bytes"))),
+                    take(4).map(u32_at),
+                ) else {
+                    return error("bad Tread");
+                };
+                let Some(entry) = self.fid(fid) else { return error("bad fid") };
+                if !entry.opened {
+                    return error("fid not open");
+                }
+                let node = entry.node;
+                let count = count.min(self.msize - 24) as usize;
+                let data: Vec<u8> = match node {
+                    ExecFailNode::Root => {
+                        let record = ExecFailNode::BadExec.stat();
+                        let start = (offset as usize).min(record.len());
+                        record[start..(start + count).min(record.len())].to_vec()
+                    }
+                    ExecFailNode::BadExec => {
+                        if offset >= EXECFAIL_SEGMENT_OFFSET {
+                            self.segment_failures += 1;
+                            events.push(format!("segment-read fid={fid} offset={offset}"));
+                            return error("permission denied");
+                        }
+                        let header = execfail_header();
+                        let start = offset as usize;
+                        let end = (start + count).min(EXECFAIL_SEGMENT_OFFSET as usize);
+                        (start..end).map(|i| if i < header.len() { header[i] } else { 0 }).collect()
+                    }
+                };
+                let mut reply = (data.len() as u32).to_le_bytes().to_vec();
+                reply.extend_from_slice(&data);
+                frame(117, tag, &reply)
+            }
+            120 => {
+                // Tclunk: fid.  An opened badexec fid clunking
+                // is the event the regression exists to observe.
+                let Some(fid) = take(4).map(u32_at) else { return error("bad Tclunk") };
+                let Some(pos) = self.fids.iter().position(|f| f.fid == fid) else {
+                    return error("bad fid");
+                };
+                let entry = self.fids.remove(pos);
+                if entry.opened && entry.node == ExecFailNode::BadExec {
+                    self.opened_clunks += 1;
+                    events.push(format!("opened-clunk fid={fid}"));
+                }
+                frame(121, tag, &[])
+            }
+            124 => {
+                // Tstat: fid.  The record rides behind its own
+                // size, as Rstat lays it out.
+                let Some(fid) = take(4).map(u32_at) else { return error("bad Tstat") };
+                let Some(entry) = self.fid(fid) else { return error("bad fid") };
+                frame(125, tag, &entry.node.stat())
+            }
+            108 => frame(109, tag, &[]), // Tflush
+            _ => error("not supported"),
+        }
+    }
+}
+
+/// The 9P string at `at` in `body`, advancing past it.
+fn take_string(body: &[u8], at: &mut usize) -> Option<String> {
+    let len = u16::from_le_bytes(body.get(*at..*at + 2)?.try_into().ok()?) as usize;
+    let bytes = body.get(*at + 2..*at + 2 + len)?;
+    *at += 2 + len;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
 /// The answer to a DNS query: fixture.r9.test A is 127.0.0.1, any
 /// other name is NXDOMAIN, any other type an empty NOERROR, as a
 /// stub authoritative server for one name answers.  None for a
@@ -391,5 +758,118 @@ mod tests {
         assert_eq!(reply(&rerror), Some((107, 9, Some("fid not readable".to_string()))));
         assert_eq!(reply(&tclunk(6, 2)), Some((120, 6, None)));
         assert_eq!(reply(b"short"), None);
+    }
+
+    /// The exec-cleanup image is a valid ELF extent: header and
+    /// program headers within the file, the segment's file bytes
+    /// within it too, and the entry in the segment — so exec
+    /// commits before the segment read is refused.
+    #[test]
+    fn execfail_header_is_a_valid_elf_extent() {
+        let image = execfail_header();
+        let u16_at = |at: usize| u16::from_le_bytes(image[at..at + 2].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(image[at..at + 8].try_into().unwrap());
+        assert_eq!(&image[..4], b"\x7fELF");
+        assert_eq!((image[4], image[5], image[6]), (2, 1, 1), "ELF64, little-endian, current");
+        assert_eq!((u16_at(16), u16_at(18)), (2, 183), "ET_EXEC, AArch64");
+        let (entry, phoff) = (u64_at(24), u64_at(32));
+        let (phentsize, phnum) = (u64::from(u16_at(54)), u64::from(u16_at(56)));
+        assert_eq!((phentsize, phnum), (56, 1));
+        assert!(phoff + phnum * phentsize <= EXECFAIL_LEN, "phdr extent within the file");
+        let ph = phoff as usize;
+        assert_eq!((u32_at(ph), u32_at(ph + 4)), (1, 5), "PT_LOAD, R+X");
+        let (offset, vaddr, filesz, memsz) =
+            (u64_at(ph + 8), u64_at(ph + 16), u64_at(ph + 32), u64_at(ph + 40));
+        assert_eq!(offset, EXECFAIL_SEGMENT_OFFSET);
+        assert!(offset + filesz <= EXECFAIL_LEN, "segment extent within the file");
+        assert!(filesz <= memsz && (vaddr..vaddr + filesz).contains(&entry), "entry in text");
+    }
+
+    /// One exec attempt against the server, as the kernel drives
+    /// it: walk to badexec, clone and open, stat, read the
+    /// header and program headers, then — for a segment attempt
+    /// — the refused segment read.  The walked fid clunks after
+    /// the open, as open_name drops it; the opened fid clunks
+    /// last, as exec's cleanup must.  Returns the events.
+    fn exec_attempt(server: &mut ExecFailServer, base: u32, segment: bool) -> Vec<String> {
+        let (walked, opened) = (base, base + 1);
+        let rpc = |server: &mut ExecFailServer, request: Vec<u8>| {
+            let (frame, events) = server.dispatch(&request);
+            assert_eq!(frame[5..7], request[5..7], "the reply's tag");
+            (frame, events)
+        };
+        let tag = base as u16;
+        let mut events = Vec::new();
+        let (frame, seen) = rpc(server, twalk(tag + 1, 1, walked, &["badexec"]));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(111), "Rwalk");
+        events.extend(seen);
+        let (frame, seen) = rpc(server, twalk(tag + 1, walked, opened, &[]));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(111), "Rwalk clone");
+        events.extend(seen);
+        let (frame, seen) = rpc(server, topen(tag + 1, opened, 0));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(113), "Ropen");
+        events.extend(seen);
+        let (frame, seen) = rpc(server, tstat(tag + 1, opened));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(125), "Rstat");
+        // The stat record: size, type, dev, qid, mode and the
+        // two times precede the length, 33 bytes into it.
+        let length = u64::from_le_bytes(frame[7 + 33..7 + 41].try_into().unwrap());
+        assert_eq!(length, EXECFAIL_LEN, "the length exec validates against");
+        events.extend(seen);
+        let (frame, seen) = rpc(server, tclunk(tag + 1, walked));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(121), "Rclunk walked");
+        events.extend(seen);
+        for (offset, count) in [(0, 64), (64, 56)] {
+            let (frame, seen) = rpc(server, tread(tag + 1, opened, offset, count));
+            assert_eq!(reply(&frame).map(|r| r.0), Some(117), "Rread header");
+            let data = &frame[11..];
+            assert_eq!(data, &execfail_header()[offset as usize..offset as usize + count as usize]);
+            events.extend(seen);
+        }
+        if segment {
+            let (frame, seen) = rpc(server, tread(tag + 1, opened, EXECFAIL_SEGMENT_OFFSET, 4096));
+            assert_eq!(
+                reply(&frame),
+                Some((107, tag + 1, Some("permission denied".to_string()))),
+                "the segment read is refused"
+            );
+            events.extend(seen);
+        }
+        let (frame, seen) = rpc(server, tclunk(tag + 1, opened));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(121), "Rclunk opened");
+        events.extend(seen);
+        events
+    }
+
+    #[test]
+    fn execfail_server_observes_the_opened_fid_clunk() {
+        let mut server = ExecFailServer::new();
+        let (frame, events) = server.dispatch(&tversion(1, 8192 + 24));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(101), "Rversion");
+        assert!(events.is_empty());
+        let (frame, _) = server.dispatch(&tattach(2, 1));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(105), "Rattach");
+        // Two segment failures, then the invalid-argv shape: the
+        // header reads succeed and the opened fid clunks with
+        // no segment read at all.
+        assert_eq!(
+            exec_attempt(&mut server, 10, true),
+            ["segment-read fid=11 offset=4096", "opened-clunk fid=11"]
+        );
+        assert_eq!(
+            exec_attempt(&mut server, 20, true),
+            ["segment-read fid=21 offset=4096", "opened-clunk fid=21"]
+        );
+        assert_eq!(exec_attempt(&mut server, 30, false), ["opened-clunk fid=31"]);
+        assert_eq!(server.summary(), "opens=3 segment-failures=2 opened-clunks=3");
+        // A clunk of a fid that was never opened is not an
+        // opened clunk, and an unknown fid is an error.
+        let (frame, events) = server.dispatch(&tclunk(3, 1));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(121), "Rclunk root");
+        assert!(events.is_empty());
+        let (frame, _) = server.dispatch(&tclunk(4, 99));
+        assert_eq!(reply(&frame).map(|r| r.0), Some(107), "unknown fid");
+        assert_eq!(server.opened_clunks, 3);
     }
 }
