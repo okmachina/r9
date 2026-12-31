@@ -2536,6 +2536,17 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual complete native default group allocation: all 22 payloads clone and release"
+                } else {
+                    "r9 actual complete native default group allocation: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native complete default computed group allocation guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"

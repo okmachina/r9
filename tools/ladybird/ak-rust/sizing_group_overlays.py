@@ -1,7 +1,7 @@
 """Extract original admitted style-group publication and reference ownership.
 
 The selected types are SizingValues, SurroundValues, BoxValues, AlignmentValues,
-BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ContentValues, AnchorValues, TextResetValues, MaskValues, SVGResetValues, MiscInteractionValues and MiscLayoutValues, InheritedSVGValues, InheritedTextValues, EffectsValues, AnimationValues, TransformValues and GridValues.
+BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ContentValues, AnchorValues, TextResetValues, MaskValues, SVGResetValues, MiscInteractionValues and MiscLayoutValues, InheritedSVGValues, InheritedTextValues, EffectsValues, AnimationValues, TransformValues, GridValues and FontValues.
 Keep the genuine allocation,
 share/clone/release and builder code, and adapt type dispatch only. The
 upstream typed sentinel slot count is selected from the pinned source;
@@ -15,11 +15,9 @@ def select(original):
         a = original.index(start)
         b = original.index(end, a + len(start))
         return original[a:b]
-    # Restrict the exact dispatch macro to the one admitted group.
+    # Every original group is now admitted, including the real FontValues
+    # representation and its native ownership methods. Keep canonical order.
     dispatch = between("macro_rules! with_style_group_type {", "fn payload_size(")
-    a = dispatch.index("            INHERITED_LIST_TABLE:")
-    b = dispatch.index("        )", a)
-    dispatch = dispatch[:a] + "            SIZING: SizingValues,\n            SURROUND: SurroundValues,\n            BOX: BoxValues,\n            ALIGNMENT: AlignmentValues,\n            BORDER: BorderValues,\n            BACKGROUND: BackgroundValues,\n            INHERITED_LIST_TABLE: InheritedListTableValues,\n            INHERITED_UI: InheritedUIValues,\n            CONTENT: ContentValues,\n            ANCHOR: AnchorValues,\n            TEXT_RESET: TextResetValues,\n            MASK: MaskValues,\n            SVG_RESET: SVGResetValues,\n            MISC_INTERACTION: MiscInteractionValues,\n            MISC_LAYOUT: MiscLayoutValues,\n            INHERITED_SVG: InheritedSVGValues,\n            INHERITED_TEXT: InheritedTextValues,\n            EFFECTS: EffectsValues,\n            ANIMATION: AnimationValues,\n            TRANSFORM: TransformValues,\n            GRID: GridValues,\n" + dispatch[b:]
     type_ops = between("fn payload_size(", "/// The values of a style group's payload that layout reads.")
     # The original lint exemption only matters when dispatching Copy groups.
     type_ops = type_ops.replace(
@@ -39,7 +37,7 @@ def select(original):
     alloc = alloc.replace("(*header).store(initial_refcount, Ordering::Relaxed);",
                           "header.write(AtomicUsize::new(initial_refcount));")
     trait = between("/// A style group's payload type,", "impl_style_group_payload!(")
-    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT, BorderValues => BORDER, BackgroundValues => BACKGROUND, InheritedListTableValues => INHERITED_LIST_TABLE, InheritedUIValues => INHERITED_UI, ContentValues => CONTENT, AnchorValues => ANCHOR, TextResetValues => TEXT_RESET, MaskValues => MASK, SVGResetValues => SVG_RESET, MiscInteractionValues => MISC_INTERACTION, MiscLayoutValues => MISC_LAYOUT, InheritedSVGValues => INHERITED_SVG, InheritedTextValues => INHERITED_TEXT, EffectsValues => EFFECTS, AnimationValues => ANIMATION, TransformValues => TRANSFORM, GridValues => GRID,);\n\n"
+    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT, BorderValues => BORDER, BackgroundValues => BACKGROUND, InheritedListTableValues => INHERITED_LIST_TABLE, InheritedUIValues => INHERITED_UI, ContentValues => CONTENT, AnchorValues => ANCHOR, TextResetValues => TEXT_RESET, MaskValues => MASK, SVGResetValues => SVG_RESET, MiscInteractionValues => MISC_INTERACTION, MiscLayoutValues => MISC_LAYOUT, InheritedSVGValues => INHERITED_SVG, InheritedTextValues => INHERITED_TEXT, EffectsValues => EFFECTS, AnimationValues => ANIMATION, TransformValues => TRANSFORM, GridValues => GRID, FontValues => FONT,);\n\n"
     trait += between("/// Verifies that `T` is the payload type", "/// The index of a computed-value style group")
     ref = between("/// A live payload of the style group", "/// A freshly allocated payload of one group")
     a = ref.index("    /// Whether the payload holds the group's initial values")

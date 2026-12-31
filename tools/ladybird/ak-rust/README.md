@@ -897,3 +897,13 @@ Rust is preferred for the small native C ABI adapters; HarfBuzz's
 large upstream OpenType algorithms remain original C++ rather than
 being rewritten or approximated. The Ladybird Rust font integration
 and native 9P font resource contract are separate dependencies.
+
+
+The baseline computed-style group fixture now constructs all 22 original
+payloads with the actual default constructor and canonical allocation layout,
+including the original FontValues clone/equality/metric readers. It verifies
+empty trailing slots, independent deep copies, reference counts and final
+release in the native seeded guest. The unbound initial font is explicitly
+not a usable resolved font; its upstream empty cascade is never presented as
+a browser font or used for layout. Full StyleGroups assembly and the private
+9P-backed font authority are still separate integration dependencies.

@@ -3590,3 +3590,45 @@ pub(crate) fn verify_grid_publication(
     assert!(StyleValueArc::is_unique(&witness));
     println!("r9 grid group native trailing slots: {GRID_VALUE_COUNT}");
 }
+
+// No renderer may use the unbound default font as a real font. This is the
+// original seed allocation before the font computer has published a cascade.
+pub(crate) fn verify_complete_default_group_allocation() {
+    let count = |group: &HeldGroup| {
+        refcount_of(group.as_ptr(), payload_align(group.group)).load(Ordering::Acquire)
+    };
+    for group in 0..group_index::COUNT {
+        // SAFETY: The allocator and original default constructor use the same
+        // canonical group layout, and the new allocation owns one reference.
+        let original = unsafe {
+            let payload = allocate_payload(group, 1);
+            default_construct(group, payload);
+            HeldGroup::adopt(group, payload.cast_const())
+        };
+        // SAFETY: original owns a live payload of exactly this group.
+        let view = unsafe { GroupPayloadRef::new(group, original.as_ptr()) }.unwrap();
+        assert_eq!(view.group_values().len(), usize::from(GroupValueLayout::get().counts[group]));
+        assert!(view.group_values().iter().all(|value| value.optional_data().is_none()));
+        assert_eq!(count(&original), 1);
+        // SAFETY: The original is alive and is a payload of this group.
+        let copy = unsafe { HeldGroup::adopt(group, clone_group_payload(group, original.as_ptr()).cast_const()) };
+        // SAFETY: copy owns the freshly cloned payload until it is dropped.
+        let copied_view = unsafe { GroupPayloadRef::new(group, copy.as_ptr()) }.unwrap();
+        assert_ne!(copy.as_ptr(), original.as_ptr());
+        assert!(view.equals(copied_view));
+        let shared = view.held();
+        assert_eq!(count(&original), 2);
+        drop(original);
+        assert_eq!(count(&shared), 1);
+        if group == group_index::FONT {
+            let font = copied_view.values::<FontValues>();
+            assert_eq!(font.font_size_for_lengths(), 16.0);
+            assert!(font.first_available_font().is_none());
+            assert!(font.frozen_font_list.is_null());
+            assert_eq!(font.line_height_used(), crate::css::css_pixels::CssPixels::from_raw(0));
+        }
+        drop(copy);
+        drop(shared);
+    }
+    println!("r9 actual complete native default group allocation: all 22 payloads clone and release");
+}

@@ -20,6 +20,7 @@ extern "C" fn r9_cascade_match_probe() -> i32 {
     }
     crate::html_tree_probe::run_cascade_fixture();
     crate::css::computed_values::run_full_group_layout_fixture();
+    crate::css::computed_values::verify_complete_default_group_allocation();
     crate::html_tree_probe::run_inheritance_fixture();
     1
 }
