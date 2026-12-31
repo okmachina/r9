@@ -2130,10 +2130,26 @@ longhand-placement test runs in native seeded QEMU. It checks allocation
 counts, 68 original retained handle offsets, the typed fields, bit
 ownership and read masks across all 22 groups; actual typed sizing
 values are read back through the original value_at method. The
-fit-content argument is correctly projected by the typed payload; the
-original GroupValuesWriter still needs to publish its complete function
-into TYPED_VALUES_SLOT before full computed-value roundtripping. This does
-not publish a browser FontValues payload or assemble StyleGroups yet:
-a real, private JetStream 9P-facing font resource contract is still
+fit-content argument is correctly projected by the typed payload. The
+subsequent native GroupValuesWriter now publishes its complete function
+into TYPED_VALUES_SLOT and builds real shared StyleGroups records, including
+custom-property and rare facts. This still does not publish browser
+FontValues: a real, private JetStream 9P-facing font resource contract is
 needed before the browser uses font-backed style. No full page render
 or new visual output; all existing screenshots remain required.
+
+
+### Descriptor-driven static group build (#395)
+
+The pinned original general descriptor table, scratch allocation,
+GroupFieldPoke and GroupBuilder are compiled with the real native
+GroupValues-backed LonghandSource. Its per-group read guards use the
+original GroupValueLayout; the host ViewLonghands/AnimatedOverlay variant
+is not staged. The actual effects builder reads retained normalized CSS
+from GroupValuesWriter, uses the canonical descriptors and fills complex
+filter/shadow/clip values using the same original lowerers as the prior
+fixture. The native payload now drives its ownership/paint-value
+assertions; the earlier direct fixture supplies only parity evidence.
+Both distinct value sets and parent reuse are tested. Other general
+descriptor paths, the static full-style drive, computed font authority
+and sampled animations remain follow-ups. This is not page rendering.

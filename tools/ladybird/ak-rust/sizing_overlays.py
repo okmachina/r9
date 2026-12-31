@@ -295,8 +295,34 @@ pub(crate) fn verify_native_custom_property_reads() {
     declaration_scope = between("style/animations.rs", "/// The tree scope an `animation-name` declaration", "/// One style scope's `@keyframes`")
     tree_scope = between("style/tree.rs", "define_id! {\n    /// Identity of a tree scope", "/// A pseudo-element kind")
     declaration = between("style/pipeline/rule_store/identities.rs", "/// One custom property a declaration block declares.", "/// Immutable identity of a declaration block")
+    # Use the original table-backed source for GroupValues. The host
+    # ViewLonghands/AnimatedOverlay variant is not admitted on r9 yet.
+    static_source = between(builder, "/// Where a group build reads", "/// Whether `property` is a margin longhand")
+    a = static_source.index("    /// An element's longhands,")
+    b = static_source.index("    /// The element's computed values by group", a)
+    static_source = static_source[:a] + static_source[b:]
+    a = static_source.index("            Self::Longhands {")
+    b = static_source.index("            Self::Values { values, reads }", a)
+    static_source = static_source[:a] + static_source[b:]
+    # Retain the actual property read/column-rule mapping and masked
+    # read assertion; host animation and view-derived facts are excluded.
+    a = static_source.index("    fn animated_overlay(")
+    static_source = static_source[:a] + "}\n"
+    static_source = static_source.replace("    fn value(", "    pub(super) fn value(")
+    native_colors = between(builder, "/// The C++ Color::value() bit layout.", "/// The groups that hold plain `currentcolor`") + between(builder, "/// Resolve a computed color for a field", "/// Build a group whose descriptors account for all its fields.")
+    effects_builder = between(builder, "/// Builds the complete effects payload in Rust.", "// --- Border lowering")
+    effects_builder = effects_builder.replace("fn build_effects_group(", "fn build_native_effects_group(")
+    # Use the same original lowering functions, with the real static source
+    # in place of the prior fixture-only adapter. Avoid duplicating lowering.
+    effects_builder = effects_builder.replace("values: &LonghandSource", "values: &crate::css::table_group_builder::LonghandSource")
+    # Both callers use precisely the same source read operations.
+    values = values.replace("fn lower_filter_operations(\n    values: &FixtureLonghands<'_>,", "fn lower_filter_operations(\n    values: &impl NativeLonghandRead,")
+    values = values.replace("fn lower_shadow_layers(values: &FixtureLonghands<'_>,", "fn lower_shadow_layers(values: &impl NativeLonghandRead,")
+    values += effects_builder
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
+        + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
+        + static_source + native_colors
         + between(builder, "/// The groups that hold plain `currentcolor`", "/// The computed color `data` is, as a group holds it")
     )
     return {

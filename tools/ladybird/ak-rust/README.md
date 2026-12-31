@@ -936,3 +936,16 @@ in this static-only projection; sampled styles and the full catalog/layout
 drive are not available, and no animation sample or fake value is produced.
 This is live native style assembly, not yet fully built paint payloads,
 font-backed style computation, or a rendered web page.
+
+The native static profile also stages the actual descriptor table,
+GroupFieldPoke, ScratchPayload and GroupBuilder from pinned Ladybird, and the
+GroupValues-backed LonghandSource with its original per-group read-mask guard
+and column-rule value mapping. The complete upstream effects-group builder
+now receives the parsed retained longhands via the real GroupValuesWriter;
+the former fixture lowering is used only as a parity check and the native
+descriptor-built payload is used by the downstream paint-value and ownership
+assertions. The native proof covers distinct effect sets, specialized fills,
+same-parent sharing and independent release. Other descriptor-driven groups
+and the full computed-style/layout drive are not yet enabled; the host
+ViewLonghands/AnimatedOverlay variant and sampled animations remain outside
+the admitted static profile. No new visual output is claimed.

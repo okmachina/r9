@@ -1274,6 +1274,24 @@ impl FixtureLonghands<'_> {
     }
 }
 
+// The original lowerers are shared by fixture and real GroupValues reads.
+trait NativeLonghandRead {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData;
+    fn value(&self, property: u16) -> Option<&StyleValueData> {
+        self.handle(property).optional_data()
+    }
+}
+impl NativeLonghandRead for FixtureLonghands<'_> {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData {
+        FixtureLonghands::handle(self, property)
+    }
+}
+impl NativeLonghandRead for crate::css::table_group_builder::LonghandSource<'_> {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData {
+        crate::css::table_group_builder::LonghandSource::handle(self, property)
+    }
+}
+
 pub(crate) fn verify_content_anchor_publication(
     content: [(u16, RetainedStyleValueData); 4],
     content_alt: RetainedStyleValueData,
@@ -2869,6 +2887,7 @@ pub(crate) fn verify_effects_animation_publication(
     fill_effects_fixture(&FixtureLonghands(&effects), &input, &mut built);
     let mut alt = EffectsValues::initial();
     fill_effects_fixture(&FixtureLonghands(&effects_alt), &input, &mut alt);
+    let owned = verify_native_descriptor_effects(&effects, &effects_alt, &input, &built, &alt);
     assert!(
         alt.filter.operations.as_slice().is_empty()
             && alt.backdrop_filter.operations.as_slice().is_empty()
@@ -2881,12 +2900,6 @@ pub(crate) fn verify_effects_animation_publication(
     paint.opacity_style_value = alt.opacity_style_value.clone();
     assert!(built != paint && built.layout_inputs_equal(&paint));
     drop(paint);
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), EFFECTS_VALUE_COUNT);
     let shared = unsafe {
@@ -3829,4 +3842,61 @@ fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {
     println!(
         "r9 actual GroupValuesWriter: parsed typed values, fit-content sentinel and restored seed ok"
     );
+}
+
+// Construct real computed longhands and run the upstream descriptor gather
+// and specialized effect builder, not the fixture's direct field mapping.
+fn verify_native_descriptor_effects(
+    primary: &[(u16, RetainedStyleValueData); 7],
+    alternate: &[(u16, RetainedStyleValueData); 7],
+    input: &ColorResolutionInput,
+    expected: &EffectsValues,
+    expected_alt: &EffectsValues,
+) -> HeldGroup {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::LonghandSource;
+    let defaults = DefaultGroups::default();
+    let group = group_index::EFFECTS;
+    let shares =
+        GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+    let published = with_default_seed(&defaults, |seed| {
+        let build = |entries: &[(u16, RetainedStyleValueData); 7], shares| {
+            let mut writer = GroupValuesWriter::seeded_for_child(
+                seed,
+                seed,
+                std::iter::empty(),
+                LonghandTableFlags::empty(),
+                0,
+            );
+            for (property, value) in entries {
+                writer.set(*property, value.clone());
+            }
+            let (written, ..) = writer.finish(&[seed]);
+            let source = LonghandSource::Values {
+                values: &written,
+                reads: Some(GroupValueLayout::get().reads_of(group)),
+            };
+            for (property, value) in entries {
+                assert!(source.handle(*property).data() == value.data());
+            }
+            let pointer = build_native_effects_group(&source, input, 0, shares);
+            assert!(!pointer.is_null());
+            // SAFETY: upstream group builder gives the caller one live reference.
+            unsafe { HeldGroup::adopt(group, pointer) }
+        };
+        let original = build(primary, shares);
+        let original_ref = unsafe { GroupPayloadRef::new(group, original.as_ptr()).unwrap() };
+        assert!(original_ref.values::<EffectsValues>() == expected);
+        let shared = build(primary, GroupShares { parent: Some(original_ref), ..shares });
+        assert_eq!(shared.as_ptr(), original.as_ptr());
+        let other = build(alternate, shares);
+        let other_ref = unsafe { GroupPayloadRef::new(group, other.as_ptr()).unwrap() };
+        assert!(other_ref.values::<EffectsValues>() == expected_alt);
+        assert_ne!(original.as_ptr(), other.as_ptr());
+        original
+    });
+    println!(
+        "r9 actual descriptor GroupBuilder: real computed effects, masks and parent sharing ok"
+    );
+    published
 }

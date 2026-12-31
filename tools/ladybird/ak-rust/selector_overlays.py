@@ -91,7 +91,7 @@ pub(crate) mod component_matching;
 
     result[Path("style/mod.rs")] += b"pub(crate) mod custom_property_cascade;\n"
     result[Path("mod.rs")] += b"pub(crate) mod custom_properties;\n"
-    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string,property_metadata};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
+    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string,property_metadata,color_resolution};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
     return result
 
 def stage(source, destination):

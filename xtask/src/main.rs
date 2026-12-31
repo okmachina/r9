@@ -2602,6 +2602,17 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual descriptor GroupBuilder: real computed effects, masks and parent sharing ok"
+                } else {
+                    "r9 actual descriptor GroupBuilder: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native descriptor group builder guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"

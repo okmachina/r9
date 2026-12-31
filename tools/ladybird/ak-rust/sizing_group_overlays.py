@@ -43,6 +43,9 @@ def select(original):
     a = ref.index("    /// Whether the payload holds the group's initial values")
     b = ref.index("    /// Whether `other`,", a)
     ref = ref[:a] + ref[b:]
+    scratch = between("/// A freshly allocated payload of one group", "/// The payload a build of the group at")
+    descriptors = between("/// One field of a style group the generic builder", "/// Whether `property` is a logical alias that maps to a physical longhand in every flow")
+    descriptor_builder = between("/// One decoded write into a scratch payload", "/// Shares one group's default payload")
     share = between("/// The payload a build of the group at", "impl<'a> GroupShares<'a>")
     share += between("/// The payload `built` can share", "/// Destroys and deallocates a payload whose reference count")
     share += between("pub(crate) fn release_group_payload(", "/// The computed values the group of `payload`")
@@ -182,5 +185,5 @@ pub(crate) fn verify_native_upstream_style_writer_tests() {
             "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord,computed_group_output_mask};\n"
             f"const SIZING_TYPED_SLOTS: usize = {count[0]};\n"
             f"const SURROUND_TYPED_SLOTS: usize = {surround_count[0]};\n"
-            + typed + handles + membership + flow + home + longhand_ids + places + layout + group_facts + full_layout_test + dispatch + type_ops + alloc + trait + style_sets + ref + share + group_access + assembly + writer_tests + builder
+            + typed + handles + membership + flow + home + longhand_ids + places + layout + group_facts + full_layout_test + dispatch + type_ops + alloc + trait + style_sets + ref + scratch + share + descriptors + descriptor_builder + group_access + assembly + writer_tests + builder
             + Path(__file__).with_name("sizing-group-host.rs").read_text())
