@@ -2043,3 +2043,23 @@ fields, single-zero versus multiple-zero transitions and final release.
 The fixture does not execute filters, animation timelines, transitions,
 full StyleGroups assembly or page layout/paint. No new visual surface
 or IPC; existing native PR screenshot artifacts remain mandatory.
+
+
+### Native retained transform group (#392)
+
+Stage the pinned original TransformValues, ComputedResolvedTransform,
+retained list/initial values, original transform functions, matrix math
+using LibGfx trigonometry, original per-axis lowering and three generic
+descriptor enum mappings. The native fixture consumes actual parsed
+cascade winners for individual translate/rotate/scale followed by the
+transform list in original order, box-relative percentage translation
+retained rather than resolved against an imaginary box, 3D translation,
+matrix row ordering, rotate/skew and subpixel perspective clamp, origin,
+perspective and motion-path handles. The restricted caller invokes the
+original no-box resolution predicate and rejects an unresolved em
+translation, allowing direct percentage axes to remain retained. Tests
+cover the 15 original trailing slots, default/parent sharing, unequal
+layout inputs, deep transform-list copy and final retained release.
+No complete transformation accumulation against actual layout geometry,
+motion-path execution, full StyleGroups assembly, new visual surface or
+page rendering; existing native screenshot artifacts remain required.

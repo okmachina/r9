@@ -2891,3 +2891,232 @@ pub(crate) fn verify_effects_animation_publication(
         "r9 effects and animation native trailing slots: effects={EFFECTS_VALUE_COUNT} animation={ANIMATION_VALUE_COUNT}"
     );
 }
+
+const TRANSFORM_VALUE_COUNT: usize = count_group_slots(group_index::TRANSFORM);
+
+pub(crate) fn verify_transform_publication(
+    values: [(u16, RetainedStyleValueData); 15],
+    alt: [(u16, RetainedStyleValueData); 15],
+    unsupported: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::{
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: The owner keeps its registered typed payload live.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::TRANSFORM;
+    assert_eq!(TRANSFORM_VALUE_COUNT, 15);
+    for (property, _) in &values {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    // Use the exact upstream context-independent resolution predicate.
+    // Direct percentage translations are admitted but retained, not baked.
+    let admits_function = |data: &StyleValueData| {
+        let StyleValueData::Transformation(transformation) = data else {
+            return false;
+        };
+        let TransformationPayload {
+            transform_function,
+            values,
+            matrix_values,
+            ..
+        } = &**transformation;
+        let values = if matrix_values.as_slice().is_empty() {
+            values.as_slice()
+        } else {
+            matrix_values.as_slice()
+        };
+        let parameters =
+            super::serialize::TRANSFORM_FUNCTION_PARAMETER_TYPES[*transform_function as usize];
+        values.iter().enumerate().all(|(index, value)| {
+            let param = parameters[index];
+            let data = value.data();
+            (param == TRANSFORM_PARAMETER_LENGTH_PERCENTAGE
+                && matches!(data, StyleValueData::Percentage { .. }))
+                || resolves_without_a_box(param, data)
+        })
+    };
+    let admits = |data: &StyleValueData| match data {
+        StyleValueData::Keyword { keyword: k } => *k == keyword::NONE,
+        StyleValueData::ValueList { values, .. } => values
+            .as_slice()
+            .iter()
+            .all(|value| admits_function(value.data())),
+        StyleValueData::Transformation(..) => admits_function(data),
+        _ => false,
+    };
+    for idx in [0, 5, 6, 7] {
+        assert!(admits(values[idx].1.data()));
+        assert!(admits(alt[idx].1.data()));
+    }
+    assert!(!admits(unsupported.data()));
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, TransformValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, TransformValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut values = values;
+    let witness = StyleValueArc::new(values[0].1.data().clone());
+    values[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = TransformValues::initial();
+    fill_transform_fixture(&FixtureLonghands(&values), &mut built);
+    let mut none = TransformValues::initial();
+    fill_transform_fixture(&FixtureLonghands(&alt), &mut none);
+    assert!(none.resolved_transforms.as_slice().is_empty());
+    assert!(none.transformations.data().is_none());
+    assert!(
+        none.rotate.data().is_none()
+            && none.translate.data().is_none()
+            && none.scale.data().is_none()
+    );
+    assert!(!none.has_perspective && !none.has_offset_path);
+    assert!(!built.layout_inputs_equal(&none));
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), TRANSFORM_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<TransformValues>()
+            .resolved_transforms
+            .pointer,
+        borrow(&shared)
+            .values::<TransformValues>()
+            .resolved_transforms
+            .pointer
+    );
+    drop(shared);
+    let actual = borrow(&copy).values::<TransformValues>();
+    let transforms = actual.resolved_transforms.as_slice();
+    assert_eq!(transforms.len(), 10);
+    // Individual translate/rotate/scale precede the transform list.
+    assert!(transforms[0].is_translate);
+    assert!(matches!(
+        transforms[0].x_percentage.data(),
+        Some(StyleValueData::Percentage { value: 10.0 })
+    ));
+    assert_eq!(transforms[0].y_px, 5.0);
+    assert_eq!(transforms[0].z_px, 2.0);
+    assert!(transforms[0].y_percentage.data().is_none());
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.0001, "matrix value {a} != {b}");
+    assert!(!transforms[1].is_translate);
+    near(transforms[1].matrix[0], 0.0);
+    near(transforms[1].matrix[1], -1.0);
+    near(transforms[1].matrix[4], 1.0);
+    near(transforms[1].matrix[5], 0.0);
+    assert_eq!(transforms[2].matrix[0], 2.0);
+    assert_eq!(transforms[2].matrix[5], 3.0);
+    assert!(transforms[3].is_translate);
+    assert!(matches!(
+        transforms[3].x_percentage.data(),
+        Some(StyleValueData::Percentage { value: 20.0 })
+    ));
+    assert!(!transforms[4].is_translate);
+    assert_eq!(transforms[4].matrix[3], 4.0);
+    assert_eq!(transforms[4].matrix[7], 5.0);
+    assert_eq!(transforms[4].matrix[11], 6.0);
+    assert_eq!(
+        transforms[5].matrix,
+        [
+            1.0, 3.0, 0.0, 5.0, 2.0, 4.0, 0.0, 6.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0
+        ]
+    );
+    near(transforms[6].matrix[1], -1.0);
+    near(transforms[7].matrix[1], 1.0);
+    // Perspective's CSS rendering clamp uses 1px for depths below 1px.
+    assert_eq!(transforms[8].matrix[14], -1.0);
+    assert_eq!(transforms[9].matrix[0], 2.0);
+    assert_eq!(transforms[9].matrix[5], 2.0);
+    assert_eq!(
+        actual.transform_box,
+        enums::keyword_to_transform_box(keyword::CONTENT_BOX).unwrap()
+    );
+    assert_eq!(
+        actual.transform_style,
+        enums::keyword_to_transform_style(keyword::PRESERVE_3D).unwrap()
+    );
+    assert_eq!(
+        actual.backface_visibility,
+        enums::keyword_to_backface_visibility(keyword::HIDDEN).unwrap()
+    );
+    assert!(matches!(
+        actual.transform_origin_x.data(),
+        Some(StyleValueData::Percentage { value: 25.0 })
+    ));
+    assert!(matches!(
+        actual.transform_origin_y.data(),
+        Some(StyleValueData::Percentage { value: 75.0 })
+    ));
+    assert!(matches!(
+        actual.transform_origin_z.data(),
+        Some(StyleValueData::Length { value: 4.0, .. })
+    ));
+    assert!(actual.has_perspective);
+    assert_eq!(
+        actual.perspective_px,
+        CssPixels::from_integer(200).raw_value()
+    );
+    assert!(matches!(
+        actual.perspective_origin_x.data(),
+        Some(StyleValueData::Percentage { value: 20.0 })
+    ));
+    assert!(matches!(
+        actual.perspective_origin_y.data(),
+        Some(StyleValueData::Percentage { value: 80.0 })
+    ));
+    assert!(actual.has_offset_path);
+    for (idx, field) in [
+        (0, &actual.transformations),
+        (5, &actual.translate),
+        (6, &actual.rotate),
+        (7, &actual.scale),
+        (10, &actual.offset_path),
+        (11, &actual.offset_distance),
+        (12, &actual.offset_position),
+        (13, &actual.offset_anchor),
+        (14, &actual.offset_rotate),
+    ] {
+        assert!(field.data() == Some(values[idx].1.data()));
+    }
+    drop(values);
+    assert!(actual.transformations.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 transform group native trailing slots: {TRANSFORM_VALUE_COUNT}");
+}

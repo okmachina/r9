@@ -266,6 +266,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual retained SVG reset and interaction groups: unseeded rejected before parsing");
         puts("r9 actual retained inherited SVG and text groups: unseeded rejected before parsing");
         puts("r9 actual retained effects and animation groups: unseeded rejected before parsing");
+        puts("r9 actual retained transform group: unseeded rejected before parsing");
         puts("r9 actual inherited computed values: unseeded rejected before parsing");
     }
 

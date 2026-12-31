@@ -1364,6 +1364,47 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Actual original CSS transform materialization; percentage axes remain
+    // retained until a real reference box exists.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r##"#main {transform:translateX(20%) translate3d(4px,5px,6px) matrix(1,2,3,4,5,6) rotate(90deg) skewX(45deg) perspective(.5px) scale(2); transform-box:content-box; transform-origin:25% 75% 4px; transform-style:preserve-3d; backface-visibility:hidden; translate:10% 5px 2px; rotate:90deg; scale:2 3; perspective:200px; perspective-origin:20% 80%; offset-path:path("M0 0 L10 20"); offset-distance:35%; offset-position:25% 75%; offset-anchor:auto; offset-rotate:auto 30deg}
+                     #other {transform:none; transform-box:view-box; transform-origin:50% 50% 0px; transform-style:flat; backface-visibility:visible; translate:none; rotate:none; scale:none; perspective:none; perspective-origin:50% 50%; offset-path:none; offset-distance:0px; offset-position:normal; offset-anchor:auto; offset-rotate:auto}
+                     #layout-a {transform:translateX(2em)}"##;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            let value = winner(id, &[(css, Author, 0)], property).unwrap_or_else(|| {
+                panic!("missing parsed property {}", String::from_utf8_lossy(name))
+            });
+            (property, RetainedStyleValueData::from_arc(value))
+        };
+        let names: [&[u8]; 15] = [
+            b"transform",
+            b"transform-box",
+            b"transform-origin",
+            b"transform-style",
+            b"backface-visibility",
+            b"translate",
+            b"rotate",
+            b"scale",
+            b"perspective",
+            b"perspective-origin",
+            b"offset-path",
+            b"offset-distance",
+            b"offset-position",
+            b"offset-anchor",
+            b"offset-rotate",
+        ];
+        crate::css::computed_values::verify_transform_publication(
+            names.map(|name| input("main", name)),
+            names.map(|name| input("other", name)),
+            input("layout-a", b"transform").1,
+        );
+        println!(
+            "r9 actual retained transform group: original matrices, percentage axes and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
