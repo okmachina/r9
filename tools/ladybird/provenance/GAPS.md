@@ -2063,3 +2063,25 @@ layout inputs, deep transform-list copy and final retained release.
 No complete transformation accumulation against actual layout geometry,
 motion-path execution, full StyleGroups assembly, new visual surface or
 page rendering; existing native screenshot artifacts remain required.
+
+
+### Native retained grid group and track arena (#393, #394)
+
+Stage the pinned original GridValues and indexed track/name/area/placement
+types, allocation, sharing, clone/release, the original complete grid
+builder and placement-copy remapping. Parsed authored cascade winners
+exercise named explicit lines with interned identity, fixed px/flex,
+minmax, fixed and auto-fill repeats, auto tracks, named areas with original
+implicit names and zero-based half-open bounds, line/span/negative
+placements and subgrid with preserved line names. The native fixture
+checks ten original trailing slots, all canonical retained handles,
+default/parent sharing, deep arena clone, name remap and final release.
+The original pinned all-initial shortcut omitted fit-tolerance (#394):
+native baseline reproduced a fit-tolerance-only noninitial value
+incorrectly sharing default. The digest-checked extraction explicitly
+adds FIT_TOLERANCE to that exact nine-entry list; the modified native
+regression requires a distinct payload retaining the authored value,
+while all ten genuinely initial values share default.
+No actual grid layout/track sizing algorithm, full StyleGroups assembly,
+new visual output or page rendering; existing native screenshot
+artifacts remain required.

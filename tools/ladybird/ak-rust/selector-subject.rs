@@ -1405,6 +1405,43 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Actual original grid track, name, area and placement arena.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r##"#main {grid-template-columns:[a] 10px [b] minmax(20px,1fr) repeat(2,[r] 2fr) [a]; grid-template-rows:repeat(auto-fill,30px) 50%; grid-auto-columns:minmax(8px,2fr); grid-auto-rows:12px; grid-template-areas:"header header" "side main"; grid-column-start:a 2; grid-column-end:span 2 b; grid-row-start:header; grid-row-end:-1; fit-tolerance:5%}
+                     #other {grid-template-columns:subgrid [a] repeat(2,[b]) [c]; grid-column-start:side; grid-row-start:2}
+                     #layout-a {fit-tolerance:infinite}"##;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            let value = winner(id, &[(css, Author, 0)], property)
+                .or_else(|| winner("main", &[(css, Author, 0)], property))
+                .unwrap_or_else(|| {
+                    panic!("missing parsed property {}", String::from_utf8_lossy(name))
+                });
+            (property, RetainedStyleValueData::from_arc(value))
+        };
+        let names: [&[u8]; 10] = [
+            b"grid-template-columns",
+            b"grid-template-rows",
+            b"grid-auto-columns",
+            b"grid-auto-rows",
+            b"grid-template-areas",
+            b"grid-column-start",
+            b"grid-column-end",
+            b"grid-row-start",
+            b"grid-row-end",
+            b"fit-tolerance",
+        ];
+        crate::css::computed_values::verify_grid_publication(
+            names.map(|name| input("main", name)),
+            names.map(|name| input("other", name)),
+            input("layout-a", b"fit-tolerance").1,
+        );
+        println!(
+            "r9 actual retained grid group: indexed tracks, areas, placements and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

@@ -3120,3 +3120,260 @@ pub(crate) fn verify_transform_publication(
     assert!(StyleValueArc::is_unique(&witness));
     println!("r9 transform group native trailing slots: {TRANSFORM_VALUE_COUNT}");
 }
+
+const GRID_VALUE_COUNT: usize = count_group_slots(group_index::GRID);
+
+pub(crate) fn verify_grid_publication(
+    grid: [(u16, RetainedStyleValueData); 10],
+    subgrid: [(u16, RetainedStyleValueData); 10],
+    fit_only: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::property_metadata::{
+        property_is_inherited, property_style_group_index,
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: The owner keeps its registered typed payload live.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::GRID;
+    assert_eq!(GRID_VALUE_COUNT, 10);
+    for (property, _) in &grid {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial = unsafe { HeldGroup::adopt(g, publish_group_payload(g, GridValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let initial_values = std::array::from_fn::<_, 10, _>(|idx| {
+        let property = grid[idx].0;
+        (
+            property,
+            super::style_compute::initial_value_handle(property).clone(),
+        )
+    });
+    // #394: a noninitial fit-tolerance must not share the default even
+    // when every other grid property is initial.
+    let mut fit = initial_values.clone();
+    fit[9].1 = fit_only;
+    let fit_ptr = build_grid_group(&FixtureLonghands(&fit), defaults);
+    assert!(!fit_ptr.is_null());
+    assert_ne!(
+        fit_ptr,
+        initial.as_ptr(),
+        "fit-tolerance-only retains its authored value"
+    );
+    let fit_group = unsafe { HeldGroup::adopt(g, fit_ptr) };
+    assert!(
+        borrow(&fit_group)
+            .values::<GridValues>()
+            .fit_tolerance_style_value
+            .data()
+            == Some(fit[9].1.data())
+    );
+    assert!(
+        borrow(&fit_group)
+            .values::<GridValues>()
+            .fit_tolerance_style_value
+            .data()
+            .and_then(keyword_of)
+            == Some(keyword::INFINITE)
+    );
+    drop(fit_group);
+    let default_ptr = build_grid_group(&FixtureLonghands(&initial_values), defaults);
+    assert_eq!(default_ptr, initial.as_ptr());
+    let same = unsafe { HeldGroup::adopt(g, default_ptr) };
+    drop(same);
+    let mut grid = grid;
+    let witness = StyleValueArc::new(grid[0].1.data().clone());
+    grid[0].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let ptr = build_grid_group(&FixtureLonghands(&grid), defaults);
+    assert!(!ptr.is_null());
+    let owned = unsafe { HeldGroup::adopt(g, ptr) };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), GRID_VALUE_COUNT);
+    let shared_ptr = build_grid_group(
+        &FixtureLonghands(&grid),
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            default: borrow(&initial),
+        },
+    );
+    assert_eq!(shared_ptr, owned.as_ptr());
+    let shared = unsafe { HeldGroup::adopt(g, shared_ptr) };
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    let actual = borrow(&copy).values::<GridValues>();
+    let previous = borrow(&shared).values::<GridValues>();
+    assert_ne!(actual.entries.pointer, previous.entries.pointer);
+    assert_ne!(actual.name_indices.pointer, previous.name_indices.pointer);
+    assert_ne!(actual.areas.pointer, previous.areas.pointer);
+    assert_ne!(actual.names.raws().as_ptr(), previous.names.raws().as_ptr());
+    drop(shared);
+    let actual = borrow(&copy).values::<GridValues>();
+    let name =
+        |index: u32| String::from_utf16_lossy(&actual.names.as_slice()[index as usize].to_utf16());
+    let raws = actual.names.raws();
+    for (idx, raw) in raws.iter().enumerate() {
+        assert!(!raws[..idx].contains(raw));
+    }
+    fn chain(grid: &GridValues, list: ComputedGridTrackList) -> Vec<&ComputedGridTrackEntry> {
+        let mut result = Vec::new();
+        let mut index = list.first_entry;
+        while index != GRID_NO_INDEX {
+            assert!(
+                result.len() < grid.entries.as_slice().len(),
+                "grid track sibling cycle"
+            );
+            let entry = &grid.entries.as_slice()[index as usize];
+            result.push(entry);
+            index = entry.next_sibling;
+        }
+        result
+    }
+    let columns = chain(actual, actual.template_columns);
+    let sizes: Vec<_> = columns
+        .iter()
+        .copied()
+        .filter(|entry| entry.kind != ComputedGridTrackEntryKind::LineNames as u8)
+        .collect();
+    assert_eq!(sizes.len(), 3);
+    assert_eq!(sizes[0].kind, ComputedGridTrackEntryKind::TrackSize as u8);
+    assert!(!sizes[0].size.is_flex);
+    assert!(matches!(
+        sizes[0].size.size.value.data(),
+        Some(StyleValueData::Length { value: 10.0, .. })
+    ));
+    assert_eq!(sizes[1].kind, ComputedGridTrackEntryKind::MinMax as u8);
+    assert!(matches!(
+        sizes[1].min_size.size.value.data(),
+        Some(StyleValueData::Length { value: 20.0, .. })
+    ));
+    assert!(sizes[1].max_size.is_flex);
+    assert_eq!(sizes[1].max_size.flex_factor, 1.0);
+    assert_eq!(sizes[2].kind, ComputedGridTrackEntryKind::Repeat as u8);
+    assert_eq!(sizes[2].repeat_type, 2);
+    assert_eq!(sizes[2].repeat_count, 2);
+    let repeated = chain(actual, sizes[2].repeat_list);
+    assert!(repeated.iter().any(
+        |entry| entry.kind == ComputedGridTrackEntryKind::TrackSize as u8
+            && entry.size.is_flex
+            && entry.size.flex_factor == 2.0
+    ));
+    let line_names = |entry: &ComputedGridTrackEntry| {
+        actual.name_indices.as_slice()
+            [entry.name_index_start..entry.name_index_start + entry.name_index_count]
+            .iter()
+            .map(|i| name(*i))
+            .collect::<Vec<_>>()
+    };
+    assert!(repeated.iter().any(
+        |entry| entry.kind == ComputedGridTrackEntryKind::LineNames as u8
+            && line_names(entry) == ["r"]
+    ));
+    let a_indices: Vec<_> = columns
+        .iter()
+        .filter(|entry| entry.kind == ComputedGridTrackEntryKind::LineNames as u8)
+        .flat_map(|entry| {
+            actual.name_indices.as_slice()
+                [entry.name_index_start..entry.name_index_start + entry.name_index_count]
+                .iter()
+                .copied()
+        })
+        .filter(|idx| name(*idx) == "a")
+        .collect();
+    assert_eq!(a_indices.len(), 2);
+    assert_eq!(a_indices[0], a_indices[1]);
+    let rows = chain(actual, actual.template_rows);
+    let auto = rows
+        .iter()
+        .find(|entry| entry.kind == ComputedGridTrackEntryKind::Repeat as u8)
+        .unwrap();
+    assert_eq!(auto.repeat_type, 1);
+    assert_eq!(auto.repeat_count, 0);
+    let auto_cols = chain(actual, actual.auto_columns);
+    let minmax = auto_cols
+        .iter()
+        .find(|entry| entry.kind == ComputedGridTrackEntryKind::MinMax as u8)
+        .unwrap();
+    assert_eq!(minmax.max_size.flex_factor, 2.0);
+    assert!(chain(actual, actual.auto_rows).iter().any(|entry| matches!(
+        entry.size.size.value.data(),
+        Some(StyleValueData::Length { value: 12.0, .. })
+    )));
+    let area = actual
+        .areas
+        .as_slice()
+        .iter()
+        .find(|area| name(area.name_index) == "header")
+        .unwrap();
+    assert_eq!(
+        [
+            area.row_start,
+            area.row_end,
+            area.column_start,
+            area.column_end
+        ],
+        [0, 1, 0, 2]
+    );
+    assert_eq!(name(area.implicit_start_name_index), "header-start");
+    assert_eq!(name(area.implicit_end_name_index), "header-end");
+    assert_eq!(actual.areas.as_slice().len(), 3);
+    assert_eq!(
+        actual.column_start.kind,
+        ComputedGridPlacementKind::Line as u8
+    );
+    assert!(actual.column_start.has_line_number && actual.column_start.has_name);
+    assert_eq!(actual.column_start.line_number, 2);
+    assert_eq!(name(actual.column_start.name_index), "a");
+    assert_eq!(
+        actual.column_end.kind,
+        ComputedGridPlacementKind::Span as u8
+    );
+    assert_eq!(actual.column_end.line_number, 2);
+    assert_eq!(name(actual.column_end.name_index), "b");
+    assert_eq!(name(actual.row_start.name_index), "header");
+    assert_eq!(actual.row_start.name_index, area.name_index);
+    assert_eq!(actual.row_end.line_number, -1);
+    let fields = [
+        &actual.grid_template_columns_style_value,
+        &actual.grid_template_rows_style_value,
+        &actual.grid_auto_columns_style_value,
+        &actual.grid_auto_rows_style_value,
+        &actual.grid_template_areas_style_value,
+        &actual.grid_column_start_style_value,
+        &actual.grid_column_end_style_value,
+        &actual.grid_row_start_style_value,
+        &actual.grid_row_end_style_value,
+        &actual.fit_tolerance_style_value,
+    ];
+    for (field, (_, supplied)) in fields.into_iter().zip(&grid) {
+        assert!(field.data() == Some(supplied.data()));
+    }
+    let sub_ptr = build_grid_group(&FixtureLonghands(&subgrid), defaults);
+    assert!(!sub_ptr.is_null());
+    let sub = unsafe { HeldGroup::adopt(g, sub_ptr) };
+    let sub = borrow(&sub).values::<GridValues>();
+    assert!(sub.template_columns.is_subgrid && sub.template_columns.preserves_line_name_sets);
+    assert!(!actual.layout_inputs_equal(sub));
+    // Original placement-copy helper re-interns names into a differently
+    // ordered arena, rather than copying naked indices.
+    let mut remapped = sub.clone();
+    copy_grid_placements(actual, &mut remapped);
+    let remapped_name = |index: u32| {
+        String::from_utf16_lossy(&remapped.names.as_slice()[index as usize].to_utf16())
+    };
+    assert_eq!(remapped_name(remapped.column_start.name_index), "a");
+    assert_eq!(remapped_name(remapped.column_end.name_index), "b");
+    assert_eq!(remapped_name(remapped.row_start.name_index), "header");
+    drop(remapped);
+    drop(grid);
+    assert!(actual.grid_template_columns_style_value.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 grid group native trailing slots: {GRID_VALUE_COUNT}");
+}
