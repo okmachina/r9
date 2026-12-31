@@ -960,3 +960,14 @@ repeatable-list logic, including a three-image/two-clip case whose final
 layer reuses the first clip, verifies all ten canonical retained handles,
 and proves same-parent sharing and destruction. No image fetch, layer paint,
 generated-content boxes or rendering is claimed by this slice.
+
+The real descriptor and specialized inherited SVG/text group builders also
+consume normalized parsed values from GroupValuesWriter with original read
+masks. Both primary and alternate payloads match the prior direct fixture
+lowering and are distinct; native repeat builds share the parent. The
+published groups drive the existing SVG paint/dash and text spacing/color
+assertions, retained handle offsets, deep clone and final-release checks.
+Text input is restricted to resolvable font-size-relative lengths; unsupported
+glyph-relative spacing is rejected before building, rather than supplying
+invented font metrics. These are retained native style payloads, not glyph
+layout or SVG rendering.

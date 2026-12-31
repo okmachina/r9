@@ -2166,3 +2166,16 @@ assertions. The original descriptor table and builder are retained rather
 than translated into new matching or layout code. Actual generated-content
 boxes, image load and layer paint, the other descriptor groups and full
 computed style/formatting context remain separate gaps.
+
+### Native inherited SVG and text descriptor builders (#395)
+
+Retain the complete original specialized group builders and descriptor
+field handling. The actual GroupValuesWriter backed read masks feed
+canonical parsed SVG and text longhands, including currentColor, fallback
+URL paint, dash lists, marker ownership, spacing and text shadows. Native
+tests compare two value sets against the previous direct fixture path,
+assert parent sharing and deep ownership, and use the new native payload
+in the existing downstream assertions. Text accepts only admitted
+font-size-relative/absolute spacing; glyph-relative lengths still require
+the real font authority and are rejected before building. Full SVG and
+text layout/paint, general style compute and remaining groups are gaps.

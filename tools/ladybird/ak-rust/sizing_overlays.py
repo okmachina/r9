@@ -323,8 +323,14 @@ pub(crate) fn verify_native_custom_property_reads() {
         between(builder, "/// The comma-separated computed items of a repeatable-list property", "fn keyword_of(data:")
         + between(builder, "/// Builds the background group from retained canonical computed values.", "/// Builds the border group from layout-facing side facts")
         + between(builder, "/// Builds the content group from its canonical values without leaving Rust.", "// --- Inherited UI, inherited text")
+        + between(builder, "/// Builds the complete inherited SVG payload in Rust.", "/// Builds the inherited list group")
+        + between(builder, "/// Builds the complete inherited text payload in Rust.", "/// Builds the misc layout group")
     )
     native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
+    # The SVG payload builders use the same pinned lowerers for fixture and
+    # actual computed values; the text spacing helpers take the font-size input.
+    for name in ("lower_svg_paint", "lower_svg_length_percentage_or_number"):
+        values = values.replace(f"fn {name}(values: &FixtureLonghands<'_>,", f"fn {name}(values: &impl NativeLonghandRead,")
     values += native_builders
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"

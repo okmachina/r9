@@ -2473,30 +2473,36 @@ pub(crate) fn verify_inherited_svg_text_publication(
     assert!(alt.stroke_dasharray.as_slice().is_empty());
     assert!(!alt.has_dominant_baseline);
     assert!(!built.layout_inputs_equal(&alt));
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    // Publish through the real GroupValuesWriter and upstream descriptor
+    // builder; keep independent fixture field mapping as a parity oracle.
+    let owned = native_retained_group(g, &svg, &EMPTY_INPUT, defaults, build_inherited_svg_group);
+    assert!(borrow(&owned).values::<InheritedSVGValues>() == &built);
+    let other = native_retained_group(
+        g,
+        &svg_alt,
+        &EMPTY_INPUT,
+        defaults,
+        build_inherited_svg_group,
+    );
+    assert!(borrow(&other).values::<InheritedSVGValues>() == &alt);
+    assert_ne!(other.as_ptr(), owned.as_ptr());
+    drop(other);
+    drop(built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(
         borrow(&owned).group_values().len(),
         INHERITED_SVG_VALUE_COUNT
     );
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        g,
+        &svg,
+        &EMPTY_INPUT,
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            ..defaults
+        },
+        build_inherited_svg_group,
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2665,30 +2671,30 @@ pub(crate) fn verify_inherited_svg_text_publication(
     paint_only.color = 0xff00_0000;
     assert!(built != paint_only && built.layout_inputs_equal(&paint_only));
     drop(paint_only);
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    // Publish through the real GroupValuesWriter and upstream descriptor
+    // builder; keep independent fixture field mapping as a parity oracle.
+    let owned = native_retained_group(g, &text, &input, defaults, build_inherited_text_group);
+    assert!(borrow(&owned).values::<InheritedTextValues>() == &built);
+    let other = native_retained_group(g, &text_alt, &input, defaults, build_inherited_text_group);
+    assert!(borrow(&other).values::<InheritedTextValues>() == &alt);
+    assert_ne!(other.as_ptr(), owned.as_ptr());
+    drop(other);
+    drop(built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(
         borrow(&owned).group_values().len(),
         INHERITED_TEXT_VALUE_COUNT
     );
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        g,
+        &text,
+        &input,
+        GroupShares {
+            parent: Some(borrow(&owned)),
+            ..defaults
+        },
+        build_inherited_text_group,
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2788,6 +2794,7 @@ pub(crate) fn verify_inherited_svg_text_publication(
     assert!(!StyleValueArc::is_unique(&text_witness));
     drop(copy);
     assert!(StyleValueArc::is_unique(&text_witness));
+    println!("r9 actual descriptor inherited SVG and text: canonical values and ownership ok");
     println!(
         "r9 inherited SVG and text native trailing slots: svg={INHERITED_SVG_VALUE_COUNT} text={INHERITED_TEXT_VALUE_COUNT}"
     );
