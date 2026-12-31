@@ -1861,3 +1861,335 @@ pub(crate) fn verify_misc_layout_publication(values: [RetainedStyleValueData; 30
     );
     println!("r9 misc-layout group native trailing slots: {MISC_LAYOUT_VALUE_COUNT}");
 }
+
+const SVG_RESET_VALUE_COUNT: usize = count_group_slots(group_index::SVG_RESET);
+const MISC_INTERACTION_VALUE_COUNT: usize = count_group_slots(group_index::MISC_INTERACTION);
+
+pub(crate) fn verify_svg_interaction_publication(
+    svg: [(u16, RetainedStyleValueData); 14],
+    interaction: [(u16, RetainedStyleValueData); 21],
+    interaction_simple: [(u16, RetainedStyleValueData); 21],
+    unsupported_touch: RetainedStyleValueData,
+) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT,
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrow(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the owner keeps its registered typed payload alive.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let g = group_index::SVG_RESET;
+    assert_eq!(SVG_RESET_VALUE_COUNT, 8);
+    for (property, _) in &svg {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert_eq!(
+            trailing_slot(g, *property),
+            !SVG_RESET_HANDLE_OFFSETS
+                .iter()
+                .any(|(id, _, _)| id == property)
+        );
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, SVGResetValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, SVGResetValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    assert!(borrow(&initial).values::<SVGResetValues>().rx.is_auto);
+    assert!(
+        !borrow(&initial)
+            .values::<SVGResetValues>()
+            .has_alignment_baseline
+    );
+    let mut svg = svg;
+    let witness = StyleValueArc::new(svg[2].1.data().clone());
+    svg[2].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let built = build_svg_reset_fixture(&FixtureLonghands(&svg), &EMPTY_INPUT);
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrow(&owned).group_values().len(), SVG_RESET_VALUE_COUNT);
+    assert!(!built.layout_inputs_equal(borrow(&initial).values::<SVGResetValues>()));
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    drop(shared);
+    let actual = borrow(&copy).values::<SVGResetValues>();
+    let base = std::ptr::from_ref(actual) as usize;
+    for (idx, field) in [
+        (0, &actual.cx),
+        (1, &actual.cy),
+        (2, &actual.d),
+        (3, &actual.r),
+        (6, &actual.x),
+        (7, &actual.y),
+    ] {
+        let (_, group, offset) = SVG_RESET_HANDLE_OFFSETS
+            .iter()
+            .find(|(id, _, _)| *id == svg[idx].0)
+            .unwrap();
+        assert_eq!(*group, g);
+        assert_eq!(std::ptr::from_ref(field) as usize - base, *offset);
+    }
+    let data = [
+        actual.cx.data(),
+        actual.cy.data(),
+        actual.d.data(),
+        actual.r.data(),
+        actual.rx.value.data(),
+        actual.ry.value.data(),
+        actual.x.data(),
+        actual.y.data(),
+    ];
+    for (idx, value) in data.into_iter().enumerate() {
+        if idx == 5 {
+            assert!(actual.ry.is_auto && value.is_none());
+        } else {
+            assert!(value == Some(svg[idx].1.data()));
+        }
+    }
+    assert!(matches!(
+        actual.cx.data(),
+        Some(StyleValueData::Length { value: 12.0, .. })
+    ));
+    assert!(matches!(
+        actual.cy.data(),
+        Some(StyleValueData::Percentage { value: 25.0 })
+    ));
+    assert!(!actual.rx.is_auto);
+    assert!(matches!(
+        actual.rx.value.data(),
+        Some(StyleValueData::Percentage { value: 15.0 })
+    ));
+    assert_eq!(actual.stop_color, StyleColor::CURRENT_COLOR);
+    assert_eq!(actual.stop_color.resolve(0xffab_cdef), 0xffab_cdef);
+    assert_eq!(actual.stop_opacity, 0.25);
+    assert_eq!(actual.flood_color.resolve(0xff00_0000), 0xff12_3456);
+    assert_eq!(actual.flood_opacity, 0.75);
+    assert_eq!(
+        actual.vector_effect,
+        enums::vector_effect::NON_SCALING_STROKE
+    );
+    assert!(actual.has_alignment_baseline);
+    assert_eq!(
+        actual.alignment_baseline,
+        enums::keyword_to_baseline_metric(keyword::MIDDLE).unwrap()
+    );
+    drop(svg);
+    assert!(actual.d.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::MISC_INTERACTION;
+    assert_eq!(MISC_INTERACTION_VALUE_COUNT, 21);
+    for (property, _) in &interaction {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    // The generic builder's two non-payload constraints remain mandatory.
+    // This admitted profile refuses noninitial touch-action or named class.
+    let admits = |values: &FixtureLonghands<'_>| {
+        values
+            .value(property_id::VIEW_TRANSITION_CLASS)
+            .and_then(keyword_of)
+            == Some(keyword::NONE)
+            && values.value(property_id::TOUCH_ACTION)
+                == super::style_compute::initial_value_handle(property_id::TOUCH_ACTION)
+                    .optional_data()
+    };
+    assert!(admits(&FixtureLonghands(&interaction)));
+    assert!(admits(&FixtureLonghands(&interaction_simple)));
+    let mut rejected = interaction_simple.clone();
+    rejected[20].1 = unsupported_touch;
+    assert!(!admits(&FixtureLonghands(&rejected)));
+    drop(rejected);
+    let initial = unsafe {
+        HeldGroup::adopt(
+            g,
+            publish_group_payload(g, MiscInteractionValues::initial()),
+        )
+    };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrow(&initial),
+    };
+    let same = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, MiscInteractionValues::initial(), defaults),
+        )
+    };
+    assert_eq!(same.as_ptr(), initial.as_ptr());
+    drop(same);
+    let mut interaction = interaction;
+    let name_idx = interaction
+        .iter()
+        .position(|(id, _)| *id == property_id::VIEW_TRANSITION_NAME)
+        .unwrap();
+    let witness = StyleValueArc::new(interaction[name_idx].1.data().clone());
+    interaction[name_idx].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let mut built = MiscInteractionValues::initial();
+    // Implicit hints are trusted test input from the animation boundary, not CSS declarations.
+    let hints = [property_id::OPACITY, property_id::COLOR];
+    fill_misc_interaction_fixture(&FixtureLonghands(&interaction), &hints, &mut built);
+    let mut simple = MiscInteractionValues::initial();
+    fill_misc_interaction_fixture(&FixtureLonghands(&interaction_simple), &[], &mut simple);
+    assert_eq!(
+        simple.scroll_snap_align_block,
+        enums::scroll_snap_align::CENTER
+    );
+    assert_eq!(
+        simple.scroll_snap_align_inline,
+        enums::scroll_snap_align::CENTER
+    );
+    assert_eq!(simple.scroll_snap_axis, enums::scroll_snap_axis::X);
+    assert_eq!(
+        simple.scroll_snap_strictness,
+        enums::scroll_snap_strictness::PROXIMITY
+    );
+    assert!(simple.implicit_will_change.as_slice().is_empty());
+    // The upstream layout comparison ignores only paint-only implicit hints.
+    let mut paint_hint = built.clone();
+    paint_hint.implicit_will_change =
+        RetainedWillChangePropertyList::from_vec(vec![property_id::OPACITY]);
+    assert!(built != paint_hint);
+    assert!(built.layout_inputs_equal(&paint_hint));
+    paint_hint.implicit_will_change =
+        RetainedWillChangePropertyList::from_vec(vec![property_id::TRANSFORM]);
+    assert!(!built.layout_inputs_equal(&paint_hint));
+    drop(paint_hint);
+    assert!(!built.layout_inputs_equal(&simple));
+    drop(simple);
+    let owned = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(
+        borrow(&owned).group_values().len(),
+        MISC_INTERACTION_VALUE_COUNT
+    );
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrow(&owned)),
+                    default: borrow(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(owned.as_ptr(), shared.as_ptr());
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(
+        borrow(&copy)
+            .values::<MiscInteractionValues>()
+            .implicit_will_change
+            .pointer,
+        borrow(&shared)
+            .values::<MiscInteractionValues>()
+            .implicit_will_change
+            .pointer
+    );
+    drop(shared);
+    let actual = borrow(&copy).values::<MiscInteractionValues>();
+    let margin = &actual.scroll_margin;
+    let padding = &actual.scroll_padding;
+    let values = [
+        &margin.top,
+        &margin.right,
+        &margin.bottom,
+        &margin.left,
+        &padding.top,
+        &padding.right,
+        &padding.bottom,
+        &padding.left,
+    ];
+    for (idx, value) in values.into_iter().enumerate() {
+        if idx == 5 {
+            assert!(value.is_auto && value.value.data().is_none());
+        } else {
+            assert!(!value.is_auto);
+            assert!(value.value.data() == Some(interaction[idx].1.data()));
+        }
+    }
+    assert_eq!(
+        actual.scroll_snap_align_block,
+        enums::scroll_snap_align::START
+    );
+    assert_eq!(
+        actual.scroll_snap_align_inline,
+        enums::scroll_snap_align::END
+    );
+    assert_eq!(actual.scroll_snap_axis, enums::scroll_snap_axis::Y);
+    assert_eq!(
+        actual.scroll_snap_strictness,
+        enums::scroll_snap_strictness::MANDATORY
+    );
+    assert_eq!(actual.scroll_snap_stop, enums::scroll_snap_stop::ALWAYS);
+    assert_eq!(actual.user_select, enums::user_select::NONE);
+    assert_eq!(actual.scroll_behavior, enums::scroll_behavior::SMOOTH);
+    assert_eq!(actual.scrollbar_width, enums::scrollbar_width::THIN);
+    assert_eq!(
+        actual.overscroll_behavior_x,
+        enums::overscroll_behavior::CONTAIN
+    );
+    assert_eq!(
+        actual.overscroll_behavior_y,
+        enums::overscroll_behavior::NONE
+    );
+    let source = FixtureLonghands(&interaction);
+    let gutter = source.value(property_id::SCROLLBAR_GUTTER).unwrap();
+    assert!(
+        matches!(gutter, StyleValueData::ScrollbarGutter { value } if *value == actual.scrollbar_gutter && *value != 0)
+    );
+    assert_eq!(actual.implicit_will_change.as_slice(), &hints);
+    let will_change = source.value(property_id::WILL_CHANGE).unwrap();
+    assert!(actual.will_change.data() == Some(will_change));
+    drop(interaction);
+    assert!(actual.view_transition_name.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!(
+        "r9 SVG reset and interaction native trailing slots: svg={SVG_RESET_VALUE_COUNT} interaction={MISC_INTERACTION_VALUE_COUNT}"
+    );
+}

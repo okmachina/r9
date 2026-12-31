@@ -34,7 +34,7 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};\n"
         "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload};\n"
@@ -46,12 +46,18 @@ def select(source):
         + between(ownership, "impl Clone for ComputedLengthPercentageOrAuto {", "macro_rules! impl_computed_payload_clone_and_eq")
         + between(ownership, "impl Clone for SurroundValues {", "retained_list!(RetainedTextDecorationLineList")
         + between(ownership, "retained_list!(RetainedTextDecorationLineList", "retained_list!(RetainedComputedFilterOperationList")
+        + between(ownership, "retained_list!(RetainedWillChangePropertyList", "retained_list!(\n    RetainedComputedShadowList")
         + between(ownership, "impl ComputedAspectRatio {", "impl SVGResetValues {")
         + between(ownership, "macro_rules! impl_computed_payload_clone_and_eq {", "impl Clone for SurroundValues {")
         + between(ownership, "impl_computed_payload_clone_and_eq!(BorderValues {", "impl_computed_payload_clone_and_eq!(MiscInteractionValues {")
         + between(ownership, "/// The values of a style group's payload that layout reads.", "fn implicit_will_change_layout_inputs_equal(")
         + between(ownership, "impl MaskValues {", "impl ContentValues {")
-        + between(ownership, "impl TextResetValues {", "impl TransformValues {")
+        + between(ownership, "impl SVGResetValues {", "impl TransformValues {")
+        + between(ownership, "impl MiscInteractionValues {", "impl FontValues {")
+        + between(ownership, "impl_computed_payload_clone_and_eq!(MiscInteractionValues {", "impl Clone for FontValues {")
+        + between(ownership, "fn implicit_will_change_layout_inputs_equal(", "macro_rules! impl_style_group_read_whole_by_layout")
+        + between(ownership, "macro_rules! impl_style_group_read_whole_by_layout", "impl_style_group_read_whole_by_layout!(")
+        + "impl_style_group_read_whole_by_layout!(SVGResetValues);\n"
         + between(ownership, "/// Builds the complete text-decoration reset group", "/// Builds the complete surround group")
         + between(ownership, "macro_rules! impl_style_group_unread_by_layout", "/// Both payloads must be live payloads of the group's type.")
         + between(ownership, "impl ContentValues {", "/// https://drafts.csswg.org/css-fonts/#first-available-font")
@@ -71,6 +77,21 @@ def select(source):
     content = between(builder, "            let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));\n            payload.content", "        },\n        parent,")
     mask = between(builder, "            payload.mask_image = retained(property_id::MASK_IMAGE);", "        },\n        parent,")
     text_reset = between(builder, "    let mut text_decoration_lines: Vec<u8> = Vec::new();", "/// The C++ PositionArea codes")
+    svg = between(builder, "    let color = |property: u16| {\n        style_color(", "/// The name table, name-index spans")
+    assert svg.count("    let built = SVGResetValues {") == 1
+    svg = svg.replace("    let built = SVGResetValues {", "    SVGResetValues {").replace("    };\n    build_svg_reset_group_payload(group_index::SVG_RESET, built, parent)", "    }")
+    misc = between(builder, "    let Some(StyleValueData::ScrollbarGutter {", "    builder.finish_with(\n        |payload: &mut MiscInteractionValues|")
+    misc_fields = between(builder, "            let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));\n            payload.scroll_margin", "        },\n        parent,")
+    # The generic descriptor path is not staged. Project its exact enum field
+    # mappings to the restricted fixture, rather than transcribing the mappings.
+    import re
+    desc = between(ownership, "group_index::MISC_INTERACTION => fields! { MiscInteractionValues:", "group_index::INHERITED_TEXT => fields!")
+    enum_fields = re.findall(r"([A-Z_]+) @ ([a-z_]+) => EnumKeyword\(enums::([a-z_]+)\)", desc)
+    assert len(enum_fields) == 6
+    misc_enums = "".join(
+        f"    payload.{field} = required_keyword_code(values, property_id::{prop}, crate::css::css_enums::{convert});\n"
+        for prop, field, convert in enum_fields
+    )
     # Only the fixture's longhand lookup and publication wrapper differ.
     # Preserve the upstream field mappings, keyword dispatch and nested fallback extraction.
     values += (
@@ -89,6 +110,12 @@ def select(source):
         + mask + "}\n"
         + "fn build_text_reset_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, parent: GroupShares<'_>) -> *const c_void {\n"
         + text_reset
+        + between(builder, "/// The keyword code of a slot that must hold an enum keyword.", "/// The resolved integer of an integer-or-calc slot").replace("&LonghandSource", "&FixtureLonghands<'_>")
+        + between(builder, "/// The number inside a normalized opacity or a superellipse corner shape.", "/// Build a group whose descriptors account for all its fields.")
+        + "fn build_svg_reset_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput) -> SVGResetValues {\n"
+        + svg
+        + "fn fill_misc_interaction_fixture(values: &FixtureLonghands<'_>, implicit_will_change: &[u16], payload: &mut MiscInteractionValues) {\n"
+        + misc + misc_enums + misc_fields + "}\n"
     )
     views = (
         header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, ComputedLengthPercentageOrAuto, ComputedGap};\n"
@@ -99,7 +126,7 @@ def select(source):
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// A Rust-owned list of computed TextDecorationLine enum codes.", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// Property IDs to treat as included in will-change") + between("computed_value_types.rs", "/// The bits of [`MiscLayoutValues::user_agent_margin_sides`]", "/// The non-inherited values of how a box scrolls")).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// Layout of the non-inherited SVG geometry and painting properties.", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE")).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }

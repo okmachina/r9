@@ -1973,3 +1973,28 @@ release after source values drop. Trailing slots from the original slot
 projection are allocated, not full materializer-populated. No general
 fragmentation, multicol, shape layout, painting, layout tree, new visual
 output or IPC; existing actual guest screenshots remain mandatory.
+
+
+### Native retained SVG reset and misc interaction groups (#385)
+
+Stage the pinned Rust SVGResetValues and MiscInteractionValues types,
+initial constructors, clone/equality and retained will-change property list.
+The original SVG reset field-lowering body, wrapped opacity and keyword
+readers and original misc interaction compound-value lowering and
+assignments run on the admitted fixture longhands. The six enum mappings
+are projected directly from the pinned generic builder descriptors. The
+fixture supplies explicit trusted implicit-animation hints rather than
+pretending that an animated overlay has run. Actual parsed CSS cascade
+winners cover SVG geometry, path, radii, currentColor and absolute color,
+opacity and baseline; physical scroll margin/padding, asymmetric and
+single-value scroll snap, gutter, view-transition name and will-change
+and overscroll. The exact 8/21 trailing slots and all six original SVG handle offsets
+are checked. The restricted interaction profile refuses noninitial
+touch-action and named view-transition classes; an actual noninitial
+touch-action cascade winner is rejected. Original group allocation/share/clone/release and
+layout-input comparison distinguish paint-only implicit hints from
+layout-affecting hints. The complete generic builder, full trailing slot
+materialization, view-transition class/touch-action runtime, SVG layout
+or painting, animation, actual scroll/input behavior, and a rendered page
+remain outside scope. No new IPC or visual output; existing real guest PNG
+artifacts remain mandatory.
