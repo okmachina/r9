@@ -989,6 +989,13 @@ pub(crate) fn run_cascade_fixture() {
             RetainedStyleValueData::from_arc(winner(id, &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap())
         }));
         println!("r9 actual retained visual groups: border layout/paint equality and background ownership ok");
+        let background = "#main {background-color:#345678; background-image:none,none,none; background-attachment:scroll,fixed; background-blend-mode:normal,multiply; background-clip:content-box,padding-box; background-origin:padding-box; background-position-x:10px; background-position-y:20px; background-repeat:no-repeat; background-size:12px 24px}";
+        let names: [&[u8]; 10] = [b"background-color", b"background-image", b"background-attachment", b"background-blend-mode", b"background-clip", b"background-origin", b"background-position-x", b"background-position-y", b"background-repeat", b"background-size"];
+        crate::css::computed_values::verify_native_background_descriptor(names.map(|name| {
+            let id = property_id_from_name(name).unwrap();
+            (id, RetainedStyleValueData::from_arc(winner("main", &[(background, Author, 0)], id).unwrap()))
+        }));
+
     }
 
     // Actual inherited group typed payloads from real selector/cascade winners.

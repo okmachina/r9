@@ -278,6 +278,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual StyleGroups upstream writer and ownership tests: unseeded rejected before parsing");
         puts("r9 actual GroupValuesWriter: unseeded rejected before parsing");
         puts("r9 actual descriptor GroupBuilder: unseeded rejected before parsing");
+        puts("r9 actual descriptor retained groups: unseeded rejected before parsing");
         puts("r9 actual inherited computed values: unseeded rejected before parsing");
     }
 

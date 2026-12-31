@@ -949,3 +949,14 @@ same-parent sharing and independent release. Other descriptor-driven groups
 and the full computed-style/layout drive are not yet enabled; the host
 ViewLonghands/AnimatedOverlay variant and sampled animations remain outside
 the admitted static profile. No new visual output is claimed.
+
+The original descriptor/specialized builders for content, mask and background
+also read the complete canonical parsed longhands from the native
+GroupValuesWriter and its per-group read mask. The content all-initial
+constraint-only path shares the default allocation; the noninitial content
+and mask groups use the real published payload in their generated-content,
+handle-offset and last-release tests. The background group uses the original
+repeatable-list logic, including a three-image/two-clip case whose final
+layer reuses the first clip, verifies all ten canonical retained handles,
+and proves same-parent sharing and destruction. No image fetch, layer paint,
+generated-content boxes or rendering is claimed by this slice.

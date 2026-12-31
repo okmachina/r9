@@ -1368,27 +1368,21 @@ pub(crate) fn verify_content_anchor_publication(
     let witness = StyleValueArc::new(content[0].1.data().clone());
     let source = RetainedStyleValueData::from_arc(witness.clone());
     built.content = ComputedStyleValueHandle::from_retained(&source);
-    let first = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    let mut content = content;
+    content[0].1 = source.clone();
+    let first = native_retained_group(g, &content, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, build_content_group);
+    assert!(borrowed(&first).values::<ContentValues>() == &built);
+    // Original constraint-only descriptor path must share the default
+    // without allocating a scratch payload when all four values are initial.
+    let empty = content.each_ref().map(|(id, _)| (*id, libweb_css_parser::css::style_compute::initial_value_handle(*id).clone()));
+    let default_again = native_retained_group(g, &empty, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, build_content_group);
+    assert_eq!(default_again.as_ptr(), initial.as_ptr());
+    drop(default_again);
+
     assert_ne!(first.as_ptr(), initial.as_ptr());
     assert_eq!(borrowed(&first).group_values().len(), CONTENT_VALUE_COUNT);
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrowed(&first)),
-                    default: borrowed(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(g, &content, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, GroupShares { parent: Some(borrowed(&first)), default: borrowed(&initial) }, build_content_group);
+    drop(built);
     assert_eq!(shared.as_ptr(), first.as_ptr());
     let changed = unsafe {
         HeldGroup::adopt(
@@ -1734,27 +1728,13 @@ pub(crate) fn verify_text_mask_publication(
     fill_mask_fixture(&FixtureLonghands(&mask), &mut built);
     assert!(built != *borrow(&initial).values::<MaskValues>());
     assert!(built.layout_inputs_equal(borrow(&initial).values::<MaskValues>()));
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    let owned = native_retained_group(g, &mask, &EMPTY_INPUT, defaults, build_mask_group);
+    assert!(borrow(&owned).values::<MaskValues>() == &built);
+
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), MASK_VALUE_COUNT);
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(g, &mask, &EMPTY_INPUT, GroupShares { parent: Some(borrow(&owned)), default: borrow(&initial) }, build_mask_group);
+    drop(built);
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -1797,6 +1777,7 @@ pub(crate) fn verify_text_mask_publication(
     println!(
         "r9 text reset and mask native trailing slots: text={TEXT_RESET_VALUE_COUNT} mask={MASK_VALUE_COUNT}"
     );
+    println!("r9 actual descriptor retained groups: content, mask and repeating background clip ok");
 }
 
 // Materialized scalar facts intentionally come only from the admitted
@@ -3899,4 +3880,101 @@ fn verify_native_descriptor_effects(
         "r9 actual descriptor GroupBuilder: real computed effects, masks and parent sharing ok"
     );
     published
+}
+
+// All admitted longhands enter the genuine computed group writer, and the
+// existing descriptor paths may only read values named by their upstream mask.
+fn native_retained_group<'a>(
+    group: usize,
+    entries: &[(u16, RetainedStyleValueData)],
+    input: &ColorResolutionInput,
+    shares: GroupShares<'a>,
+    builder: impl FnOnce(
+        &crate::css::table_group_builder::LonghandSource<'_>,
+        &ColorResolutionInput,
+        u8,
+        GroupShares<'a>,
+    ) -> *const c_void,
+) -> HeldGroup {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::LonghandSource;
+    let defaults = DefaultGroups::default();
+    with_default_seed(&defaults, |seed| {
+        let mut writer = GroupValuesWriter::seeded_for_child(
+            seed,
+            seed,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
+        for (property, value) in entries {
+            writer.set(*property, value.clone());
+        }
+        let (written, ..) = writer.finish(&[seed]);
+        let source = LonghandSource::Values {
+            values: &written,
+            reads: Some(GroupValueLayout::get().reads_of(group)),
+        };
+        for (property, value) in entries {
+            assert!(source.unmapped_handle(*property).data() == value.data());
+        }
+        let pointer = builder(&source, input, 0, shares);
+        assert!(!pointer.is_null());
+        // SAFETY: the genuine builder returns one live owned group reference.
+        unsafe { HeldGroup::adopt(group, pointer) }
+    })
+}
+
+pub(crate) fn verify_native_background_descriptor(values: [(u16, RetainedStyleValueData); 10]) {
+    use libweb_css_parser::css::{
+        color_resolution::EMPTY_INPUT, css_enums::background_box,
+        property_metadata::property_id as p,
+    };
+    let group = group_index::BACKGROUND;
+    let defaults = DefaultGroups::default();
+    let shares =
+        GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+    let mut values = values;
+    let witness = StyleValueArc::new(values[1].1.data().clone());
+    values[1].1 = RetainedStyleValueData::from_arc(witness.clone());
+    let first = native_retained_group(group, &values, &EMPTY_INPUT, shares, build_background_group);
+    // SAFETY: first owns the group allocation for the whole borrow.
+    let view = unsafe { GroupPayloadRef::new(group, first.as_ptr()).unwrap() };
+    let actual = view.values::<BackgroundValues>();
+    assert_eq!(actual.background_color.resolve(0xff00_0000), 0xff34_5678);
+    // Three image layers repeat the two clip values; the final layer uses
+    // the first clip (not the last specified clip).
+    assert_eq!(actual.background_color_clip, background_box::CONTENT_BOX);
+    let handles = [
+        (p::BACKGROUND_COLOR, &actual.background_color_style_value),
+        (p::BACKGROUND_IMAGE, &actual.background_image),
+        (p::BACKGROUND_ATTACHMENT, &actual.background_attachment),
+        (p::BACKGROUND_BLEND_MODE, &actual.background_blend_mode),
+        (p::BACKGROUND_CLIP, &actual.background_clip),
+        (p::BACKGROUND_ORIGIN, &actual.background_origin),
+        (p::BACKGROUND_POSITION_X, &actual.background_position_x),
+        (p::BACKGROUND_POSITION_Y, &actual.background_position_y),
+        (p::BACKGROUND_REPEAT, &actual.background_repeat),
+        (p::BACKGROUND_SIZE, &actual.background_size),
+    ];
+    for (id, handle) in handles {
+        let expected = &values.iter().find(|(property, _)| *property == id).unwrap().1;
+        assert!(handle.data() == Some(expected.data()));
+    }
+    let shared = native_retained_group(
+        group,
+        &values,
+        &EMPTY_INPUT,
+        GroupShares { parent: Some(view), ..shares },
+        build_background_group,
+    );
+    assert_eq!(shared.as_ptr(), first.as_ptr());
+    drop(first);
+    drop(values);
+    // SAFETY: shared owns the group allocation.
+    let view = unsafe { GroupPayloadRef::new(group, shared.as_ptr()).unwrap() };
+    assert!(view.values::<BackgroundValues>().background_image.data() == Some(&witness));
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(shared);
+    assert!(StyleValueArc::is_unique(&witness));
 }

@@ -2153,3 +2153,16 @@ assertions; the earlier direct fixture supplies only parity evidence.
 Both distinct value sets and parent reuse are tested. Other general
 descriptor paths, the static full-style drive, computed font authority
 and sampled animations remain follow-ups. This is not page rendering.
+
+### Native retained content, mask and background builders (#395)
+
+The original descriptor-driven content, mask and background builders now
+consume real GroupValues through the native masked LonghandSource. Tests
+exercise the constraint-only default content path, specialized retained
+content and mask fields, repeated background-layer clip selection and all ten
+background handles, with parent sharing and reference lifetimes. The
+content and mask native payloads enter the existing ownership/offset
+assertions. The original descriptor table and builder are retained rather
+than translated into new matching or layout code. Actual generated-content
+boxes, image load and layer paint, the other descriptor groups and full
+computed style/formatting context remain separate gaps.

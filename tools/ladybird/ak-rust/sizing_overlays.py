@@ -319,6 +319,13 @@ pub(crate) fn verify_native_custom_property_reads() {
     values = values.replace("fn lower_filter_operations(\n    values: &FixtureLonghands<'_>,", "fn lower_filter_operations(\n    values: &impl NativeLonghandRead,")
     values = values.replace("fn lower_shadow_layers(values: &FixtureLonghands<'_>,", "fn lower_shadow_layers(values: &impl NativeLonghandRead,")
     values += effects_builder
+    native_builders = (
+        between(builder, "/// The comma-separated computed items of a repeatable-list property", "fn keyword_of(data:")
+        + between(builder, "/// Builds the background group from retained canonical computed values.", "/// Builds the border group from layout-facing side facts")
+        + between(builder, "/// Builds the content group from its canonical values without leaving Rust.", "// --- Inherited UI, inherited text")
+    )
+    native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
+    values += native_builders
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
         + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
