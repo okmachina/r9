@@ -1159,6 +1159,69 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Genuine upstream SVG reset and misc interaction field lowering.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r#"#main {cx:12px; cy:25%; d:path("M0 0 L10 10"); r:8px; rx:15%; ry:auto; x:4px; y:5px; stop-color:currentColor; stop-opacity:.25; flood-color:#123456; flood-opacity:.75; vector-effect:non-scaling-stroke; alignment-baseline:middle; scroll-margin:1px 2px 3px -4px; scroll-padding:5% auto 7px 8px; view-transition-name:panel; will-change:opacity, transform; user-select:none; scroll-behavior:smooth; scroll-snap-align:start end; scroll-snap-stop:always; scroll-snap-type:y mandatory; scrollbar-gutter:stable both-edges; scrollbar-width:thin; overscroll-behavior-x:contain; overscroll-behavior-y:none; view-transition-class:none; touch-action:auto} #other {scroll-margin:0px; scroll-padding:auto; view-transition-name:none; will-change:auto; user-select:auto; scroll-behavior:auto; scroll-snap-align:center; scroll-snap-stop:normal; scroll-snap-type:x; scrollbar-gutter:auto; scrollbar-width:auto; overscroll-behavior-x:auto; overscroll-behavior-y:auto; view-transition-class:none; touch-action:auto} #layout-a {touch-action:none}"#;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            (
+                property,
+                RetainedStyleValueData::from_arc(
+                    winner(id, &[(css, Author, 0)], property).unwrap(),
+                ),
+            )
+        };
+        let svg: [&[u8]; 14] = [
+            b"cx",
+            b"cy",
+            b"d",
+            b"r",
+            b"rx",
+            b"ry",
+            b"x",
+            b"y",
+            b"stop-color",
+            b"stop-opacity",
+            b"flood-color",
+            b"flood-opacity",
+            b"vector-effect",
+            b"alignment-baseline",
+        ];
+        let interaction: [&[u8]; 21] = [
+            b"scroll-margin-top",
+            b"scroll-margin-right",
+            b"scroll-margin-bottom",
+            b"scroll-margin-left",
+            b"scroll-padding-top",
+            b"scroll-padding-right",
+            b"scroll-padding-bottom",
+            b"scroll-padding-left",
+            b"view-transition-name",
+            b"will-change",
+            b"user-select",
+            b"scroll-behavior",
+            b"scroll-snap-align",
+            b"scroll-snap-stop",
+            b"scroll-snap-type",
+            b"scrollbar-gutter",
+            b"scrollbar-width",
+            b"overscroll-behavior-x",
+            b"overscroll-behavior-y",
+            b"view-transition-class",
+            b"touch-action",
+        ];
+        crate::css::computed_values::verify_svg_interaction_publication(
+            svg.map(|name| input("main", name)),
+            interaction.map(|name| input("main", name)),
+            interaction.map(|name| input("other", name)),
+            input("layout-a", b"touch-action").1,
+        );
+        println!(
+            "r9 actual retained SVG reset and interaction groups: original lowering and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

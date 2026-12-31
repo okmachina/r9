@@ -1,7 +1,7 @@
 """Extract original admitted style-group publication and reference ownership.
 
 The selected types are SizingValues, SurroundValues, BoxValues, AlignmentValues,
-BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ContentValues, AnchorValues, TextResetValues, MaskValues and MiscLayoutValues.
+BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ContentValues, AnchorValues, TextResetValues, MaskValues, SVGResetValues, MiscInteractionValues and MiscLayoutValues.
 Keep the genuine allocation,
 share/clone/release and builder code, and adapt type dispatch only. The
 upstream typed sentinel slot count is selected from the pinned source;
@@ -19,7 +19,7 @@ def select(original):
     dispatch = between("macro_rules! with_style_group_type {", "fn payload_size(")
     a = dispatch.index("            INHERITED_LIST_TABLE:")
     b = dispatch.index("        )", a)
-    dispatch = dispatch[:a] + "            SIZING: SizingValues,\n            SURROUND: SurroundValues,\n            BOX: BoxValues,\n            ALIGNMENT: AlignmentValues,\n            BORDER: BorderValues,\n            BACKGROUND: BackgroundValues,\n            INHERITED_LIST_TABLE: InheritedListTableValues,\n            INHERITED_UI: InheritedUIValues,\n            CONTENT: ContentValues,\n            ANCHOR: AnchorValues,\n            TEXT_RESET: TextResetValues,\n            MASK: MaskValues,\n            MISC_LAYOUT: MiscLayoutValues,\n" + dispatch[b:]
+    dispatch = dispatch[:a] + "            SIZING: SizingValues,\n            SURROUND: SurroundValues,\n            BOX: BoxValues,\n            ALIGNMENT: AlignmentValues,\n            BORDER: BorderValues,\n            BACKGROUND: BackgroundValues,\n            INHERITED_LIST_TABLE: InheritedListTableValues,\n            INHERITED_UI: InheritedUIValues,\n            CONTENT: ContentValues,\n            ANCHOR: AnchorValues,\n            TEXT_RESET: TextResetValues,\n            MASK: MaskValues,\n            SVG_RESET: SVGResetValues,\n            MISC_INTERACTION: MiscInteractionValues,\n            MISC_LAYOUT: MiscLayoutValues,\n" + dispatch[b:]
     type_ops = between("fn payload_size(", "/// The values of a style group's payload that layout reads.")
     # The original lint exemption only matters when dispatching Copy groups.
     type_ops = type_ops.replace(
@@ -33,14 +33,14 @@ def select(original):
     assert count == ["1"], "unexpected typed sizing slot count"
     surround_count = re.findall(r"counts\[group_index::SURROUND\] = (\d+);", original)
     assert surround_count == ["1"], "unexpected typed surround slot count"
-    alloc = alloc.replace(old, "    match group { group_index::SIZING => SIZING_TYPED_SLOTS, group_index::SURROUND => SURROUND_TYPED_SLOTS, group_index::BOX => box_value_count(), group_index::ALIGNMENT => ALIGNMENT_VALUE_COUNT, group_index::BORDER => BORDER_VALUE_COUNT, group_index::BACKGROUND => BACKGROUND_VALUE_COUNT, group_index::INHERITED_LIST_TABLE => LIST_TABLE_VALUE_COUNT, group_index::INHERITED_UI => UI_VALUE_COUNT, group_index::CONTENT => CONTENT_VALUE_COUNT, group_index::ANCHOR => ANCHOR_VALUE_COUNT, group_index::TEXT_RESET => TEXT_RESET_VALUE_COUNT, group_index::MASK => MASK_VALUE_COUNT, group_index::MISC_LAYOUT => MISC_LAYOUT_VALUE_COUNT, _ => unreachable!() }")
+    alloc = alloc.replace(old, "    match group { group_index::SIZING => SIZING_TYPED_SLOTS, group_index::SURROUND => SURROUND_TYPED_SLOTS, group_index::BOX => box_value_count(), group_index::ALIGNMENT => ALIGNMENT_VALUE_COUNT, group_index::BORDER => BORDER_VALUE_COUNT, group_index::BACKGROUND => BACKGROUND_VALUE_COUNT, group_index::INHERITED_LIST_TABLE => LIST_TABLE_VALUE_COUNT, group_index::INHERITED_UI => UI_VALUE_COUNT, group_index::CONTENT => CONTENT_VALUE_COUNT, group_index::ANCHOR => ANCHOR_VALUE_COUNT, group_index::TEXT_RESET => TEXT_RESET_VALUE_COUNT, group_index::MASK => MASK_VALUE_COUNT, group_index::SVG_RESET => SVG_RESET_VALUE_COUNT, group_index::MISC_INTERACTION => MISC_INTERACTION_VALUE_COUNT, group_index::MISC_LAYOUT => MISC_LAYOUT_VALUE_COUNT, _ => unreachable!() }")
     # Construct AtomicUsize in uninitialised storage rather than creating
     # an atomic reference to uninitialised bytes. Identical header ABI.
     assert alloc.count("(*header).store(initial_refcount, Ordering::Relaxed);") == 1
     alloc = alloc.replace("(*header).store(initial_refcount, Ordering::Relaxed);",
                           "header.write(AtomicUsize::new(initial_refcount));")
     trait = between("/// A style group's payload type,", "impl_style_group_payload!(")
-    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT, BorderValues => BORDER, BackgroundValues => BACKGROUND, InheritedListTableValues => INHERITED_LIST_TABLE, InheritedUIValues => INHERITED_UI, ContentValues => CONTENT, AnchorValues => ANCHOR, TextResetValues => TEXT_RESET, MaskValues => MASK, MiscLayoutValues => MISC_LAYOUT,);\n\n"
+    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT, BorderValues => BORDER, BackgroundValues => BACKGROUND, InheritedListTableValues => INHERITED_LIST_TABLE, InheritedUIValues => INHERITED_UI, ContentValues => CONTENT, AnchorValues => ANCHOR, TextResetValues => TEXT_RESET, MaskValues => MASK, SVGResetValues => SVG_RESET, MiscInteractionValues => MISC_INTERACTION, MiscLayoutValues => MISC_LAYOUT,);\n\n"
     trait += between("/// Verifies that `T` is the payload type", "/// The index of a computed-value style group")
     ref = between("/// A live payload of the style group", "/// A freshly allocated payload of one group")
     a = ref.index("    /// Whether the payload holds the group's initial values")
@@ -91,6 +91,19 @@ def select(original):
         "    use std::mem::offset_of;\n"
         "    let mask = group_index::MASK;\n    [\n"
         + "".join(f"        {entry}\n" for entry in mask_entries)
+        + "    ]\n};\n"
+    )
+    svg_entries = re.findall(
+        r"\(\s*p::[A-Z0-9_]+,\s*svg_reset,\s*offset_of!\(SVGResetValues, [a-z_]+\),?\s*\),",
+        handles,
+    )
+    assert len(svg_entries) == 6
+    membership += (
+        "const SVG_RESET_HANDLE_OFFSETS: [(u16, usize, usize); 6] = {\n"
+        "    use libweb_css_parser::css::property_metadata::property_id as p;\n"
+        "    use std::mem::offset_of;\n"
+        "    let svg_reset = group_index::SVG_RESET;\n    [\n"
+        + "".join(f"        {entry}\n" for entry in svg_entries)
         + "    ]\n};\n"
     )
     flow = between("/// Whether `property` is a logical alias that maps to a physical longhand in every flow", "/// The physical longhands `transition-property: all` names")
