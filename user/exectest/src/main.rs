@@ -1,14 +1,18 @@
 //! The kernel's EXEC test.  Run with no arguments, it checks that exec of a
 //! missing file, a directory, a file without execute permission, a bad
 //! image, and too many arguments each fail with Plan 9's error, and return.
-//! Then it forks a child, which opens the console twice, once OCEXEC, sets
-//! some of its FP/SIMD registers, and execs this program as "x", with the
-//! argument "child", and it waits for the child, whose exit must name the
-//! file.
+//! Then it forks a child, which opens the console twice, once OCEXEC,
+//! creates a pipe with the atomic OCEXEC|ONONBLOCK creation mode, a
+//! plain control pipe, and a pipe marked afterwards through fdctl
+//! (F_SETFD's channel semantics), sets some of its FP/SIMD registers,
+//! and execs this program as "x", with the argument "child", and it
+//! waits for the child, whose exit must name the file.
 //! It also checks pipe I/O and namespace isolation across the syscall
 //! boundary. Last, it execs /bin/echo, so it exits as echo does. Run as the
-//! child, it checks its FP/SIMD registers are zero, and that the OCEXEC descriptor is
-//! closed and the other open, and exits with "child".  Anything else exits
+//! child, it checks its FP/SIMD registers are zero, that every marked
+//! descriptor (OCEXEC console, both creation-mode pipe ends, both
+//! fdctl-marked pipe ends) is closed and the unmarked controls are
+//! open, and exits with "child".  Anything else exits
 //! with what failed.
 
 #![no_std]
@@ -20,8 +24,9 @@ use core::ffi::{CStr, c_char};
 use core::mem::MaybeUninit;
 use core::ptr;
 use libc::{
-    OCEXEC, OWRITE, RFFDG, RFMEM, RFPROC, brk_, close, exec, exits, fork, open, pipe, read,
-    rerrstr, rfork, sbrk, sleep, vmcommit, vmdecommit, vmrelease, vmreserve, wait, write,
+    OCEXEC, ONONBLOCK, OWRITE, RFFDG, RFMEM, RFPROC, brk_, close, exec, exits, fdctl_cexec, fork,
+    open, pipe, pipe_mode, read, rerrstr, rfork, sbrk, sleep, vmcommit, vmdecommit, vmrelease,
+    vmreserve, wait, write,
 };
 use sys::{EXEC, RFORK};
 
@@ -173,6 +178,32 @@ fn the_child() {
         }
         if open(c"#c/cons", OWRITE | OCEXEC) != 3 || open(c"#c/cons", OWRITE) != 4 {
             exits("exectest: open");
+        }
+        // Atomic pipe creation (#364): an unknown mode bit fails
+        // publishing nothing (the marked pipe still lands on
+        // 5,6), and OCEXEC|ONONBLOCK is on both ends from
+        // creation — the empty nonblocking read says so at once
+        // instead of waiting. The plain pipe is the unmarked
+        // control; the third pipe is marked after creation
+        // through fdctl, F_SETFD's channel semantics.
+        let mut marked = [-1; 2];
+        let mut control = [-1; 2];
+        let mut setfd = [-1; 2];
+        if pipe_mode(&mut marked, 64) != -1
+            || pipe_mode(&mut marked, OCEXEC | ONONBLOCK) != 0
+            || marked != [5, 6]
+            || pipe(&mut control) != 0
+            || control != [7, 8]
+            || pipe(&mut setfd) != 0
+            || setfd != [9, 10]
+            || fdctl_cexec(setfd[0], true) != 0
+            || fdctl_cexec(setfd[1], true) != 0
+        {
+            exits("exectest: pipe creation mode");
+        }
+        let mut byte = [0; 1];
+        if read(marked[0], &mut byte) != -1 {
+            exits("exectest: creation-mode pipe not nonblocking");
         }
         exec_dirty(c"/bin/exectest", &[c"x".as_ptr(), c"child".as_ptr(), ptr::null()]);
         exits("exectest: exec");
@@ -509,7 +540,19 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
         if !fp_zero {
             exits("exectest: FP state survived exec");
         }
-        if close(3) != -1 || close(4) != 0 {
+        // Marked ends are unavailable after exec (3 the OCEXEC
+        // console, 5/6 the creation-mode pipe, 9/10 the
+        // fdctl-marked pipe); unmarked controls (4, 7, 8) are
+        // available and close cleanly.
+        if close(3) != -1
+            || close(5) != -1
+            || close(6) != -1
+            || close(9) != -1
+            || close(10) != -1
+            || close(4) != 0
+            || close(7) != 0
+            || close(8) != 0
+        {
             exits("exectest: OCEXEC");
         }
         exits("child");

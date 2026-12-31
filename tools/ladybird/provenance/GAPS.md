@@ -1731,7 +1731,7 @@ there, data told from EOF by reading. What does not work, exactly:
   producer against loop teardown — coalesces in the pipe
   itself instead of deadlocking. O_CLOEXEC is honoured
   atomically at creation on both ends (#364): the flags go
-  to the kernel as the pipe creation mode, which sets
+  to the kernel as the PIPEMODE creation mode, which sets
   OCEXEC (and ONONBLOCK) on both channels before publishing
   either descriptor in the fd group, so no sibling sharing
   that group can observe or exec with an unflagged end;

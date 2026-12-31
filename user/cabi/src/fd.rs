@@ -1009,7 +1009,7 @@ mod native {
     /// r9 cannot honour — this is the native primitive under
     /// it, as r9_secure_random is under AK::fill_with_random.
     /// `flags` is the POSIX pipe2 flag word: O_CLOEXEC and
-    /// O_NONBLOCK become the kernel pipe creation mode, so
+    /// O_NONBLOCK become the kernel PIPEMODE creation mode, so
     /// both ends carry OCEXEC/ONONBLOCK before either
     /// descriptor is published (#364) — never pipe-then-fcntl,
     /// whose window would let a sibling sharing the fd group
@@ -1068,10 +1068,10 @@ mod native {
     /// nothing at all). F_GETFD reports the kernel-proven
     /// close-on-exec bit from #d metadata; F_SETFD toggles
     /// the channel's OCEXEC through fdctl after creation
-    /// (#364; creation-time close-on-exec is the pipe mode
-    /// above, applied before publication) — dup aliases
-    /// share the flag, as they
-    /// share append/nonblock, where POSIX FD_CLOEXEC is per
+    /// (#364; creation-time close-on-exec is PIPEMODE,
+    /// applied before publication) — dup aliases share the
+    /// flag, as they share append/nonblock, where POSIX
+    /// FD_CLOEXEC is per
     /// descriptor; unknown F_SETFD bits are EINVAL touching
     /// nothing, and a path-only descriptor refuses EBADF.
     /// Descriptor validity and

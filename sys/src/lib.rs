@@ -20,16 +20,6 @@ pub const WSTAT: u64 = 44;
 pub const FWSTAT: u64 = 45;
 pub const SLEEP: u64 = 17;
 pub const RFORK: u64 = 19;
-/// pipe(fd, mode): Plan 9's pipe, with an r9 creation mode in
-/// the second argument (#364). Mode 0 is the legacy pipe,
-/// exactly as Plan 9's one-argument call (libc's pipe passes
-/// 0); OCEXEC and ONONBLOCK, alone or together, are applied
-/// to both ends' channels before either descriptor is
-/// published in the caller's fd group, so a sibling sharing
-/// that group can never observe — or exec with — an end that
-/// does not yet carry the flags it was created with, which is
-/// the atomicity pipe2(O_CLOEXEC) exists for. Any other mode
-/// bit is a bad argument and publishes nothing.
 pub const PIPE: u64 = 21;
 pub const BRK_: u64 = 24;
 pub const UNMOUNT: u64 = 35;
@@ -68,8 +58,8 @@ pub const FDCTL_APPEND: u64 = 1;
 pub const FDCTL_NONBLOCK: u64 = 2;
 /// The fdctl command that sets (arg 1) or clears (arg 0) the
 /// channel's OCEXEC flag, as fcntl F_SETFD toggles FD_CLOEXEC
-/// after creation; creation-time close-on-exec is the pipe
-/// mode above, applied before publication, never this. The
+/// after creation; creation-time close-on-exec is PIPEMODE,
+/// applied before publication, never this. The
 /// flag is the channel's, so dup aliases share it, as
 /// OAPPEND/ONONBLOCK do.
 pub const FDCTL_CEXEC: u64 = 3;
@@ -93,6 +83,18 @@ pub const WORDWAIT: u64 = 59;
 /// caller's address space, oldest first, and returns how many it
 /// woke. n of u32::MAX wakes all of them (condvar broadcast).
 pub const WORDWAKE: u64 = 60;
+/// Create a pipe with a creation mode (r9 extension, not Plan 9
+/// ABI; #364): pipemode(fd, mode) is pipe(fd) with mode a subset
+/// of OCEXEC|ONONBLOCK, applied to both end channels before
+/// either descriptor is published in the caller's fd group, so
+/// a sibling sharing that group can never observe — or exec
+/// with — an end that does not yet carry the flags it was
+/// created with, which is the atomicity pipe2(O_CLOEXEC) exists
+/// for. It is a new number, not a second PIPE argument, so the
+/// legacy PIPE ABI — one argument, the rest unspecified, as raw
+/// callers leave it — is preserved exactly. Any other mode bit
+/// is Ebadarg and publishes nothing.
+pub const PIPEMODE: u64 = 61;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

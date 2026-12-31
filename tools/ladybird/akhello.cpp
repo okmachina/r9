@@ -2710,7 +2710,7 @@ extern "C" void main(int, char const* const*)
     }
     {
         // pipe2(O_CLOEXEC|O_NONBLOCK) is honoured atomically
-        // at creation on both ends (#364): the kernel pipe
+        // at creation on both ends (#364): the kernel PIPEMODE
         // creation mode sets OCEXEC/ONONBLOCK on both channels
         // before publishing either descriptor, so there is no
         // pipe-then-fcntl window for a sibling sharing the fd

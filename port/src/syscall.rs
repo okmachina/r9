@@ -35,7 +35,8 @@ use crate::vmregion;
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRMAX, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
-    FDCTL_CEXEC, FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK,
+    FDCTL_CEXEC, FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PIPEMODE, PREAD, PWRITE, REMOVE,
+    RFORK,
     SEEK, SERVE, SLEEP, STAT, SYSR1, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD,
     WORDWAIT, WORDWAKE, WSTAT,
 };
@@ -74,7 +75,8 @@ pub fn syscall<A: ProcArch>(nr: u64, args: [u64; 6]) -> u64 {
         SERVE => sysserve::<A>(&args),
         SLEEP => syssleep::<A>(&args),
         RFORK => sysrfork::<A>(&args),
-        PIPE => syspipe::<A>(&args),
+        PIPE => syspipe::<A>(&args, 0),
+        PIPEMODE => syspipemode::<A>(&args),
         WAITREAD => syswaitread::<A>(&args),
         FDCTL => sysfdctl::<A>(&args),
         WORDWAIT => syswordwait::<A>(&args),
@@ -505,28 +507,35 @@ fn sysunmount<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     Ok(0)
 }
 
-/// pipe(fd, mode): create a pipe and put its two ends on two
+/// pipemode(fd, mode): pipe(fd) with a creation mode (#364), a
+/// subset of OCEXEC|ONONBLOCK. Any other bit is Ebadarg before
+/// anything is created or published, touching nothing. A new
+/// syscall number, not a second PIPE argument, so the legacy
+/// PIPE ABI (one argument, the rest unspecified) is exact.
+fn syspipemode<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+    let mode = u32::try_from(args[1]).map_err(|_| EBADARG)?;
+    if mode & !(OCEXEC | ONONBLOCK) != 0 {
+        return Err(EBADARG.into());
+    }
+    syspipe::<A>(args, mode)
+}
+
+/// pipe(fd): create a pipe and put its two ends on two
 /// descriptors, as Plan 9's syspipe — attach to #| once, so both
 /// ends are one pipe, walk to data and data1, open both
 /// read-write, install them, and write the two descriptors back
-/// to the user's array, as two ints — with r9's creation mode
-/// (#364): mode 0 is Plan 9's pipe unchanged, and OCEXEC and
-/// ONONBLOCK are set on both channels before either descriptor
-/// is published, so pipe2(O_CLOEXEC|O_NONBLOCK) is atomic at
-/// creation. There is no window in which a sibling sharing the
-/// fd group (rfork without RFFDG/RFCFDG) could exec with, or a
-/// RFFDG copy could inherit, an end not yet carrying its
-/// creation flags: exec's close-on-exec sweep and the fd-group
-/// copy both take the same Fds lock the install below holds,
-/// and by the time either can run, both published ends are
-/// already flagged. Any other mode bit is EBADARG, refused
-/// before a pipe is made, so it publishes nothing.
-fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
+/// to the user's array, as two ints. Legacy PIPE calls this with
+/// mode 0; PIPEMODE passes a validated OCEXEC|ONONBLOCK subset,
+/// set on both channels before either descriptor is published,
+/// so pipe2(O_CLOEXEC|O_NONBLOCK) is atomic at creation. There
+/// is no window in which a sibling sharing the fd group (rfork
+/// without RFFDG/RFCFDG) could exec with, or a RFFDG copy could
+/// inherit, an end not yet carrying its creation flags: exec's
+/// close-on-exec sweep and the fd-group copy both take the same
+/// Fds lock the install below holds, and by the time either can
+/// run, both published ends are already flagged.
+fn syspipe<A: ProcArch>(args: &[u64; 6], mode: u32) -> Result<u64, Error> {
     let fds = args[0] as usize;
-    let mode = args[1];
-    if mode & !u64::from(OCEXEC | ONONBLOCK) != 0 {
-        return Err(EBADARG.into());
-    }
     // Two ints, as Plan 9's syspipe writes fd[2] to the user's address:
     // checked first, so a bad address kills the process before a pipe
     // is made.
@@ -540,31 +549,33 @@ fn syspipe<A: ProcArch>(args: &[u64; 6]) -> Result<u64, Error> {
     // The creation flags, on both channels while they are still
     // unpublished: nothing outside this syscall can name either
     // end yet, so no observer can catch one unflagged.
-    if mode & u64::from(OCEXEC) != 0 {
+    if mode & OCEXEC != 0 {
         c0.set_cexec(true);
         c1.set_cexec(true);
     }
-    if mode & u64::from(ONONBLOCK) != 0 {
+    if mode & ONONBLOCK != 0 {
         c0.set_nonblock(true);
         c1.set_nonblock(true);
     }
-    // Install both, as Plan 9's newfd2: if the second descriptor can't
-    // be had, the first is taken back, and both channels are dropped,
-    // so the pipe is freed.
-    let (fd0, fd1) = with_fds::<A, _>(|fds| {
+    // Install both, as Plan 9's newfd2, under the one Fgrp lock:
+    // two distinct free descriptors are proven first, so a table
+    // with one slot left publishes neither end (both channels
+    // are then dropped outside the lock and the pipe freed)
+    // instead of publishing one and retracting it.
+    let mut ends = [Some(c0), Some(c1)];
+    let installed = with_fds::<A, _>(|fds| {
         let fd0 = freefd(fds)?;
-        fds[fd0] = Some(c0);
-        match freefd(fds) {
-            Ok(fd1) => {
-                fds[fd1] = Some(c1);
-                Ok((fd0, fd1))
-            }
-            Err(e) => {
-                fds[fd0] = None;
-                Err(e)
-            }
-        }
-    })?;
+        let fd1 = fds
+            .iter()
+            .enumerate()
+            .find(|(i, slot)| *i != fd0 && slot.is_none())
+            .map(|(i, _)| i)
+            .ok_or_else(|| Error::from(crate::error::ENOFD))?;
+        fds[fd0] = ends[0].take();
+        fds[fd1] = ends[1].take();
+        Ok::<_, Error>((fd0, fd1))
+    });
+    let (fd0, fd1) = installed?;
     let mut buf = [0u8; 8];
     buf[..4].copy_from_slice(&(fd0 as u32).to_le_bytes());
     buf[4..].copy_from_slice(&(fd1 as u32).to_le_bytes());
@@ -2106,16 +2117,21 @@ mod tests {
             // published: the next pipe still gets the first free
             // descriptors, so the refusal installed neither end.
             assert_eq!(
-                syscall::<Fake>(PIPE, [base as u64, u64::from(ORCLOSE), 0, 0, 0, 0]),
+                syscall::<Fake>(PIPEMODE, [base as u64, u64::from(ORCLOSE), 0, 0, 0, 0]),
                 u64::MAX
             );
             assert_eq!(current_errstr(), EBADARG.as_bytes());
+            assert_eq!(
+                syscall::<Fake>(PIPEMODE, [base as u64, u64::MAX, 0, 0, 0, 0]),
+                u64::MAX,
+                "a mode past u32 is Ebadarg, not truncated"
+            );
             // OCEXEC|ONONBLOCK at creation: both channels carry
             // both flags at the first moment either descriptor
             // can be observed, because syspipe sets them before
             // installing either end in the fd group (#364).
             let mode = u64::from(OCEXEC | ONONBLOCK);
-            assert_eq!(syscall::<Fake>(PIPE, [base as u64, mode, 0, 0, 0, 0]), 0);
+            assert_eq!(syscall::<Fake>(PIPEMODE, [base as u64, mode, 0, 0, 0, 0]), 0);
             let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as usize;
             let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as usize;
             assert_eq!((fd0, fd1), (3, 4), "the refusal published nothing");
@@ -2144,6 +2160,21 @@ mod tests {
                 })
             };
             assert_eq!(flags, [(false, false), (false, false)], "legacy pipe unflagged");
+            // With one slot left, PIPEMODE fails Enofd and
+            // publishes neither end: the slot is still free for
+            // a dup afterwards, not held by a retracted first end.
+            while with_fds::<Fake, _>(|fds| fds.iter().filter(|s| s.is_some()).count()) < NOPEN - 1
+            {
+                assert_eq!(syscall::<Fake>(PIPE, [base as u64, 0, 0, 0, 0, 0]), 0);
+            }
+            assert_eq!(syscall::<Fake>(PIPEMODE, [base as u64, mode, 0, 0, 0, 0]), u64::MAX);
+            assert_eq!(current_errstr(), ENOFD.as_bytes());
+            assert_eq!(
+                with_fds::<Fake, _>(|fds| fds.iter().filter(|s| s.is_some()).count()),
+                NOPEN - 1,
+                "neither end published on failure"
+            );
+            assert_ne!(syscall::<Fake>(DUP, [0, u64::MAX, 0, 0, 0, 0]), u64::MAX, "slot usable");
         });
     }
 

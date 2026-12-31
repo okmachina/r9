@@ -397,7 +397,7 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 // no second coalescing mechanism: the pipe itself refuses the
 // redundant wake, exactly as upstream's does. O_CLOEXEC and
 // O_NONBLOCK are creation flags, not post-creation fcntls
-// (#364): r9_pipe_mode passes them as the kernel pipe
+// (#364): r9_pipe_mode passes them as the kernel PIPEMODE
 // creation mode, which sets OCEXEC/ONONBLOCK on both channels
 // before either descriptor is published in the fd group, so
 // no sibling sharing that group can observe or exec with an
