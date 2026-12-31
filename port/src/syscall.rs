@@ -2146,8 +2146,12 @@ mod tests {
                 })
             };
             assert_eq!(flags, [(true, true), (true, true)], "both ends, both flags");
-            // The legacy mode-0 pipe is unchanged: neither flag.
-            assert_eq!(syscall::<Fake>(PIPE, [base as u64, 0, 0, 0, 0, 0]), 0);
+            // The legacy PIPE is unchanged: neither flag, and
+            // its second argument is not a mode — old raw
+            // callers leave it unspecified, so even u64::MAX
+            // there is ignored, never read as creation flags
+            // (Dot's explicit old-ABI regression, #365).
+            assert_eq!(syscall::<Fake>(PIPE, [base as u64, u64::MAX, 0, 0, 0, 0]), 0);
             let fd0 = u32::from_le_bytes(mem.0[..4].try_into().unwrap()) as usize;
             let fd1 = u32::from_le_bytes(mem.0[4..8].try_into().unwrap()) as usize;
             // SAFETY: as above.
