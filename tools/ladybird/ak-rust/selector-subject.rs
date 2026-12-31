@@ -1022,6 +1022,47 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual retained inherited groups: list-table and UI sharing and ownership ok");
     }
 
+    // Canonical content and genuine anchor materialization from parsed cascade winners.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = r#"p {content:normal; anchor-name:none} #main {content:"item" counter(list-item); counter-increment:list-item 2; counter-reset:list-item 3; counter-set:list-item 4; anchor-name:--first, --second; anchor-scope:--first; position-anchor:--second; position-area:top left; position-try-fallbacks:--fallback flip-block, bottom right; position-try-order:most-width; position-visibility:anchors-visible no-overflow} #other {content:"label" / counter(list-item); counter-reset:other-counter 2; anchor-name:none; anchor-scope:all; position-anchor:auto; position-area:none; position-try-fallbacks:none; position-try-order:normal; position-visibility:always} #layout-a {content:"plain"}"#;
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            (
+                property,
+                RetainedStyleValueData::from_arc(
+                    winner(id, &[(css, Author, 0)], property).unwrap(),
+                ),
+            )
+        };
+        let content: [&[u8]; 4] = [
+            b"content",
+            b"counter-increment",
+            b"counter-reset",
+            b"counter-set",
+        ];
+        let anchor: [&[u8]; 7] = [
+            b"anchor-name",
+            b"anchor-scope",
+            b"position-anchor",
+            b"position-area",
+            b"position-try-fallbacks",
+            b"position-try-order",
+            b"position-visibility",
+        ];
+        crate::css::computed_values::verify_content_anchor_publication(
+            content.map(|name| input("main", name)),
+            input("other", b"content").1,
+            input("layout-a", b"content").1,
+            input("other", b"counter-reset").1,
+            anchor.map(|name| input("main", name)),
+            anchor.map(|name| input("other", name)),
+        );
+        println!(
+            "r9 actual retained content and anchor groups: generated facts and anchor lowering ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

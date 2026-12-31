@@ -15,6 +15,7 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/counters.rs": "ffdf6f08140ae700988a9779c7fa4f5b3ce02d21f25320f84b53ed746215490a",
     "layout/node_data.rs": "33a479029aee964aa21264e0a825508f92c623342f388b63a2a41dd18b8f613b",
     "layout/tree_builder.rs": "40ad0fb624943f9973f42b55d80f98e815e31e16e6a2c12a9f804beade945e44",
     "layout/tree_plan/mod.rs": "aecd8f6a507155c54d6dbd011b291d5caf0b8a0a55cdbfd7dfc28bf00e37b671",
@@ -94,8 +95,9 @@ def select(source):
         + (Path(__file__).with_name("inherited-host.rs")).read_text()
     )
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\n",
         "layout/inherited_values.rs": inherited,
+        "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
         "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
 // The computed sizing fixture explicitly refuses unresolved anchor input.
 pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
@@ -172,7 +174,7 @@ def self_test(source):
             else:
                 raise RuntimeError("modified generated layout shape source accepted")
             stage(root, out)
-        for relative in ("fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
+        for relative in ("layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
             pin = root / ROOT / relative
             original_data = pin.read_bytes()
             pin.write_bytes(original_data + b"\n")
