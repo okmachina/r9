@@ -991,6 +991,37 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual retained visual groups: border layout/paint equality and background ownership ok");
     }
 
+    // Actual inherited group typed payloads from real selector/cascade winners.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "p {list-style-type:disc; cursor:auto} #main {list-style-type:square; list-style-image:none; quotes:none; border-spacing:3px 5px; ruby-align:center; ruby-position:under; caret-color:currentColor; accent-color:#123456; cursor:pointer; forced-color-adjust:none; interpolate-size:allow-keywords; image-rendering:pixelated}";
+        let names: [&[u8]; 12] = [
+            b"list-style-type",
+            b"list-style-image",
+            b"quotes",
+            b"border-spacing",
+            b"ruby-align",
+            b"ruby-position",
+            b"caret-color",
+            b"accent-color",
+            b"cursor",
+            b"forced-color-adjust",
+            b"interpolate-size",
+            b"image-rendering",
+        ];
+        crate::css::computed_values::verify_inherited_group_publication(names.map(|name| {
+            RetainedStyleValueData::from_arc(
+                winner(
+                    "main",
+                    &[(css, Author, 0)],
+                    property_id_from_name(name).unwrap(),
+                )
+                .unwrap(),
+            )
+        }));
+        println!("r9 actual retained inherited groups: list-table and UI sharing and ownership ok");
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.
