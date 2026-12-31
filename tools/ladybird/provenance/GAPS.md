@@ -1891,3 +1891,24 @@ handle offsets are staged and checked against the live actual group.
 Trailing slots are allocated, not full materializer-populated. No general
 image loading/painting, layout tree, new visual output or IPC; existing
 actual guest screenshots remain mandatory.
+
+
+### Native retained inherited list/table and UI groups (#377)
+
+The original pinned InheritedListTableValues and InheritedUIValues, their
+initial constructors, Clone/PartialEq, UI layout-input comparison, and
+the original retained cursor-list macro run through native group
+allocation/share/clone/release. The fixture supplies twelve actual parsed
+DOM cascade winners: named counter style, none list image/quotes, absolute
+two-axis px border spacing, ruby enums, lazy currentColor caret, absolute
+accent color, predefined cursor and UI enums. Initial/parent group sharing,
+changed child separation, independent clone/readback, named counter-style
+handle lifetime through source release/final drop, cursor-list deep-copy
+ownership, paint-only accent comparison and layout-affecting image-rendering
+comparison are exercised. Original inherited-property metadata and trailing
+slot projection (six list/table, eight UI), raw CSSPixels spacing and live
+repr(C) field offsets are asserted. This tests typed payload publication,
+not the general C++ materializer, actual DOM inheritance of every group,
+counter-style/image/cursor resolution, system color/scrollbar resolution,
+full StyleGroups assembly or layout. The existing guest pixel artifacts
+remain mandatory; no new visual output or IPC.

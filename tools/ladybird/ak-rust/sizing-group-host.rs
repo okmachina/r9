@@ -692,3 +692,349 @@ pub(crate) fn verify_visual_group_publication(
     assert!(StyleValueArc::is_unique(&size_witness));
     println!("r9 visual group native trailing slots: border={BORDER_VALUE_COUNT} background={BACKGROUND_VALUE_COUNT}");
 }
+
+const LIST_TABLE_VALUE_COUNT: usize = count_group_slots(group_index::INHERITED_LIST_TABLE);
+const UI_VALUE_COUNT: usize = count_group_slots(group_index::INHERITED_UI);
+
+// A deliberately bounded typed materialization fixture. Symbolic counter
+// styles and image values stay retained; no image load or presentation object.
+pub(crate) fn verify_inherited_group_publication(values: [RetainedStyleValueData; 12]) {
+    use super::computed_value_types::StyleColor;
+    use libweb_css_parser::css::{
+        color_resolution::{EMPTY_INPUT, Rgba, to_color},
+        css_enums::{self as enums, keyword},
+        css_pixels::CssPixels,
+        property_metadata::{property_id, property_is_inherited, property_style_group_index},
+        style_compute::px_length_unit,
+        style_value::{value_depends_on_color_scheme, value_depends_on_current_color},
+    };
+    let [
+        list_type,
+        image,
+        quotes,
+        spacing,
+        ruby_align,
+        ruby_position,
+        caret,
+        accent,
+        cursor,
+        forced,
+        interpolate,
+        rendering,
+    ] = values;
+    fn word(value: &RetainedStyleValueData) -> u16 {
+        let StyleValueData::Keyword { keyword } = value.data() else {
+            panic!("expected admitted keyword");
+        };
+        *keyword
+    }
+    fn borrowed(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: owned retains the registered payload for the whole borrow.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let count = |owned: &HeldGroup| {
+        refcount_of(owned.as_ptr(), payload_align(owned.group)).load(Ordering::Acquire)
+    };
+    let g = group_index::INHERITED_LIST_TABLE;
+    assert_eq!(LIST_TABLE_VALUE_COUNT, 6);
+    assert_eq!(UI_VALUE_COUNT, 8);
+    let handle_size = std::mem::size_of::<ComputedStyleValueHandle>();
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, list_style_type),
+        0
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, list_style_image),
+        handle_size
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, quotes),
+        2 * handle_size
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, border_spacing_horizontal),
+        3 * handle_size
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, border_spacing_vertical),
+        3 * handle_size + 4
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, ruby_align),
+        3 * handle_size + 8
+    );
+    assert_eq!(
+        std::mem::offset_of!(InheritedListTableValues, ruby_position),
+        3 * handle_size + 9
+    );
+    assert!(
+        matches!(list_type.data(), StyleValueData::CounterStyle(payload) if !payload.is_symbols && payload.name.units().iter().copied().eq("square".encode_utf16()))
+    );
+    assert_eq!(word(&image), keyword::NONE);
+    assert_eq!(word(&quotes), keyword::NONE);
+    let StyleValueData::ValueList { values, .. } = spacing.data() else {
+        panic!("border-spacing pair");
+    };
+    let px = |value: &RetainedStyleValueData| {
+        let StyleValueData::Length { value, unit } = value.data() else {
+            panic!("absolute border-spacing");
+        };
+        assert_eq!(*unit, px_length_unit());
+        assert!(*value >= 0.0 && value.fract() == 0.0);
+        CssPixels::from_integer(*value as i64).raw_value()
+    };
+    assert_eq!(values.as_slice().len(), 2);
+    let horizontal = px(&values.as_slice()[0]);
+    let vertical = px(&values.as_slice()[1]);
+    assert_eq!(horizontal, CssPixels::from_integer(3).raw_value());
+    assert_eq!(vertical, CssPixels::from_integer(5).raw_value());
+    let initial = unsafe {
+        HeldGroup::adopt(
+            g,
+            publish_group_payload(g, InheritedListTableValues::initial()),
+        )
+    };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrowed(&initial),
+    };
+    let default_share = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, InheritedListTableValues::initial(), defaults),
+        )
+    };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    let mut built = InheritedListTableValues::initial();
+    let witness = StyleValueArc::new(list_type.data().clone());
+    let source = RetainedStyleValueData::from_arc(witness.clone());
+    built.list_style_type = ComputedStyleValueHandle::from_retained(&source);
+    built.list_style_image = ComputedStyleValueHandle::from_retained(&image);
+    built.quotes = ComputedStyleValueHandle::from_retained(&quotes);
+    built.border_spacing_horizontal = horizontal;
+    built.border_spacing_vertical = vertical;
+    built.ruby_align = enums::keyword_to_ruby_align(word(&ruby_align)).unwrap();
+    built.ruby_position = enums::keyword_to_ruby_position(word(&ruby_position)).unwrap();
+    for property in [
+        property_id::LIST_STYLE_TYPE,
+        property_id::LIST_STYLE_IMAGE,
+        property_id::QUOTES,
+        property_id::BORDER_SPACING,
+        property_id::RUBY_ALIGN,
+        property_id::RUBY_POSITION,
+    ] {
+        assert!(property_is_inherited(property));
+        assert_eq!(property_style_group_index(property), Some(g as u8));
+        assert!(trailing_slot(g, property));
+    }
+    assert!(!property_is_inherited(property_id::WIDTH));
+    let parent = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(parent.as_ptr(), initial.as_ptr());
+    assert_eq!(
+        borrowed(&parent).group_values().len(),
+        LIST_TABLE_VALUE_COUNT
+    );
+    // A child with identical inherited values shares the original parent payload.
+    let child = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built.clone(),
+                GroupShares {
+                    parent: Some(borrowed(&parent)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(parent.as_ptr(), child.as_ptr());
+    assert_eq!(count(&parent), 2);
+    let mut changed = built;
+    changed.border_spacing_vertical = CssPixels::from_integer(6).raw_value();
+    assert!(borrowed(&child).values::<InheritedListTableValues>() != &changed);
+    let changed_child = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                changed,
+                GroupShares {
+                    parent: Some(borrowed(&parent)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_ne!(parent.as_ptr(), changed_child.as_ptr());
+    drop(changed_child);
+    drop(parent);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, child.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&child)));
+    drop(child);
+    drop(source);
+    drop(list_type);
+    let actual = borrowed(&copy).values::<InheritedListTableValues>();
+    assert!(actual.list_style_type.data() == Some(&witness));
+    assert!(actual.list_style_image.data() == Some(image.data()));
+    assert!(actual.quotes.data() == Some(quotes.data()));
+    assert_eq!(actual.border_spacing_horizontal, horizontal);
+    assert_eq!(actual.border_spacing_vertical, vertical);
+    assert_eq!(actual.ruby_align, enums::ruby_align::CENTER);
+    assert_eq!(actual.ruby_position, enums::ruby_position::UNDER);
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::INHERITED_UI;
+    for property in [
+        property_id::CARET_COLOR,
+        property_id::ACCENT_COLOR,
+        property_id::CURSOR,
+        property_id::FORCED_COLOR_ADJUST,
+        property_id::INTERPOLATE_SIZE,
+        property_id::SCROLLBAR_COLOR,
+        property_id::COLOR_SCHEME,
+        property_id::IMAGE_RENDERING,
+    ] {
+        assert!(property_is_inherited(property));
+        assert_eq!(property_style_group_index(property), Some(g as u8));
+        assert!(trailing_slot(g, property));
+    }
+    assert_eq!(std::mem::offset_of!(RetainedComputedCursorList, pointer), 0);
+    assert_eq!(
+        std::mem::offset_of!(RetainedComputedCursorList, length),
+        std::mem::size_of::<*mut ComputedCursor>()
+    );
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, InheritedUIValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrowed(&initial),
+    };
+    let default_share = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, InheritedUIValues::initial(), defaults),
+        )
+    };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    let mut built = InheritedUIValues::initial();
+    assert_eq!(word(&caret), keyword::CURRENTCOLOR);
+    assert!(!value_depends_on_current_color(accent.data()));
+    assert!(!value_depends_on_color_scheme(accent.data()));
+    let Rgba { r, g: green, b, a } =
+        to_color(accent.data(), &EMPTY_INPUT).expect("absolute accent color");
+    built.caret_color = ComputedColorOrAuto {
+        is_auto: false,
+        color: StyleColor::CURRENT_COLOR,
+    };
+    built.accent_color = ComputedColorOrAuto {
+        is_auto: false,
+        color: StyleColor::rgba(u32::from_le_bytes([b, green, r, a])),
+    };
+    built.cursor = RetainedComputedCursorList::from_vec(vec![ComputedCursor {
+        is_cursor_value: false,
+        cursor: ComputedStyleValueHandle::empty(),
+        predefined: enums::keyword_to_cursor_predefined(word(&cursor)).unwrap(),
+    }]);
+    built.forced_color_adjust = enums::keyword_to_forced_color_adjust(word(&forced)).unwrap();
+    built.interpolate_size = enums::keyword_to_interpolate_size(word(&interpolate)).unwrap();
+    built.image_rendering = enums::keyword_to_image_rendering(word(&rendering)).unwrap();
+    assert_eq!(built.cursor.as_slice().len(), 1);
+    let mut paint = built.clone();
+    paint.accent_color.color = StyleColor::rgba(0xff00_2211);
+    assert!(built != paint);
+    assert!(built.layout_inputs_equal(&paint));
+    let mut layout = built.clone();
+    layout.image_rendering = enums::image_rendering::AUTO;
+    assert!(!built.layout_inputs_equal(&layout));
+    drop(layout);
+    let parent = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_eq!(borrowed(&parent).group_values().len(), UI_VALUE_COUNT);
+    let child = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrowed(&parent)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(child.as_ptr(), parent.as_ptr());
+    assert_eq!(count(&parent), 2);
+    let paint_group = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                paint,
+                GroupShares {
+                    parent: Some(borrowed(&parent)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_ne!(paint_group.as_ptr(), parent.as_ptr());
+    assert!(
+        borrowed(&parent)
+            .values::<InheritedUIValues>()
+            .layout_inputs_equal(borrowed(&paint_group).values::<InheritedUIValues>())
+    );
+    drop(paint_group);
+    drop(parent);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, child.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&child)));
+    assert_ne!(
+        borrowed(&copy).values::<InheritedUIValues>().cursor.pointer,
+        borrowed(&child)
+            .values::<InheritedUIValues>()
+            .cursor
+            .pointer
+    );
+    drop(child);
+    drop(caret);
+    drop(accent);
+    drop(cursor);
+    let actual = borrowed(&copy).values::<InheritedUIValues>();
+    assert!(!actual.caret_color.is_auto);
+    assert_eq!(actual.caret_color.color.resolve(0xff12_3456), 0xff12_3456);
+    assert_eq!(actual.caret_color.color.resolve(0xffab_cdef), 0xffab_cdef);
+    assert!(!actual.accent_color.is_auto);
+    assert_eq!(actual.accent_color.color.resolve(0), 0xff12_3456);
+    assert_eq!(
+        actual.cursor.as_slice()[0].predefined,
+        enums::cursor_predefined::POINTER
+    );
+    assert!(!actual.cursor.as_slice()[0].is_cursor_value);
+    assert!(actual.cursor.as_slice()[0].cursor.data().is_none());
+    assert_eq!(actual.forced_color_adjust, enums::forced_color_adjust::NONE);
+    assert_eq!(
+        actual.interpolate_size,
+        enums::interpolate_size::ALLOW_KEYWORDS
+    );
+    assert_eq!(actual.image_rendering, enums::image_rendering::PIXELATED);
+    assert!(actual.scrollbar_color.is_auto);
+    assert!(actual.color_schemes.as_slice().is_empty());
+    drop(copy);
+    println!(
+        "r9 inherited group native trailing slots: list-table={LIST_TABLE_VALUE_COUNT} ui={UI_VALUE_COUNT}"
+    );
+}

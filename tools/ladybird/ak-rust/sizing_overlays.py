@@ -33,10 +33,10 @@ def select(source):
     header = types.split("/// The computed forms", 1)[0]
     ownership = "computed_values.rs"
     values = (
-        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues};\n"
+        header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, RetainedComputedCursorList};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::RetainedUtf16FlyStringList;\n"
-        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData};\n"
+        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list};\n"
         "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
         + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
         + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
@@ -49,6 +49,10 @@ def select(source):
         + between(ownership, "impl_computed_payload_clone_and_eq!(BorderValues {", "impl_computed_payload_clone_and_eq!(MiscLayoutValues {")
         + between(ownership, "/// The values of a style group's payload that layout reads.", "fn implicit_will_change_layout_inputs_equal(")
         + between(ownership, "impl BackgroundValues {", "impl ContentValues {")
+        + between(ownership, "impl InheritedUIValues {", "impl InheritedSVGValues {")
+        + between(ownership, "impl InheritedListTableValues {", "impl ComputedOverflowClipMarginSide {")
+        + between(ownership, "retained_list!(RetainedComputedCursorList, ComputedCursor);", "retained_list!(RetainedComputedSvgDashList")
+        + between(ownership, "impl_computed_payload_clone_and_eq!(InheritedUIValues {", "retained_list!(RetainedComputedResolvedTransformList")
         + between(ownership, "/// The codes of one word of bits a style holds beside its groups, by field.", "/// Where one longhand's computed value lives:")
     )
     views = (
@@ -60,7 +64,7 @@ def select(source):
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The background computed values.", "/// Canonical inherited font values")).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The background computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE")).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }
