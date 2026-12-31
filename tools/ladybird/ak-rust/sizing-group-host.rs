@@ -1585,12 +1585,7 @@ pub(crate) fn verify_text_mask_publication(
         parent: None,
         default: borrow(&initial),
     };
-    let auto = unsafe {
-        HeldGroup::adopt(
-            g,
-            build_text_reset_fixture(&FixtureLonghands(&text_auto), &EMPTY_INPUT, defaults),
-        )
-    };
+    let auto = native_retained_group(g, &text_auto, &EMPTY_INPUT, defaults, |source, input, _, shares| build_text_reset_group(source, input, shares));
     assert_eq!(auto.as_ptr(), initial.as_ptr());
     let auto_values = borrow(&auto).values::<TextResetValues>();
     assert_eq!(
@@ -1600,12 +1595,10 @@ pub(crate) fn verify_text_mask_publication(
     assert!(auto_values.text_decoration_thickness.data().is_none());
     assert!(auto_values.text_decoration_lines.as_slice().is_empty());
     drop(auto);
-    let font = unsafe {
-        HeldGroup::adopt(
-            g,
-            build_text_reset_fixture(&FixtureLonghands(&text_font), &EMPTY_INPUT, defaults),
-        )
-    };
+    let font = native_retained_group(g, &text_font, &EMPTY_INPUT, defaults, |source, input, _, shares| build_text_reset_group(source, input, shares));
+    let fixture = unsafe { HeldGroup::adopt(g, build_text_reset_group(&FixtureLonghands(&text_font), &EMPTY_INPUT, defaults)) };
+    assert!(borrow(&font).equals(borrow(&fixture)));
+    drop(fixture);
     let font_values = borrow(&font).values::<TextResetValues>();
     assert_eq!(
         font_values.text_decoration_thickness_kind,
@@ -1627,12 +1620,10 @@ pub(crate) fn verify_text_mask_publication(
     let mut text = text;
     let thickness = StyleValueArc::new(text[1].1.data().clone());
     text[1].1 = RetainedStyleValueData::from_arc(thickness.clone());
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            build_text_reset_fixture(&FixtureLonghands(&text), &EMPTY_INPUT, defaults),
-        )
-    };
+    let owned = native_retained_group(g, &text, &EMPTY_INPUT, defaults, |source, input, _, shares| build_text_reset_group(source, input, shares));
+    let fixture = unsafe { HeldGroup::adopt(g, build_text_reset_group(&FixtureLonghands(&text), &EMPTY_INPUT, defaults)) };
+    assert!(borrow(&owned).equals(borrow(&fixture)));
+    drop(fixture);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), TEXT_RESET_VALUE_COUNT);
     assert!(borrow(&owned).values::<TextResetValues>() != font_values);
@@ -1642,19 +1633,10 @@ pub(crate) fn verify_text_mask_publication(
             .layout_inputs_equal(font_values)
     );
     drop(font);
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            build_text_reset_fixture(
-                &FixtureLonghands(&text),
-                &EMPTY_INPUT,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        g, &text, &EMPTY_INPUT, GroupShares { parent: Some(borrow(&owned)), ..defaults },
+        |source, input, _, shares| build_text_reset_group(source, input, shares),
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2084,6 +2066,24 @@ pub(crate) fn verify_misc_layout_publication(values: [RetainedStyleValueData; 30
 const SVG_RESET_VALUE_COUNT: usize = count_group_slots(group_index::SVG_RESET);
 const MISC_INTERACTION_VALUE_COUNT: usize = count_group_slots(group_index::MISC_INTERACTION);
 
+// Native admission boundary: the upstream specialized payload does not
+// represent these two properties. The full table can retain them when its
+// consumers arrive; the current restricted renderer must not silently ignore them.
+fn build_static_misc_interaction_group(
+    source: &crate::css::table_group_builder::LonghandSource<'_>,
+    input: &ColorResolutionInput,
+    used_color_scheme: u8,
+    shares: GroupShares<'_>,
+) -> *const c_void {
+    if source.value(property_id::VIEW_TRANSITION_CLASS).and_then(keyword_of) != Some(keyword::NONE)
+        || source.value(property_id::TOUCH_ACTION)
+            != super::style_compute::initial_value_handle(property_id::TOUCH_ACTION).optional_data()
+    {
+        return std::ptr::null();
+    }
+    build_misc_interaction_group(source, input, used_color_scheme, shares)
+}
+
 pub(crate) fn verify_svg_interaction_publication(
     svg: [(u16, RetainedStyleValueData); 14],
     interaction: [(u16, RetainedStyleValueData); 21],
@@ -2134,29 +2134,20 @@ pub(crate) fn verify_svg_interaction_publication(
     let mut svg = svg;
     let witness = StyleValueArc::new(svg[2].1.data().clone());
     svg[2].1 = RetainedStyleValueData::from_arc(witness.clone());
-    let built = build_svg_reset_fixture(&FixtureLonghands(&svg), &EMPTY_INPUT);
-    let owned = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(g, built.clone(), defaults),
-        )
-    };
+    let built = lower_svg_reset_values(&FixtureLonghands(&svg), &EMPTY_INPUT);
+    let owned = native_retained_group(
+        g, &svg, &EMPTY_INPUT, defaults,
+        |source, input, _, shares| build_svg_reset_group_payload(group_index::SVG_RESET, lower_svg_reset_values(source, input), shares),
+    );
+    assert!(borrow(&owned).values::<SVGResetValues>() == &built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), SVG_RESET_VALUE_COUNT);
     assert!(!built.layout_inputs_equal(borrow(&initial).values::<SVGResetValues>()));
-    let shared = unsafe {
-        HeldGroup::adopt(
-            g,
-            share_or_publish_group_payload(
-                g,
-                built,
-                GroupShares {
-                    parent: Some(borrow(&owned)),
-                    default: borrow(&initial),
-                },
-            ),
-        )
-    };
+    drop(built);
+    let shared = native_retained_group(
+        g, &svg, &EMPTY_INPUT, GroupShares { parent: Some(borrow(&owned)), ..defaults },
+        |source, input, _, shares| build_svg_reset_group_payload(group_index::SVG_RESET, lower_svg_reset_values(source, input), shares),
+    );
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     drop(owned);
     let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
@@ -2236,8 +2227,9 @@ pub(crate) fn verify_svg_interaction_publication(
         assert_eq!(property_style_group_index(*property), Some(g as u8));
         assert!(trailing_slot(g, *property));
     }
-    // The generic builder's two non-payload constraints remain mandatory.
-    // This admitted profile refuses noninitial touch-action or named class.
+    // The original descriptors use these two properties as fast-path constraints.
+    // Until the full interaction consumers exist, r9 rejects noninitial
+    // touch-action and named classes at its restricted static admission boundary.
     let admits = |values: &FixtureLonghands<'_>| {
         values
             .value(property_id::VIEW_TRANSITION_CLASS)
@@ -2252,7 +2244,6 @@ pub(crate) fn verify_svg_interaction_publication(
     let mut rejected = interaction_simple.clone();
     rejected[20].1 = unsupported_touch;
     assert!(!admits(&FixtureLonghands(&rejected)));
-    drop(rejected);
     let initial = unsafe {
         HeldGroup::adopt(
             g,
@@ -2278,6 +2269,29 @@ pub(crate) fn verify_svg_interaction_publication(
         .unwrap();
     let witness = StyleValueArc::new(interaction[name_idx].1.data().clone());
     interaction[name_idx].1 = RetainedStyleValueData::from_arc(witness.clone());
+    // Unlike the existing trusted-hint fixture, the real static table has
+    // no animation overlay. The original generic builder sets needs_fill
+    // on failed constraints, not rejection. Enforce the native admission
+    // boundary explicitly so unsupported touch-action is not dropped.
+    assert!(try_native_retained_group(g, &rejected, &EMPTY_INPUT, defaults, build_static_misc_interaction_group).is_none());
+    drop(rejected);
+    let mut static_expected = MiscInteractionValues::initial();
+    fill_misc_interaction_fixture(&FixtureLonghands(&interaction), &[], &mut static_expected);
+    let static_owned = native_retained_group(g, &interaction, &EMPTY_INPUT, defaults, build_static_misc_interaction_group);
+    assert!(borrow(&static_owned).values::<MiscInteractionValues>() == &static_expected);
+    drop(static_expected);
+    let static_shared = native_retained_group(g, &interaction, &EMPTY_INPUT, GroupShares { parent: Some(borrow(&static_owned)), ..defaults }, build_static_misc_interaction_group);
+    assert_eq!(static_shared.as_ptr(), static_owned.as_ptr());
+    drop(static_owned);
+    let static_copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, static_shared.as_ptr()).cast_const()) };
+    assert!(borrow(&static_copy).equals(borrow(&static_shared)));
+    drop(static_shared);
+    let static_simple = native_retained_group(g, &interaction_simple, &EMPTY_INPUT, defaults, build_static_misc_interaction_group);
+    assert_ne!(static_copy.as_ptr(), static_simple.as_ptr());
+    assert!(borrow(&static_copy).values::<MiscInteractionValues>().implicit_will_change.as_slice().is_empty());
+    assert!(borrow(&static_copy).values::<MiscInteractionValues>().view_transition_name.data() == Some(&witness));
+    drop(static_copy);
+
     let mut built = MiscInteractionValues::initial();
     // Implicit hints are trusted test input from the animation boundary, not CSS declarations.
     let hints = [property_id::OPACITY, property_id::COLOR];
@@ -2298,6 +2312,8 @@ pub(crate) fn verify_svg_interaction_publication(
         enums::scroll_snap_strictness::PROXIMITY
     );
     assert!(simple.implicit_will_change.as_slice().is_empty());
+    assert!(borrow(&static_simple).values::<MiscInteractionValues>() == &simple);
+    drop(static_simple);
     // The upstream layout comparison ignores only paint-only implicit hints.
     let mut paint_hint = built.clone();
     paint_hint.implicit_will_change =
@@ -2408,6 +2424,7 @@ pub(crate) fn verify_svg_interaction_publication(
     assert!(!StyleValueArc::is_unique(&witness));
     drop(copy);
     assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 actual text/SVG reset and static interaction table builders: lowering, constraints and ownership ok");
     println!(
         "r9 SVG reset and interaction native trailing slots: svg={SVG_RESET_VALUE_COUNT} interaction={MISC_INTERACTION_VALUE_COUNT}"
     );
@@ -3922,6 +3939,21 @@ fn native_retained_group<'a>(
         GroupShares<'a>,
     ) -> *const c_void,
 ) -> HeldGroup {
+    try_native_retained_group(group, entries, input, shares, builder).expect("native computed group accepted")
+}
+
+fn try_native_retained_group<'a>(
+    group: usize,
+    entries: &[(u16, RetainedStyleValueData)],
+    input: &ColorResolutionInput,
+    shares: GroupShares<'a>,
+    builder: impl FnOnce(
+        &crate::css::table_group_builder::LonghandSource<'_>,
+        &ColorResolutionInput,
+        u8,
+        GroupShares<'a>,
+    ) -> *const c_void,
+) -> Option<HeldGroup> {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
     let defaults = DefaultGroups::default();
@@ -3945,9 +3977,9 @@ fn native_retained_group<'a>(
             assert!(source.unmapped_handle(*property).data() == value.data());
         }
         let pointer = builder(&source, input, 0, shares);
-        assert!(!pointer.is_null());
+        if pointer.is_null() { return None; }
         // SAFETY: the genuine builder returns one live owned group reference.
-        unsafe { HeldGroup::adopt(group, pointer) }
+        Some(unsafe { HeldGroup::adopt(group, pointer) })
     })
 }
 
