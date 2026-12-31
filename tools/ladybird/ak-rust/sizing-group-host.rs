@@ -1038,3 +1038,285 @@ pub(crate) fn verify_inherited_group_publication(values: [RetainedStyleValueData
         "r9 inherited group native trailing slots: list-table={LIST_TABLE_VALUE_COUNT} ui={UI_VALUE_COUNT}"
     );
 }
+
+const CONTENT_VALUE_COUNT: usize = count_group_slots(group_index::CONTENT);
+const ANCHOR_VALUE_COUNT: usize = count_group_slots(group_index::ANCHOR);
+
+// Restricted lookup for the exact materialization ranges of the pinned
+// table_group_builder. No missing property fallback or fake StyleGroups.
+struct FixtureLonghands<'a>(&'a [(u16, RetainedStyleValueData)]);
+impl FixtureLonghands<'_> {
+    fn handle(&self, property: u16) -> &RetainedStyleValueData {
+        &self
+            .0
+            .iter()
+            .find(|(id, _)| *id == property)
+            .expect("complete admitted fixture")
+            .1
+    }
+    fn value(&self, property: u16) -> Option<&StyleValueData> {
+        self.handle(property).optional_data()
+    }
+}
+
+pub(crate) fn verify_content_anchor_publication(
+    content: [(u16, RetainedStyleValueData); 4],
+    content_alt: RetainedStyleValueData,
+    content_plain: RetainedStyleValueData,
+    nonlist_counter: RetainedStyleValueData,
+    anchor: [(u16, RetainedStyleValueData); 7],
+    anchor_auto: [(u16, RetainedStyleValueData); 7],
+) {
+    use libweb_css_parser::css::{
+        css_enums as enums,
+        property_metadata::{property_is_inherited, property_style_group_index},
+    };
+    fn borrowed(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: the owner retains a registered payload for the entire borrow.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    assert_eq!(CONTENT_VALUE_COUNT, 4);
+    assert_eq!(ANCHOR_VALUE_COUNT, 7);
+    let g = group_index::CONTENT;
+    for (property, _) in &content {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial =
+        unsafe { HeldGroup::adopt(g, publish_group_payload(g, ContentValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrowed(&initial),
+    };
+    let default_share = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, ContentValues::initial(), defaults),
+        )
+    };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    assert_eq!(
+        rust_content_group_generated_content_facts(borrowed(&initial).values::<ContentValues>()),
+        0
+    );
+    let mut built = ContentValues::initial();
+    fill_content_fixture(&FixtureLonghands(&content), &mut built);
+    // The genuine content facts reader sees list-item definitions and references.
+    let defines = GENERATED_CONTENT_DEFINES_LIST_ITEM_COUNTER;
+    let shows = GENERATED_CONTENT_SHOWS_LIST_ITEM_COUNTER;
+    assert_eq!(
+        rust_content_group_generated_content_facts(&built),
+        defines | shows
+    );
+    let mut alternate = ContentValues::initial();
+    alternate.content = ComputedStyleValueHandle::from_retained(&content_alt);
+    assert_eq!(
+        rust_content_group_generated_content_facts(&alternate),
+        shows
+    );
+    alternate.content = ComputedStyleValueHandle::from_retained(&content_plain);
+    assert_eq!(rust_content_group_generated_content_facts(&alternate), 0);
+    alternate.counter_reset = ComputedStyleValueHandle::from_retained(&nonlist_counter);
+    assert_eq!(rust_content_group_generated_content_facts(&alternate), 0);
+    for (property, value) in &content[1..] {
+        let mut one = ContentValues::initial();
+        let value = ComputedStyleValueHandle::from_retained(value);
+        match *property {
+            property_id::COUNTER_INCREMENT => one.counter_increment = value,
+            property_id::COUNTER_RESET => one.counter_reset = value,
+            property_id::COUNTER_SET => one.counter_set = value,
+            _ => unreachable!(),
+        }
+        assert_eq!(rust_content_group_generated_content_facts(&one), defines);
+    }
+    // A separate witness lets us assert the last payload reference really retires.
+    let witness = StyleValueArc::new(content[0].1.data().clone());
+    let source = RetainedStyleValueData::from_arc(witness.clone());
+    built.content = ComputedStyleValueHandle::from_retained(&source);
+    let first = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(first.as_ptr(), initial.as_ptr());
+    assert_eq!(borrowed(&first).group_values().len(), CONTENT_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built,
+                GroupShares {
+                    parent: Some(borrowed(&first)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), first.as_ptr());
+    let changed = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                alternate,
+                GroupShares {
+                    parent: Some(borrowed(&first)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_ne!(changed.as_ptr(), first.as_ptr());
+    drop(changed);
+    drop(first);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&shared)));
+    drop(shared);
+    drop(source);
+    drop(content);
+    let actual = borrowed(&copy).values::<ContentValues>();
+    assert!(actual.content.data() == Some(&witness));
+    assert_eq!(
+        rust_content_group_generated_content_facts(actual),
+        defines | shows
+    );
+    assert!(!StyleValueArc::is_unique(&witness));
+    let word = std::mem::size_of::<ComputedStyleValueHandle>();
+    assert_eq!(std::mem::offset_of!(ContentValues, content), 0);
+    assert_eq!(std::mem::offset_of!(ContentValues, counter_increment), word);
+    assert_eq!(std::mem::offset_of!(ContentValues, counter_reset), 2 * word);
+    assert_eq!(std::mem::offset_of!(ContentValues, counter_set), 3 * word);
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&witness));
+
+    let g = group_index::ANCHOR;
+    for (property, _) in &anchor {
+        assert!(!property_is_inherited(*property));
+        assert_eq!(property_style_group_index(*property), Some(g as u8));
+        assert!(trailing_slot(g, *property));
+    }
+    let initial = unsafe { HeldGroup::adopt(g, publish_group_payload(g, AnchorValues::initial())) };
+    let defaults = GroupShares {
+        parent: None,
+        default: borrowed(&initial),
+    };
+    let default_share = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, AnchorValues::initial(), defaults),
+        )
+    };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    // Original table_group_builder body, not handwritten mappings of anchor enums.
+    let auto = build_anchor_fixture(&FixtureLonghands(&anchor_auto));
+    assert!(auto.anchor_names.as_slice().is_empty());
+    assert!(auto.anchor_scope_all);
+    assert!(auto.anchor_scope_names.as_slice().is_empty());
+    assert_eq!(auto.position_anchor_type, 2);
+    assert_eq!(auto.position_anchor_name.raw(), 0);
+    assert!(auto.position_area.as_slice().is_empty());
+    assert!(auto.position_try_fallbacks.as_slice().is_empty());
+    assert!(!auto.has_position_try_order);
+    assert!(auto.position_visibility_always);
+    assert!(!auto.position_visibility_anchors_visible);
+    assert!(!auto.position_visibility_no_overflow);
+    drop(auto);
+    drop(anchor_auto);
+    let built = build_anchor_fixture(&FixtureLonghands(&anchor));
+    let first = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(g, built.clone(), defaults),
+        )
+    };
+    assert_ne!(first.as_ptr(), initial.as_ptr());
+    assert_eq!(borrowed(&first).group_values().len(), ANCHOR_VALUE_COUNT);
+    let shared = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                built.clone(),
+                GroupShares {
+                    parent: Some(borrowed(&first)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_eq!(shared.as_ptr(), first.as_ptr());
+    let mut changed = built;
+    changed.position_visibility_no_overflow = false;
+    assert!(borrowed(&first).values::<AnchorValues>() != &changed);
+    let changed = unsafe {
+        HeldGroup::adopt(
+            g,
+            share_or_publish_group_payload(
+                g,
+                changed,
+                GroupShares {
+                    parent: Some(borrowed(&first)),
+                    default: borrowed(&initial),
+                },
+            ),
+        )
+    };
+    assert_ne!(changed.as_ptr(), first.as_ptr());
+    drop(changed);
+    drop(first);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&shared)));
+    assert_ne!(
+        borrowed(&copy)
+            .values::<AnchorValues>()
+            .position_try_fallbacks
+            .pointer,
+        borrowed(&shared)
+            .values::<AnchorValues>()
+            .position_try_fallbacks
+            .pointer
+    );
+    drop(shared);
+    drop(anchor);
+    let actual = borrowed(&copy).values::<AnchorValues>();
+    let name = |value: &RetainedUtf16FlyString| String::from_utf16_lossy(&value.to_utf16());
+    let names = actual.anchor_names.as_slice();
+    assert_eq!(names.len(), 2);
+    assert_eq!(name(&names[0]), "--first");
+    assert_eq!(name(&names[1]), "--second");
+    assert!(!actual.anchor_scope_all);
+    assert_eq!(actual.anchor_scope_names.as_slice().len(), 1);
+    assert_eq!(name(&actual.anchor_scope_names.as_slice()[0]), "--first");
+    assert_eq!(actual.position_anchor_type, 3);
+    assert_eq!(name(&actual.position_anchor_name), "--second");
+    assert_eq!(
+        actual.position_area.as_slice(),
+        &[enums::position_area::LEFT, enums::position_area::TOP]
+    );
+    let fallbacks = actual.position_try_fallbacks.as_slice();
+    assert_eq!(fallbacks.len(), 2);
+    assert_eq!(name(&fallbacks[0].name), "--fallback");
+    assert_eq!(fallbacks[0].tactic_count, 1);
+    assert_eq!(fallbacks[0].tactics[0], enums::try_tactic::FLIP_BLOCK);
+    assert!(!fallbacks[0].has_position_area);
+    assert!(fallbacks[1].has_position_area);
+    assert_eq!(
+        fallbacks[1].position_area.as_slice(),
+        &[enums::position_area::RIGHT, enums::position_area::BOTTOM]
+    );
+    assert!(actual.has_position_try_order);
+    assert_eq!(actual.position_try_order, enums::try_order::MOST_WIDTH);
+    assert!(!actual.position_visibility_always);
+    assert!(!actual.position_visibility_anchors_valid);
+    assert!(actual.position_visibility_anchors_visible);
+    assert!(actual.position_visibility_no_overflow);
+    drop(copy);
+    println!(
+        "r9 content/anchor group native trailing slots: content={CONTENT_VALUE_COUNT} anchor={ANCHOR_VALUE_COUNT}"
+    );
+}

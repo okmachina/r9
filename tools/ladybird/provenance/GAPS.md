@@ -1912,3 +1912,27 @@ not the general C++ materializer, actual DOM inheritance of every group,
 counter-style/image/cursor resolution, system color/scrollbar resolution,
 full StyleGroups assembly or layout. The existing guest pixel artifacts
 remain mandatory; no new visual output or IPC.
+
+
+### Native retained content and anchor groups (#379)
+
+The genuine pinned ContentValues and AnchorValues, initial constructors,
+derived clone/equality, retained position-area/fallback list macros and
+original allocation/share/clone/release dispatch now run natively. The
+digest-checked table_group_builder materialization ranges fill content
+handles and lower anchor names/scope, named/auto position-anchor,
+canonical two-axis position areas, name+tactic and area try fallbacks,
+try order and visibility flags. The only adaptation is a bounded lookup
+of real parsed-DOM cascade winners and the publication wrapper (the full
+LonghandSource/GroupBuilder arena is not yet staged). The original
+generated_content_facts reader and pinned list-item counter-name constant
+identify definitions by each of increment/reset/set, references in visual
+content and alternative text, and absence for unrelated counters/plain
+text. Native assertions cover original four/seven trailing slot counts,
+non-inherited metadata, content prefix offsets, default and equal-group
+sharing, distinct changed groups, cloned retained content final-release,
+nested anchor list deep clone and readback after input/source release.
+Actual counter numbering, generated pseudo-element insertion, anchor
+resolution/placement, full style-group assembly, page layout and painting
+remain outstanding. No new IPC or visual output; existing actual guest
+screenshots remain mandatory.
