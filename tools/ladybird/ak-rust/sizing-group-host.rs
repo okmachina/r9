@@ -325,6 +325,8 @@ const fn count_group_slots(group: usize) -> usize {
 
 const BOX_VALUE_COUNT: usize = count_group_slots(group_index::BOX);
 const ALIGNMENT_VALUE_COUNT: usize = count_group_slots(group_index::ALIGNMENT);
+const BORDER_VALUE_COUNT: usize = count_group_slots(group_index::BORDER);
+const BACKGROUND_VALUE_COUNT: usize = count_group_slots(group_index::BACKGROUND);
 const fn box_trailing_slot(property: u16) -> bool {
     trailing_slot(group_index::BOX, property)
 }
@@ -515,4 +517,178 @@ pub(crate) fn verify_alignment_publication(
 
     drop(copied);
     println!("r9 alignment group native trailing slots: {ALIGNMENT_VALUE_COUNT}");
+}
+
+// Materialized scalar facts intentionally come only from the admitted
+// fixture. Original payload construction, retention and layout-vs-paint
+// equality run below; the general C++ border/background materializer does not.
+pub(crate) fn verify_visual_group_publication(
+    values: [RetainedStyleValueData; 12],
+) {
+    use libweb_css_parser::css::{
+        color_resolution::{EMPTY_INPUT, Rgba, to_color},
+        css_enums::{keyword, keyword_to_line_style, line_style},
+        css_pixels::CssPixels,
+        style_compute::px_length_unit,
+        style_value::{value_depends_on_color_scheme, value_depends_on_current_color},
+    };
+    use super::computed_value_types::{BorderLayoutFacts, ComputedBorderSide, StyleColor};
+    let [left_color, left_style, left_width, top_color, top_style, top_width,
+        radius, changed_color, changed_width, background_color, repeat, background_size] = values;
+    let color = |value: &RetainedStyleValueData| {
+        if matches!(value.data(), StyleValueData::Keyword { keyword } if *keyword == keyword::CURRENTCOLOR) {
+            return StyleColor::CURRENT_COLOR;
+        }
+        assert!(!value_depends_on_color_scheme(value.data()));
+        assert!(!value_depends_on_current_color(value.data()));
+        let Rgba { r, g, b, a } = to_color(value.data(), &EMPTY_INPUT).expect("absolute fixture color");
+        // Exact C++ Color::value() byte order, inverse of pinned Rgba::from_packed.
+        StyleColor::rgba(u32::from_le_bytes([b, g, r, a]))
+    };
+    let side = |color_value: &RetainedStyleValueData, style: &RetainedStyleValueData, width: &RetainedStyleValueData| {
+        let StyleValueData::Keyword { keyword } = style.data() else { panic!("border line keyword"); };
+        let line_style = keyword_to_line_style(*keyword).expect("border line style");
+        assert!(matches!(line_style, line_style::SOLID | line_style::DASHED));
+        let StyleValueData::Length { value, unit } = width.data() else { panic!("border px length"); };
+        assert_eq!(*unit, px_length_unit());
+        assert!(*value >= 0.0 && value.fract() == 0.0);
+        ComputedBorderSide { color: color(color_value), line_style, width: CssPixels::from_integer(*value as i64) }
+    };
+    assert_eq!(std::mem::offset_of!(BorderValues, border_left), std::mem::offset_of!(BorderLayoutFacts, border_left));
+    assert_eq!(std::mem::offset_of!(BorderValues, border_top), std::mem::offset_of!(BorderLayoutFacts, border_top));
+    assert_eq!(std::mem::offset_of!(BorderValues, border_right), std::mem::offset_of!(BorderLayoutFacts, border_right));
+    assert_eq!(std::mem::offset_of!(BorderValues, border_bottom), std::mem::offset_of!(BorderLayoutFacts, border_bottom));
+    assert!(std::mem::size_of::<BorderLayoutFacts>() <= std::mem::offset_of!(BorderValues, border_left_color_style_value));
+    assert_eq!(BORDER_VALUE_COUNT, 26);
+    assert_eq!(BACKGROUND_VALUE_COUNT, 1);
+    let border_group = group_index::BORDER;
+    let background_group = group_index::BACKGROUND;
+    fn borrowed(owned: &HeldGroup) -> GroupPayloadRef<'_> {
+        // SAFETY: owned retains a live payload of its registered type.
+        unsafe { GroupPayloadRef::new(owned.group, owned.as_ptr()).unwrap() }
+    }
+    let count = |owned: &HeldGroup| refcount_of(owned.as_ptr(), payload_align(owned.group)).load(Ordering::Acquire);
+    let initial = unsafe { HeldGroup::adopt(border_group, publish_group_payload(border_group, BorderValues::initial())) };
+    let default_share = unsafe { HeldGroup::adopt(border_group, share_or_publish_group_payload(border_group, BorderValues::initial(), GroupShares { parent: None, default: borrowed(&initial) })) };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    let mut built = BorderValues::initial();
+    built.border_left = side(&left_color, &left_style, &left_width);
+    built.border_left_computed_width = built.border_left.width;
+    built.border_left_color_style_value = ComputedStyleValueHandle::from_retained(&left_color);
+    built.border_top = side(&top_color, &top_style, &top_width);
+    built.border_top_computed_width = built.border_top.width;
+    built.border_top_color_style_value = ComputedStyleValueHandle::from_retained(&top_color);
+    let radius_witness = StyleValueArc::new(radius.data().clone());
+    let radius_source = RetainedStyleValueData::from_arc(radius_witness.clone());
+    built.border_top_left_radius = ComputedStyleValueHandle::from_retained(&radius_source);
+    built.has_noninitial_border_radii = true;
+    let mut paint_changed = built.clone();
+    paint_changed.border_left.color = color(&changed_color);
+    paint_changed.border_left_color_style_value = ComputedStyleValueHandle::from_retained(&changed_color);
+    assert!(built != paint_changed);
+    assert!(built.layout_inputs_equal(&paint_changed));
+    let mut width_changed = built.clone();
+    width_changed.border_left = side(&left_color, &left_style, &changed_width);
+    width_changed.border_left_computed_width = width_changed.border_left.width;
+    assert!(!built.layout_inputs_equal(&width_changed));
+    drop(width_changed);
+    let mut style_changed = built.clone();
+    style_changed.border_left = side(&left_color, &top_style, &left_width);
+    assert!(!built.layout_inputs_equal(&style_changed));
+    drop(style_changed);
+    let defaults = GroupShares { parent: None, default: borrowed(&initial) };
+    let owned = unsafe { HeldGroup::adopt(border_group, share_or_publish_group_payload(border_group, built.clone(), defaults)) };
+    assert_ne!(owned.as_ptr(), initial.as_ptr());
+    assert_eq!(borrowed(&owned).group_values().len(), BORDER_VALUE_COUNT);
+    let shared = unsafe { HeldGroup::adopt(border_group, share_or_publish_group_payload(
+        border_group, built, GroupShares { parent: Some(borrowed(&owned)), default: borrowed(&initial) },
+    )) };
+    assert_eq!(owned.as_ptr(), shared.as_ptr());
+    assert_eq!(count(&owned), 2);
+    let paint = unsafe { HeldGroup::adopt(border_group, share_or_publish_group_payload(border_group, paint_changed, defaults)) };
+    assert_ne!(paint.as_ptr(), owned.as_ptr());
+    drop(paint);
+    drop(owned);
+    assert_eq!(count(&shared), 1);
+    let copy = unsafe { HeldGroup::adopt(border_group, clone_group_payload(border_group, shared.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&shared)));
+    drop(shared);
+    drop(radius_source);
+    drop(radius);
+    drop(left_color);
+    drop(left_style);
+    drop(left_width);
+    drop(top_color);
+    drop(top_style);
+    drop(top_width);
+    let actual = borrowed(&copy).values::<BorderValues>();
+    // SAFETY: the four repr(C) side fields have the exact asserted prefix,
+    // and the owned BorderValues is live for this borrow.
+    let prefix = unsafe { &*std::ptr::from_ref(actual).cast::<BorderLayoutFacts>() };
+    assert_eq!(prefix.border_left.line_style, line_style::DASHED);
+    assert_eq!(prefix.border_left.width, CssPixels::from_integer(7));
+    assert_eq!(prefix.border_left.color.resolve(0xff00_0000), 0xff12_3456);
+    assert_eq!(prefix.border_top.line_style, line_style::SOLID);
+    assert_eq!(prefix.border_top.width, CssPixels::from_integer(3));
+    assert_eq!(prefix.border_top.color, StyleColor::CURRENT_COLOR);
+    assert_eq!(prefix.border_top.color.resolve(0xffab_cdef), 0xffab_cdef);
+    assert_eq!(prefix.border_top.color.resolve(0xff11_2233), 0xff11_2233);
+    assert!(actual.has_noninitial_border_radii);
+    assert!(!StyleValueArc::is_unique(&radius_witness));
+    assert!(actual.border_top_left_radius.data() == Some(&radius_witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&radius_witness));
+
+    let initial = unsafe { HeldGroup::adopt(background_group, publish_group_payload(background_group, BackgroundValues::initial())) };
+    let default_share = unsafe { HeldGroup::adopt(background_group, share_or_publish_group_payload(background_group, BackgroundValues::initial(), GroupShares { parent: None, default: borrowed(&initial) })) };
+    assert_eq!(default_share.as_ptr(), initial.as_ptr());
+    drop(default_share);
+    let mut built = BackgroundValues::initial();
+    built.background_color = color(&background_color);
+    built.background_color_style_value = ComputedStyleValueHandle::from_retained(&background_color);
+    built.background_repeat = ComputedStyleValueHandle::from_retained(&repeat);
+    let size_witness = StyleValueArc::new(background_size.data().clone());
+    let size_source = RetainedStyleValueData::from_arc(size_witness.clone());
+    built.background_size = ComputedStyleValueHandle::from_retained(&size_source);
+    let defaults = GroupShares { parent: None, default: borrowed(&initial) };
+    let owned = unsafe { HeldGroup::adopt(background_group, share_or_publish_group_payload(background_group, built.clone(), defaults)) };
+    assert_eq!(borrowed(&owned).group_values().len(), BACKGROUND_VALUE_COUNT);
+    let shared = unsafe { HeldGroup::adopt(background_group, share_or_publish_group_payload(
+        background_group, built, GroupShares { parent: Some(borrowed(&owned)), default: borrowed(&initial) },
+    )) };
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    assert_eq!(count(&owned), 2);
+    drop(owned);
+    let copy = unsafe { HeldGroup::adopt(background_group, clone_group_payload(background_group, shared.as_ptr()).cast_const()) };
+    assert!(borrowed(&copy).equals(borrowed(&shared)));
+    drop(shared);
+    drop(size_source);
+    drop(background_size);
+    drop(background_color);
+    let actual = borrowed(&copy).values::<BackgroundValues>();
+    assert_eq!(actual.background_color.resolve(0xff00_0000), 0xff34_5678);
+    assert!(actual.background_repeat.data() == Some(repeat.data()));
+    assert!(actual.background_size.data() == Some(&size_witness));
+    use libweb_css_parser::css::property_metadata::{property_id, property_style_group_index};
+    for (property, group, offset) in BACKGROUND_HANDLE_OFFSETS {
+        assert_eq!(group, background_group);
+        assert_eq!(property_style_group_index(property), Some(group as u8));
+        assert!(!trailing_slot(group, property));
+        // SAFETY: the original offset table is taken verbatim from the
+        // digest-pinned source, offsets measured over the actual live struct.
+        let handle = unsafe { &*std::ptr::from_ref(actual).cast::<u8>().add(offset).cast::<ComputedStyleValueHandle>() };
+        assert!(handle.data().is_some());
+        if property == property_id::BACKGROUND_REPEAT {
+            assert!(handle.data() == Some(repeat.data()));
+        }
+        if property == property_id::BACKGROUND_SIZE {
+            assert!(handle.data() == Some(&size_witness));
+        }
+    }
+    drop(repeat);
+    assert!(!StyleValueArc::is_unique(&size_witness));
+    drop(copy);
+    assert!(StyleValueArc::is_unique(&size_witness));
+    println!("r9 visual group native trailing slots: border={BORDER_VALUE_COUNT} background={BACKGROUND_VALUE_COUNT}");
 }

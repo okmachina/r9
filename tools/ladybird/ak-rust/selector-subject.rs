@@ -972,6 +972,25 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual retained alignment group: flex, baseline, safe overflow and gap ok");
     }
 
+    // Actual native visual group typed payloads, using genuine cascade
+    // winners for admitted explicit px/line/color and retained layer values.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "p {border-left-width:1px; background-color:#000000} #main {border-left-color:#123456; border-left-style:dashed; border-left-width:7px; border-top-color:currentColor; border-top-style:solid; border-top-width:3px; border-top-left-radius:5px 6px; background-color:#345678; background-repeat:no-repeat; background-size:12px 24px} #other {border-left-color:#fedcba; border-left-width:9px}";
+        let inputs: [(&str, &[u8]); 12] = [
+            ("main", b"border-left-color"), ("main", b"border-left-style"),
+            ("main", b"border-left-width"), ("main", b"border-top-color"),
+            ("main", b"border-top-style"), ("main", b"border-top-width"),
+            ("main", b"border-top-left-radius"), ("other", b"border-left-color"),
+            ("other", b"border-left-width"), ("main", b"background-color"),
+            ("main", b"background-repeat"), ("main", b"background-size"),
+        ];
+        crate::css::computed_values::verify_visual_group_publication(inputs.map(|(id, name)| {
+            RetainedStyleValueData::from_arc(winner(id, &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap())
+        }));
+        println!("r9 actual retained visual groups: border layout/paint equality and background ownership ok");
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

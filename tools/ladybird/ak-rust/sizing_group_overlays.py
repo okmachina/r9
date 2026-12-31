@@ -17,7 +17,7 @@ def select(original):
     dispatch = between("macro_rules! with_style_group_type {", "fn payload_size(")
     a = dispatch.index("            INHERITED_LIST_TABLE:")
     b = dispatch.index("        )", a)
-    dispatch = dispatch[:a] + "            SIZING: SizingValues,\n            SURROUND: SurroundValues,\n            BOX: BoxValues,\n            ALIGNMENT: AlignmentValues,\n" + dispatch[b:]
+    dispatch = dispatch[:a] + "            SIZING: SizingValues,\n            SURROUND: SurroundValues,\n            BOX: BoxValues,\n            ALIGNMENT: AlignmentValues,\n            BORDER: BorderValues,\n            BACKGROUND: BackgroundValues,\n" + dispatch[b:]
     type_ops = between("fn payload_size(", "/// The values of a style group's payload that layout reads.")
     # The original lint exemption only matters when dispatching Copy groups.
     type_ops = type_ops.replace(
@@ -31,14 +31,14 @@ def select(original):
     assert count == ["1"], "unexpected typed sizing slot count"
     surround_count = re.findall(r"counts\[group_index::SURROUND\] = (\d+);", original)
     assert surround_count == ["1"], "unexpected typed surround slot count"
-    alloc = alloc.replace(old, "    match group { group_index::SIZING => SIZING_TYPED_SLOTS, group_index::SURROUND => SURROUND_TYPED_SLOTS, group_index::BOX => box_value_count(), group_index::ALIGNMENT => ALIGNMENT_VALUE_COUNT, _ => unreachable!() }")
+    alloc = alloc.replace(old, "    match group { group_index::SIZING => SIZING_TYPED_SLOTS, group_index::SURROUND => SURROUND_TYPED_SLOTS, group_index::BOX => box_value_count(), group_index::ALIGNMENT => ALIGNMENT_VALUE_COUNT, group_index::BORDER => BORDER_VALUE_COUNT, group_index::BACKGROUND => BACKGROUND_VALUE_COUNT, _ => unreachable!() }")
     # Construct AtomicUsize in uninitialised storage rather than creating
     # an atomic reference to uninitialised bytes. Identical header ABI.
     assert alloc.count("(*header).store(initial_refcount, Ordering::Relaxed);") == 1
     alloc = alloc.replace("(*header).store(initial_refcount, Ordering::Relaxed);",
                           "header.write(AtomicUsize::new(initial_refcount));")
     trait = between("/// A style group's payload type,", "impl_style_group_payload!(")
-    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT,);\n\n"
+    trait += "impl_style_group_payload!(SizingValues => SIZING, SurroundValues => SURROUND, BoxValues => BOX, AlignmentValues => ALIGNMENT, BorderValues => BORDER, BackgroundValues => BACKGROUND,);\n\n"
     trait += between("/// Verifies that `T` is the payload type", "/// The index of a computed-value style group")
     ref = between("/// A live payload of the style group", "/// A freshly allocated payload of one group")
     a = ref.index("    /// Whether the payload holds the group's initial values")
@@ -63,6 +63,21 @@ def select(original):
         f"    libweb_css_parser::css::property_metadata::property_id::{name},\n"
         for name in handle_ids
     ) + "];\n"
+    # BACKGROUND's nine original offset entries are now type-checkable.
+    # Extract just those pinned entries; the other groups remain excluded.
+    background_entries = re.findall(
+        r"\(\s*p::[A-Z0-9_]+,\s*background,\s*offset_of!\(BackgroundValues, [a-z_]+\),?\s*\),",
+        handles,
+    )
+    assert len(background_entries) == 9
+    membership += (
+        "const BACKGROUND_HANDLE_OFFSETS: [(u16, usize, usize); 9] = {\n"
+        "    use libweb_css_parser::css::property_metadata::property_id as p;\n"
+        "    use std::mem::offset_of;\n"
+        "    let background = group_index::BACKGROUND;\n    [\n"
+        + "".join(f"        {entry}\n" for entry in background_entries)
+        + "    ]\n};\n"
+    )
     flow = between("/// Whether `property` is a logical alias that maps to a physical longhand in every flow", "/// The physical longhands `transition-property: all` names")
     home = between("        const fn home(property: u16)", "        let mut places =")
     home = ("use libweb_css_parser::css::property_metadata::{FIRST_INHERITED_PROPERTY_ID,LAST_INHERITED_PROPERTY_ID};\n"
