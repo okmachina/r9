@@ -191,11 +191,12 @@ jobs:
       - name: Network smoke
         run: cargo xtask smoke --arch aarch64 --semihosting --network-smoke --verbose
 
-  smoke-std-aarch64:
+  # Native lint and guest execution each build a substantial pinned
+  # upstream closure. Scheduler/runner variance made the combined job
+  # miss its 25-minute deadline (#389) even when lint succeeded.
+  # Run both exact-head read-only lanes independently; keep all bounds.
+  lint-std-aarch64:
     runs-on: ubuntu-26.04
-    # Lint plus two full native builds can exceed 15 minutes as the
-    # pinned Ladybird closure grows. QEMU's per-smoke deadline and the
-    # separately bounded apt step remain unchanged.
     timeout-minutes: 25
     permissions:
       contents: read
@@ -212,6 +213,23 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-arm clang lld cmake patch device-tree-compiler
       - name: Lint experimental std guest
         run: cargo xtask clippy --arch aarch64 --semihosting --std-smoke --verbose
+
+  native-smoke-std-aarch64:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Install QEMU and clang
+        timeout-minutes: 5
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-arm clang lld cmake patch device-tree-compiler
       - name: Native Rust std guest smoke (unseeded and secure entropy)
         id: native-smoke
         # One exact-head build, two independent QEMU invocations.
@@ -265,6 +283,25 @@ jobs:
           name: r9-std-aarch64-guest-png-screenshots
           path: target/r9-screenshots/aarch64-*/*.png
           if-no-files-found: error
+
+  # Preserve the existing required check name and fail closed: neither
+  # a cancelled/skipped lint nor a failed/skipped smoke can turn green.
+  # The screenshot publisher still depends on this combined result.
+  smoke-std-aarch64:
+    needs: [lint-std-aarch64, native-smoke-std-aarch64]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require both exact-head native std checks
+        env:
+          LINT_RESULT: ${{ needs.lint-std-aarch64.result }}
+          SMOKE_RESULT: ${{ needs.native-smoke-std-aarch64.result }}
+        run: |
+          set -eu
+          test "$LINT_RESULT" = success
+          test "$SMOKE_RESULT" = success
 
   # Keep the write token out of the guest build/test job. The publisher
   # downloads only image evidence and never checks out or executes PR code.
