@@ -1873,3 +1873,21 @@ selection or layout tree is claimed, and initial values such as
 `font-size: medium` are carried as the upstream table's values for the
 later font machinery, not resolved here. No new IPC or visual output;
 existing guest PNG captures remain mandatory and unchanged.
+
+### Native retained border and background visual groups (#374)
+
+Original pinned StyleColor, ComputedBorderSide, BorderLayoutFacts, BorderValues
+and BackgroundValues, initial constructors, clone/equality, and the original
+border layout-input comparison run through the original group allocation,
+sharing, cloning and release. The restricted fixture supplies actual cascade
+winners for explicit px solid/dashed border facts, context-independent color
+and lazy currentColor, radius and retained background repeat/size; it is not
+the C++ full payload materializer. It asserts the original repr(C) prefix
+offsets, paint-only color changes preserving layout equality but width or
+line-style changes breaking it, two currentColor resolutions, and retained
+clone/readback/final release. The original slot projection gives 26 border
+and one background trailing slots; all nine original background payload
+handle offsets are staged and checked against the live actual group.
+Trailing slots are allocated, not full materializer-populated. No general
+image loading/painting, layout tree, new visual output or IPC; existing
+actual guest screenshots remain mandatory.

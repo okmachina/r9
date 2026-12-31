@@ -79,7 +79,7 @@ pub(crate) mod component_matching;
     result[Path("mod.rs")] = b"pub(crate) use libweb_css_parser::css::{css_tokenizer,selector,selector_arena,css_pixels};\npub(crate) mod style;\npub(crate) mod cascaded_properties;\n"
     result.update(select_cascade(source))
     result.update(select_sizing(source))
-    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
+    result[Path("mod.rs")] += b"pub(crate) use libweb_css_parser::css::{css_enums,style_value,style_compute,calc,calc_size,serialize,display,retained_fly_string,property_metadata};\npub(crate) mod computed_value_types;\npub(crate) mod computed_values;\npub(crate) mod computed_value_views;\npub(crate) mod sizing_profile;\n"
     return result
 
 def stage(source, destination):
