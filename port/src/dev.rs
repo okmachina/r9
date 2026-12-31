@@ -403,7 +403,7 @@ fn open_name_cross(
         return Err(nameerror(name, whole, ENOTSUP));
     }
     if omode & OCEXEC != 0 {
-        c.set_cexec();
+        c.set_cexec(true);
     }
     if omode & ORCLOSE != 0 {
         c.set_rclose();
@@ -563,7 +563,7 @@ pub(crate) fn create_name(
         .create(&c, last, mode & !(ONONBLOCK | OAPPEND), perm)
         .map_err(|err| nameerror(name, name.len(), err))?;
     if mode & OCEXEC != 0 {
-        c.set_cexec();
+        c.set_cexec(true);
     }
     if mode & ORCLOSE != 0 {
         c.set_rclose();

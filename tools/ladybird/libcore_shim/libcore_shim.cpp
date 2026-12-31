@@ -30,7 +30,7 @@
 // Native primitives from r9-cabi (user/cabi/src/fd.rs), as
 // r9_secure_random is for AK::fill_with_random below.
 extern "C" long long r9_waitread(unsigned long long mask, long long timeout_ms);
-extern "C" int r9_pipe(int* read_fd, int* write_fd);
+extern "C" int r9_pipe_mode(int* read_fd, int* write_fd, int flags);
 
 namespace {
 
@@ -385,7 +385,7 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 // Both ends are bidirectional channels (Plan 9 pipe ends are),
 // so writing the read end succeeds where POSIX would EBADF.
 // O_NONBLOCK is honoured, on both ends, through the kernel
-// channel flag (fcntl F_SETFL): an empty read and a full write
+// channel flag: an empty read and a full write
 // are EAGAIN instead of a wait. That is load-bearing, not
 // decoration — upstream EventLoopImplementationUnix::wake()
 // assumes it and drops EAGAIN when a wake is already pending,
@@ -395,26 +395,23 @@ ErrorOr<int> poll(Span<struct pollfd> poll_fds, int timeout)
 // cross-thread deferred_invoke holding the weak reference's
 // read lock against loop destruction's write lock. There is
 // no second coalescing mechanism: the pipe itself refuses the
-// redundant wake, exactly as upstream's does. O_CLOEXEC is
-// accepted but not honoured (the descriptors are inherited
-// across exec; recorded in provenance/GAPS.md). Any other flag
-// is EINVAL, touching nothing.
+// redundant wake, exactly as upstream's does. O_CLOEXEC and
+// O_NONBLOCK are creation flags, not post-creation fcntls
+// (#364): r9_pipe_mode passes them as the kernel PIPEMODE
+// creation mode, which sets OCEXEC/ONONBLOCK on both channels
+// before either descriptor is published in the fd group, so
+// no sibling sharing that group can observe or exec with an
+// unflagged end — the atomicity pipe2 exists for. Dup aliases
+// share the channel flags, as they share O_NONBLOCK. Any
+// other flag is EINVAL, touching nothing.
 ErrorOr<Array<Handle, 2>> pipe2(int flags, PipeReadEnd)
 {
     if (flags & ~(O_CLOEXEC | O_NONBLOCK))
         return Error::from_syscall("pipe2"sv, EINVAL);
     int read_fd = -1;
     int write_fd = -1;
-    if (r9_pipe(&read_fd, &write_fd) < 0)
+    if (r9_pipe_mode(&read_fd, &write_fd, flags) < 0)
         return Error::from_syscall("pipe2"sv, errno);
-    if (flags & O_NONBLOCK) {
-        if (::fcntl(read_fd, F_SETFL, O_NONBLOCK) < 0 || ::fcntl(write_fd, F_SETFL, O_NONBLOCK) < 0) {
-            int error = errno;
-            ::close(read_fd);
-            ::close(write_fd);
-            return Error::from_syscall("pipe2"sv, error);
-        }
-    }
     return Array<Handle, 2> { Handle::adopt(read_fd), Handle::adopt(write_fd) };
 }
 

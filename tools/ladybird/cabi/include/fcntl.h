@@ -13,8 +13,9 @@
  * shared by dup aliases and read back from #d metadata, so
  * mixed native/C descriptor reuse cannot stale them (#254);
  * an O_PATH open of #d/<fd> is ENOSYS. F_GETFD reports the
- * kernel close-on-exec bit; F_SETFD is ENOSYS (no
- * per-descriptor cloexec change). O_NOFOLLOW is a no-op (Plan 9 namespaces
+ * kernel close-on-exec bit; F_SETFD toggles the channel's
+ * OCEXEC through fdctl (#364), shared by dup aliases.
+ * O_NOFOLLOW is a no-op (Plan 9 namespaces
  * have no symlinks). */
 #ifndef R9_CABI_FCNTL_H
 #define R9_CABI_FCNTL_H

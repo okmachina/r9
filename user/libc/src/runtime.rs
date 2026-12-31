@@ -13,9 +13,10 @@ use crate::heap::{ALIGN, Heap, align_up};
 
 use sys::{
     AWAIT, BIND, BRK_, CHDIR, CLOSE, CREATE, DUP, ERRSTR, EXEC, EXITS, FDCTL, FDCTL_APPEND,
-    FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PREAD, PWRITE, REMOVE, RFORK, SEEK, SERVE,
-    SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD, WORDWAIT, WORDWAKE,
-    WSTAT,
+    FDCTL_CEXEC, FDCTL_NONBLOCK, FSTAT, FWSTAT, MOUNT, OPEN, PIPE, PIPEMODE, PREAD, PWRITE, REMOVE,
+    RFORK,
+    SEEK, SERVE, SLEEP, STAT, UNMOUNT, VMCOMMIT, VMDECOMMIT, VMRELEASE, VMRESERVE, WAITREAD,
+    WORDWAIT, WORDWAKE, WSTAT,
 };
 
 use crate::wait::{Waitmsg, parse_waitmsg};
@@ -307,6 +308,19 @@ pub fn pipe(fds: &mut [i32; 2]) -> i32 {
     syscall(PIPE, fds.as_mut_ptr().addr() as u64, 0, 0, 0, 0, 0) as i32
 }
 
+/// Make a pipe with a creation `mode` (r9 extension, #364):
+/// OCEXEC and ONONBLOCK, alone or together, are applied to both
+/// ends' channels in the kernel before either descriptor is
+/// published, so no sibling sharing the fd group can observe or
+/// exec with an unflagged end — the atomicity pipe2(O_CLOEXEC)
+/// exists for, which pipe-then-fcntl cannot give. A separate
+/// PIPEMODE syscall, so legacy pipe()'s ABI is unchanged. Any
+/// other mode bit fails with -1 and publishes nothing.
+/// Return 0, or -1.
+pub fn pipe_mode(fds: &mut [i32; 2], mode: u32) -> i32 {
+    syscall(PIPEMODE, fds.as_mut_ptr().addr() as u64, u64::from(mode), 0, 0, 0, 0) as i32
+}
+
 /// Wait for read readiness, without consuming data. The mask uses one
 /// bit per fd; include a cancellation pipe for immediate cancellation.
 /// Zero timeout takes a snapshot; -1 waits indefinitely. Returns the
@@ -338,6 +352,15 @@ pub fn fdctl_append(fd: i32, append: bool) -> i32 {
 /// fdctl_append. Return 0, or -1.
 pub fn fdctl_nonblock(fd: i32, nonblock: bool) -> i32 {
     syscall(FDCTL, fd as u64, FDCTL_NONBLOCK, u64::from(nonblock), 0, 0, 0) as i32
+}
+
+/// Set or clear OCEXEC on `fd`'s channel, as fcntl F_SETFD
+/// toggles FD_CLOEXEC: the flag is the channel's, shared by
+/// every descriptor naming it, so dup aliases share it as
+/// they share OAPPEND/ONONBLOCK. A path-only (OPATH)
+/// descriptor refuses, as fdctl_append. Return 0, or -1.
+pub fn fdctl_cexec(fd: i32, cexec: bool) -> i32 {
+    syscall(FDCTL, fd as u64, FDCTL_CEXEC, u64::from(cexec), 0, 0, 0) as i32
 }
 
 /// Serve the file tree the directory on `rootfd` names on the

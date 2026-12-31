@@ -40,8 +40,9 @@ pub const VMCOMMIT: u64 = 55;
 pub const VMDECOMMIT: u64 = 56;
 pub const VMRELEASE: u64 = 57;
 /// Set or clear a channel flag on a descriptor (r9 extension, not
-/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND and
-/// fdctl(fd, FDCTL_NONBLOCK, 0|1) toggles ONONBLOCK on the
+/// Plan 9 ABI): fdctl(fd, FDCTL_APPEND, 0|1) toggles OAPPEND,
+/// fdctl(fd, FDCTL_NONBLOCK, 0|1) toggles ONONBLOCK and
+/// fdctl(fd, FDCTL_CEXEC, 0|1) toggles OCEXEC on the
 /// descriptor's channel, as fcntl F_SETFL does for a POSIX
 /// descriptor. It exists because the flags live on the channel,
 /// shared by every descriptor naming it, and toggling them must
@@ -55,6 +56,13 @@ pub const FDCTL_APPEND: u64 = 1;
 /// channel's ONONBLOCK flag. Setting it on a device whose I/O
 /// may block is refused, as an ONONBLOCK open there is.
 pub const FDCTL_NONBLOCK: u64 = 2;
+/// The fdctl command that sets (arg 1) or clears (arg 0) the
+/// channel's OCEXEC flag, as fcntl F_SETFD toggles FD_CLOEXEC
+/// after creation; creation-time close-on-exec is PIPEMODE,
+/// applied before publication, never this. The
+/// flag is the channel's, so dup aliases share it, as
+/// OAPPEND/ONONBLOCK do.
+pub const FDCTL_CEXEC: u64 = 3;
 /// Wait on a user word (r9 extension, not Plan 9 ABI; #309): the
 /// rendezvous/futex-like primitive threads block on.
 /// wordwait(addr, expected, timeout_ms) sleeps only if the aligned
@@ -75,6 +83,18 @@ pub const WORDWAIT: u64 = 59;
 /// caller's address space, oldest first, and returns how many it
 /// woke. n of u32::MAX wakes all of them (condvar broadcast).
 pub const WORDWAKE: u64 = 60;
+/// Create a pipe with a creation mode (r9 extension, not Plan 9
+/// ABI; #364): pipemode(fd, mode) is pipe(fd) with mode a subset
+/// of OCEXEC|ONONBLOCK, applied to both end channels before
+/// either descriptor is published in the caller's fd group, so
+/// a sibling sharing that group can never observe — or exec
+/// with — an end that does not yet carry the flags it was
+/// created with, which is the atomicity pipe2(O_CLOEXEC) exists
+/// for. It is a new number, not a second PIPE argument, so the
+/// legacy PIPE ABI — one argument, the rest unspecified, as raw
+/// callers leave it — is preserved exactly. Any other mode bit
+/// is Ebadarg and publishes nothing.
+pub const PIPEMODE: u64 = 61;
 
 /// The longest error or exit string, with its NUL, as Plan 9's ERRMAX.
 pub const ERRMAX: usize = 128;

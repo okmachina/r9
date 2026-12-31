@@ -1008,18 +1008,38 @@ mod native {
     /// the shim's Core::System::pipe2 states which POSIX flags
     /// r9 cannot honour — this is the native primitive under
     /// it, as r9_secure_random is under AK::fill_with_random.
-    /// Writes both descriptors through the out pointers, 0 on
-    /// success, -1 with errno set.
+    /// `flags` is the POSIX pipe2 flag word: O_CLOEXEC and
+    /// O_NONBLOCK become the kernel PIPEMODE creation mode, so
+    /// both ends carry OCEXEC/ONONBLOCK before either
+    /// descriptor is published (#364) — never pipe-then-fcntl,
+    /// whose window would let a sibling sharing the fd group
+    /// exec with an unflagged end. Any other flag is EINVAL
+    /// touching nothing. Writes both descriptors through the
+    /// out pointers, 0 on success, -1 with errno set.
     ///
     /// # Safety
     /// Both pointers are writable ints.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn r9_pipe(read_fd: *mut c_int, write_fd: *mut c_int) -> c_int {
-        if read_fd.is_null() || write_fd.is_null() {
+    unsafe extern "C" fn r9_pipe_mode(
+        read_fd: *mut c_int,
+        write_fd: *mut c_int,
+        flags: c_int,
+    ) -> c_int {
+        if read_fd.is_null()
+            || write_fd.is_null()
+            || flags & !(super::O_CLOEXEC | super::O_NONBLOCK) != 0
+        {
             return fail(EINVAL, -1);
         }
+        let mut mode = 0;
+        if flags & super::O_CLOEXEC != 0 {
+            mode |= libc::OCEXEC;
+        }
+        if flags & super::O_NONBLOCK != 0 {
+            mode |= libc::ONONBLOCK;
+        }
         let mut fds = [-1; 2];
-        if libc::pipe(&mut fds) < 0 {
+        if libc::pipe_mode(&mut fds, mode) < 0 {
             return fail_from_errstr(-1);
         }
         // SAFETY: caller contract above.
@@ -1046,10 +1066,15 @@ mod native {
     /// metadata before append is touched, and append is
     /// toggled before nonblock, so a failed F_SETFL changes
     /// nothing at all). F_GETFD reports the kernel-proven
-    /// close-on-exec bit from #d metadata; F_SETFD is ENOSYS:
-    /// OCEXEC is chosen at open/create and cannot be changed
-    /// per descriptor, so accepting a value would pretend a
-    /// protection that may not exist. Descriptor validity and
+    /// close-on-exec bit from #d metadata; F_SETFD toggles
+    /// the channel's OCEXEC through fdctl after creation
+    /// (#364; creation-time close-on-exec is PIPEMODE,
+    /// applied before publication) — dup aliases share the
+    /// flag, as they share append/nonblock, where POSIX
+    /// FD_CLOEXEC is per
+    /// descriptor; unknown F_SETFD bits are EINVAL touching
+    /// nothing, and a path-only descriptor refuses EBADF.
+    /// Descriptor validity and
     /// access come from statting #d/<fd>, which allocates
     /// nothing: a closed low descriptor is EBADF even though
     /// an opened listing would reuse its number, a valid
@@ -1080,10 +1105,23 @@ mod native {
                 flags
             }
             // F_GETFD answers from the kernel's #d metadata;
-            // F_SETFD still refuses: the flag is chosen at
-            // open/create and cannot be changed per descriptor.
+            // F_SETFD toggles the channel's OCEXEC via fdctl.
             F_GETFD => c_int::from(info.cloexec),
-            F_SETFD => fail(ENOSYS, -1),
+            F_SETFD => {
+                // SAFETY: F_SETFD caller passes the flags argument.
+                let flags: c_int = unsafe { args.next_arg() };
+                const FD_CLOEXEC: c_int = 1;
+                if flags & !FD_CLOEXEC != 0 {
+                    return fail(EINVAL, -1);
+                }
+                if info.path_only {
+                    return fail(EBADF, -1);
+                }
+                if libc::fdctl_cexec(fd, flags & FD_CLOEXEC != 0) < 0 {
+                    return fail_from_errstr(-1);
+                }
+                0
+            }
             F_SETFL => {
                 // SAFETY: F_SETFL caller passes the flags argument.
                 let flags: c_int = unsafe { args.next_arg() };

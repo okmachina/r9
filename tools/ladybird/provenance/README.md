@@ -865,7 +865,7 @@ theatre: `Core::System::poll` in `libcore_shim/libcore_shim.cpp`
 maps POLLIN onto waitread (pipes and /net data/listen files) with
 day-chunked monotonic deadlines, and `Core::System::pipe2` over
 the native pipe for the wake pipe, both over new r9-cabi
-primitives (`r9_waitread`, `r9_pipe`, `sched_yield` in
+primitives (`r9_waitread`, `r9_pipe_mode`, `sched_yield` in
 `user/cabi/src/fd.rs`). `AK::RWLock` runs over a new
 `pthread_rwlock_*` C ABI in `user/cabi/src/pthread.rs` (state
 machine in `pthread_state.rs`, host-tested there). Hand-written

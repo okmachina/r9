@@ -22,6 +22,8 @@ extern "C" [[noreturn]] void r9_tls_test_exit();
 extern "C" int r9_fd_test_fork();
 extern "C" bool r9_fd_test_wait(int);
 extern "C" int r9_fd_test_exec_cloexec(int, int);
+extern "C" int r9_fd_test_exec_pipe_cloexec(int, int, int, int);
+extern "C" int r9_pipe_mode(int*, int*, int);
 extern "C" [[noreturn]] void r9_fd_test_exit();
 extern "C" int r9_secure_random(void*, size_t);
 // cabi's fchmod/stat (fd.rs); no sys/stat.h in the cabi
@@ -272,14 +274,16 @@ void fd_flags_test() {
     check(fcntl(fd, F_SETFL, O_NONBLOCK) == -1 && errno == ENOSYS,
           "fcntl nonblock console refused");
     // The console has no stat; fcntl must still tell a valid
-    // descriptor from a bad one (kernel fd listing, not fstat),
-    // and F_GETFD/F_SETFD refuse rather than pretend a
-    // close-on-exec state the kernel cannot query or set.
+    // descriptor from a bad one (kernel fd listing, not fstat).
+    // F_GETFD/F_SETFD report and toggle the channel OCEXEC
+    // (#364), so the roundtrip works even on the console.
     check(fcntl(fd, F_GETFL) == 0, "fcntl getfl console");
     check(fcntl(fd, F_GETFD) == 0, "fcntl getfd console clear");
-    errno = 0;
-    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == -1 && errno == ENOSYS,
-          "fcntl setfd refused");
+    check(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+              && fcntl(fd, F_GETFD) == FD_CLOEXEC,
+          "fcntl setfd console set");
+    check(fcntl(fd, F_SETFD, 0) == 0 && fcntl(fd, F_GETFD) == 0,
+          "fcntl setfd console clear");
     errno = 0;
     check(fcntl(200, F_GETFL) == -1 && errno == EBADF, "fcntl bad fd");
     check(close(fd) == 0, "console close");
@@ -822,6 +826,41 @@ void fd_flags_test() {
         fail("cloexec child exec returned");
     }
     check(r9_fd_test_wait(pid), "cloexec child did not complete exec");
+    // pipe2(O_CLOEXEC|O_NONBLOCK) then exec (#364): the child
+    // creates a marked pipe and a plain control pipe through
+    // r9_pipe_mode — the primitive Core::System::pipe2 is
+    // built on, whose flags the kernel applies to both
+    // channels before publishing either descriptor — and
+    // execs cabismoke in pipe-cloexec-check mode, which proves
+    // both marked ends closed at the exec boundary and both
+    // plain ends survived and still carry data. Flag state
+    // alone (F_GETFD below) would not prove close-on-exec.
+    pid = r9_fd_test_fork();
+    check(pid >= 0, "pipe cloexec fork");
+    if (pid == 0) {
+        int cloexec_read = -1, cloexec_write = -1;
+        int plain_read = -1, plain_write = -1;
+        check(r9_pipe_mode(&cloexec_read, &cloexec_write, O_CLOEXEC | O_NONBLOCK) == 0,
+              "child pipe2 cloexec create");
+        check(r9_pipe_mode(&plain_read, &plain_write, 0) == 0,
+              "child plain pipe create");
+        check(cloexec_read >= 3 && cloexec_write >= 3 && plain_read >= 3
+                  && plain_write >= 3,
+              "child pipe descriptors");
+        check(fcntl(cloexec_read, F_GETFD) == FD_CLOEXEC
+                  && fcntl(cloexec_write, F_GETFD) == FD_CLOEXEC,
+              "pipe2 cloexec on both ends");
+        check((fcntl(cloexec_read, F_GETFL) & O_NONBLOCK) != 0
+                  && (fcntl(cloexec_write, F_GETFL) & O_NONBLOCK) != 0,
+              "pipe2 nonblock on both ends");
+        check(fcntl(plain_read, F_GETFD) == 0 && fcntl(plain_write, F_GETFD) == 0
+                  && (fcntl(plain_read, F_GETFL) & O_NONBLOCK) == 0
+                  && (fcntl(plain_write, F_GETFL) & O_NONBLOCK) == 0,
+              "plain pipe unflagged");
+        r9_fd_test_exec_pipe_cloexec(cloexec_read, cloexec_write, plain_read, plain_write);
+        fail("pipe cloexec child exec returned");
+    }
+    check(r9_fd_test_wait(pid), "pipe cloexec child did not complete exec");
     check(remove(created) == 0 && remove(path) == 0, "fd flags cleanup");
     check(puts("cabi: fd open flags ok") >= 0, "fd flags marker");
 }
@@ -1154,6 +1193,39 @@ extern "C" void main(int argc, const char* const* argv) {
         check(control_fd >= 3 && lseek(control_fd, 0, SEEK_CUR) >= 0,
               "control descriptor closed by exec");
         check(puts("cabi: create CLOEXEC closed on exec ok") >= 0, "cloexec marker");
+        r9_fd_test_exit();
+    }
+    if (argc == 6 && strcmp(argv[1], "pipe-cloexec-check") == 0) {
+        auto parse_fd = [](const char* text) {
+            int value = 0;
+            for (; *text >= '0' && *text <= '9'; ++text)
+                value = value * 10 + (*text - '0');
+            return *text == '\0' ? value : -1;
+        };
+        int cloexec_read = parse_fd(argv[2]);
+        int cloexec_write = parse_fd(argv[3]);
+        int plain_read = parse_fd(argv[4]);
+        int plain_write = parse_fd(argv[5]);
+        // Both ends created O_CLOEXEC are gone after exec...
+        errno = 0;
+        check(cloexec_read >= 3 && fcntl(cloexec_read, F_GETFD) == -1 && errno == EBADF,
+              "pipe2 cloexec read end survived exec");
+        errno = 0;
+        check(cloexec_write >= 3 && fcntl(cloexec_write, F_GETFD) == -1 && errno == EBADF,
+              "pipe2 cloexec write end survived exec");
+        // ...and both plain control ends survived, still one
+        // working pipe: a byte written to one is read from
+        // the other.
+        check(plain_read >= 3 && plain_write >= 3
+                  && fcntl(plain_read, F_GETFD) == 0
+                  && fcntl(plain_write, F_GETFD) == 0,
+              "plain pipe end closed by exec");
+        char byte = 0;
+        check(write(plain_write, "x", 1) == 1 && read(plain_read, &byte, 1) == 1
+                  && byte == 'x',
+              "plain pipe does not carry data after exec");
+        check(puts("cabi: pipe2 CLOEXEC closed on exec, plain pipe survived ok") >= 0,
+              "pipe cloexec marker");
         r9_fd_test_exit();
     }
     if (argc == 2 && strcmp(argv[1], "tls-reset") == 0) {
