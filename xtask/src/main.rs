@@ -2492,6 +2492,28 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual layout axis equation and collapsed margins: parsed auto, percent, overflow and quirks ok"
+                } else {
+                    "r9 actual layout axis equation and collapsed margins: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native layout axis equation and margin collapse guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual layout box alignment: upstream cases, real payload, safe overflow and fixed-point shares ok"
+                } else {
+                    "r9 actual layout box alignment: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native layout box alignment guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"

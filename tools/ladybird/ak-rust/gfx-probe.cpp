@@ -268,6 +268,8 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual retained effects and animation groups: unseeded rejected before parsing");
         puts("r9 actual retained transform group: unseeded rejected before parsing");
         puts("r9 actual retained grid group: unseeded rejected before parsing");
+        puts("r9 actual layout axis equation and collapsed margins: unseeded rejected before parsing");
+        puts("r9 actual layout box alignment: unseeded rejected before parsing");
         puts("r9 actual inherited computed values: unseeded rejected before parsing");
     }
 

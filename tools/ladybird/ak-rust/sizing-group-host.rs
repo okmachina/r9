@@ -277,6 +277,115 @@ pub(crate) fn verify_surround_publication(values: [RetainedStyleValueData; 12]) 
     assert_eq!(v.padding.left.to_px(px(200)), px(8));
     assert!(v.position_anchor.pointer.is_null());
     assert!(v.top_anchor_inset.pointer.is_null());
+    // Feed real retained cascade values to the original positioning equation.
+    use crate::layout::axis_equation::{
+        AutoMarginOverflow, AxisEquation, AxisSolution, resolve_margin_or_auto,
+    };
+    use crate::layout::collapsed_margins::CollapsedMargins;
+    let basis = px(200);
+    let resolve = |value| resolve_margin_or_auto(value, basis);
+    let horizontal = AxisEquation {
+        containing_block_size: basis,
+        start: resolve(&v.inset.left),
+        end: resolve(&v.inset.right),
+        margin_start: resolve(&v.margin.left),
+        margin_end: resolve(&v.margin.right),
+        borders_and_paddings: v.padding.left.to_px(basis) + v.padding.right.to_px(basis),
+    };
+    assert!(horizontal.has_both_insets());
+    assert_eq!(horizontal.stretch_fit_size(), px(148));
+    assert_eq!(horizontal.unresolved().margin_end, px(0));
+    let no_static = || panic!("specified inset must not read static position");
+    let no_overflow = || panic!("single auto margin must not consult overflow direction");
+    assert_eq!(
+        horizontal.solve(px(40), no_static, no_overflow),
+        AxisSolution {
+            start: px(5),
+            end: px(20),
+            margin_start: px(9),
+            margin_end: px(108),
+        }
+    );
+    let vertical = AxisEquation {
+        containing_block_size: basis,
+        start: resolve(&v.inset.top),
+        end: resolve(&v.inset.bottom),
+        margin_start: resolve(&v.margin.top),
+        margin_end: resolve(&v.margin.bottom),
+        borders_and_paddings: v.padding.top.to_px(basis) + v.padding.bottom.to_px(basis),
+    };
+    assert!(!vertical.has_both_insets());
+    assert_eq!(
+        vertical.solve(px(40), no_static, no_overflow),
+        AxisSolution {
+            start: px(45),
+            end: px(60),
+            margin_start: px(-3),
+            margin_end: px(16),
+        }
+    );
+    let both_auto = AxisEquation {
+        margin_start: None,
+        margin_end: None,
+        ..horizontal
+    };
+    for (overflow, expected) in [
+        (AutoMarginOverflow::HighSide, (px(0), px(-43))),
+        (AutoMarginOverflow::LowSide, (px(-43), px(0))),
+        (
+            AutoMarginOverflow::Split,
+            (
+                CssPixels::from_raw(px(-43).raw_value() / 2),
+                CssPixels::from_raw(px(-43).raw_value() / 2),
+            ),
+        ),
+    ] {
+        let solved = both_auto.solve(px(200), no_static, || overflow);
+        assert_eq!((solved.margin_start, solved.margin_end), expected);
+    }
+    let static_case = AxisEquation {
+        start: None,
+        end: None,
+        ..both_auto
+    };
+    assert_eq!(
+        static_case.solve(px(40), || px(15), no_overflow),
+        AxisSolution {
+            start: px(15),
+            end: px(127),
+            margin_start: px(0),
+            margin_end: px(0),
+        }
+    );
+    let overconstrained = AxisEquation {
+        margin_end: Some(px(2)),
+        ..horizontal
+    };
+    assert_eq!(
+        overconstrained.solve(px(200), no_static, no_overflow),
+        AxisSolution {
+            start: px(5),
+            end: px(20),
+            margin_start: px(9),
+            margin_end: px(2),
+        }
+    );
+    let margins = CollapsedMargins::default()
+        .with_margin(v.margin.top.to_px(basis))
+        .with_margin(v.margin.bottom.to_px(basis));
+    assert_eq!(margins.collapsed_margin(), px(13));
+    let quirky = margins.with_margin_of_box(px(30), true);
+    assert_eq!(quirky.collapsed_margin(), px(27));
+    assert_eq!(quirky.collapsed_margin_without_quirky_margins(), px(13));
+    let other = CollapsedMargins::default()
+        .with_margin(px(-12))
+        .with_margin(px(20));
+    assert_eq!(quirky.collapsed_with(other).collapsed_margin(), px(18));
+    assert_eq!(other.collapsed_with(quirky).collapsed_margin(), px(18));
+    assert_eq!(quirky.rise_of_reads_above_box(other), px(19));
+    println!(
+        "r9 actual layout axis equation and collapsed margins: parsed auto, percent, overflow and quirks ok"
+    );
     drop(copied);
     drop(initial);
 }
@@ -516,6 +625,90 @@ pub(crate) fn verify_alignment_publication(
     assert!(actual.row_gap.is_normal());
     assert_eq!(actual.row_gap.to_px(px(200)), px(0));
 
+    use crate::layout::box_alignment::{
+        self, AxisDirections, AxisEdge, ContentKeyword, OverflowSafety, SelfKeyword, SelfPosition,
+    };
+    box_alignment::run_original_tests();
+    let directions = AxisDirections {
+        flex_start_is_low: true,
+        self_start_is_low: true,
+        ..AxisDirections::of(false, Some(true))
+    };
+    let (keyword, safety) = SelfKeyword::align_items_of(actual);
+    let align = keyword.resolve(safety, directions);
+    assert_eq!(
+        align.position_for(px(16), OverflowSafety::Unsafe),
+        SelfPosition::Edge(AxisEdge::Center)
+    );
+    assert_eq!(
+        align.position_for(px(-16), OverflowSafety::Unsafe),
+        SelfPosition::Edge(AxisEdge::End)
+    );
+    let (keyword, safety) = SelfKeyword::justify_self_of(actual, None);
+    assert_eq!(
+        keyword
+            .resolve(safety, directions)
+            .position_for(px(-16), OverflowSafety::Safe),
+        SelfPosition::Edge(AxisEdge::Start)
+    );
+    assert!(SelfKeyword::align_self_is_last_baseline(actual, None));
+    let initial_values = borrow(&initial).values::<AlignmentValues>();
+    assert_eq!(
+        SelfKeyword::align_self_of(initial_values, None),
+        (SelfKeyword::Normal, OverflowSafety::Default)
+    );
+    assert_eq!(
+        SelfKeyword::justify_self_of(initial_values, None),
+        (SelfKeyword::Normal, OverflowSafety::Default)
+    );
+    assert_eq!(
+        SelfKeyword::align_self_of(initial_values, Some(actual)),
+        (SelfKeyword::Center, OverflowSafety::Safe)
+    );
+    assert_eq!(
+        SelfKeyword::justify_self_of(initial_values, Some(actual)),
+        (SelfKeyword::Center, OverflowSafety::Safe)
+    );
+    let (keyword, safety) = SelfKeyword::align_self_of(actual, None);
+    assert_eq!(
+        keyword.resolve(safety, directions).position,
+        SelfPosition::Edge(AxisEdge::End)
+    );
+    let (keyword, safety) = ContentKeyword::justify_content_of(actual);
+    assert_eq!(
+        keyword
+            .resolve(safety, directions)
+            .offset(px(20), OverflowSafety::Safe),
+        px(0)
+    );
+    assert_eq!(
+        box_alignment::block_container_content_alignment(actual)
+            .offset(px(20), OverflowSafety::Unsafe),
+        px(20)
+    );
+    let space = CssPixels::from_raw(101);
+    let distribution = ContentKeyword::SpaceBetween
+        .resolve(OverflowSafety::Default, directions)
+        .distributed_space(space, 4);
+    assert_eq!(distribution.space_before(0), px(0));
+    assert_eq!(distribution.space_before(3), space);
+    assert_eq!(
+        (0..3)
+            .map(|i| distribution.space_after(i).raw_value())
+            .sum::<i32>(),
+        101
+    );
+    let around = ContentKeyword::SpaceAround.resolve(OverflowSafety::Default, directions);
+    assert_eq!(
+        around
+            .for_free_space(px(-12), OverflowSafety::Unsafe)
+            .offset(px(-12), OverflowSafety::Unsafe),
+        px(-12)
+    );
+    assert_eq!(around.distributed_space(px(-12), 3).space_before(2), px(0));
+    println!(
+        "r9 actual layout box alignment: upstream cases, real payload, safe overflow and fixed-point shares ok"
+    );
     drop(copied);
     println!("r9 alignment group native trailing slots: {ALIGNMENT_VALUE_COUNT}");
 }

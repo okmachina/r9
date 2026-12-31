@@ -2085,3 +2085,22 @@ while all ten genuinely initial values share default.
 No actual grid layout/track sizing algorithm, full StyleGroups assembly,
 new visual output or page rendering; existing native screenshot
 artifacts remain required.
+
+
+### Native layout-axis equations, margin collapse and box alignment (#396)
+
+Stage the digest-pinned upstream absolute positioning AxisEquation and
+CollapsedMargins arithmetic, the original box alignment keyword/overflow
+and fixed-point share distribution algorithms, and four original
+alignment tests in the guest. Only direct scalar view getters are
+projected onto the actual retained AlignmentValues payload, checked
+against the pinned upstream accessor declarations. Drive the native
+positioning and margin-collapse algorithms with real parsed/cascaded
+SurroundValues, including percentage, auto and negative margins,
+padding, static-position fallback, both-autos overflow and overconstraint.
+The alignment fixture reads genuine published values, including the
+initial child/parent auto fallback and reversed start, safe overflow and
+rounding remainder. Both seeded and rejected-unseeded outcomes are
+mandatory native smoke markers. No full fragment/formatting-context run,
+computed style integration, anchor resolution, font selection or new
+page screenshot is claimed; earlier pixel fixtures remain mandatory.
