@@ -19,5 +19,6 @@ extern "C" fn r9_cascade_match_probe() -> i32 {
         return 0;
     }
     crate::html_tree_probe::run_cascade_fixture();
+    crate::html_tree_probe::run_inheritance_fixture();
     1
 }
