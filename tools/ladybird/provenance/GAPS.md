@@ -2104,3 +2104,36 @@ rounding remainder. Both seeded and rejected-unseeded outcomes are
 mandatory native smoke markers. No full fragment/formatting-context run,
 computed style integration, anchor resolution, font selection or new
 page screenshot is claimed; earlier pixel fixtures remain mandatory.
+
+
+### Native font type closure and complete computed longhand places (#395, #321)
+
+Compile pinned LibGfx Font, FrozenFontListRef, Typeface, face, HarfBuzz,
+metrics, cascade and shaping modules. Native FontData is immutable owned
+bytes in the trusted fontsrv process, not LibCore anonymous shared memory
+or a host-font/file-transfer transport. Original WOFF/SFNT and face
+construction remain, with the existing 10 MiB output cap. The actual
+FiraCode font fixture in fontsrv verifies real 12pt/18pt ascent, descent,
+x-/cap-height and zero advance against the pinned SFNT tables, same
+request cache identity, independent size, original frozen cascade
+retention and final release. The seeded run is mandatory; unseeded
+construction refuses before using the random-dependent font code.
+Process-local identity, observer and recent-font queue preserve the
+original RustProcessState ownership contract. The C++ rasterizer-data
+destructor remains original. No native CoreText/platform font discovery,
+new font IPC, webfont admission or client-side parsing is introduced.
+
+The original complete GroupValueLayout and LonghandPlace, including the
+actual FontValues type representation, now supply the retained group
+allocation counts and value lookups. The original exhaustive upstream
+longhand-placement test runs in native seeded QEMU. It checks allocation
+counts, 68 original retained handle offsets, the typed fields, bit
+ownership and read masks across all 22 groups; actual typed sizing
+values are read back through the original value_at method. The
+fit-content argument is correctly projected by the typed payload; the
+original GroupValuesWriter still needs to publish its complete function
+into TYPED_VALUES_SLOT before full computed-value roundtripping. This does
+not publish a browser FontValues payload or assemble StyleGroups yet:
+a real, private JetStream 9P-facing font resource contract is still
+needed before the browser uses font-backed style. No full page render
+or new visual output; all existing screenshots remain required.

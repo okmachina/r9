@@ -27,6 +27,7 @@ unsafe extern "C" fn r9_fontsrv_main(argc: c_int, argv: *const *const c_char) ->
     {
         return 1;
     }
+    crate::font_cascade_probe::run();
     let Ok(bytes) = own_sfnt(FIRA, OUTPUT_CAP) else { return 1 };
     let Some(face) = Face::installed(&bytes) else {
         fprint(2, format_args!("fontsrv: installed face metadata failed\n"));

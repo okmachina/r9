@@ -13,6 +13,7 @@ DIGESTS = {
     "table_group_builder.rs": "f6d3acc37954e08bcd8af49c0cdd9e82252a72f4a822e26f8acebfb0af9d3702",
     "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
     "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
+    "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
 }
 
 def select(source):
@@ -211,7 +212,8 @@ def select(source):
     grid = grid.replace(old_grid_properties, "const GRID_PROPERTIES: [u16; 10] = [")
     grid = grid.replace(old_grid_tail, "        property_id::GRID_ROW_END,\n        property_id::FIT_TOLERANCE,\n    ];")
     values += (
-        "\nuse std::collections::HashMap;\n"
+        between("computed_longhand_table.rs", "use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID", "pub(crate) fn is_current_color_keyword").replace("use crate::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_is_inherited};\nuse crate::css::style_value::{RetainedStyleValueData, StyleValueData};\n", "use libweb_css_parser::css::property_metadata::{FIRST_LONGHAND_PROPERTY_ID,LAST_LONGHAND_PROPERTY_ID};\n")
+        + "\nuse std::collections::HashMap;\n"
         "use libweb_css_parser::css::calc::{resolve_calculated_flex_without_context,resolve_calculated_integer_without_context};\n"
         + grid.replace("&LonghandSource", "&FixtureLonghands<'_>").replace("crate::css::css_string::CssString", "libweb_css_parser::css::css_string::CssString")
     )
@@ -224,7 +226,7 @@ def select(source):
     )
     return {
         Path("sizing_profile.rs"): Path(__file__).with_name("sizing-profile.rs").read_bytes(),
-        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "pub const GRID_NO_INDEX", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The mask computed values.") + between("computed_value_types.rs", "/// One transform function lowered for paint.", "#[repr(C)]\npub struct RetainedPositionAreaList") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
+        Path("computed_value_types.rs"): (types[:types.index("/// Canonical generated-content and counter values.")] + between("computed_value_types.rs", "/// The mask computed values.", "/// Canonical inherited font values") + between("computed_value_types.rs", "pub const GRID_NO_INDEX", "/// One transform function lowered for paint.") + between("computed_value_types.rs", "/// One physical overflow-clip-margin side.", "/// The non-inherited values of how a box scrolls") + between("computed_value_types.rs", "/// The non-inherited values of how a box scrolls", "/// A computed text-indent value") + between("computed_value_types.rs", "/// Canonical generated-content and counter values.", "/// Canonical inherited list and table values.") + between("computed_value_types.rs", "#[repr(C)]\npub struct RetainedPositionAreaList", "/// A computed caret-color or accent-color") + between("computed_value_types.rs", "/// Canonical inherited list and table values.", "/// One physical overflow-clip-margin side.") + between("computed_value_types.rs", "/// A computed caret-color or accent-color", "pub const SVG_PAINT_NONE") + between("computed_value_types.rs", "/// A computed text-indent value", "/// The mask computed values.") + between("computed_value_types.rs", "/// One transform function lowered for paint.", "#[repr(C)]\npub struct RetainedPositionAreaList") + between("computed_value_types.rs", "/// Canonical inherited font values", "/// The metrics of a style's first available font") + types[types.index("pub const SVG_PAINT_NONE"):]).encode(),
         Path("computed_values.rs"): (values + select_group(originals[ownership])).encode(),
         Path("computed_value_views.rs"): views.encode(),
     }

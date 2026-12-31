@@ -33,7 +33,6 @@ def select(original):
     assert count == ["1"], "unexpected typed sizing slot count"
     surround_count = re.findall(r"counts\[group_index::SURROUND\] = (\d+);", original)
     assert surround_count == ["1"], "unexpected typed surround slot count"
-    alloc = alloc.replace(old, "    match group { group_index::SIZING => SIZING_TYPED_SLOTS, group_index::SURROUND => SURROUND_TYPED_SLOTS, group_index::BOX => box_value_count(), group_index::ALIGNMENT => ALIGNMENT_VALUE_COUNT, group_index::BORDER => BORDER_VALUE_COUNT, group_index::BACKGROUND => BACKGROUND_VALUE_COUNT, group_index::INHERITED_LIST_TABLE => LIST_TABLE_VALUE_COUNT, group_index::INHERITED_UI => UI_VALUE_COUNT, group_index::CONTENT => CONTENT_VALUE_COUNT, group_index::ANCHOR => ANCHOR_VALUE_COUNT, group_index::TEXT_RESET => TEXT_RESET_VALUE_COUNT, group_index::MASK => MASK_VALUE_COUNT, group_index::SVG_RESET => SVG_RESET_VALUE_COUNT, group_index::MISC_INTERACTION => MISC_INTERACTION_VALUE_COUNT, group_index::MISC_LAYOUT => MISC_LAYOUT_VALUE_COUNT, group_index::INHERITED_SVG => INHERITED_SVG_VALUE_COUNT, group_index::INHERITED_TEXT => INHERITED_TEXT_VALUE_COUNT, group_index::EFFECTS => EFFECTS_VALUE_COUNT, group_index::ANIMATION => ANIMATION_VALUE_COUNT, group_index::TRANSFORM => TRANSFORM_VALUE_COUNT, group_index::GRID => GRID_VALUE_COUNT, _ => unreachable!() }")
     # Construct AtomicUsize in uninitialised storage rather than creating
     # an atomic reference to uninitialised bytes. Identical header ABI.
     assert alloc.count("(*header).store(initial_refcount, Ordering::Relaxed);") == 1
@@ -124,6 +123,23 @@ def select(original):
             + (f"    let {group_expr} = group_index::{group};\n" if group_expr.isidentifier() else "")
             + "    [\n" + "".join(f"        {entry}\n" for entry in entries) + "    ]\n};\n"
         )
+    # The original full longhand place and group-read layout can now
+    # be compiled, including font offsets (type representation only).
+    longhand_ids = between("/// The most computed values one group holds", "/// The codes of one word of bits")
+    places = between("/// Where one longhand's computed value lives:", "/// The longhands of those groups")
+    layout = between("/// Where each longhand's computed value lives", "pub(crate) type LonghandMask")
+    layout += "impl GroupValueLayout {\n"
+    layout += between("    pub(crate) fn get() -> &'static Self {", "    /// The longhands that may read a value")
+    layout_impl = between("impl GroupValueLayout {", "/// The recorded specified value of a longhand")
+    layout += layout_impl[layout_impl.index("    const fn compute() -> Self {"):layout_impl.index("    /// A logical alias that holds no value of its own reads")]
+    layout += between("    fn place_of(&self, property: u16)", "/// The recorded specified value of a longhand")
+    value_reader = between("/// The computed value at `place` of `group`", "/// Whether the groups `first` and `second`, payloads")
+    full_layout_test = between("    fn every_longhand_has_one_place_among_the_group_values()", "    #[test]\n    fn changing_a_record_preserves_other_records")
+    full_layout_test = full_layout_test.replace("    fn every_longhand_has_one_place_among_the_group_values()", "pub(crate) fn run_full_group_layout_fixture()")
+    full_layout_test = full_layout_test.replace("        use crate::css::computed_longhand_table::LONGHAND_COUNT;\n", "")
+    full_layout_test = full_layout_test.replace("crate::css::property_metadata", "libweb_css_parser::css::property_metadata")
+    full_layout_test = full_layout_test.rstrip()[:-1] + '    println!("r9 actual complete GroupValueLayout: all longhands, 68 retained handles and 22 groups ok");\n}\n'
+
     flow = between("/// Whether `property` is a logical alias that maps to a physical longhand in every flow", "/// The physical longhands `transition-property: all` names")
     home = between("        const fn home(property: u16)", "        let mut places =")
     home = ("use libweb_css_parser::css::property_metadata::{FIRST_INHERITED_PROPERTY_ID,LAST_INHERITED_PROPERTY_ID};\n"
@@ -134,5 +150,5 @@ def select(original):
             "use libweb_css_parser::css::computed_values::{STYLE_GROUP_MASKS,longhand_index_of,is_logical_alias,physical_longhand,StyleBitField,BitWord};\n"
             f"const SIZING_TYPED_SLOTS: usize = {count[0]};\n"
             f"const SURROUND_TYPED_SLOTS: usize = {surround_count[0]};\n"
-            + typed + membership + flow + home + dispatch + type_ops + alloc + trait + ref + share + held + builder
+            + typed + handles + membership + flow + home + longhand_ids + places + layout + value_reader + full_layout_test + dispatch + type_ops + alloc + trait + ref + share + held + builder
             + Path(__file__).with_name("sizing-group-host.rs").read_text())

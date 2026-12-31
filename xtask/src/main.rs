@@ -2171,6 +2171,17 @@ impl SmokeStep {
             Some("actual native font raster guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                if self.entropy_smoke {
+                    "r9 actual LibGfx Font and FrozenFontListRef: Fira metrics, cache and final release ok"
+                } else {
+                    "r9 actual LibGfx Font and FrozenFontListRef: unseeded rejected before font construction"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("native fontsrv actual font cascade guest proof did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
                 "stdgfx: exited",
             )
@@ -2511,6 +2522,17 @@ impl SmokeStep {
             )
         {
             Some("actual native layout box alignment guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual complete GroupValueLayout: all longhands, 68 retained handles and 22 groups ok"
+                } else {
+                    "r9 actual complete GroupValueLayout: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native complete computed longhand layout guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {

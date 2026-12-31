@@ -100,6 +100,26 @@ pub(crate) fn verify_group_publication(values: [&RetainedStyleValueData; 6]) {
     assert!(view.height.is_auto());
     assert_eq!(view.min_height.to_px(px(200)), px(30));
     assert!(view.max_height.is_none());
+    // Read the actual retained typed values through the original complete
+    // computed longhand place table rather than only through field access.
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    for (property, expected) in [p::WIDTH, p::MIN_WIDTH, p::MAX_WIDTH, p::HEIGHT, p::MIN_HEIGHT, p::MAX_HEIGHT].into_iter().zip(values) {
+        let place = GroupValueLayout::get().place(LonghandID::new(property));
+        assert_eq!(place.group(), group_index::SIZING);
+        let actual = value_at(sizing_ref(&copy), place);
+        // The upstream typed fit-content payload retains its argument;
+        // GroupValuesWriter publishes the original computed function into
+        // TYPED_VALUES_SLOT on full style assembly. This fixture has no
+        // writer yet, so distinguish that projection from a full readback.
+        if property == p::MIN_HEIGHT {
+            let StyleValueData::Function(function) = expected.data() else {
+                panic!("expected the authored fit-content function");
+            };
+            assert!(actual.data() == function.value.data());
+        } else {
+            assert!(actual.data() == expected.data(), "typed longhand {property}");
+        }
+    }
     let patched_pointer = unsafe {
         patch_group_payload::<SizingValues>(
             group_index::SIZING,
