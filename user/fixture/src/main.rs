@@ -7,24 +7,31 @@
 //! as its resolver and mount -a '#s/dns' /net, and a ladybird tab
 //! can navigate to http://fixture.r9.test/ entirely through /net
 //! files.  `fixture fid-access` is the guest half of the fid
-//! access regression, run with ladybird mounted at /proc, and
+//! access regression, run with ladybird mounted at /proc,
 //! `fixture net-regression` is the guest /net lifecycle
-//! regression (#133), run in the smoke before the servers start.
+//! regression (#133), run in the smoke before the servers start,
+//! and `fixture exec-cleanup` is the mounted-exec failure
+//! regression (#114): a 9P server whose executable's segment
+//! read fails past exec's point of no return, asserting the
+//! child exits and the opened fid is clunked.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ffi::CStr;
 use core::net::IpAddr;
-use fixture::{dns_answer, http_response, reply, tattach, tclunk, topen, tread, twalk, twrite};
+use fixture::{
+    ExecFailServer, dns_answer, http_response, reply, tattach, tclunk, topen, tread, twalk, twrite,
+};
 use libc::net::{announce_tcp, announce_udp, dial_tcp, dial_udp};
 use libc::{
-    ERRMAX, Errstr, ORDWR, OREAD, OWRITE, close, exits, fork, fprint, open, pipe, pread, pwrite,
-    read, rerrstr, sleep, wait, waitread, write,
+    ERRMAX, Errstr, MREPL, ORDWR, OREAD, OWRITE, RFNAMEG, close, create, exits, fork, fprint,
+    mount, open, pipe, pread, pwrite, read, remove, rerrstr, rfork, sleep, unmount, wait, waitread,
+    write,
 };
 
 fn fatal(message: &str) -> ! {
@@ -780,6 +787,329 @@ fn vm_regression() -> ! {
     exits("");
 }
 
+/// The server half of the exec-cleanup regression: serve the
+/// exec-fail tree on `conn` over JetStream's 9P core, as every
+/// r9 9P service does, until the mount and the posted service
+/// are gone and the connection closes.  Observations are
+/// recorded in the tree's own `event` and `status` files before
+/// the reply that completes them, so the Tclunk is in `event`
+/// before the exec'ing child can exit, and the parent reading
+/// `event` after wait() is not racing the server.  There is no
+/// second channel between the processes: 9P files are the
+/// interface, for the evidence as for the exec.
+fn serve_execfail(conn: i32) -> ! {
+    let mut server = ExecFailServer::new();
+    let mut buf = alloc::vec![0u8; 8192 + 24];
+    loop {
+        // Read one frame whole: the 7-byte head, then the rest.
+        let mut head = [0u8; 7];
+        let mut have = 0;
+        while have < head.len() {
+            let n = read(conn, &mut head[have..]);
+            if n == 0 && have == 0 {
+                // The mount is gone, the service removed, and
+                // the connection closed: exit.
+                exits("");
+            }
+            if n <= 0 {
+                exits("execfail server read");
+            }
+            have += n as usize;
+        }
+        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        if !(7..=buf.len()).contains(&size) {
+            exits("execfail server frame size");
+        }
+        buf[..7].copy_from_slice(&head);
+        read_exact(conn, &mut buf[7..size], "execfail server read");
+        let Ok((frame, _)) = jetstream_9p::core::decode_tframe(&buf[..size]) else {
+            exits("execfail server frame decode");
+        };
+        let reply = jetstream_9p::core::Rframe { tag: frame.tag, msg: server.dispatch(frame.msg) };
+        let Ok(n) = jetstream_9p::core::encode_rframe(&reply, &mut buf) else {
+            exits("execfail server reply encode");
+        };
+        write_all(conn, &buf[..n], "execfail server write");
+    }
+}
+
+/// Read a whole observation file from the mounted tree, closing
+/// its fid before returning, as the harness reads its evidence.
+fn read_observation(path: &CStr) -> String {
+    let fd = open(path, OREAD);
+    if fd < 0 {
+        fatal("exec cleanup open observation");
+    }
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = read(fd, &mut chunk);
+        if n < 0 {
+            fatal("exec cleanup read observation");
+        }
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&chunk[..n as usize]);
+    }
+    close(fd);
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+/// Assert the tree's `event` and `status` files hold exactly
+/// the observations `attempts` exec attempts should have made:
+/// a refused segment read and an opened-fid clunk per segment
+/// attempt, in order, with the status counts and the exact
+/// clunked opened fids agreeing.  Returns the clunked fids.
+fn assert_observations(segment_attempts: usize, invalid_argv: bool) -> Vec<String> {
+    let event = read_observation(c"/env/event");
+    let status = read_observation(c"/env/status");
+    let mut fids = Vec::new();
+    let mut lines = event.lines();
+    for _ in 0..segment_attempts {
+        let segment = lines.next().unwrap_or_default();
+        let Some(fid) = segment
+            .strip_prefix("segment-read fid=")
+            .and_then(|rest| rest.strip_suffix(" offset=4096"))
+        else {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+            exits("exec cleanup event");
+        };
+        if lines.next() != Some(alloc::format!("opened-clunk fid={fid}").as_str()) {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+            exits("exec cleanup event");
+        }
+        fids.push(fid.to_string());
+    }
+    if invalid_argv {
+        let clunk = lines.next().unwrap_or_default();
+        let Some(fid) = clunk.strip_prefix("opened-clunk fid=") else {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+            exits("exec cleanup event");
+        };
+        fids.push(fid.to_string());
+    }
+    if lines.next().is_some() {
+        fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+        exits("exec cleanup event");
+    }
+    let opens = segment_attempts + usize::from(invalid_argv);
+    let want = alloc::format!(
+        "opens={opens} segment-failures={segment_attempts} opened-clunks={opens} \
+         clunked-opened-fids={}\n",
+        fids.join(",")
+    );
+    if status != want {
+        fprint(2, format_args!("fixture: exec cleanup status {status:?}, want {want:?}\n"));
+        exits("exec cleanup status");
+    }
+    fids
+}
+
+/// Whether the process `pid` has exited, from its /proc status
+/// state — lifecycle observation through files, as ps does.
+fn process_dead(pid: i32) -> bool {
+    let path = alloc::format!("/proc/{pid}/status\0");
+    // SAFETY: path is NUL-terminated and outlives the open.
+    let fd = open(unsafe { CStr::from_ptr(path.as_ptr().cast()) }, OREAD);
+    if fd < 0 {
+        return true;
+    }
+    let mut status = [0u8; 256];
+    let n = read(fd, &mut status);
+    close(fd);
+    // The state field, space-padded at offset 56, as ps reads
+    // it; an exited process's state is "Dead".
+    n > 68 && String::from_utf8_lossy(&status[56..68]).trim() == "Dead"
+}
+
+/// exec(name, argv) with argv an unmapped address, by the raw
+/// syscall as exectest makes it: libc's exec builds a valid argv
+/// array, and this regression needs the kernel's copy_argv to
+/// meet a bad one, after the header and program headers have
+/// been read from the mount.  It returns only if exec fails
+/// before that, which the caller reports.
+fn exec_bad_argv(name: &CStr) -> i64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let r: u64;
+        // SAFETY: the kernel reads the name and refuses the argv
+        // address without dereferencing it, and changes only x0.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                inlateout("x0") name.as_ptr().addr() as u64 => r,
+                in("x1") 1u64,
+                in("x8") sys::EXEC,
+                options(nostack),
+            )
+        };
+        r as i64
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let r: u64;
+        // SAFETY: as the aarch64 arm; SYSCALL clobbers rcx/r11.
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inlateout("rax") sys::EXEC => r,
+                in("rdi") name.as_ptr().addr() as u64,
+                in("rsi") 1u64,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            )
+        };
+        r as i64
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = name;
+        -1
+    }
+}
+
+/// Guest regression for mounted-exec failure cleanup (#114).
+/// A native guest 9P server (lib.rs's ExecFailServer, on
+/// JetStream's 9P core) posts #s/execfail and is mounted over
+/// /env in this process's own name space (RFNAMEG, so the
+/// shell's is untouched).  Its `badexec` file is a valid ELF
+/// header and program-header extent whose segment read the
+/// server refuses, so a child exec'ing it fails after exec's
+/// point of no return, in pexit, which never unwinds the
+/// syscall stack: the opened fid must still be clunked, by
+/// close_on_exit dropping the text channel.  Twice, so a fid
+/// leaked by the first failure cannot hide behind the second,
+/// then once with an invalid argv, which drops the opened
+/// channel before bad_address.  Each attempt asserts the
+/// child's exit message, then reads the evidence from the
+/// tree's `event` and `status` files — the server's Tclunk of
+/// the very fid it opened, the counts, and the exact clunked
+/// fids.  Final counts are read while mounted; then the
+/// observation fids are closed, the tree unmounted and the
+/// posted service removed, and the server must see EOF and
+/// exit: a leaked mount-side fid would hold the connection
+/// open and fail that bounded completion check.
+fn exec_cleanup() -> ! {
+    if rfork(RFNAMEG) != 0 {
+        fatal("exec cleanup rfork RFNAMEG");
+    }
+    // A service left by an earlier failed run in this boot
+    // would make the create fail; the name is this regression's.
+    remove(c"#s/execfail");
+    let srv = create(c"#s/execfail", ORDWR, 0o666);
+    if srv < 0 {
+        fatal("exec cleanup create #s/execfail");
+    }
+    let server = fork();
+    if server < 0 {
+        fatal("exec cleanup server fork");
+    }
+    if server == 0 {
+        serve_execfail(srv);
+    }
+    close(srv);
+    let conn = open(c"#s/execfail", ORDWR);
+    if conn < 0 {
+        fatal("exec cleanup open #s/execfail");
+    }
+    if mount(conn, -1, c"/env", MREPL, None) < 0 {
+        fatal("exec cleanup mount");
+    }
+    close(conn);
+
+    // Two segment-read failures past the point of no return.
+    for attempt in 1..=2 {
+        let child = fork();
+        if child < 0 {
+            fatal("exec cleanup fork");
+        }
+        if child == 0 {
+            libc::exec(c"/env/badexec", &[c"badexec"]);
+            exits("exec cleanup exec returned");
+        }
+        let w = wait().unwrap_or_else(|| fatal("exec cleanup wait"));
+        let want = alloc::format!("fixture {child}: permission denied");
+        if w.pid != child || w.msg() != want.as_bytes() {
+            fprint(
+                2,
+                format_args!(
+                    "fixture: exec cleanup child exit {:?}, want {want:?}\n",
+                    String::from_utf8_lossy(w.msg())
+                ),
+            );
+            exits("exec cleanup child exit");
+        }
+        assert_observations(attempt, false);
+        fprint(
+            1,
+            format_args!(
+                "exec cleanup segment failure {attempt}: child exited, opened fid clunked\n"
+            ),
+        );
+    }
+
+    // Invalid argv: the header reads succeed, copy_argv meets
+    // the bad address, and the opened channel — not yet the
+    // text channel — is dropped before bad_address, clunking
+    // its fid in the child's context.
+    let child = fork();
+    if child < 0 {
+        fatal("exec cleanup fork");
+    }
+    if child == 0 {
+        exec_bad_argv(c"/env/badexec");
+        exits("exec cleanup bad-argv exec returned");
+    }
+    let w = wait().unwrap_or_else(|| fatal("exec cleanup wait"));
+    let want = alloc::format!("fixture {child}: sys: bad address in syscall");
+    if w.pid != child || w.msg() != want.as_bytes() {
+        fprint(
+            2,
+            format_args!(
+                "fixture: exec cleanup child exit {:?}, want {want:?}\n",
+                String::from_utf8_lossy(w.msg())
+            ),
+        );
+        exits("exec cleanup child exit");
+    }
+    assert_observations(2, true);
+    fprint(1, format_args!("exec cleanup invalid argv: child exited, opened fid clunked\n"));
+
+    // Unmounting drops the attach fid and the mount's hold on
+    // the connection.  The posted service itself also retains
+    // the client end in devsrv's registry, independently of
+    // the mount, so remove it too: only then can the server
+    // see EOF and exit.  A leaked mount-side fid would still
+    // hold the connection open, so the server would not exit
+    // within the bound — reported as the failure it is, with
+    // no smoke timeout change.
+    if unmount(None, c"/env") != 0 {
+        fatal("exec cleanup unmount");
+    }
+    if remove(c"#s/execfail") != 0 {
+        fatal("exec cleanup remove #s/execfail");
+    }
+    let mut waited = 0;
+    while !process_dead(server) {
+        if waited >= 5000 {
+            fatal("exec cleanup server did not exit (mount-side fid leaked?)");
+        }
+        sleep(50);
+        waited += 50;
+    }
+    let w = wait().unwrap_or_else(|| fatal("exec cleanup server wait"));
+    if w.pid != server || !w.msg().is_empty() {
+        fatal("exec cleanup server exit");
+    }
+    fprint(
+        1,
+        format_args!("exec cleanup: ok (3 opens, 2 segment failures, 3 opened-fid clunks)\n"),
+    );
+    exits("");
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn main(argc: usize, argv: *const *const u8) {
     let arg = if argc > 1 {
@@ -796,6 +1126,7 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
         "external-tcp" => external_tcp(),
         "net-regression" => net_regression(),
         "vm-regression" => vm_regression(),
+        "exec-cleanup" => exec_cleanup(),
         "vm-exec-reset" if argc == 3 => {
             let expected = unsafe { CStr::from_ptr((*argv.add(2)).cast()) }.to_str().unwrap_or("");
             vm_exec_reset(expected)
@@ -804,7 +1135,7 @@ extern "C" fn main(argc: usize, argv: *const *const u8) {
             fprint(
                 2,
                 format_args!(
-                    "usage: fixture dns|http|fid-access|external-udp|external-tcp|net-regression|vm-regression\n"
+                    "usage: fixture dns|http|fid-access|external-udp|external-tcp|net-regression|vm-regression|exec-cleanup\n"
                 ),
             );
             exits("usage");
