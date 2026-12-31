@@ -1063,6 +1063,55 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // Original text-decoration lowering and canonical mask handle materialization.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "#main {text-decoration-line:underline line-through; text-decoration-thickness:3px; text-decoration-style:wavy; text-decoration-color:currentColor; white-space-trim:discard-before discard-after; mask-image:linear-gradient(red, blue); mask-type:alpha; clip-path:circle(35%); mask-mode:luminance; mask-repeat:no-repeat; mask-position:25% 75%; mask-clip:content-box; mask-origin:padding-box; mask-size:20px 30px; mask-composite:subtract; mask-border-source:linear-gradient(black, white); mask-border-slice:20; mask-border-width:2; mask-border-outset:1; mask-border-repeat:round; mask-border-mode:luminance} #other {text-decoration-line:overline; text-decoration-thickness:from-font; text-decoration-style:dotted; text-decoration-color:#123456; white-space-trim:discard-inner} #layout-a {text-decoration-line:none; text-decoration-thickness:auto; text-decoration-style:solid; text-decoration-color:currentColor; white-space-trim:none}";
+        let input = |id: &str, name: &[u8]| {
+            let property = property_id_from_name(name).unwrap();
+            (
+                property,
+                RetainedStyleValueData::from_arc(
+                    winner(id, &[(css, Author, 0)], property).unwrap(),
+                ),
+            )
+        };
+        let text: [&[u8]; 5] = [
+            b"text-decoration-line",
+            b"text-decoration-thickness",
+            b"text-decoration-style",
+            b"text-decoration-color",
+            b"white-space-trim",
+        ];
+        let mask: [&[u8]; 16] = [
+            b"mask-image",
+            b"mask-type",
+            b"clip-path",
+            b"mask-mode",
+            b"mask-repeat",
+            b"mask-position",
+            b"mask-clip",
+            b"mask-origin",
+            b"mask-size",
+            b"mask-composite",
+            b"mask-border-source",
+            b"mask-border-slice",
+            b"mask-border-width",
+            b"mask-border-outset",
+            b"mask-border-repeat",
+            b"mask-border-mode",
+        ];
+        crate::css::computed_values::verify_text_mask_publication(
+            text.map(|name| input("main", name)),
+            text.map(|name| input("other", name)),
+            text.map(|name| input("layout-a", name)),
+            mask.map(|name| input("main", name)),
+        );
+        println!(
+            "r9 actual retained text-reset and mask groups: original lowering and ownership ok"
+        );
+    }
+
     // Original Ladybird layout sizing and writing-mode geometry. Natural
     // dimensions and containing block belong to the trusted fixture, not
     // image loading or a formatting-context/retained layout-tree claim.

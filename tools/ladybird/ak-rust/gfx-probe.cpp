@@ -261,6 +261,7 @@ extern "C" int r9_mixed_main(int, char const* const*)
         puts("r9 actual retained visual groups: unseeded rejected before parsing");
         puts("r9 actual retained inherited groups: unseeded rejected before parsing");
         puts("r9 actual retained content and anchor groups: unseeded rejected before parsing");
+        puts("r9 actual retained text-reset and mask groups: unseeded rejected before parsing");
         puts("r9 actual inherited computed values: unseeded rejected before parsing");
     }
 
