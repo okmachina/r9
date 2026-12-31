@@ -2179,3 +2179,14 @@ in the existing downstream assertions. Text accepts only admitted
 font-size-relative/absolute spacing; glyph-relative lengths still require
 the real font authority and are rejected before building. Full SVG and
 text layout/paint, general style compute and remaining groups are gaps.
+
+### Native list/table, anchor and animation descriptor groups (#395)
+
+The pinned specialized builders read the complete canonical parsed
+longhands from actual GroupValuesWriter and its original read mask.
+Native tests compare list/table spacing and retained counter/quote data,
+anchor name/scope/fallback/visibility (named and auto), and all animation
+and timeline fields including the single-zero transition fact against the
+previous fixture projection. The actual published payloads drive existing
+ownership and layout-input assertions. No counter or anchor positioning
+layout or sampled animation is implemented by this slice.

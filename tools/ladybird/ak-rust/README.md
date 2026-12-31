@@ -971,3 +971,22 @@ Text input is restricted to resolvable font-size-relative lengths; unsupported
 glyph-relative spacing is rejected before building, rather than supplying
 invented font metrics. These are retained native style payloads, not glyph
 layout or SVG rendering.
+
+The inherited list/table, anchor-positioning and animation descriptor builders
+also receive actual canonical longhands from GroupValuesWriter. The native
+list/table payload uses parsed 3px/5px and changed 3px/6px border spacing;
+the anchor group exercises named and auto inputs, retained fallback tactics
+and position areas; the animation group distinguishes single zero-time
+transitions from multi-item zero and other durations. Real published
+payloads enter the prior ownership, equality, parent-share and teardown
+assertions. This adds canonical style facts, not counter layout, anchor
+position resolution or animation sampling.
+
+The native transform and grid builders now consume the actual computed
+longhand table through the declared group read masks. Transform's original
+descriptor fields and paint-ready lowering are compared with the earlier
+projected fixture, including percentage translations and alternate none
+values. Grid uses the same pinned arena builder with the fit-tolerance
+correction, and verifies initial sharing, named tracks, areas, repeats,
+subgrid, deep cloning and final release against the fixture reader. This
+is retained style computation, not grid layout or transformed page paint.

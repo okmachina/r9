@@ -1001,7 +1001,7 @@ pub(crate) fn run_cascade_fixture() {
     // Actual inherited group typed payloads from real selector/cascade winners.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
-        let css = "p {list-style-type:disc; cursor:auto} #main {list-style-type:square; list-style-image:none; quotes:none; border-spacing:3px 5px; ruby-align:center; ruby-position:under; caret-color:currentColor; accent-color:#123456; cursor:pointer; forced-color-adjust:none; interpolate-size:allow-keywords; image-rendering:pixelated}";
+        let css = "p {list-style-type:disc; cursor:auto} #main {list-style-type:square; list-style-image:none; quotes:none; border-spacing:3px 5px; ruby-align:center; ruby-position:under; caret-color:currentColor; accent-color:#123456; cursor:pointer; forced-color-adjust:none; interpolate-size:allow-keywords; image-rendering:pixelated} #other {border-spacing:3px 6px}";
         let names: [&[u8]; 12] = [
             b"list-style-type",
             b"list-style-image",
@@ -1025,7 +1025,9 @@ pub(crate) fn run_cascade_fixture() {
                 )
                 .unwrap(),
             )
-        }));
+        }), RetainedStyleValueData::from_arc(
+            winner("other", &[(css, Author, 0)], property_id_from_name(b"border-spacing").unwrap()).unwrap()
+        ));
         println!("r9 actual retained inherited groups: list-table and UI sharing and ownership ok");
     }
 
