@@ -9,3 +9,5 @@ default-target = "aarch64-unknown-none"
 [dependencies]
 r9-libc = { path = "../libc" }
 r9-sys = { path = "../../sys" }
+jetstream_9p = { path = "../../vendor/jetstream/components/jetstream_9p", default-features = false, features = ["alloc"] }
+jetstream_wireformat = { path = "../../vendor/jetstream/components/jetstream_wireformat", default-features = false, features = ["alloc"] }

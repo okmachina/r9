@@ -788,14 +788,16 @@ fn vm_regression() -> ! {
 }
 
 /// The server half of the exec-cleanup regression: serve the
-/// exec-fail tree on `conn` until the mount goes away and the
-/// connection closes, reporting each observed event on `events`
-/// before the reply that completes it — so the Tclunk event is
-/// queued before the exec'ing child can exit, and the parent
-/// asserting on it after wait() is not racing the server.  The
-/// pipe is only the harness's report channel; the exec itself
-/// goes through the real mount, as any mounted exec does.
-fn serve_execfail(conn: i32, events: i32) -> ! {
+/// exec-fail tree on `conn` over JetStream's 9P core, as every
+/// r9 9P service does, until the mount and the posted service
+/// are gone and the connection closes.  Observations are
+/// recorded in the tree's own `event` and `status` files before
+/// the reply that completes them, so the Tclunk is in `event`
+/// before the exec'ing child can exit, and the parent reading
+/// `event` after wait() is not racing the server.  There is no
+/// second channel between the processes: 9P files are the
+/// interface, for the evidence as for the exec.
+fn serve_execfail(conn: i32) -> ! {
     let mut server = ExecFailServer::new();
     let mut buf = alloc::vec![0u8; 8192 + 24];
     loop {
@@ -805,13 +807,8 @@ fn serve_execfail(conn: i32, events: i32) -> ! {
         while have < head.len() {
             let n = read(conn, &mut head[have..]);
             if n == 0 && have == 0 {
-                // The mount is gone and the connection closed:
-                // report the counts and exit.
-                write_all(
-                    events,
-                    alloc::format!("summary {}\n", server.summary()).as_bytes(),
-                    "execfail summary",
-                );
+                // The mount is gone, the service removed, and
+                // the connection closed: exit.
                 exits("");
             }
             if n <= 0 {
@@ -825,56 +822,105 @@ fn serve_execfail(conn: i32, events: i32) -> ! {
         }
         buf[..7].copy_from_slice(&head);
         read_exact(conn, &mut buf[7..size], "execfail server read");
-        let (reply, seen) = server.dispatch(&buf[..size]);
-        for event in &seen {
-            write_all(events, alloc::format!("{event}\n").as_bytes(), "execfail event");
-        }
-        write_all(conn, &reply, "execfail server write");
+        let Ok((frame, _)) = jetstream_9p::core::decode_tframe(&buf[..size]) else {
+            exits("execfail server frame decode");
+        };
+        let reply = jetstream_9p::core::Rframe { tag: frame.tag, msg: server.dispatch(frame.msg) };
+        let Ok(n) = jetstream_9p::core::encode_rframe(&reply, &mut buf) else {
+            exits("execfail server reply encode");
+        };
+        write_all(conn, &buf[..n], "execfail server write");
     }
 }
 
-/// Event lines from the exec-fail server, read a line at a time.
-/// Each wait is bounded: an event that has not arrived within
-/// the bound is the regression — a leaked opened fid sends no
-/// Tclunk — reported as a failure instead of hanging the smoke
-/// until its deadline.  The bound is not synchronization: the
-/// server queues the event before the reply, so by the time the
-/// child has exited the line is already in the pipe.
-struct Events {
-    fd: i32,
-    buf: Vec<u8>,
+/// Read a whole observation file from the mounted tree, closing
+/// its fid before returning, as the harness reads its evidence.
+fn read_observation(path: &CStr) -> String {
+    let fd = open(path, OREAD);
+    if fd < 0 {
+        fatal("exec cleanup open observation");
+    }
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = read(fd, &mut chunk);
+        if n < 0 {
+            fatal("exec cleanup read observation");
+        }
+        if n == 0 {
+            break;
+        }
+        text.extend_from_slice(&chunk[..n as usize]);
+    }
+    close(fd);
+    String::from_utf8_lossy(&text).into_owned()
 }
 
-impl Events {
-    fn line(&mut self) -> String {
-        loop {
-            if let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = self.buf.drain(..=end).collect();
-                return String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
-            }
-            let mask = 1u64 << self.fd;
-            if waitread(mask, 5000) != mask as i64 {
-                fatal("exec cleanup event missing (opened fid leaked?)");
-            }
-            let mut chunk = [0u8; 128];
-            let n = read(self.fd, &mut chunk);
-            if n <= 0 {
-                fatal("exec cleanup events closed");
-            }
-            self.buf.extend_from_slice(&chunk[..n as usize]);
-        }
-    }
-
-    /// The next event, which must be exactly `want`, or begin
-    /// with it when `want` ends in '=' (a fid number follows).
-    fn expect(&mut self, want: &str) -> String {
-        let line = self.line();
-        if line != want && !(want.ends_with('=') && line.starts_with(want)) {
-            fprint(2, format_args!("fixture: exec cleanup event {line:?}, want {want:?}\n"));
+/// Assert the tree's `event` and `status` files hold exactly
+/// the observations `attempts` exec attempts should have made:
+/// a refused segment read and an opened-fid clunk per segment
+/// attempt, in order, with the status counts and the exact
+/// clunked opened fids agreeing.  Returns the clunked fids.
+fn assert_observations(segment_attempts: usize, invalid_argv: bool) -> Vec<String> {
+    let event = read_observation(c"/env/event");
+    let status = read_observation(c"/env/status");
+    let mut fids = Vec::new();
+    let mut lines = event.lines();
+    for _ in 0..segment_attempts {
+        let segment = lines.next().unwrap_or_default();
+        let Some(fid) = segment
+            .strip_prefix("segment-read fid=")
+            .and_then(|rest| rest.strip_suffix(" offset=4096"))
+        else {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+            exits("exec cleanup event");
+        };
+        if lines.next() != Some(alloc::format!("opened-clunk fid={fid}").as_str()) {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
             exits("exec cleanup event");
         }
-        line
+        fids.push(fid.to_string());
     }
+    if invalid_argv {
+        let clunk = lines.next().unwrap_or_default();
+        let Some(fid) = clunk.strip_prefix("opened-clunk fid=") else {
+            fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+            exits("exec cleanup event");
+        };
+        fids.push(fid.to_string());
+    }
+    if lines.next().is_some() {
+        fprint(2, format_args!("fixture: exec cleanup event {event:?}\n"));
+        exits("exec cleanup event");
+    }
+    let opens = segment_attempts + usize::from(invalid_argv);
+    let want = alloc::format!(
+        "opens={opens} segment-failures={segment_attempts} opened-clunks={opens} \
+         clunked-opened-fids={}\n",
+        fids.join(",")
+    );
+    if status != want {
+        fprint(2, format_args!("fixture: exec cleanup status {status:?}, want {want:?}\n"));
+        exits("exec cleanup status");
+    }
+    fids
+}
+
+/// Whether the process `pid` has exited, from its /proc status
+/// state — lifecycle observation through files, as ps does.
+fn process_dead(pid: i32) -> bool {
+    let path = alloc::format!("/proc/{pid}/status\0");
+    // SAFETY: path is NUL-terminated and outlives the open.
+    let fd = open(unsafe { CStr::from_ptr(path.as_ptr().cast()) }, OREAD);
+    if fd < 0 {
+        return true;
+    }
+    let mut status = [0u8; 256];
+    let n = read(fd, &mut status);
+    close(fd);
+    // The state field, space-padded at offset 56, as ps reads
+    // it; an exited process's state is "Dead".
+    n > 68 && String::from_utf8_lossy(&status[56..68]).trim() == "Dead"
 }
 
 /// exec(name, argv) with argv an unmapped address, by the raw
@@ -925,22 +971,26 @@ fn exec_bad_argv(name: &CStr) -> i64 {
 }
 
 /// Guest regression for mounted-exec failure cleanup (#114).
-/// A native guest 9P server (lib.rs's ExecFailServer) posts
-/// #s/execfail and is mounted over /env in this process's own
-/// name space (RFNAMEG, so the shell's is untouched).  Its one
-/// file, badexec, is a valid ELF header and program-header
-/// extent whose segment read the server refuses, so a child
-/// exec'ing it fails after exec's point of no return, in
-/// pexit, which never unwinds the syscall stack: the opened
-/// fid must still be clunked, by close_on_exit dropping the
-/// text channel.  Twice, so a fid leaked by the first failure
-/// cannot hide behind the second, then once with an invalid
-/// argv, which drops the opened channel before bad_address.
-/// Each attempt asserts the child's exit message and the
-/// server's Tclunk of the very fid it opened (the segment
-/// event names it first); the server's final counts assert
-/// three opens, two segment failures and three opened-fid
-/// clunks, with no other opened fid left behind.
+/// A native guest 9P server (lib.rs's ExecFailServer, on
+/// JetStream's 9P core) posts #s/execfail and is mounted over
+/// /env in this process's own name space (RFNAMEG, so the
+/// shell's is untouched).  Its `badexec` file is a valid ELF
+/// header and program-header extent whose segment read the
+/// server refuses, so a child exec'ing it fails after exec's
+/// point of no return, in pexit, which never unwinds the
+/// syscall stack: the opened fid must still be clunked, by
+/// close_on_exit dropping the text channel.  Twice, so a fid
+/// leaked by the first failure cannot hide behind the second,
+/// then once with an invalid argv, which drops the opened
+/// channel before bad_address.  Each attempt asserts the
+/// child's exit message, then reads the evidence from the
+/// tree's `event` and `status` files — the server's Tclunk of
+/// the very fid it opened, the counts, and the exact clunked
+/// fids.  Final counts are read while mounted; then the
+/// observation fids are closed, the tree unmounted and the
+/// posted service removed, and the server must see EOF and
+/// exit: a leaked mount-side fid would hold the connection
+/// open and fail that bounded completion check.
 fn exec_cleanup() -> ! {
     if rfork(RFNAMEG) != 0 {
         fatal("exec cleanup rfork RFNAMEG");
@@ -952,20 +1002,13 @@ fn exec_cleanup() -> ! {
     if srv < 0 {
         fatal("exec cleanup create #s/execfail");
     }
-    let mut pipe_fds = [-1; 2];
-    if pipe(&mut pipe_fds) != 0 {
-        fatal("exec cleanup pipe");
-    }
-    let [event_read, event_write] = pipe_fds;
     let server = fork();
     if server < 0 {
         fatal("exec cleanup server fork");
     }
     if server == 0 {
-        close(event_read);
-        serve_execfail(srv, event_write);
+        serve_execfail(srv);
     }
-    close(event_write);
     close(srv);
     let conn = open(c"#s/execfail", ORDWR);
     if conn < 0 {
@@ -975,7 +1018,6 @@ fn exec_cleanup() -> ! {
         fatal("exec cleanup mount");
     }
     close(conn);
-    let mut events = Events { fd: event_read, buf: Vec::new() };
 
     // Two segment-read failures past the point of no return.
     for attempt in 1..=2 {
@@ -984,7 +1026,6 @@ fn exec_cleanup() -> ! {
             fatal("exec cleanup fork");
         }
         if child == 0 {
-            close(event_read);
             libc::exec(c"/env/badexec", &[c"badexec"]);
             exits("exec cleanup exec returned");
         }
@@ -1000,17 +1041,7 @@ fn exec_cleanup() -> ! {
             );
             exits("exec cleanup child exit");
         }
-        let segment = events.expect("segment-read fid=");
-        let fid = segment
-            .strip_prefix("segment-read fid=")
-            .and_then(|rest| rest.split(' ').next())
-            .unwrap_or_default()
-            .to_string();
-        if !segment.ends_with(" offset=4096") {
-            fprint(2, format_args!("fixture: exec cleanup segment event {segment:?}\n"));
-            exits("exec cleanup segment event");
-        }
-        events.expect(&alloc::format!("opened-clunk fid={fid}"));
+        assert_observations(attempt, false);
         fprint(
             1,
             format_args!(
@@ -1028,7 +1059,6 @@ fn exec_cleanup() -> ! {
         fatal("exec cleanup fork");
     }
     if child == 0 {
-        close(event_read);
         exec_bad_argv(c"/env/badexec");
         exits("exec cleanup bad-argv exec returned");
     }
@@ -1044,28 +1074,35 @@ fn exec_cleanup() -> ! {
         );
         exits("exec cleanup child exit");
     }
-    events.expect("opened-clunk fid=");
+    assert_observations(2, true);
     fprint(1, format_args!("exec cleanup invalid argv: child exited, opened fid clunked\n"));
 
     // Unmounting drops the attach fid and the mount's hold on
     // the connection.  The posted service itself also retains
     // the client end in devsrv's registry, independently of
     // the mount, so remove it too: only then can the server
-    // see EOF and report its counts.  A leaked opened fid
-    // would still hold the connection open mount-side and
-    // the summary would never arrive.
+    // see EOF and exit.  A leaked mount-side fid would still
+    // hold the connection open, so the server would not exit
+    // within the bound — reported as the failure it is, with
+    // no smoke timeout change.
     if unmount(None, c"/env") != 0 {
         fatal("exec cleanup unmount");
     }
     if remove(c"#s/execfail") != 0 {
         fatal("exec cleanup remove #s/execfail");
     }
-    events.expect("summary opens=3 segment-failures=2 opened-clunks=3");
+    let mut waited = 0;
+    while !process_dead(server) {
+        if waited >= 5000 {
+            fatal("exec cleanup server did not exit (mount-side fid leaked?)");
+        }
+        sleep(50);
+        waited += 50;
+    }
     let w = wait().unwrap_or_else(|| fatal("exec cleanup server wait"));
     if w.pid != server || !w.msg().is_empty() {
         fatal("exec cleanup server exit");
     }
-    close(event_read);
     fprint(
         1,
         format_args!("exec cleanup: ok (3 opens, 2 segment failures, 3 opened-fid clunks)\n"),
