@@ -1042,9 +1042,16 @@ still applies. The original GroupValues::put_into operation publishes the
 canonical trailing slots into retained StyleGroups. Each of those 21 payloads
 is independently rebuilt with its upstream read mask, and every stored
 non-font longhand is read back from the assembled style and compared.
-Dedicated normalization
-rules not yet wired through the whole style driver are supplied as explicit
-parsed canonical fixture inputs (including absolute border widths and
-superellipse values), not asserted as automatically computed. The font slot
-remains unbound and is deliberately not used for rendering. This is not yet
-the live style engine, a complete font cascade, or a rendered HTML page.
+The native unified test now computes scalar line widths and corner shape
+keywords from actual specified cascade winners before writing canonical
+values. The extracted pinned Rust style_compute.rs scalar-width computation,
+device pixel snapping and corner-parameter mapping are the original code.
+Unit-zoom absolute lengths (including physical units), width keywords and
+corner keywords are admitted; the test checks subpixel rounding at two DPRs,
+absolute-unit resolution and negative-infinite corner parameters. Relative
+or calculated widths and repeating rule lists still require their complete
+resolution context and remain outside this fixture. Other dedicated
+normalization rules are not automatically computed yet. The font slot remains
+unbound and is deliberately not used for rendering. This is not the live style
+engine, a complete font cascade, or a rendered HTML page. The existing guest
+screenshots remain required; this scalar test adds no visual output.

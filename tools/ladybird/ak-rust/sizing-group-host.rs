@@ -3990,69 +3990,219 @@ pub(crate) fn verify_native_shared_style_sets() {
     );
 }
 
+// Admit the absolute scalar subset of the real style-compute rules before
+// the table writer. Layout-dependent lengths and computed rule lists require
+// the full element context and are deliberately outside this fixture.
+fn normalize_native_scalar(
+    property: u16,
+    value: &RetainedStyleValueData,
+    dpr: f64,
+) -> RetainedStyleValueData {
+    use libweb_css_parser::css::{
+        property_metadata::property_id as p, style_compute::px_length_unit,
+    };
+    match property {
+        p::BORDER_TOP_WIDTH
+        | p::BORDER_RIGHT_WIDTH
+        | p::BORDER_BOTTOM_WIDTH
+        | p::BORDER_LEFT_WIDTH
+        | p::OUTLINE_WIDTH
+        | p::COLUMN_RULE_WIDTH
+        | p::ROW_RULE_WIDTH => {
+            assert!(
+                matches!(
+                    value.data(),
+                    StyleValueData::Keyword {
+                        keyword: keyword::THIN | keyword::MEDIUM | keyword::THICK
+                    }
+                ) || matches!(value.data(), StyleValueData::Length { unit, value } if value.is_finite() && *value >= 0.0
+                    && matches!(length_unit_kinds().get(usize::from(*unit)), Some(LengthUnitKind::Px | LengthUnitKind::Absolute { .. })))
+            );
+            RetainedStyleValueData::from_owned(StyleValueData::Length {
+                value: compute_border_or_outline_width(value.data(), dpr, 1.0, None),
+                unit: px_length_unit(),
+            })
+        }
+        p::CORNER_TOP_LEFT_SHAPE
+        | p::CORNER_TOP_RIGHT_SHAPE
+        | p::CORNER_BOTTOM_LEFT_SHAPE
+        | p::CORNER_BOTTOM_RIGHT_SHAPE => match compute_corner_shape_parameter(value.data()) {
+            Some(value) => RetainedStyleValueData::from_owned(StyleValueData::Superellipse {
+                parameter: RetainedStyleValueData::from_owned(StyleValueData::Number { value }),
+            }),
+            None => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
 // Initial native assembly of the non-font groups, using one canonical table.
 // The font group must remain explicitly unbound until real platform resources
 // can be supplied; the result is not eligible for rendering.
 pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleValueData)>) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::{LonghandSource, assembly_color_inputs_from_source};
-    use libweb_css_parser::css::{color_resolution::PREFERRED_COLOR_SCHEME_LIGHT,
-        property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_id as p},
-        display::FfiDisplay, css_pixels::CssPixels, style_compute::FfiLengthResolutionContext};
+    use libweb_css_parser::css::{
+        color_resolution::PREFERRED_COLOR_SCHEME_LIGHT,
+        css_pixels::CssPixels,
+        display::FfiDisplay,
+        property_metadata::{
+            FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_id as p,
+        },
+        style_compute::FfiLengthResolutionContext,
+    };
     let defaults = DefaultGroups::default();
     with_default_seed(&defaults, |seed| {
-        let mut writer = GroupValuesWriter::seeded_for_child(seed, seed, std::iter::empty(), LonghandTableFlags::empty(), 0);
+        let mut writer = GroupValuesWriter::seeded_for_child(
+            seed,
+            seed,
+            std::iter::empty(),
+            LonghandTableFlags::empty(),
+            0,
+        );
         for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
             if !GroupValueLayout::get().holds_value(LonghandID::new(property)) {
                 continue;
             }
             if let Some((_, value)) = entries.iter().find(|(id, _)| *id == property) {
-                writer.set(property, value.clone());
+                writer.set(property, normalize_native_scalar(property, value, 1.0));
             } else {
                 let initial = super::style_compute::initial_value_handle(property);
                 if initial.optional_data().is_some() {
-                    writer.set(property, initial.clone());
+                    writer.set(property, normalize_native_scalar(property, initial, 1.0));
                 }
             }
         }
         writer.set_display_before_box_type_transformation(FfiDisplay::inline().encoded());
         writer.set_effective_color_scheme(i16::from(PREFERRED_COLOR_SCHEME_LIGHT));
         let (values, ..) = writer.finish(&[seed]);
-        let source = LonghandSource::Values { values: &values, reads: None };
+        let source = LonghandSource::Values {
+            values: &values,
+            reads: None,
+        };
         let length = FfiLengthResolutionContext::default();
         let (scheme, color) = assembly_color_inputs_from_source(&source, &length);
         assert_eq!(color, 0xff123456);
-        let held: Vec<_> = (0..group_index::COUNT).map(|group| {
-            if group == group_index::FONT {
-                return defaults.groups().group(StyleGroupIndex::new(group)).held();
-            }
-            let shares = GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
-            let pointer = rebuild_group_from_source(&source, group, shares, color, scheme, Some(&length))
-                .unwrap_or_else(|| panic!("canonical native nonfont group {group} declined"));
-            // SAFETY: original dispatcher returned one live group reference.
-            let held = unsafe { HeldGroup::adopt(group, pointer) };
-            // Rebuild the same values through the upstream group's actual
-            // read mask, just as the full style engine verifies its keys.
-            let masked = LonghandSource::Values { values: &values, reads: Some(GroupValueLayout::get().reads_of(group)) };
-            let rebuilt = rebuild_group_from_source(&masked, group, shares, color, scheme, Some(&length))
-                .unwrap_or_else(|| panic!("masked native nonfont group {group} declined"));
-            // SAFETY: both group references are live and match their registered group.
-            let rebuilt = unsafe { HeldGroup::adopt(group, rebuilt) };
-            assert!(unsafe { style_group_payloads_equal(group, held.as_ptr(), rebuilt.as_ptr()) }, "group {group} masked rebuild differs");
-            held
-        }).collect();
+        for (property, expected) in [
+            (p::BORDER_TOP_WIDTH, 1.0),
+            (p::BORDER_RIGHT_WIDTH, 5.0),
+            (p::BORDER_BOTTOM_WIDTH, 3.0),
+            (p::BORDER_LEFT_WIDTH, 3.0),
+            (p::OUTLINE_WIDTH, 1.0),
+            (p::COLUMN_RULE_WIDTH, 5.0),
+            (p::ROW_RULE_WIDTH, 3.0),
+        ] {
+            assert!(
+                matches!(values.value(property).data(), StyleValueData::Length { value, unit }
+                if *value == expected && *unit == super::style_compute::px_length_unit())
+            );
+        }
+        for (property, expected) in [
+            (p::CORNER_TOP_LEFT_SHAPE, 2.0),
+            (p::CORNER_TOP_RIGHT_SHAPE, 1.0),
+            (p::CORNER_BOTTOM_LEFT_SHAPE, -1.0),
+            (p::CORNER_BOTTOM_RIGHT_SHAPE, f64::NEG_INFINITY),
+        ] {
+            let StyleValueData::Superellipse { parameter } = values.value(property).data() else {
+                panic!("corner shape was not normalized");
+            };
+            assert!(
+                matches!(parameter.data(), StyleValueData::Number { value } if *value == expected)
+            );
+        }
+        // At two device pixels per CSS pixel, .25px snaps to .5px;
+        // the same specified width computes to 1px at DPR 1.
+        let input = entries
+            .iter()
+            .find(|(property, _)| *property == p::BORDER_TOP_WIDTH)
+            .unwrap();
+        assert!(
+            matches!(normalize_native_scalar(input.0, &input.1, 2.0).data(), StyleValueData::Length { value, .. } if *value == 0.5)
+        );
+        println!("r9 actual scalar style computation: snapped widths and normalized corners ok");
+        let held: Vec<_> = (0..group_index::COUNT)
+            .map(|group| {
+                if group == group_index::FONT {
+                    return defaults.groups().group(StyleGroupIndex::new(group)).held();
+                }
+                let shares = GroupShares {
+                    parent: None,
+                    default: defaults.groups().group(StyleGroupIndex::new(group)),
+                };
+                let pointer =
+                    rebuild_group_from_source(&source, group, shares, color, scheme, Some(&length))
+                        .unwrap_or_else(|| {
+                            panic!("canonical native nonfont group {group} declined")
+                        });
+                // SAFETY: original dispatcher returned one live group reference.
+                let held = unsafe { HeldGroup::adopt(group, pointer) };
+                // Rebuild the same values through the upstream group's actual
+                // read mask, just as the full style engine verifies its keys.
+                let masked = LonghandSource::Values {
+                    values: &values,
+                    reads: Some(GroupValueLayout::get().reads_of(group)),
+                };
+                let rebuilt =
+                    rebuild_group_from_source(&masked, group, shares, color, scheme, Some(&length))
+                        .unwrap_or_else(|| panic!("masked native nonfont group {group} declined"));
+                // SAFETY: both group references are live and match their registered group.
+                let rebuilt = unsafe { HeldGroup::adopt(group, rebuilt) };
+                assert!(
+                    unsafe { style_group_payloads_equal(group, held.as_ptr(), rebuilt.as_ptr()) },
+                    "group {group} masked rebuild differs"
+                );
+                held
+            })
+            .collect();
         let mut payloads = std::array::from_fn(|group| held[group].as_ptr());
         // Transfer one retained reference per group, plus its real canonical trailing values.
-        for held in held { let _ = held.into_retained(); }
+        for held in held {
+            let _ = held.into_retained();
+        }
         // SAFETY: each payload owns exactly one reference and the seeds remain live.
         unsafe { values.put_into(&mut payloads, 1 << group_index::FONT) };
         // SAFETY: all pointers retain one live group, transferred into the style.
         let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) };
-        assert!(assembled.group(StyleGroupIndex::new(group_index::FONT)).values::<FontValues>().first_available_font().is_none());
-        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BOX)).values::<BoxValues>().column_width.to_px(CssPixels::from_integer(100)), CssPixels::from_integer(42));
-        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::SIZING)).values::<SizingValues>().width.to_px(CssPixels::from_integer(100)), CssPixels::from_integer(80));
-        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BACKGROUND)).values::<BackgroundValues>().background_color.resolve(color), 0xffabcdef);
-        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BORDER)).values::<BorderValues>().border_top.color.resolve(color), color);
+        assert!(
+            assembled
+                .group(StyleGroupIndex::new(group_index::FONT))
+                .values::<FontValues>()
+                .first_available_font()
+                .is_none()
+        );
+        assert_eq!(
+            assembled
+                .group(StyleGroupIndex::new(group_index::BOX))
+                .values::<BoxValues>()
+                .column_width
+                .to_px(CssPixels::from_integer(100)),
+            CssPixels::from_integer(42)
+        );
+        assert_eq!(
+            assembled
+                .group(StyleGroupIndex::new(group_index::SIZING))
+                .values::<SizingValues>()
+                .width
+                .to_px(CssPixels::from_integer(100)),
+            CssPixels::from_integer(80)
+        );
+        assert_eq!(
+            assembled
+                .group(StyleGroupIndex::new(group_index::BACKGROUND))
+                .values::<BackgroundValues>()
+                .background_color
+                .resolve(color),
+            0xffabcdef
+        );
+        assert_eq!(
+            assembled
+                .group(StyleGroupIndex::new(group_index::BORDER))
+                .values::<BorderValues>()
+                .border_top
+                .color
+                .resolve(color),
+            color
+        );
         assert!(assembled.value(p::COLOR).data() == values.value(p::COLOR).data());
         for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
             let layout = GroupValueLayout::get();
@@ -4061,15 +4211,23 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
                 continue;
             }
             let expected = values.value(property);
-            assert!(expected.optional_data().is_some(), "uncomputed nonfont longhand {property}");
-            assert!(assembled.value(property) == expected, "nonfont longhand {property} readback");
+            assert!(
+                expected.optional_data().is_some(),
+                "uncomputed nonfont longhand {property}"
+            );
+            assert!(
+                assembled.value(property) == expected,
+                "nonfont longhand {property} readback"
+            );
         }
         let clone = assembled.clone();
         assert!(assembled.holds_the_same_groups_as(&clone));
         drop(assembled);
         assert!(clone.value(p::WIDTH).data() == values.value(p::WIDTH).data());
     });
-    println!("r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok");
+    println!(
+        "r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok"
+    );
 }
 
 fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {

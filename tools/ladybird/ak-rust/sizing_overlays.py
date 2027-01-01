@@ -11,6 +11,7 @@ ROOT = Path("Libraries/LibWeb/Rust/src/css")
 DIGESTS = {
     "computed_value_types.rs": "26a183cd40eed88af2c13e08a302b44cb5556ca5f467ecf1c2d9733db69bbf4a",
     "table_group_builder.rs": "f6d3acc37954e08bcd8af49c0cdd9e82252a72f4a822e26f8acebfb0af9d3702",
+    "style_compute.rs": "658bffbca8fa5ffff98f0bb49c03fae968e1171b62efbac54624f03f29d2c1df",
     "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
     "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
     "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
@@ -380,6 +381,15 @@ pub(crate) fn verify_native_custom_property_reads() {
     svg_publish = between(ownership, "/// Interns a complete non-inherited SVG geometry", "/// Builds the complete text-decoration reset group")
     svg_publish = svg_publish.replace("abort_on_panic(|| share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent))", "share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent)")
     values += native_builders + svg_publish
+    # Original scalar line-width computation and snap rule, plus corner
+    # keyword normalization. The restricted fixture supplies a unit-zoom
+    # absolute input; relative lengths and list computation are not admitted.
+    values += (
+        "\nuse libweb_css_parser::css::style_compute::{FfiLengthResolutionContext,LengthUnitKind,length_unit_kinds};\n"
+        + between("style_compute.rs", "// https://drafts.csswg.org/css-backgrounds/#border-width", "// https://drafts.csswg.org/css-gaps-1/#propdef-column-rule-width")
+        + between("style_compute.rs", "// https://drafts.csswg.org/css-backgrounds/#compute-a-border-width", "/// Whether a calc() font size is a percentage alone")
+    )
+
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
         + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
