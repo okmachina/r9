@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 12] = [
+const GUEST_PNG_NAMES: [&str; 13] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1544,6 +1544,7 @@ const GUEST_PNG_NAMES: [&str; 12] = [
     "css-cascade-paint",
     "css-box-model-paint",
     "css-retained-layout-cells",
+    "css-sibling-block-flow",
     "css-layout-primitives",
 ];
 
@@ -2772,6 +2773,18 @@ impl SmokeStep {
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
+                    "r9 actual sibling block flow: collapsed margins, native replay and PNG ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-sibling-block-flow "))))
+        {
+            Some("actual sibling block flow guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
                     "r9 actual retained layout cells: min-max geometry, native replay and PNG ok"
                 } else {
                     "r9 actual descriptor retained groups: unseeded rejected before parsing"
@@ -3749,7 +3762,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 12);
+        assert_eq!(required_guest_png_names(true).count(), 13);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-sibling-block-flow"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-sibling-block-flow"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-retained-layout-cells"));
         assert!(required_guest_png_names(true).any(|name| name == "css-retained-layout-cells"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-cascade-paint"));

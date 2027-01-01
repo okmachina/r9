@@ -4294,6 +4294,8 @@ pub(crate) fn verify_native_font_group(
     primary: Vec<(u16, RetainedStyleValueData)>,
     alternate: Vec<(u16, RetainedStyleValueData)>,
     full: Vec<(u16, RetainedStyleValueData)>,
+    container: usize,
+    siblings: [Vec<(u16, RetainedStyleValueData)>; 2],
 ) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
@@ -4417,7 +4419,14 @@ pub(crate) fn verify_native_font_group(
             let full_style = shares.parent.is_none().then(|| {
                 // SAFETY: the font and frozen list remain owned locally
                 // through the full table's original font builder.
-                unsafe { assemble_native_fixture(&full, Some(&inputs)) }
+                let full_style = unsafe { assemble_native_fixture(&full, Some(&inputs)) };
+                // SAFETY: both styles borrow the same live font resources
+                // while their real upstream font builders retain them.
+                let children = siblings
+                    .each_ref()
+                    .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
+                verify_native_sibling_flow(container, &children);
+                full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
             // and shares borrows matching live default and parent payloads.
@@ -4640,6 +4649,90 @@ pub(crate) fn verify_native_font_group(
     println!(
         "r9 actual unified full style assembly: 22 groups, real local font and canonical readback ok"
     );
+}
+
+// Restricted horizontal, definite, leaf-box flow. The parent is a
+// flow root (its margins cannot collapse out); there are no floats,
+// clearance, fragmentation, or inline/text layout in this witness.
+fn verify_native_sibling_flow(container: usize, children: &[StyleGroups; 2]) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::{
+        collapsed_margins::BlockMarginState,
+        fragment_tree::physical_offset,
+        geometry::Frame,
+        used_values::{BoxMetricCells, definite_cells_before_sizing},
+    };
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint, FfiCssPixelSize};
+    let px = CssPixels::nearest_value_for;
+    let mut state = BlockMarginState::of_flow_root(container);
+    let mut flow_position = CssPixels::default();
+    let parent_size = FfiCssPixelSize {
+        width: px(120.0),
+        height: px(61.0),
+    };
+    let mut rects = Vec::new();
+    for child in children {
+        let view = ComputedValuesView::of(child);
+        let mut cells =
+            definite_cells_before_sizing(view, Some(parent_size.width), Some(parent_size.height));
+        cells.resolve_box_model(&view, parent_size.width);
+        assert!(cells.has_definite_block_size && cells.has_definite_inline_size);
+        assert!(cells.border_box_block_size(false) > CssPixels::default());
+        assert!(!state.has_open_top_margin_group());
+        state.add_margin_of_box(cells.margin_top(), false);
+        // Same closed-top-group, no-clearance branch as the pinned block
+        // context: the next border edge follows the pending collapsed margins.
+        let border_start = flow_position + state.pending_margin_for_next_box();
+        let content = FfiCssPixelPoint {
+            x: cells.margin_left() + cells.border_box_left(false),
+            y: border_start + cells.border_box_top(false),
+        };
+        let physical = physical_offset(
+            content,
+            Frame::PHYSICAL,
+            cells.box_sides().content_size,
+            parent_size,
+        );
+        // The actual fragment offset is a content offset; derive paint
+        // bounds using the upstream resolved border-box metrics.
+        let x = physical.x - cells.border_box_left(false);
+        let y = physical.y - cells.border_box_top(false);
+        let w = cells.border_box_inline_size(false);
+        let h = cells.border_box_block_size(false);
+        assert_eq!(cells.border_box_top(false), px(1.0));
+        assert_eq!(cells.border_box_bottom(false), px(0.0));
+        assert_eq!(cells.border_box_left(false), px(0.0));
+        assert_eq!(cells.border_box_right(false), px(0.0));
+        rects.push((
+            x.to_int(),
+            y.to_int(),
+            w.to_int(),
+            h.to_int(),
+            view.border_top_color(),
+            view.background_color(),
+        ));
+        flow_position = physical.y + cells.content_block_size() + cells.border_box_bottom(false);
+        assert_eq!(
+            state.collapse_margins_after_block_level_box(
+                None,
+                false,
+                false,
+                cells.margin_bottom(),
+                false
+            ),
+            cells.margin_bottom()
+        );
+    }
+    assert_eq!(
+        rects,
+        [
+            (6, 3, 80, 13, 0xff123456, 0xffabcdef),
+            (20, 22, 80, 16, 0xff123456, 0xffabcdef)
+        ]
+    );
+    assert_eq!(flow_position, px(38.0));
+    assert_eq!(state.pending_margin_for_next_box(), px(8.0));
+    crate::replay_probe::paint_sibling_flow(&rects);
 }
 
 fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {

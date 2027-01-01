@@ -1112,3 +1112,15 @@ pixel, then encodes and decodes the real seeded css-retained-layout-cells
 capture. The original eight unseeded and eleven seeded captures remain;
 the CI PR Artifact publisher requires the new seeded-only one too.
 This is a definite-layout box fixture, not a complete formatted webpage.
+
+The adjacent-block witness exercises two real parsed sibling elements in DOM
+order, each with its own cascade winners and full retained style. The original
+BlockMarginState transitions collapse the trailing positive and following
+negative margins, and original physical_offset converts each content position.
+Only the container identity is adapted to the parser's existing DOM slot;
+the full layout arena is not fabricated. The definite horizontal root/leaf
+profile has no floats, clearance, escaping top margins, fragmentation or
+inline formatting. The native Skia tape draws both computed border boxes
+and compares all pixels to independent geometry, with a new seeded-only
+css-sibling-block-flow PNG required by CI. Actual text layout, fragment
+tree, formatting-context driver and private compositor export remain open.

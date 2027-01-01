@@ -928,10 +928,54 @@ pub(crate) fn run_cascade_fixture() {
                 )
             })
             .collect();
+        // Two actual adjacent DOM elements, in parsed order. Their CSS
+        // winners are separately materialized (no copied geometry or style).
+        let first = node_for("main");
+        let second = node_for("other");
+        let container = dom.node(first).parent.unwrap();
+        assert_eq!(dom.node(second).parent, Some(container));
+        let children = &dom.node(container).children;
+        assert!(children.windows(2).any(|pair| pair == [first, second]));
+        let common = nonfont_css.replace("#main", "#main,#other");
+        let flow_css = "#main,#other {margin-right:0px; padding-top:0px; padding-left:0px; padding-right:0px; padding-bottom:0px; line-height:24px} #main {height:12px; margin-top:3px; margin-bottom:10px; margin-left:6px} #other {height:15px; margin-top:-4px; margin-bottom:8px; margin-left:20px}";
+        let flow_properties: [&[u8]; 9] = [
+            b"height",
+            b"margin-top",
+            b"margin-bottom",
+            b"margin-left",
+            b"margin-right",
+            b"padding-top",
+            b"padding-left",
+            b"padding-right",
+            b"padding-bottom",
+        ];
+        let flow_sources = [
+            (common.as_str(), Author, 0),
+            (font_css, Author, 1),
+            (flow_css, Author, 2),
+        ];
+        let siblings = [first, second].map(|node| {
+            nonfont_properties
+                .into_iter()
+                .chain(properties)
+                .chain(flow_properties)
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            cascaded_winner(dom, node, &flow_sources, id).unwrap(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),
             full,
+            container,
+            siblings,
         );
     }
 

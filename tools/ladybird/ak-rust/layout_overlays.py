@@ -167,6 +167,23 @@ pub(crate) fn definite_cells_before_sizing(
             raise ValueError(f"unexpected pinned margin method {method}")
         margins = margins.replace(old, f"    pub(crate) fn {method}(")
     margins = margins.replace("pub(super) fn rise_of_reads_above_box", "pub(crate) fn rise_of_reads_above_box")
+    # Keep the upstream margin state transition for adjacent definite boxes.
+    # The restricted host names its container with the real DOM slot rather
+    # than a layout arena NodeSlotId; no NodeFacts or arena are fabricated.
+    margin_state = between("layout/block_formatting_context.rs", "/// The margins that collapse into the block-start margin", "/// A flow always has the margin state")
+    margin_state += between("layout/block_formatting_context.rs", "impl BlockMarginState {", "    /// The collapsed margin that stays inside")
+    margin_state += between("layout/block_formatting_context.rs", "    pub(crate) fn has_open_top_margin_group(", "    /// Collapses the margins of a box with clearance") + "}\n"
+    margin_state = margin_state.replace("block_container: Node", "block_container: usize").replace("root: Node", "root: usize")
+    for method in ("of_flow_root", "collapse_margins_after_block_level_box"):
+        old = f"    fn {method}("
+        if margin_state.count(old) != 1:
+            raise ValueError(f"unexpected pinned block margin method {method}")
+        margin_state = margin_state.replace(old, f"    pub(crate) fn {method}(")
+    margins += margin_state
+    # Original fragment coordinate conversion: no synthetic FragmentLink.
+    physical_offset = between("layout/fragment_tree.rs", "/// The physical offset of a content box of physical size", "/// A link the builder holds")
+    physical_offset = physical_offset.replace("fn physical_offset(", "pub(crate) fn physical_offset(")
+    fragment += physical_offset
     abspos = "type AutoPx = Option<CssPixels>;\n\n" + between("layout/abspos_engine.rs", "fn resolve_margin_or_auto(", "impl AbsposEngine<'_> {\n    fn auto_margin_overflow")
     abspos = abspos.replace("fn resolve_margin_or_auto(", "pub(crate) fn resolve_margin_or_auto(")
     for method in ("has_both_insets", "stretch_fit_size", "unresolved", "solve"):

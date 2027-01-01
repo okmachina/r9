@@ -658,3 +658,33 @@ pub(crate) fn paint_root_cells(
     paint_layout_rects("css-retained-layout-cells", &rects, expected);
     println!("r9 actual retained layout cells: min-max geometry, native replay and PNG ok");
 }
+
+// Two adjacent retained boxes at the actual collapsed-margin positions.
+pub(crate) fn paint_sibling_flow(boxes: &[(i32, i32, i32, i32, u32, u32)]) {
+    let rgba = |color: u32| {
+        let [a, r, g, b] = color.to_be_bytes();
+        [r, g, b, a]
+    };
+    let rectangles: Vec<_> = boxes
+        .iter()
+        .flat_map(|&(x, y, w, h, border, background)| {
+            [
+                (IntRect::new(x, y, w, 1), rgba(border)),
+                (IntRect::new(x, y + 1, w, h - 1), rgba(background)),
+            ]
+        })
+        .collect();
+    let expected = |x, y| {
+        if ((6..86).contains(&x) && y == 3) || ((20..100).contains(&x) && y == 22) {
+            [18, 52, 86, 255]
+        } else if ((6..86).contains(&x) && (4..16).contains(&y))
+            || ((20..100).contains(&x) && (23..38).contains(&y))
+        {
+            [171, 205, 239, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    paint_layout_rects("css-sibling-block-flow", &rectangles, expected);
+    println!("r9 actual sibling block flow: collapsed margins, native replay and PNG ok");
+}
