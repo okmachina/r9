@@ -1119,35 +1119,27 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
     let leaf_end = middle_end - 2;
     for y in 0..61 {
         for x in 0..127 {
-            let base = if (4..64).contains(&x) && (4..leaf_end).contains(&y) {
-                [255; 4]
-            } else if (2..66).contains(&x) && (2..middle_end).contains(&y) {
-                [116, 149, 179, 255]
-            } else if (2..82).contains(&x) && (middle_end..58).contains(&y) {
-                [36, 56, 74, 255]
-            } else if x < 84 && y < 60 {
-                [220, 230, 239, 255]
-            } else {
-                [255; 4]
+            let base = match (x, y) {
+                (4..=63, 4..) if y < leaf_end => [255; 4],
+                (2..=65, 2..) if y < middle_end => [116, 149, 179, 255],
+                (2..=81, ..=57) if y >= middle_end => [36, 56, 74, 255],
+                (..=83, ..=59) => [220, 230, 239, 255],
+                _ => [255; 4],
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
             if actual != base {
-                let (i, foreground) = if wrapped {
-                    if (4..54).contains(&x) && (4..20).contains(&y) {
-                        (0, [18, 52, 86, 255])
-                    } else if (4..54).contains(&x) && (20..36).contains(&y) {
-                        (1, [18, 52, 86, 255])
-                    } else if (4..54).contains(&x) && (40..56).contains(&y) {
-                        (2, [170, 187, 204, 255])
-                    } else {
+                let (i, foreground) = match (wrapped, x, y) {
+                    (true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
+                    (true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
+                    (true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
+                    (false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
+                    (false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
+                    (true, _, _) => {
                         panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
                     }
-                } else if (4..53).contains(&x) && (8..26).contains(&y) {
-                    (0, [18, 52, 86, 255])
-                } else if (4..53).contains(&x) && (36..54).contains(&y) {
-                    (1, [170, 187, 204, 255])
-                } else {
-                    panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                    (false, _, _) => {
+                        panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                    }
                 };
                 assert!((0..4).all(|c| {
                     (base[c].min(foreground[c])..=base[c].max(foreground[c])).contains(&actual[c])
