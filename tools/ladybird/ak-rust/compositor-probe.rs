@@ -2249,15 +2249,20 @@ unsafe extern "C" fn r9_compositor_child(number: *const core::ffi::c_char) -> i3
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn r9_compositor_probe() -> bool {
+// The caller receives an ordinary private mount; only 9P bytes cross
+// the separately exec'd service boundary. Always unmount and reap before
+// returning to the original caller, including on a failed transaction.
+fn with_compositor_mount<T>(
+    exercise_protocol: bool,
+    action: impl FnOnce() -> Option<T>,
+) -> Option<T> {
     use r9_native::{MREPL, RFNAMEG, close, exec, exits, fork, mount, pipe, rfork, unmount, wait};
     if rfork(RFNAMEG) < 0 {
-        return false;
+        return None;
     }
     let mut pair = [-1; 2];
     if pipe(&mut pair) < 0 {
-        return false;
+        return None;
     }
     let [client, server] = pair;
     let argument = CString::new(server.to_string()).unwrap();
@@ -2265,7 +2270,7 @@ extern "C" fn r9_compositor_probe() -> bool {
     if pid < 0 {
         close(client);
         close(server);
-        return false;
+        return None;
     }
     if pid == 0 {
         close(client);
@@ -2287,27 +2292,32 @@ extern "C" fn r9_compositor_probe() -> bool {
     {
         close(client);
         crate::fontsrv_service::abort_service(pid);
-        return false;
+        return None;
     }
-    if event_protocol_fixture(client).is_none() {
+    if exercise_protocol && event_protocol_fixture(client).is_none() {
         close(client);
         crate::fontsrv_service::abort_service(pid);
-        return false;
+        return None;
     }
     if mount(client, -1, c"/env", MREPL, None) < 0 {
         close(client);
         crate::fontsrv_service::abort_service(pid);
-        return false;
+        return None;
     }
-    let png = client_fixture();
+    let result = action();
     if unmount(None, c"/env") != 0 {
         crate::fontsrv_service::abort_service(pid);
-        return false;
+        return None;
     }
     if !wait().is_some_and(|w| w.pid == pid && w.msg().is_empty()) {
-        return false;
+        return None;
     }
-    let Some((png, glyph_png)) = png else {
+    result
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_compositor_probe() -> bool {
+    let Some((png, glyph_png)) = with_compositor_mount(true, client_fixture) else {
         return false;
     };
     // Publish the exact encoded PNG retrieved through the mounted 9P file,
@@ -2329,4 +2339,137 @@ extern "C" fn r9_compositor_probe() -> bool {
         ),
     );
     true
+}
+
+// Wire IDs are selected by this trusted writer for the stage, not by the
+// compositor's local font allocator; the tape already refers to font_id.
+pub(crate) fn render_fetched_compositor(
+    tape: &RecordedDisplayList,
+    font_id: FontResourceId,
+    font: &FontHandle,
+    reference: &[u32],
+) -> Option<()> {
+    let before = read_file("/proc/tabs/1/html")?;
+    if before.is_empty() || before.len() > 4096 || reference.len() != 127 * 61 {
+        return None;
+    }
+    let png = with_compositor_mount(false, || {
+        let check = |ok: bool, label: &str| {
+            if !ok {
+                r9_native::fprint(2, format_args!("fetched compositor: failed {label}\n"));
+            }
+            ok.then_some(())
+        };
+        // Namespace composition preserves the source tab, not a global
+        // registry or a second client-side renderer hidden behind the mount.
+        check(
+            read_file("/proc/tabs/1/html")? == before,
+            "source tab remains mounted",
+        )?;
+        let context = read_file("/env/contexts/new")?;
+        let id = std::str::from_utf8(&context)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let root = format!("/env/contexts/{id}");
+        let ctl = |command: &str| {
+            Fd::open(&format!("{root}/ctl"), r9_native::OWRITE).is_some_and(|fd| {
+                r9_native::write(fd.0, command.as_bytes()) == command.len() as isize
+            })
+        };
+        check(
+            ctl("resize 127 61\n") && ctl("begin\n"),
+            "begin document frame",
+        )?;
+        let generation = read_file(&format!("{root}/staging/current"))?;
+        let generation = std::str::from_utf8(&generation)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let base = format!("{root}/staging/{generation}");
+        let display = Fd::open(&format!("{base}/display-list"), r9_native::OWRITE)?;
+        write_all(&display, &packed_tape(tape))?;
+        drop(display);
+        check(
+            !ctl(&format!("commit {generation}\n")),
+            "document with missing resources rejected",
+        )?;
+        let typeface_id = 27777;
+        let mut description = FontDescription::of(font);
+        description.id = font_id;
+        description.typeface_id = typeface_id;
+        let mut encoder = Encoder::new();
+        encoder.encode(&description).ok()?;
+        let (bytes, attachments) = encoder.finish();
+        check(attachments.is_empty(), "no font descriptor attachments")?;
+        let descriptor = Fd::create(
+            &format!("{base}/resources/font-{}", font_id.0),
+            r9_native::OWRITE,
+            0o200,
+        )?;
+        write_all(&descriptor, &bytes)?;
+        drop(descriptor);
+        let face = Fd::create(
+            &format!("{base}/resources/typeface-{typeface_id}"),
+            r9_native::OWRITE,
+            0o200,
+        )?;
+        write_all(&face, crate::font_unpack_probe::FIRA)?;
+        drop(face);
+        check(
+            ctl(&format!("commit {generation}\n")),
+            "commit actual document tape",
+        )?;
+        let pixels = read_file(&format!("{root}/frames/{generation}/pixels"))?;
+        check(
+            pixels == reference.as_bytes(),
+            "returned document pixels equal native replay",
+        )?;
+        let png = read_file(&format!("{root}/frames/{generation}/png"))?;
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(&png))
+            .read_info()
+            .ok()?;
+        check(
+            (
+                decoder.info().width,
+                decoder.info().height,
+                decoder.info().color_type,
+                decoder.info().bit_depth,
+            ) == (127, 61, png::ColorType::Rgba, png::BitDepth::Eight),
+            "document PNG extent and format",
+        )?;
+        let mut decoded = vec![0; 127 * 61 * 4];
+        check(
+            decoder.next_frame(&mut decoded).ok()?.buffer_size() == decoded.len(),
+            "document PNG decoded",
+        )?;
+        decoder.finish().ok()?;
+        check(decoded == pixels, "document PNG equals returned pixels")?;
+        check(ctl("release\n"), "release document context")?;
+        check(
+            Fd::open(
+                &format!("{root}/frames/{generation}/pixels"),
+                r9_native::OREAD,
+            )
+            .is_none(),
+            "released frame inaccessible",
+        )?;
+        Some(png)
+    })?;
+    if read_file("/proc/tabs/1/html")? != before {
+        return None;
+    }
+    // Emit the bytes actually returned by the separately spawned service.
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(png.len() * 2);
+    for byte in png {
+        write!(&mut hex, "{byte:02x}").unwrap();
+    }
+    println!("r9 guest-png css-fetched-compositor {hex}");
+    println!(
+        "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok"
+    );
+    Some(())
 }

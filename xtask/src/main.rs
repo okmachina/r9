@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 21] = [
+const GUEST_PNG_NAMES: [&str; 22] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1553,6 +1553,7 @@ const GUEST_PNG_NAMES: [&str; 21] = [
     "css-document-tree",
     "css-document-wrapped-tree",
     "css-fetched-document",
+    "css-fetched-compositor",
     "css-layout-primitives",
 ];
 
@@ -1560,11 +1561,20 @@ fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> 
     GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && *name != "compositor-glyph-frame"))
 }
 
+fn fetched_capture_name(name: &str) -> bool {
+    matches!(name, "css-fetched-document" | "css-fetched-compositor")
+}
+
+fn fetched_capture_record(line: &str) -> bool {
+    line.starts_with("r9 guest-png css-fetched-document ")
+        || line.starts_with("r9 guest-png css-fetched-compositor ")
+}
+
 /// Read named captures from boot-time stdgfx or the bounded shell render.
 /// These are actual PNG bytes from the previously decoded and asserted
 /// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
-    let (start, end) = if name == "css-fetched-document" {
+    let (start, end) = if fetched_capture_name(name) {
         let start = lines
             .iter()
             .position(|line| line == "% stdgfx fetched")
@@ -1600,7 +1610,7 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     if records.next().is_some()
         || encoded.len() > max_hex
         || encoded.len() % 2 != 0
-        || (name == "css-fetched-document"
+        || (fetched_capture_name(name)
             && lines
                 .iter()
                 .filter(|line| line.starts_with(&prefix))
@@ -1938,6 +1948,8 @@ impl SmokeStep {
             ];
             if self.entropy_smoke {
                 fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok",
                     "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
                     "r9 fetched document: mounted tab HTML, native layout and replay ok",
                 ]);
@@ -1950,9 +1962,7 @@ impl SmokeStep {
         let serve_ok = env_at.is_some_and(|p| {
             lines[p..]
                 .iter()
-                .filter(|line| {
-                    !self.std_smoke || !line.starts_with("r9 guest-png css-fetched-document ")
-                })
+                .filter(|line| !self.std_smoke || !fetched_capture_record(line))
                 .take(serve_output.len())
                 .map(String::as_str)
                 .eq(serve_output.iter().copied())
@@ -3186,10 +3196,7 @@ impl SmokeStep {
         match failure {
             None => {
                 if self.std_smoke {
-                    if !self.entropy_smoke
-                        && lines
-                            .iter()
-                            .any(|line| line.starts_with("r9 guest-png css-fetched-document "))
+                    if !self.entropy_smoke && lines.iter().any(|line| fetched_capture_record(line))
                     {
                         return Err("unseeded fetched document unexpectedly rendered".into());
                     }
@@ -3968,7 +3975,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 21);
+        assert_eq!(required_guest_png_names(true).count(), 22);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-fetched-compositor"));
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-glyph-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-glyph-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
@@ -4032,23 +4041,25 @@ mod tests {
 
     #[test]
     fn fetched_png_requires_the_shell_command_and_success() {
-        let record = "r9 guest-png css-fetched-document 89504e470d0a1a0a0000000049454e44ae426082";
         let start = "% stdgfx fetched";
         let end = "r9 fetched document: mounted tab HTML, native layout and replay ok";
-        let capture = |lines: &[&str]| {
-            guest_png_capture(
-                &lines
-                    .iter()
-                    .map(|line| (*line).to_string())
-                    .collect::<Vec<_>>(),
-                "css-fetched-document",
-            )
-        };
-        assert!(capture(&["stdgfx: exited", start, record, end]).is_ok());
-        assert!(capture(&[record, start, end]).is_err());
-        assert!(capture(&[start, end, record]).is_err());
-        assert!(capture(&[start, record]).is_err());
-        assert!(capture(&[start, record, end, record]).is_err());
+        for name in ["css-fetched-document", "css-fetched-compositor"] {
+            let record = format!("r9 guest-png {name} 89504e470d0a1a0a0000000049454e44ae426082");
+            let capture = |lines: &[&str]| {
+                guest_png_capture(
+                    &lines
+                        .iter()
+                        .map(|line| (*line).to_string())
+                        .collect::<Vec<_>>(),
+                    name,
+                )
+            };
+            assert!(capture(&["stdgfx: exited", start, &record, end]).is_ok());
+            assert!(capture(&[&record, start, end]).is_err());
+            assert!(capture(&[start, end, &record]).is_err());
+            assert!(capture(&[start, &record]).is_err());
+            assert!(capture(&[start, &record, end, &record]).is_err());
+        }
     }
 
     #[test]

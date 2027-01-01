@@ -442,3 +442,23 @@ fixture exercises outstanding tags before the same connection is mounted.
 This does not implement independent reader grants or cancellable workers. This is a
 restricted real compositor service path, **not** an implemented full v1
 contract, browser page, or security boundary.
+
+
+### Trusted fetched page across the native compositor
+
+The seeded shell fixture navigates a real tab through DNS/TCP, reads its
+mounted HTML, computes the admitted Ladybird subtree (including wrapped
+text), and records the actual display list. It then creates a private
+namespace and mounts the separately exec'd compositor at /env while the
+source tab remains mounted at /proc. The same recorded tape and the actual
+Fira WOFF2 bytes plus upstream FontDescription are staged over this mount;
+the writer never uploads pixels. The compositor rejects the tape without
+its resources, realizes the staged face, paints, and returns immutable pixel
+and PNG files. The writer verifies all returned pixels against independent
+same-process native replay, decodes the returned PNG, releases the context,
+and unmounts/reaps the service; the original mounted tab is still readable.
+CI requires both local and detached guest PNGs within the bounded fetched
+shell command and rejects them unseeded. This is the trusted deterministic
+four-element page profile, not general site support, arbitrary fonts, JS,
+or secure reader/writer admission. Private fontsrv and principal authority
+remain tracked requirements.

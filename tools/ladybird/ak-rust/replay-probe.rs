@@ -1277,6 +1277,12 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
         .iter()
         .find_map(|b| b.text.first().map(|f| &f.glyph_run.as_ref().unwrap().font))
         .unwrap();
+    let font_id = if matches!(scene, DocumentScene::Fetched) {
+        // Stable, scoped on the writer side of this trusted transaction.
+        FontResourceId(17777)
+    } else {
+        FontResourceId(font.id().0)
+    };
     for b in boxes {
         builder.append(
             &fill(b.rect, color(b.background)),
@@ -1315,7 +1321,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             builder.append(
                 &DrawGlyphRun {
                     stroke_width: 0.0,
-                    font_id: FontResourceId(font.id().0),
+                    font_id,
                     glyphs: objects,
                     rect: device,
                     glyph_bounding_rect: emission.glyph_bounding_rect,
@@ -1334,7 +1340,15 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     let tape = builder.finish();
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
-    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    assert!(unsafe {
+        render_tape_bound(
+            &tape,
+            pixels.as_mut_ptr(),
+            pixels.len(),
+            Some((font_id, font)),
+            SurfaceSize::FIXTURE,
+        )
+    });
     let mut coverage = [0usize; 3];
     let middle_end = if wrapped { 38 } else { 30 };
     let leaf_end = middle_end - 2;
@@ -1409,7 +1423,18 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
             );
         }
-        DocumentScene::Fetched => {}
+        DocumentScene::Fetched => {
+            // Retain the actual computed layout tape and its font. The
+            // separate service receives these bytes, not a client screenshot.
+            let packed: Vec<u32> = pixels
+                .as_chunks::<131>()
+                .0
+                .iter()
+                .flat_map(|row| row[..127].iter().copied())
+                .collect();
+            crate::compositor_probe::render_fetched_compositor(&tape, font_id, font, &packed)
+                .expect("actual fetched document through native compositor");
+        }
     }
 }
 
