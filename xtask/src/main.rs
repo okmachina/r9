@@ -2774,6 +2774,17 @@ impl SmokeStep {
         {
             Some("actual native full style assembly did not complete".to_string())
         } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual document style tree did not complete".to_string())
+        } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
                     "r9 actual wrapped text flow: upstream break opportunities, retained fragments and native replay ok"

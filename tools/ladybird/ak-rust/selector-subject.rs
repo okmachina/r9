@@ -1038,6 +1038,76 @@ pub(crate) fn run_cascade_fixture() {
                 )
             })
             .collect();
+        // Walk the actual parsed HTML subtree in document order. Cascaded
+        // winners are independently matched at each element, not copied
+        // from the previous fixture or its sibling.
+        let document_parser = parse(&[concat!(
+            "<!doctype html><style>",
+            "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #middle {width:60px; display:block} #leaf {width:inherit; color:inherit; display:block} #outside {width:initial; color:#aabbcc; display:block}",
+            r#"</style><section id="scene"><article id="middle"><p id="leaf">inner</p></article><p id="outside">outer</p></section>"#,
+        )]);
+        let document_dom = &document_parser.dom;
+        let style_node = document_dom
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(node, _)| {
+                let (name, _) = html_parts(document_dom, node)?;
+                name.iter().copied().eq("style".encode_utf16()).then_some(node)
+            })
+            .expect("parsed embedded style");
+        let [stylesheet_text] = document_dom.node(style_node).children.as_slice() else {
+            panic!("single stylesheet text node");
+        };
+        let Kind::Text(stylesheet_text) = &document_dom.node(*stylesheet_text).kind else {
+            panic!("parsed stylesheet text");
+        };
+        let document_css = String::from_utf16(stylesheet_text).expect("stylesheet UTF-16");
+        assert!(document_css.is_ascii(), "restricted ASCII stylesheet");
+        let root = document_dom
+            .nodes
+            .iter()
+            .enumerate()
+            .find_map(|(node, _)| {
+                let (_, attrs) = html_parts(document_dom, node)?;
+                attrs
+                    .iter()
+                    .any(|a| {
+                        unqualified(a, "id") && a.value.iter().copied().eq("scene".encode_utf16())
+                    })
+                    .then_some(node)
+            })
+            .unwrap();
+        let mut document = Vec::new();
+        let mut pending = vec![(root, None)];
+        while let Some((node, parent)) = pending.pop() {
+            let index = document.len();
+            assert!(index < 32, "bounded document profile");
+            let winners = properties
+                .into_iter()
+                .chain([b"color".as_slice(), b"width", b"display"])
+                .filter_map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    let value =
+                        cascaded_winner(document_dom, node, &[(document_css.as_str(), Author, 0)], id)?;
+                    Some((id, RetainedStyleValueData::from_arc(value)))
+                })
+                .collect();
+            document.push(crate::css::computed_values::NativeDocumentElement {
+                node,
+                parent,
+                winners,
+            });
+            pending.extend(
+                document_dom
+                    .node(node)
+                    .children
+                    .iter()
+                    .rev()
+                    .filter(|&&child| html_parts(document_dom, child).is_some())
+                    .map(|&child| (child, Some(index))),
+            );
+        }
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),
@@ -1051,6 +1121,7 @@ pub(crate) fn run_cascade_fixture() {
                 wrap_text: wrap_text.clone(),
                 wrap_node,
                 wrap_text_node: *wrap_text_node,
+                document,
             },
         );
     }
