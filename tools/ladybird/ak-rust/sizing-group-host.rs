@@ -246,6 +246,25 @@ pub(crate) fn verify_surround_publication(values: [RetainedStyleValueData; 12]) 
     drop(same);
     let references = std::array::from_fn(|i| &values[i]);
     let owned = build(references, shares);
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    let mut entries: Vec<_> = [
+        p::TOP, p::RIGHT, p::BOTTOM, p::LEFT,
+        p::MARGIN_TOP, p::MARGIN_RIGHT, p::MARGIN_BOTTOM, p::MARGIN_LEFT,
+        p::PADDING_TOP, p::PADDING_RIGHT, p::PADDING_BOTTOM, p::PADDING_LEFT,
+    ].into_iter().zip(values.iter().cloned()).collect();
+    // The specialized surround builder also reads the canonical anchor slot.
+    entries.push((p::POSITION_ANCHOR, super::style_compute::initial_value_handle(p::POSITION_ANCHOR).clone()));
+    let make_native = |source: &crate::css::table_group_builder::LonghandSource<'_>, _: &ColorResolutionInput, _: u8, parent| build_surround_group(source, parent);
+    let from_table = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, shares, make_native);
+    assert!(group_ref(&from_table).equals(group_ref(&owned)));
+    let table_shared = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT,
+        GroupShares { parent: Some(group_ref(&from_table)), ..shares }, make_native);
+    assert_eq!(table_shared.as_ptr(), from_table.as_ptr());
+    drop(table_shared);
+    drop(owned);
+    let owned = from_table;
+    drop(entries);
+    println!("r9 actual surround table builder: canonical inset, margin and padding ok");
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     let shared = build(
         references,
@@ -558,8 +577,7 @@ pub(crate) fn verify_box_publication(
 // computed-keyword/length forms and admitted scalar values.
 pub(crate) fn verify_alignment_publication(
     source_values: [RetainedStyleValueData; 14],
-    factors: [f64; 3],
-    ordering: [i32; 2],
+    scalar_values: [RetainedStyleValueData; 5],
 ) {
     use libweb_css_parser::css::{
         css_enums::{align_content, align_items, align_self, flex_direction, flex_wrap, justify_content, justify_items, justify_self, keyword, webkit_box_align, webkit_box_orient, webkit_box_pack},
@@ -577,6 +595,8 @@ pub(crate) fn verify_alignment_publication(
     let initial = unsafe { HeldGroup::adopt(group, publish_group_payload(group, AlignmentValues::initial())) };
     assert!(borrow(&initial).values::<AlignmentValues>().column_gap.is_normal());
     assert_eq!(borrow(&initial).values::<AlignmentValues>().flex_direction, flex_direction::ROW);
+    let factors = std::array::from_fn::<_, 3, _>(|i| required_number(scalar_values[i].data()));
+    let ordering = std::array::from_fn::<_, 2, _>(|i| required_integer(scalar_values[3+i].data()));
     let make = |input: [&RetainedStyleValueData; 14], parent: GroupShares<'_>| {
         let [orient, webkit_align, pack, direction, wrap, basis, ac, ai, aself, jc, ji, js, col, row] = input;
         let [grow, shrink, webkit_flex] = factors;
@@ -591,6 +611,25 @@ pub(crate) fn verify_alignment_publication(
     rejected[3] = RetainedStyleValueData::shared_keyword(keyword::HIDDEN);
     assert!(make(rejected, defaults).is_null(), "original builder must reject invalid direction");
     let owned = unsafe { HeldGroup::adopt(group, make(values, defaults)) };
+    use libweb_css_parser::css::property_metadata::property_id as p;
+    let entries: Vec<_> = [
+        p::_WEBKIT_BOX_ORIENT, p::_WEBKIT_BOX_ALIGN, p::_WEBKIT_BOX_PACK,
+        p::FLEX_DIRECTION, p::FLEX_WRAP, p::FLEX_BASIS, p::ALIGN_CONTENT,
+        p::ALIGN_ITEMS, p::ALIGN_SELF, p::JUSTIFY_CONTENT, p::JUSTIFY_ITEMS,
+        p::JUSTIFY_SELF, p::COLUMN_GAP, p::ROW_GAP, p::FLEX_GROW,
+        p::FLEX_SHRINK, p::_WEBKIT_BOX_FLEX, p::ORDER, p::_WEBKIT_BOX_ORDINAL_GROUP,
+    ].into_iter().zip(source_values.iter().chain(scalar_values.iter()).cloned()).collect();
+    let make_native = |source: &crate::css::table_group_builder::LonghandSource<'_>, _: &ColorResolutionInput, _: u8, parent| build_alignment_group(source, parent);
+    let from_table = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, make_native);
+    assert!(borrow(&from_table).equals(borrow(&owned)));
+    let table_shared = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT,
+        GroupShares { parent: Some(borrow(&from_table)), ..defaults }, make_native);
+    assert_eq!(table_shared.as_ptr(), from_table.as_ptr());
+    drop(table_shared);
+    drop(owned);
+    let owned = from_table;
+    drop(entries);
+    println!("r9 actual alignment table builder: canonical flex scalars and alignment ok");
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrow(&owned).group_values().len(), ALIGNMENT_VALUE_COUNT);
     assert!(borrow(&owned).group_values().iter().all(|value| value.optional_data().is_none()));
