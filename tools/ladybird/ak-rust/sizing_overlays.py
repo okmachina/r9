@@ -352,6 +352,8 @@ pub(crate) fn verify_native_custom_property_reads() {
     # animation-derived hints for the static native path.
     interaction_builder = interaction_builder.replace(original_overlay, "    let implicit_will_change: &[u16] = &[];")
     native_builders += interaction_builder
+    native_builders += between(builder, "fn build_surround_group(", "fn build_svg_reset_group(")
+    native_builders += between(builder, "/// The resolved integer of an integer-or-calc slot", "/// Builds the box group's payload from the table slots.")
     native_builders += between(builder, "/// Builds the misc layout group entirely from Rust-owned canonical values.", "/// Builds the misc interaction group entirely from Rust-owned canonical values.")
     native_builders += between(builder, "/// Builds the complete inherited UI payload in Rust.", "/// Resolves a computed length-percentage against the element")
 

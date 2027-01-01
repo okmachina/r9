@@ -1011,3 +1011,12 @@ Misc-layout tests compare earlier field lowering, rule handles, retained
 shape and origin flags; UI tests real parsed scrollbar and color-scheme
 values, dark accent resolution, cursor ownership and parent sharing. These
 are retained computed facts, not an implemented UI widget or layout engine.
+
+The pinned specialized surround and alignment builders also read the canonical
+GroupValues table through their original masks. Native tests compare their
+published payloads against the earlier direct-builder parity fixtures, including
+inset/margin/padding with mixed bases, flex factors, order and alignment gaps.
+Flex scalar inputs remain actual parsed retained values through table construction,
+and the upstream numeric readers perform the conversion. The tests require
+default/parent sharing and preserve the existing layout-equation assertions.
+No new visual output or full formatting context is claimed.

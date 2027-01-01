@@ -955,19 +955,9 @@ pub(crate) fn run_cascade_fixture() {
             b"align-self", b"justify-content", b"justify-items", b"justify-self",
             b"column-gap", b"row-gap",
         ];
-        let number = |property: &[u8]| match value(property).data() {
-            StyleValueData::Number { value } => *value,
-            StyleValueData::Integer { value } => f64::from(*value),
-            _ => panic!("expected computed flex number"),
-        };
-        let integer = |property: &[u8]| match value(property).data() {
-            StyleValueData::Integer { value } => *value,
-            _ => panic!("expected computed order integer"),
-        };
         crate::css::computed_values::verify_alignment_publication(
             properties.map(value),
-            [number(b"flex-grow"), number(b"flex-shrink"), number(b"-webkit-box-flex")],
-            [integer(b"order"), integer(b"-webkit-box-ordinal-group")],
+            [b"flex-grow".as_slice(), b"flex-shrink", b"-webkit-box-flex", b"order", b"-webkit-box-ordinal-group"].map(value),
         );
         println!("r9 actual retained alignment group: flex, baseline, safe overflow and gap ok");
     }
