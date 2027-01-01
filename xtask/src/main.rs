@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 22] = [
+const GUEST_PNG_NAMES: [&str; 23] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1540,6 +1540,7 @@ const GUEST_PNG_NAMES: [&str; 22] = [
     "skia-replay",
     "compositor-frame",
     "compositor-glyph-frame",
+    "compositor-multi-font-frame",
     "font-glyph-raster",
     "fontsrv-client",
     "fontsrv-zero-advance",
@@ -1558,7 +1559,7 @@ const GUEST_PNG_NAMES: [&str; 22] = [
 ];
 
 fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
-    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && *name != "compositor-glyph-frame"))
+    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && !matches!(*name, "compositor-glyph-frame" | "compositor-multi-font-frame")))
 }
 
 fn fetched_capture_name(name: &str) -> bool {
@@ -2257,7 +2258,10 @@ impl SmokeStep {
         {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
-            && ((!self.entropy_smoke && !before(
+            && ((self.entropy_smoke && !before(
+                "r9 compositor multi-font 9P: two scoped IDs, distinct sizes, missing and unused resources rejected, pixels equal ok",
+                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+            )) || (!self.entropy_smoke && !before(
                 "r9 compositor font server: entropy gate rejected before font realization",
                 "r9 compositor font 9P: unseeded resource rejected before font realization",
             )) || !before(
@@ -3975,7 +3979,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 22);
+        assert_eq!(required_guest_png_names(true).count(), 23);
+        assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
+        assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
         assert!(required_guest_png_names(true).any(|name| name == "css-fetched-compositor"));
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-glyph-frame"));

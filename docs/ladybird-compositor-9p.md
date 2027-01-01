@@ -400,7 +400,7 @@ no independent principal/reader grants, supervisor revocation, asynchronous
 worker flush is implemented yet. Its
 configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
 staged display-list and two retained frames. The service renders only the
-already validated rectangle and restricted single-font glyph replay profile. It exposes the
+already validated rectangle and restricted two-font glyph replay profile. It exposes the
 corresponding subset of the relative files above; unsupported operations fail.
 No public #s publication or alternative compositor transport exists.
 
@@ -410,8 +410,8 @@ original pinned LibIPC encoding of exactly one LibCompositing
 runs. The upstream `receive_packed_chunks` validates the complete bytes and
 returns the actual native tape; no raw descriptor attachment or shared memory
 is encoded. The native renderer then produces a checked, packed RGBA frame.
-The trusted font closure has precisely one write-once typeface-<id> and
-font-<id> file per generation. The former carries the actual pinned Fira
+The trusted font closure has one write-once typeface-<id> and at most two write-once
+font-<id> files per generation, sharing that face. The former carries the actual pinned Fira
 WOFF2 bytes (currently only that exact face is accepted); the latter is
 the original pinned LibCompositing FontDescription data codec without
 attachments, referencing that stage-local typeface ID. The compositor
@@ -421,7 +421,7 @@ handles. Font admission checks native secure entropy before realization;
 an unseeded writer receives a remote entropy-required error (the native
 mount currently maps it to a generic mount error) rather than a guessed
 hash seed or a renderer panic. The current profile rejects arbitrary fonts, synthetic/variable
-font settings, sizes other than 12pt (16px), unknown references and unsealed/surplus resources. Other
+font settings, sizes outside 6–24pt (8–32px), unknown references and unsealed/surplus resources. Other
 resources/codecs are outside this fixture profile; system font authority
 and private font service integration remain prerequisites. The presenter
 test uses ordinary mounted reads of the real frame pixels and independently
@@ -462,3 +462,13 @@ shell command and rejects them unseeded. This is the trusted deterministic
 four-element page profile, not general site support, arbitrary fonts, JS,
 or secure reader/writer admission. Private fontsrv and principal authority
 remain tracked requirements.
+
+
+The bounded font closure now admits two font descriptions for the same
+pinned face, with independent stable resource Qids, size and opaque wire
+IDs. A tape must reference every staged font (no unused descriptors) and
+cannot name a missing or foreign resource. A trusted two-size fixture
+creates the larger descriptor first, checks the missing smaller descriptor,
+refuses a third one, rejects a tape with an unused descriptor, and renders
+actual shaped glyphs at 12pt/18pt through the same native Skia/HarfBuzz
+adapter. No general typeface discovery or arbitrary web font admission.

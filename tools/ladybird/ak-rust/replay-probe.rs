@@ -73,7 +73,7 @@ unsafe extern "C" {
     ) -> bool;
 }
 struct CpuPainter<'a> {
-    font: Option<(FontResourceId, &'a FontHandle)>,
+    fonts: &'a [(FontResourceId, &'a FontHandle)],
     ctx: *mut c_void,
     failed: bool,
     depth: usize,
@@ -155,7 +155,7 @@ impl ReplayPainter for CpuPainter<'_> {
         self.reject();
     }
     fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, ()>) {
-        let Some((resource_id, font)) = self.font else {
+        let Some((_, font)) = self.fonts.iter().find(|(id, _)| *id == draw.font_id) else {
             self.reject();
             return;
         };
@@ -163,8 +163,7 @@ impl ReplayPainter for CpuPainter<'_> {
             self.reject();
             return;
         };
-        if draw.font_id != resource_id
-            || draw.scale != 1.0
+        if draw.scale != 1.0
             || draw.horizontal_scale != 1.0
             || draw.stroke_width != 0.0
             || draw.lcd_antialiased
@@ -292,6 +291,13 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
     admit_tape(tape, None)
 }
 fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool {
+    admit_tape_resources(tape, font.as_slice())
+}
+fn admit_tape_resources(tape: &RecordedDisplayList, fonts: &[FontResourceId]) -> bool {
+    // A bounded resource closure; duplicate and missing references must fail.
+    if fonts.len() > 2 || (fonts.len() == 2 && fonts[0] == fonts[1]) {
+        return false;
+    }
     let Ok(runs) = validate_tape(&tape.bytes, tape.command_runs.as_slice().as_bytes()) else {
         return false;
     };
@@ -300,17 +306,20 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
     }
     let mut accepted = true;
     let mut commands = 0u32;
-    let mut glyph_run = false;
+    let mut used = [false; 2];
     for_each_command(&tape.bytes, |header, _, payload| {
         commands += 1;
         if header.command_type == DisplayListCommandType::DrawGlyphRun {
-            glyph_run = true;
             let command = read_command::<DrawGlyphRun>(payload);
             let id = command.font_id;
             let span = command.glyphs;
             let orientation = command.orientation;
-            if font != Some(id)
-                || header.inline_clip_count != 0
+            let Some(index) = fonts.iter().position(|candidate| *candidate == id) else {
+                accepted = false;
+                return;
+            };
+            used[index] = true;
+            if header.inline_clip_count != 0
                 || inline_transform_of(header, payload).is_some()
                 || orientation != GlyphRunOrientation::Horizontal
                 || command.font_smoothing != FontSmoothing::Auto
@@ -352,7 +361,7 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
             accepted = false;
         }
     });
-    accepted && (1..=64).contains(&commands) && (font.is_none() || glyph_run)
+    accepted && (1..=64).contains(&commands) && used[..fonts.len()].iter().all(|&used| used)
 }
 
 unsafe fn render_rect_tape(tape: &RecordedDisplayList, pixels: *mut u32, count: usize) -> bool {
@@ -418,9 +427,20 @@ unsafe fn render_tape_bound(
     font: Option<(FontResourceId, &FontHandle)>,
     size: SurfaceSize,
 ) -> bool {
+    // SAFETY: same exclusive surface and borrowed retained resource.
+    unsafe { render_tape_resources(tape, pixels, count, font.as_slice(), size) }
+}
+unsafe fn render_tape_resources(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    fonts: &[(FontResourceId, &FontHandle)],
+    size: SurfaceSize,
+) -> bool {
     if pixels.is_null()
         || !size.valid(count)
-        || !admit_tape(tape, font.map(|(id, _)| id))
+        || fonts.len() > 2
+        || !admit_tape_resources(tape, &fonts.iter().map(|(id, _)| *id).collect::<Vec<_>>())
     {
         return false;
     }
@@ -433,7 +453,7 @@ unsafe fn render_tape_bound(
         ctx,
         failed: false,
         depth: 0,
-        font,
+        fonts,
     };
     painter.mark(unsafe { r9_cpu_canvas_init(ctx) });
     let rect = IntRect::new(0, 0, size.width, size.height);
@@ -460,7 +480,7 @@ unsafe fn render_tape_bound(
 }
 
 // The compositor's restricted real renderer returns exactly packed
-// RGBA pixels. Only the validated rectangle or single-font glyph profile
+// RGBA pixels. Only the validated rectangle or bounded two-font glyph profile
 // is admitted here, not a general WebContent display list.
 pub(crate) fn render_rect_frame(
     tape: &RecordedDisplayList,
@@ -477,20 +497,32 @@ pub(crate) fn render_bound_frame(
     height: i32,
     font: Option<(FontResourceId, &FontHandle)>,
 ) -> Option<Vec<u32>> {
+    render_resource_frame(tape, width, height, font.as_slice())
+}
+pub(crate) fn render_resource_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+    fonts: &[(FontResourceId, &FontHandle)],
+) -> Option<Vec<u32>> {
     let size = SurfaceSize {
         width,
         height,
         stride: usize::try_from(width).ok()?,
     };
     let count = size.stride.checked_mul(usize::try_from(height).ok()?)?;
-    if !size.valid(count) || !admit_tape(tape, font.map(|(id, _)| id)) {
+    if !size.valid(count)
+        || fonts.len() > 2
+        || !admit_tape_resources(tape, &fonts.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+    {
         return None;
     }
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(count).ok()?;
     pixels.resize(count, 0);
-    // SAFETY: exclusively owned full-stride backing.
-    unsafe { render_tape_bound(tape, pixels.as_mut_ptr(), count, font, size) }.then_some(pixels)
+    // SAFETY: exclusively owned full-stride backing and retained local fonts.
+    unsafe { render_tape_resources(tape, pixels.as_mut_ptr(), count, fonts, size) }
+        .then_some(pixels)
 }
 
 /// # Safety

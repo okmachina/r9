@@ -3,7 +3,7 @@
 // untrusted admission. Event reads support tag-specific cancellation;
 // the serial raster/PNG operations do not yet support worker cancellation or #299 isolation.
 use crate::fontsrv_runner::{StreamService, serve_stream};
-use crate::replay_probe::{render_bound_frame, render_rect_frame};
+use crate::replay_probe::{render_bound_frame, render_rect_frame, render_resource_frame};
 use jetstream_9p::core as p9;
 use jetstream_wireformat::{Data, WireFormat};
 use libcompositing_rust::display_list::{
@@ -25,6 +25,7 @@ use std::{
 const MAXRPC: usize = crate::fontsrv_classic_server::MAXRPC;
 const MAX_EXTENT: u32 = 256;
 const MAX_STAGE: usize = 64 * 1024;
+const MAX_FONTS: usize = 2;
 // Two retained encodings, at most 512 KiB apiece; the restricted 256²
 // extent permits even incompressible RGBA within this output cap.
 const MAX_PNG: usize = 512 * 1024;
@@ -63,6 +64,7 @@ struct Node {
     context: u64,
     generation: u64,
     resource: u64,
+    resource_slot: u8,
 }
 impl Node {
     fn root(kind: Kind) -> Self {
@@ -71,12 +73,14 @@ impl Node {
             context: 0,
             generation: 0,
             resource: 0,
+            resource_slot: 0,
         }
     }
     fn within(self, kind: Kind) -> Self {
         Self {
             kind,
             resource: 0,
+            resource_slot: 0,
             ..self
         }
     }
@@ -86,6 +90,7 @@ impl Node {
             context: id,
             generation: 0,
             resource: 0,
+            resource_slot: 0,
         }
     }
     fn generation(self, id: u64, kind: Kind) -> Self {
@@ -93,13 +98,15 @@ impl Node {
             kind,
             generation: id,
             resource: 0,
+            resource_slot: 0,
             ..self
         }
     }
-    fn resource(self, kind: Kind, id: u64) -> Self {
+    fn resource(self, kind: Kind, id: u64, slot: u8) -> Self {
         Self {
             kind,
             resource: id,
+            resource_slot: slot,
             ..self
         }
     }
@@ -161,7 +168,8 @@ impl Node {
     }
     fn qid(self, version: u32) -> p9::Qid {
         // Context and generation IDs are monotonic and never re-used;
-        // the kind tag distinguishes nodes that share an owner ID.
+        // the kind tag and bounded font slot distinguish nodes that share a generation.
+        // Bit 7 is reserved for the second font slot, never derived from a wire ID.
         let id = if self.generation != 0 {
             self.generation
         } else {
@@ -181,7 +189,7 @@ impl Node {
             } else {
                 version
             },
-            path: (id << 8) | self.kind as u64,
+            path: (id << 8) | ((self.resource_slot as u64) << 7) | self.kind as u64,
         }
     }
 }
@@ -192,7 +200,7 @@ struct Stage {
     opened: bool,
     sealed: bool,
     typeface: Option<Resource>,
-    font: Option<Resource>,
+    fonts: Vec<Resource>,
 }
 struct Resource {
     id: u64,
@@ -200,29 +208,38 @@ struct Resource {
     sealed: bool,
 }
 impl Stage {
-    fn slot(&self, k: Kind) -> Option<&Resource> {
-        match k {
-            Kind::Typeface => self.typeface.as_ref(),
-            Kind::Font => self.font.as_ref(),
+    fn slot(&self, node: Node) -> Option<&Resource> {
+        let resource = match node.kind {
+            Kind::Typeface if node.resource_slot == 0 => self.typeface.as_ref(),
+            Kind::Font => self.fonts.get(node.resource_slot as usize),
             _ => None,
-        }
+        }?;
+        (resource.id == node.resource).then_some(resource)
     }
-    fn slot_mut(&mut self, k: Kind) -> Option<&mut Option<Resource>> {
-        match k {
-            Kind::Typeface => Some(&mut self.typeface),
-            Kind::Font => Some(&mut self.font),
+    fn slot_mut(&mut self, node: Node) -> Option<&mut Resource> {
+        let resource = match node.kind {
+            Kind::Typeface if node.resource_slot == 0 => self.typeface.as_mut(),
+            Kind::Font => self.fonts.get_mut(node.resource_slot as usize),
             _ => None,
-        }
+        }?;
+        (resource.id == node.resource).then_some(resource)
     }
     fn len(&self) -> usize {
         self.data.len()
             + self.typeface.as_ref().map_or(0, |r| r.bytes.len())
-            + self.font.as_ref().map_or(0, |r| r.bytes.len())
+            + self.fonts.iter().map(|r| r.bytes.len()).sum::<usize>()
     }
-    fn bound_font(&self) -> Result<Option<(FontResourceId, FontHandle)>, &'static str> {
-        let (face, desc) = match (&self.typeface, &self.font) {
-            (None, None) => return Ok(None),
-            (Some(face), Some(desc)) if face.sealed && desc.sealed => (face, desc),
+    fn bound_fonts(&self) -> Result<Vec<(FontResourceId, FontHandle)>, &'static str> {
+        let face = match &self.typeface {
+            None if self.fonts.is_empty() => return Ok(Vec::new()),
+            Some(face)
+                if face.sealed
+                    && !self.fonts.is_empty()
+                    && self.fonts.len() <= MAX_FONTS
+                    && self.fonts.iter().all(|r| r.sealed) =>
+            {
+                face
+            }
             _ => return Err("invalid"),
         };
         // Upstream font realization/shaping can initialize secure hash maps.
@@ -239,36 +256,43 @@ impl Stage {
         }
         // Restricted trusted acceptance: only exact pinned WOFF2 data is
         // supported. No arbitrary font admission, host path or shared pointer.
-        if face.bytes != crate::font_unpack_probe::FIRA || desc.bytes.len() > 256 {
-            return Err("invalid");
-        }
-        let mut decoder = Decoder::new(&desc.bytes, []);
-        let description: FontDescription = decoder.decode().map_err(|_| "invalid")?;
-        if decoder.remaining_bytes() != 0
-            || description.id != FontResourceId(desc.id)
-            || description.typeface_id != face.id
-            || !description.point_size.is_finite()
-            || description.point_size != 12.0
-            || description.is_invisible
-            || description.is_bold
-            || description.oblique_angle != 0.0
-            || !description.variations.is_empty()
-            || !description.palette_overrides.is_empty()
-            || description.palette_index != 0
-            || ![
-                description.ascent_override,
-                description.descent_override,
-                description.line_gap_override,
-            ]
-            .iter()
-            .all(|v| v.is_nan())
-        {
+        if face.bytes != crate::font_unpack_probe::FIRA {
             return Err("invalid");
         }
         let data = FontData::unpack(&face.bytes).map_err(|_| "invalid")?;
-        let face = data.typeface(0, None).map_err(|_| "invalid")?;
-        let font = description.font(&face).ok_or("invalid")?;
-        Ok(Some((description.id, font)))
+        let local_face = data.typeface(0, None).map_err(|_| "invalid")?;
+        let mut fonts = Vec::new();
+        for desc in &self.fonts {
+            if desc.bytes.len() > 256 {
+                return Err("invalid");
+            }
+            let mut decoder = Decoder::new(&desc.bytes, []);
+            let description: FontDescription = decoder.decode().map_err(|_| "invalid")?;
+            if decoder.remaining_bytes() != 0
+                || description.id != FontResourceId(desc.id)
+                || description.typeface_id != face.id
+                || !description.point_size.is_finite()
+                || !(6.0..=24.0).contains(&description.point_size)
+                || description.is_invisible
+                || description.is_bold
+                || description.oblique_angle != 0.0
+                || !description.variations.is_empty()
+                || !description.palette_overrides.is_empty()
+                || description.palette_index != 0
+                || ![
+                    description.ascent_override,
+                    description.descent_override,
+                    description.line_gap_override,
+                ]
+                .iter()
+                .all(|v| v.is_nan())
+            {
+                return Err("invalid");
+            }
+            let font = description.font(&local_face).ok_or("invalid")?;
+            fonts.push((description.id, font));
+        }
+        Ok(fonts)
     }
 }
 struct Frame {
@@ -488,9 +512,10 @@ impl Server {
         }
         match n.kind {
             Stage | Display | Resources => ctx.stage.as_ref().is_some_and(|s| s.id == n.generation),
-            Typeface | Font => ctx.stage.as_ref().is_some_and(|s| {
-                s.id == n.generation && s.slot(n.kind).is_some_and(|r| r.id == n.resource)
-            }),
+            Typeface | Font => ctx
+                .stage
+                .as_ref()
+                .is_some_and(|s| s.id == n.generation && s.slot(n).is_some()),
             Frame | FrameInfo | Pixels | Png => ctx.frames.iter().any(|f| f.id == n.generation),
             _ => true,
         }
@@ -526,10 +551,17 @@ impl Server {
             Stage => [Display, Resources].map(|k| n.within(k)).to_vec(),
             Resources => {
                 let s = self.context.as_ref().unwrap().stage.as_ref().unwrap();
-                [Typeface, Font]
-                    .into_iter()
-                    .filter_map(|k| s.slot(k).map(|r| n.resource(k, r.id)))
-                    .collect()
+                let mut children = Vec::new();
+                if let Some(r) = &s.typeface {
+                    children.push(n.resource(Typeface, r.id, 0));
+                }
+                children.extend(
+                    s.fonts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| n.resource(Font, r.id, i as u8)),
+                );
+                children
             }
             Frames => self
                 .context
@@ -574,7 +606,7 @@ impl Server {
                 .context
                 .as_ref()
                 .and_then(|c| c.stage.as_ref())
-                .and_then(|s| s.slot(n.kind))
+                .and_then(|s| s.slot(n))
                 .map_or(0, |r| r.bytes.len()),
             Kind::Display => self
                 .context
@@ -700,7 +732,7 @@ impl Server {
                     opened: false,
                     sealed: false,
                     typeface: None,
-                    font: None,
+                    fonts: Vec::new(),
                 });
             }
             ["abandon", id] => {
@@ -718,7 +750,7 @@ impl Server {
                 }
                 let seq = c.seq.checked_add(1).ok_or("too-large")?;
                 let tape = decode_tape(&s.data).ok_or("invalid")?;
-                let font = s.bound_font()?;
+                let fonts = s.bound_fonts()?;
                 if c.frames.len() == 2 {
                     if Arc::strong_count(&c.frames[0].pixels) > 1 {
                         return Err("busy");
@@ -726,11 +758,11 @@ impl Server {
                     c.frames.remove(0);
                 }
                 let (w, h) = s.extent;
-                let pixels = match &font {
-                    Some((id, font)) => {
-                        render_bound_frame(&tape, w as i32, h as i32, Some((*id, font)))
-                    }
-                    None => render_rect_frame(&tape, w as i32, h as i32),
+                let refs: Vec<_> = fonts.iter().map(|(id, font)| (*id, font)).collect();
+                let pixels = if refs.is_empty() {
+                    render_rect_frame(&tape, w as i32, h as i32)
+                } else {
+                    render_resource_frame(&tape, w as i32, h as i32, &refs)
                 }
                 .ok_or("invalid")?;
                 c.frames.push(Frame {
@@ -1093,16 +1125,26 @@ impl StreamService for Server {
                     return err("invalid");
                 }
                 let s = self.context.as_mut().unwrap().stage.as_mut().unwrap();
-                let slot = s.slot_mut(kind).unwrap();
-                if slot.is_some() {
-                    return err("busy");
-                }
-                *slot = Some(Resource {
+                let resource = Resource {
                     id: number,
                     bytes: Vec::new(),
                     sealed: false,
-                });
-                let node = n.resource(kind, number);
+                };
+                let slot = match kind {
+                    Kind::Typeface if s.typeface.is_none() => {
+                        s.typeface = Some(resource);
+                        0
+                    }
+                    Kind::Font
+                        if s.fonts.len() < MAX_FONTS && !s.fonts.iter().any(|r| r.id == number) =>
+                    {
+                        let slot = s.fonts.len() as u8;
+                        s.fonts.push(resource);
+                        slot
+                    }
+                    _ => return err("busy"),
+                };
+                let node = n.resource(kind, number, slot);
                 self.version = self.version.wrapping_add(1);
                 let qid = self.qid(node);
                 self.fids[i].node = node;
@@ -1194,7 +1236,7 @@ impl StreamService for Server {
                     Kind::Typeface | Kind::Font => {
                         let s = self.context.as_mut().unwrap().stage.as_mut().unwrap();
                         let total = s.len();
-                        let resource = s.slot_mut(n.kind).unwrap().as_mut().unwrap();
+                        let resource = s.slot_mut(n).unwrap();
                         let cap = if n.kind == Kind::Typeface {
                             crate::font_unpack_probe::FIRA.len()
                         } else {
@@ -1256,7 +1298,7 @@ impl StreamService for Server {
                     && self.valid(f.node)
                 {
                     let s = self.context.as_mut().unwrap().stage.as_mut().unwrap();
-                    s.slot_mut(f.node.kind).unwrap().as_mut().unwrap().sealed = true;
+                    s.slot_mut(f.node).unwrap().sealed = true;
                     self.version = self.version.wrapping_add(1);
                 }
                 R::Clunk
@@ -1989,7 +2031,221 @@ fn unseeded_font_fixture(
     );
     Some(())
 }
-fn client_fixture() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+fn multi_font_tape(fonts: &[(FontResourceId, &FontHandle)]) -> RecordedDisplayList {
+    use crate::layout::glyph_payload::CommandPayloadBuilder;
+    use libcompositing_rust::display_list::commands::{
+        DisplayListGlyph, DrawGlyphRun, FontSmoothing,
+    };
+    use libgfx_rust::{
+        FloatPoint, GlyphRunOrientation,
+        text_layout::{ShapingLanguage, TextType, shape_text},
+    };
+    let mut builder = DisplayListBuilder::new();
+    builder.append(
+        &FillRect {
+            rect: IntRect::new(0, 0, 127, 61),
+            color: Color::from_rgb(255, 255, 255),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            background_color_animation_effect: EffectNodeIndex::NONE,
+        },
+        &[],
+        ContextRef::default(),
+    );
+    for ((id, font), baseline) in fonts.iter().zip([18, 46]) {
+        let text: Vec<u16> = "r9r9".encode_utf16().collect();
+        let shaped = shape_text(
+            font,
+            &text,
+            TextType::Ltr,
+            0.0,
+            0.0,
+            0.0,
+            ShapingLanguage::default(),
+        );
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs = payload.append_objects(
+            shaped
+                .glyphs()
+                .placed()
+                .filter(|g| g.glyph.should_paint())
+                .map(|g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                }),
+        );
+        let rect = IntRect::new(8, (baseline - 24).max(0), shaped.width().ceil() as i32, 32);
+        builder.append(
+            &DrawGlyphRun {
+                font_id: *id,
+                stroke_width: 0.0,
+                glyphs,
+                rect,
+                glyph_bounding_rect: rect,
+                translation: FloatPoint {
+                    x: 8.0,
+                    y: baseline as f32,
+                },
+                scale: 1.0,
+                horizontal_scale: 1.0,
+                color: Color::from_rgb(33, 51, 68),
+                orientation: GlyphRunOrientation::Horizontal,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    builder.finish()
+}
+fn multi_font_resource_fixture(
+    root: &str,
+    ctl: impl Fn(&str) -> bool,
+    current: impl Fn() -> Option<u64>,
+) -> Option<Vec<u8>> {
+    use libgfx_rust::font::FfiFontRequest;
+    let check = |ok: bool, label: &str| {
+        if !ok {
+            r9_native::fprint(
+                2,
+                format_args!("compositor multi-font fixture: failed {label}\n"),
+            );
+        }
+        ok.then_some(())
+    };
+    let data = FontData::unpack(crate::font_unpack_probe::FIRA).ok()?;
+    let face = data.typeface(0, None).ok()?;
+    let small = face.font_for(&FfiFontRequest::at_size(12.0));
+    let large = face.font_for(&FfiFontRequest::at_size(18.0));
+    let ids = [FontResourceId(17777), FontResourceId(18888)];
+    let typeface_id = 27777;
+    let fonts = [(ids[0], &small), (ids[1], &large)];
+    check(
+        small.facts().pixel_size == 16.0 && large.facts().pixel_size == 24.0,
+        "native distinct sizes",
+    )?;
+    let tape = multi_font_tape(&fonts);
+    let expected = render_resource_frame(&tape, 127, 61, &fonts);
+    check(expected.is_some(), "local multi-font replay")?;
+    let expected = expected?;
+    let ink = |lo: usize, hi: usize| {
+        expected[lo * 127..hi * 127]
+            .iter()
+            .filter(|p| **p != u32::MAX)
+            .count()
+    };
+    let small_ink = ink(0, 24);
+    let large_ink = ink(24, 61);
+    r9_native::fprint(
+        2,
+        format_args!(
+            "compositor multi-font native coverage: small {small_ink}, large {large_ink}\n"
+        ),
+    );
+    check(
+        small_ink > 30 && large_ink > small_ink,
+        "both sizes rendered with larger second line",
+    )?;
+    let stage = |tape: &RecordedDisplayList, missing_first: bool| -> Option<u64> {
+        check(ctl("begin\n"), "begin multi-font generation")?;
+        let generation = current()?;
+        let base = format!("{root}/staging/{generation}");
+        let display = Fd::open(&format!("{base}/display-list"), r9_native::OWRITE)?;
+        write_all(&display, &packed_tape(tape))?;
+        drop(display);
+        let face = Fd::create(
+            &format!("{base}/resources/typeface-{typeface_id}"),
+            r9_native::OWRITE,
+            0o200,
+        )?;
+        write_all(&face, crate::font_unpack_probe::FIRA)?;
+        drop(face);
+        // Reverse creation order deliberately; tape binding must use IDs,
+        // not the order of descriptors, and Qids must be distinct/stable.
+        let mut paths = Vec::new();
+        for (id, font) in fonts.iter().rev() {
+            let mut desc = FontDescription::of(font);
+            desc.id = *id;
+            desc.typeface_id = typeface_id;
+            let mut encoder = Encoder::new();
+            encoder.encode(&desc).ok()?;
+            let (bytes, attachments) = encoder.finish();
+            check(attachments.is_empty(), "data-only font description")?;
+            let path = format!("{base}/resources/font-{}", id.0);
+            let fd = Fd::create(&path, r9_native::OWRITE, 0o200)?;
+            write_all(&fd, &bytes)?;
+            drop(fd);
+            paths.push(path);
+            if paths.len() == 1 && missing_first {
+                check(
+                    !ctl(&format!("commit {generation}\n")),
+                    "missing earlier tape font rejected",
+                )?;
+            }
+        }
+        let a = file_stat(&paths[0])?;
+        let b = file_stat(&paths[1])?;
+        check(
+            a.qid.path != b.qid.path && file_stat(&paths[0])?.qid.path == a.qid.path,
+            "two distinct stable font Qids",
+        )?;
+        check(
+            Fd::create(
+                &format!("{base}/resources/font-19999"),
+                r9_native::OWRITE,
+                0o200,
+            )
+            .is_none(),
+            "third font rejected",
+        )?;
+        Some(generation)
+    };
+    let unreferenced = multi_font_tape(&fonts[..1]);
+    let bad = stage(&unreferenced, false)?;
+    check(
+        !ctl(&format!("commit {bad}\n")),
+        "unreferenced font rejected",
+    )?;
+    check(
+        ctl(&format!("abandon {bad}\n")),
+        "discard unreferenced resource closure",
+    )?;
+    let good = stage(&tape, true)?;
+    check(ctl(&format!("commit {good}\n")), "commit two-font tape")?;
+    let pixels = read_file(&format!("{root}/frames/{good}/pixels"))?;
+    check(
+        pixels == expected.as_slice().as_bytes(),
+        "two detached font sizes match actual local pixels",
+    )?;
+    let png = read_file(&format!("{root}/frames/{good}/png"))?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&png))
+        .read_info()
+        .ok()?;
+    check(
+        (
+            decoder.info().width,
+            decoder.info().height,
+            decoder.info().color_type,
+        ) == (127, 61, png::ColorType::Rgba),
+        "multi-font PNG extent",
+    )?;
+    let mut decoded = vec![0; 127 * 61 * 4];
+    check(
+        decoder.next_frame(&mut decoded).ok()?.buffer_size() == decoded.len(),
+        "multi-font PNG decode",
+    )?;
+    decoder.finish().ok()?;
+    check(decoded == pixels, "multi-font PNG equals pixels")?;
+    println!(
+        "r9 compositor multi-font 9P: two scoped IDs, distinct sizes, missing and unused resources rejected, pixels equal ok"
+    );
+    Some(png)
+}
+struct FontFrames {
+    single: Vec<u8>,
+    multi: Vec<u8>,
+}
+
+fn client_fixture() -> Option<(Vec<u8>, Option<FontFrames>)> {
     let check = |ok: bool, label: &str| {
         if !ok {
             r9_native::fprint(2, format_args!("compositor fixture: failed {label}\n"));
@@ -2208,7 +2464,10 @@ fn client_fixture() -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     )?;
     let mut entropy = [0u8; 16];
     let glyph_png = if r9_native::secure_random(&mut entropy) {
-        Some(glyph_resource_fixture(&root, ctl, current)?)
+        Some(FontFrames {
+            single: glyph_resource_fixture(&root, ctl, current)?,
+            multi: multi_font_resource_fixture(&root, ctl, current)?,
+        })
     } else {
         unseeded_font_fixture(&root, ctl, current)?;
         None
@@ -2323,8 +2582,13 @@ extern "C" fn r9_compositor_probe() -> bool {
     // Publish the exact encoded PNG retrieved through the mounted 9P file,
     // independently decoded and compared against the native pixel readback.
     use std::fmt::Write;
-    for (name, png) in std::iter::once(("compositor-frame", png))
-        .chain(glyph_png.map(|png| ("compositor-glyph-frame", png)))
+    for (name, png) in
+        std::iter::once(("compositor-frame", png)).chain(glyph_png.into_iter().flat_map(|frames| {
+            [
+                ("compositor-glyph-frame", frames.single),
+                ("compositor-multi-font-frame", frames.multi),
+            ]
+        }))
     {
         let mut hex = String::with_capacity(png.len() * 2);
         for byte in png {
