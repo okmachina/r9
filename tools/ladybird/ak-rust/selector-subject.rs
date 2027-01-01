@@ -453,6 +453,7 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
             .chain([
                 b"color".as_slice(),
                 b"width",
+                b"height",
                 b"display",
                 b"background-color",
                 b"padding-top",
@@ -500,9 +501,13 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
 }
 
 // This is only the trusted CI route. It is not an untrusted WebContent API.
-pub(crate) fn run_fetched_document_fixture(html: &str, multi: bool) {
+pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
     let document = parse_document(html);
-    crate::css::computed_values::verify_fetched_document(&document, multi);
+    match mode {
+        0 | 1 => crate::css::computed_values::verify_fetched_document(&document, mode == 1),
+        2 => crate::css::computed_values::verify_fetched_boxes(&document),
+        _ => panic!("unsupported trusted document fixture"),
+    }
 }
 
 pub(crate) fn run_cascade_fixture() {

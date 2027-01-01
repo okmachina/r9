@@ -2687,17 +2687,29 @@ extern "C" fn r9_compositor_probe() -> bool {
 
 // Wire IDs are selected by this trusted writer for the stage, not by the
 // compositor's local font allocator; the tape already refers to font_id.
+pub(crate) enum FetchedFrame {
+    Text,
+    Multi,
+    Boxes,
+}
+
 pub(crate) fn render_fetched_compositor(
     tape: &RecordedDisplayList,
     fonts: &[(FontResourceId, &FontHandle)],
     reference: &[u32],
-    multi: bool,
+    frame: FetchedFrame,
 ) -> Option<()> {
+    let (w, h, font_count, name) = match frame {
+        FetchedFrame::Text => (127, 61, 1, "css-fetched-compositor"),
+        FetchedFrame::Multi => (127, 61, 2, "css-fetched-multi-compositor"),
+        FetchedFrame::Boxes => (207, 85, 0, "css-fetched-boxes-compositor"),
+    };
+    let multi = matches!(frame, FetchedFrame::Multi);
     let before = read_file("/proc/tabs/1/html")?;
     if before.is_empty()
         || before.len() > 4096
-        || reference.len() != 127 * 61
-        || fonts.len() != if multi { 2 } else { 1 }
+        || reference.len() != (w * h) as usize
+        || fonts.len() != font_count
     {
         return None;
     }
@@ -2727,7 +2739,7 @@ pub(crate) fn render_fetched_compositor(
             })
         };
         check(
-            ctl("resize 127 61\n") && ctl("begin\n"),
+            ctl(&format!("resize {w} {h}\n")) && ctl("begin\n"),
             "begin document frame",
         )?;
         let generation = read_file(&format!("{root}/staging/current"))?;
@@ -2740,38 +2752,40 @@ pub(crate) fn render_fetched_compositor(
         let display = Fd::open(&format!("{base}/display-list"), r9_native::OWRITE)?;
         write_all(&display, &packed_tape(tape))?;
         drop(display);
-        check(
-            !ctl(&format!("commit {generation}\n")),
-            "document with missing resources rejected",
-        )?;
-        let typeface_id = 27777;
-        let face = Fd::create(
-            &format!("{base}/resources/typeface-{typeface_id}"),
-            r9_native::OWRITE,
-            0o200,
-        )?;
-        write_all(&face, crate::font_unpack_probe::FIRA)?;
-        drop(face);
-        for (index, &(font_id, font)) in fonts.iter().enumerate() {
-            let mut description = FontDescription::of(font);
-            description.id = font_id;
-            description.typeface_id = typeface_id;
-            let mut encoder = Encoder::new();
-            encoder.encode(&description).ok()?;
-            let (bytes, attachments) = encoder.finish();
-            check(attachments.is_empty(), "no font descriptor attachments")?;
-            let descriptor = Fd::create(
-                &format!("{base}/resources/font-{}", font_id.0),
+        if !fonts.is_empty() {
+            check(
+                !ctl(&format!("commit {generation}\n")),
+                "document with missing resources rejected",
+            )?;
+            let typeface_id = 27777;
+            let face = Fd::create(
+                &format!("{base}/resources/typeface-{typeface_id}"),
                 r9_native::OWRITE,
                 0o200,
             )?;
-            write_all(&descriptor, &bytes)?;
-            drop(descriptor);
-            if multi && index == 0 {
-                check(
-                    !ctl(&format!("commit {generation}\n")),
-                    "document missing second font rejected",
+            write_all(&face, crate::font_unpack_probe::FIRA)?;
+            drop(face);
+            for (index, &(font_id, font)) in fonts.iter().enumerate() {
+                let mut description = FontDescription::of(font);
+                description.id = font_id;
+                description.typeface_id = typeface_id;
+                let mut encoder = Encoder::new();
+                encoder.encode(&description).ok()?;
+                let (bytes, attachments) = encoder.finish();
+                check(attachments.is_empty(), "no font descriptor attachments")?;
+                let descriptor = Fd::create(
+                    &format!("{base}/resources/font-{}", font_id.0),
+                    r9_native::OWRITE,
+                    0o200,
                 )?;
+                write_all(&descriptor, &bytes)?;
+                drop(descriptor);
+                if multi && index == 0 {
+                    check(
+                        !ctl(&format!("commit {generation}\n")),
+                        "document missing second font rejected",
+                    )?;
+                }
             }
         }
         check(
@@ -2793,10 +2807,10 @@ pub(crate) fn render_fetched_compositor(
                 decoder.info().height,
                 decoder.info().color_type,
                 decoder.info().bit_depth,
-            ) == (127, 61, png::ColorType::Rgba, png::BitDepth::Eight),
+            ) == (w, h, png::ColorType::Rgba, png::BitDepth::Eight),
             "document PNG extent and format",
         )?;
-        let mut decoded = vec![0; 127 * 61 * 4];
+        let mut decoded = vec![0; (w * h * 4) as usize];
         check(
             decoder.next_frame(&mut decoded).ok()?.buffer_size() == decoded.len(),
             "document PNG decoded",
@@ -2823,13 +2837,12 @@ pub(crate) fn render_fetched_compositor(
     for byte in png {
         write!(&mut hex, "{byte:02x}").unwrap();
     }
-    let name = if multi {
-        "css-fetched-multi-compositor"
-    } else {
-        "css-fetched-compositor"
-    };
     println!("r9 guest-png {name} {hex}");
-    if multi {
+    if matches!(frame, FetchedFrame::Boxes) {
+        println!(
+            "r9 fetched boxes compositor: no font resources, actual variable extent and detached pixels equal ok"
+        );
+    } else if multi {
         println!(
             "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok"
         );

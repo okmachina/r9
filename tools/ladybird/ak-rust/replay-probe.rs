@@ -724,13 +724,25 @@ pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
 
 // Encode the verified surface with the pinned PNG encoder, decode it back,
 // check every pixel again, and emit the capture for the host smoke lane.
-pub(crate) fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
+pub(crate) fn emit_guest_png(
+    name: &str,
+    pixels: &[u32],
+    expected: impl Fn(usize, usize) -> [u8; 4],
+) {
+    emit_guest_png_sized(name, pixels, SurfaceSize::FIXTURE, expected);
+}
+
+fn emit_guest_png_sized(
+    name: &str,
+    pixels: &[u32],
+    size: SurfaceSize,
+    expected: impl Fn(usize, usize) -> [u8; 4],
+) {
     use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
     use std::io::Cursor;
-    const W: usize = 127;
-    const H: usize = 61;
-    const STRIDE: usize = 131;
-    assert_eq!(pixels.len(), STRIDE * H);
+    assert!(size.valid(pixels.len()));
+    let (w, h, stride) = (size.width as usize, size.height as usize, size.stride);
+    assert_eq!(pixels.len(), stride * h);
     unsafe extern "C" fn append(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
         // SAFETY: synchronous encoder callback lends live bytes; ctx is our vector.
         let bytes = unsafe { ak::slice_from_raw_parts(data, len) };
@@ -754,9 +766,9 @@ pub(crate) fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize
     assert!(unsafe {
         png_rust_encode(
             pixels.as_ptr().cast(),
-            W as u32,
-            H as u32,
-            STRIDE * 4,
+            w as u32,
+            h as u32,
+            stride * 4,
             false,
             &raw const options,
             (&raw mut bytes).cast(),
@@ -772,14 +784,19 @@ pub(crate) fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize
             reader.info().color_type,
             reader.info().bit_depth
         ),
-        (W as u32, H as u32, png::ColorType::Rgba, png::BitDepth::Eight)
+        (
+            w as u32,
+            h as u32,
+            png::ColorType::Rgba,
+            png::BitDepth::Eight
+        )
     );
-    let mut decoded = vec![0; W * H * 4];
+    let mut decoded = vec![0; w * h * 4];
     let frame = reader.next_frame(&mut decoded).unwrap();
     assert_eq!(frame.buffer_size(), decoded.len());
     reader.finish().unwrap();
     for (index, pixel) in decoded.as_chunks::<4>().0.iter().enumerate() {
-        assert_eq!(*pixel, expected(index % W, index / W));
+        assert_eq!(*pixel, expected(index % w, index / w));
     }
     use std::fmt::Write;
     let mut hex = String::with_capacity(bytes.len() * 2);
@@ -1490,11 +1507,71 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 &tape,
                 &fonts,
                 &packed,
-                scene.multi(),
+                if scene.multi() {
+                    crate::compositor_probe::FetchedFrame::Multi
+                } else {
+                    crate::compositor_probe::FetchedFrame::Text
+                },
             )
             .expect("actual fetched document through native compositor");
         }
     }
+}
+
+pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox]) {
+    let size = SurfaceSize {
+        width: 207,
+        height: 85,
+        stride: 207,
+    };
+    let mut builder = DisplayListBuilder::new();
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(
+            IntRect::new(0, 0, size.width, size.height),
+            Color::from_rgb(255, 255, 255),
+        ),
+        &[],
+        ContextRef::default(),
+    );
+    for b in boxes {
+        assert!(b.text.is_empty());
+        let [a, r, g, blue] = b.background.to_be_bytes();
+        builder.append(
+            &fill(b.rect, Color::from_rgba(r, g, blue, a)),
+            &[],
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    let reference =
+        render_rect_frame(&tape, size.width, size.height).expect("actual native CSS box replay");
+    let expected = |x, y| match (x, y) {
+        (4..=103, 4..=23) => [0, 128, 64, 255],
+        (4..=163, 49..=68) => [255, 30, 40, 255],
+        (_, 0..=72) => [224, 232, 240, 255],
+        _ => [255; 4],
+    };
+    for (i, p) in reference.iter().enumerate() {
+        assert_eq!(
+            p.to_le_bytes(),
+            expected(i % 207, i / 207),
+            "actual definite block pixels"
+        );
+    }
+    emit_guest_png_sized("css-fetched-boxes-document", &reference, size, expected);
+    crate::compositor_probe::render_fetched_compositor(
+        &tape,
+        &[],
+        &reference,
+        crate::compositor_probe::FetchedFrame::Boxes,
+    )
+    .expect("actual variable sized no-font detached frame");
 }
 
 pub(crate) fn paint_wrapped_text_flow(

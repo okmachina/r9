@@ -493,3 +493,12 @@ framing, outside the 64-command admission profile) with two unleased frames
 retained; both original pixels, directory and Qid versions, event sequence,
 latest pointer and active stage must survive the failed commit. A subsequent
 valid replacement alone may evict the oldest frame.
+
+A third trusted fetched scene is textless: the parsed root has an auto
+width and 4px padding; three child blocks have actual absolute heights,
+one auto width and a transparent background. The shared normal-flow
+adapter consumes retained native sizing cells and an explicit 207×85
+viewport. No font resources are realized or sent for this tape. The
+separate native compositor commits and exports the actual variable-size
+frame, independently decoded and compared to all local pixel regions.
+This does not add arbitrary document admission or default UA styling.
