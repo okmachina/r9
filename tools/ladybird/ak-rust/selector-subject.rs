@@ -827,21 +827,50 @@ pub(crate) fn run_cascade_fixture() {
 
     // One computed table combines winners from a real element, rather than
     // building independent payloads in the per-group parity fixtures.
+    let nonfont_css = "#main {color:#123456; background-color:#abcdef; display:block; width:80px; column-width:42px; border-top-color:currentColor; border-top-style:solid; border-top-width:.25px; border-right-width:thick; border-bottom-width:3.75px; border-left-width:1mm; outline-width:thin; column-rule-width:thick; row-rule-width:medium; corner-top-left-shape:squircle; corner-top-right-shape:round; corner-bottom-left-shape:scoop; corner-bottom-right-shape:notch}";
+    let nonfont_properties: [&[u8]; 18] = [
+        b"color",
+        b"background-color",
+        b"display",
+        b"width",
+        b"column-width",
+        b"border-top-color",
+        b"border-top-style",
+        b"border-top-width",
+        b"border-right-width",
+        b"border-bottom-width",
+        b"border-left-width",
+        b"outline-width",
+        b"column-rule-width",
+        b"row-rule-width",
+        b"corner-top-left-shape",
+        b"corner-top-right-shape",
+        b"corner-bottom-left-shape",
+        b"corner-bottom-right-shape",
+    ];
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
-        let css = "#main {color:#123456; background-color:#abcdef; display:block; width:80px; column-width:42px; border-top-color:currentColor; border-top-style:solid; border-top-width:.25px; border-right-width:thick; border-bottom-width:3.75px; border-left-width:1mm; outline-width:thin; column-rule-width:thick; row-rule-width:medium; corner-top-left-shape:squircle; corner-top-right-shape:round; corner-bottom-left-shape:scoop; corner-bottom-right-shape:notch}";
-        let properties: [&[u8]; 18] = [b"color", b"background-color", b"display", b"width", b"column-width", b"border-top-color", b"border-top-style", b"border-top-width", b"border-right-width", b"border-bottom-width", b"border-left-width", b"outline-width", b"column-rule-width", b"row-rule-width", b"corner-top-left-shape", b"corner-top-right-shape", b"corner-bottom-left-shape", b"corner-bottom-right-shape"];
-        crate::css::computed_values::verify_native_nonfont_assembly(properties.into_iter().map(|name| {
-            let id = property_id_from_name(name).unwrap();
-            (id, RetainedStyleValueData::from_arc(winner("main", &[(css, Author, 0)], id).unwrap()))
-        }).collect());
+        crate::css::computed_values::verify_native_nonfont_assembly(
+            nonfont_properties
+                .into_iter()
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            winner("main", &[(nonfont_css, Author, 0)], id).unwrap(),
+                        ),
+                    )
+                })
+                .collect(),
+        );
     }
 
     // Bind real, same-process font resources to the original font group.
     // Neither a browser font service nor an interprocess pointer path.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
-        let css = "#main, #other {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #other {line-height:28px}";
+        let font_css = "#main, #other {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #other {line-height:28px}";
         let properties: [&[u8]; 9] = [
             b"font-family",
             b"font-size",
@@ -861,13 +890,29 @@ pub(crate) fn run_cascade_fixture() {
                     (
                         id,
                         RetainedStyleValueData::from_arc(
-                            winner(element, &[(css, Author, 0)], id).unwrap(),
+                            winner(element, &[(font_css, Author, 0)], id).unwrap(),
                         ),
                     )
                 })
                 .collect()
         };
-        crate::css::computed_values::verify_native_font_group(entries("main"), entries("other"));
+        let all_css = [(nonfont_css, Author, 0), (font_css, Author, 1)];
+        let full = nonfont_properties
+            .into_iter()
+            .chain(properties)
+            .map(|name| {
+                let id = property_id_from_name(name).unwrap();
+                (
+                    id,
+                    RetainedStyleValueData::from_arc(winner("main", &all_css, id).unwrap()),
+                )
+            })
+            .collect();
+        crate::css::computed_values::verify_native_font_group(
+            entries("main"),
+            entries("other"),
+            full,
+        );
     }
 
     // Original typed BoxValues with the actual display/column-width cascade.

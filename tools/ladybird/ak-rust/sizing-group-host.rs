@@ -4036,10 +4036,22 @@ fn normalize_native_scalar(
     }
 }
 
-// Initial native assembly of the non-font groups, using one canonical table.
-// The font group must remain explicitly unbound until real platform resources
-// can be supplied; the result is not eligible for rendering.
+// Preserve the unbound non-font fixture: no renderer may use it.
 pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleValueData)>) {
+    // SAFETY: no borrowed font resources are supplied.
+    let _ = unsafe { assemble_native_fixture(&entries, None) };
+    println!(
+        "r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok"
+    );
+}
+
+// One canonical table, optionally binding the real same-process font.
+// SAFETY: when supplied, the two borrowed font pointers must identify live
+// local objects owned by the caller until the builder retains the list.
+unsafe fn assemble_native_fixture(
+    entries: &[(u16, RetainedStyleValueData)],
+    font: Option<&FfiFontGroupBuildInputs>,
+) -> StyleGroups {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::{LonghandSource, assembly_color_inputs_from_source};
     use libweb_css_parser::css::{
@@ -4049,7 +4061,7 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
         property_metadata::{
             FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_id as p,
         },
-        style_compute::FfiLengthResolutionContext,
+        style_compute::{FfiFontMetrics, FfiLengthResolutionContext},
     };
     let defaults = DefaultGroups::default();
     with_default_seed(&defaults, |seed| {
@@ -4080,7 +4092,22 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
             values: &values,
             reads: None,
         };
-        let length = FfiLengthResolutionContext::default();
+        let mut length = FfiLengthResolutionContext::default();
+        if let Some(font) = font {
+            length.font_metrics = FfiFontMetrics::new(
+                font.font_size,
+                [
+                    font.font_x_height,
+                    font.font_cap_height,
+                    font.font_zero_advance,
+                ],
+                CssPixels::from_raw(font.line_height_used_raw).to_double(),
+            )
+            .with_ideographic_advance(
+                font.font_has_ideographic_advance
+                    .then_some(font.font_ideographic_advance),
+            );
+        }
         let (scheme, color) = assembly_color_inputs_from_source(&source, &length);
         assert_eq!(color, 0xff123456);
         for (property, expected) in [
@@ -4122,18 +4149,32 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
         println!("r9 actual scalar style computation: snapped widths and normalized corners ok");
         let held: Vec<_> = (0..group_index::COUNT)
             .map(|group| {
-                if group == group_index::FONT {
+                if group == group_index::FONT && font.is_none() {
                     return defaults.groups().group(StyleGroupIndex::new(group)).held();
                 }
                 let shares = GroupShares {
                     parent: None,
                     default: defaults.groups().group(StyleGroupIndex::new(group)),
                 };
-                let pointer =
-                    rebuild_group_from_source(&source, group, shares, color, scheme, Some(&length))
-                        .unwrap_or_else(|| {
-                            panic!("canonical native nonfont group {group} declined")
-                        });
+                let build = |source: &LonghandSource<'_>| {
+                    if group == group_index::FONT {
+                        // SAFETY: the caller keeps the real local font and list
+                        // live; shares borrows the matching live default.
+                        unsafe { build_font_group(source, font.unwrap(), shares) }
+                    } else {
+                        rebuild_group_from_source(
+                            source,
+                            group,
+                            shares,
+                            color,
+                            scheme,
+                            Some(&length),
+                        )
+                        .unwrap_or_else(|| panic!("canonical native group {group} declined"))
+                    }
+                };
+                let pointer = build(&source);
+                assert!(!pointer.is_null());
                 // SAFETY: original dispatcher returned one live group reference.
                 let held = unsafe { HeldGroup::adopt(group, pointer) };
                 // Rebuild the same values through the upstream group's actual
@@ -4142,9 +4183,8 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
                     values: &values,
                     reads: Some(GroupValueLayout::get().reads_of(group)),
                 };
-                let rebuilt =
-                    rebuild_group_from_source(&masked, group, shares, color, scheme, Some(&length))
-                        .unwrap_or_else(|| panic!("masked native nonfont group {group} declined"));
+                let rebuilt = build(&masked);
+                assert!(!rebuilt.is_null());
                 // SAFETY: both group references are live and match their registered group.
                 let rebuilt = unsafe { HeldGroup::adopt(group, rebuilt) };
                 assert!(
@@ -4160,16 +4200,34 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
             let _ = held.into_retained();
         }
         // SAFETY: each payload owns exactly one reference and the seeds remain live.
-        unsafe { values.put_into(&mut payloads, 1 << group_index::FONT) };
+        let holding = if font.is_none() {
+            1 << group_index::FONT
+        } else {
+            0
+        };
+        unsafe { values.put_into(&mut payloads, holding) };
         // SAFETY: all pointers retain one live group, transferred into the style.
         let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) };
-        assert!(
-            assembled
-                .group(StyleGroupIndex::new(group_index::FONT))
-                .values::<FontValues>()
-                .first_available_font()
-                .is_none()
-        );
+        let payload = assembled
+            .group(StyleGroupIndex::new(group_index::FONT))
+            .values::<FontValues>();
+        if let Some(font) = font {
+            assert_eq!(
+                payload.first_available_font().unwrap().as_raw(),
+                font.first_available_font
+            );
+            assert_eq!(payload.frozen_font_list.as_raw(), font.font_cascade_list);
+            assert_eq!(payload.font_size_for_lengths(), font.font_size);
+            assert_eq!(
+                payload.line_height_used().raw_value(),
+                font.line_height_used_raw
+            );
+            let measured = payload.first_available_font_metrics();
+            assert_eq!(measured.zero_advance, font.font_zero_advance);
+            assert_eq!(measured.x_height, font.font_x_height);
+        } else {
+            assert!(payload.first_available_font().is_none());
+        }
         assert_eq!(
             assembled
                 .group(StyleGroupIndex::new(group_index::BOX))
@@ -4207,27 +4265,27 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
         for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
             let layout = GroupValueLayout::get();
             let id = LonghandID::new(property);
-            if !layout.holds_value(id) || usize::from(layout.place(id).group) == group_index::FONT {
+            if !layout.holds_value(id)
+                || (font.is_none() && usize::from(layout.place(id).group) == group_index::FONT)
+            {
                 continue;
             }
             let expected = values.value(property);
             assert!(
                 expected.optional_data().is_some(),
-                "uncomputed nonfont longhand {property}"
+                "uncomputed assembled longhand {property}"
             );
             assert!(
                 assembled.value(property) == expected,
-                "nonfont longhand {property} readback"
+                "assembled longhand {property} readback"
             );
         }
         let clone = assembled.clone();
         assert!(assembled.holds_the_same_groups_as(&clone));
         drop(assembled);
         assert!(clone.value(p::WIDTH).data() == values.value(p::WIDTH).data());
-    });
-    println!(
-        "r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok"
-    );
+        clone
+    })
 }
 
 // A restricted ownership witness using a trusted pinned font in this process.
@@ -4235,6 +4293,7 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
 pub(crate) fn verify_native_font_group(
     primary: Vec<(u16, RetainedStyleValueData)>,
     alternate: Vec<(u16, RetainedStyleValueData)>,
+    full: Vec<(u16, RetainedStyleValueData)>,
 ) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
@@ -4287,7 +4346,7 @@ pub(crate) fn verify_native_font_group(
         default: defaults.groups().group(StyleGroupIndex::new(group)),
     };
 
-    let (published, shared, changed) = with_default_seed(&defaults, |seed| {
+    let (published, shared, changed, full_style) = with_default_seed(&defaults, |seed| {
         let build = |entries: &[(u16, RetainedStyleValueData)], shares: GroupShares<'_>| {
             let mut writer = GroupValuesWriter::seeded_for_child(
                 seed,
@@ -4355,6 +4414,11 @@ pub(crate) fn verify_native_font_group(
                 math_style: code(p::MATH_STYLE, enums::keyword_to_math_style),
                 math_depth: *math_depth,
             };
+            let full_style = shares.parent.is_none().then(|| {
+                // SAFETY: the font and frozen list remain owned locally
+                // through the full table's original font builder.
+                unsafe { assemble_native_fixture(&full, Some(&inputs)) }
+            });
             // SAFETY: both raw pointers borrow real live local resources,
             // and shares borrows matching live default and parent payloads.
             let pointer = unsafe { build_font_group(&source, &inputs, shares) };
@@ -4421,11 +4485,12 @@ pub(crate) fn verify_native_font_group(
                     );
                 }
             }
-            assembled
+            (assembled, full_style)
         };
-        let main = build(&primary, shares);
+        let (main, full_style) = build(&primary, shares);
+        let full_style = full_style.unwrap();
         let parent_ref = main.group(StyleGroupIndex::new(group));
-        let shared = build(
+        let (shared, shared_full) = build(
             &primary,
             GroupShares {
                 parent: Some(parent_ref),
@@ -4436,7 +4501,7 @@ pub(crate) fn verify_native_font_group(
             shared.group(StyleGroupIndex::new(group)).as_ptr(),
             parent_ref.as_ptr()
         );
-        let changed = build(
+        let (changed, changed_full) = build(
             &alternate,
             GroupShares {
                 parent: Some(parent_ref),
@@ -4447,7 +4512,8 @@ pub(crate) fn verify_native_font_group(
             changed.group(StyleGroupIndex::new(group)).as_ptr(),
             parent_ref.as_ptr()
         );
-        (main, shared, changed)
+        assert!(shared_full.is_none() && changed_full.is_none());
+        (main, shared, changed, full_style)
     });
     let clone = published.clone();
     drop(published);
@@ -4469,11 +4535,30 @@ pub(crate) fn verify_native_font_group(
         id
     );
     drop(clone);
+    // The complete retained style independently keeps the same real local
+    // font alive after the dedicated font fixture and caller have released it.
+    assert!(weak_list.upgrade().is_some());
+    assert_eq!(
+        full_style
+            .group(StyleGroupIndex::new(group))
+            .values::<FontValues>()
+            .first_available_font()
+            .unwrap()
+            .id(),
+        id
+    );
+    assert!(
+        matches!(full_style.value(p::WIDTH).data(), StyleValueData::Length { value, .. } if *value == 80.0)
+    );
+    drop(full_style);
     assert!(weak_list.upgrade().is_none());
     crate::gfx_process_state::release_recent_fonts();
     assert!(weak_face.upgrade().is_none());
     println!(
         "r9 actual font table builder: measured local font, canonical values, sharing and release ok"
+    );
+    println!(
+        "r9 actual unified full style assembly: 22 groups, real local font and canonical readback ok"
     );
 }
 

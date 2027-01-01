@@ -1069,3 +1069,19 @@ This is not font selection from the browser's private namespace: there is
 no new IPC, no cross-process pointer or fabricated font, and no font-backed
 page rendering. The private JetStream font resource bridge remains separate
 (#321/#299); all existing guest PNGs are still required.
+
+The combined native fixture now also builds all 22 original style groups
+from a single element's actual cascade winners and original initial values:
+the font resource inputs are the same live Fira Code font and retained
+cascade list as the font-only ownership test. Each group is independently
+built through its actual read mask, the complete canonical values are
+published by GroupValues::put_into, and all stored longhands (including
+font) are compared against the input table. The built StyleGroups owns its
+font after the dedicated font-only style and local caller release their
+references, and the last full-style release frees the retained list and
+face. The unbound 21-group test remains a separate negative resource
+boundary. The real local font metrics populate the element length context,
+but this controlled fixture still does not perform the full DOM style
+drive, private 9P resource acquisition or actual page formatting/paint.
+No new visual output is claimed; existing native guest captures remain
+required.
