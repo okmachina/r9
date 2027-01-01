@@ -1360,6 +1360,7 @@ name = "r9_ak_textcodec"
 version = "0.1.0"
 dependencies = [
  "ak",
+ "icu_properties",
  "jetstream_9p",
  "jetstream_wireformat",
  "libcompositing_rust",

@@ -1020,3 +1020,153 @@ Flex scalar inputs remain actual parsed retained values through table constructi
 and the upstream numeric readers perform the conversion. The tests require
 default/parent sharing and preserve the existing layout-equation assertions.
 No new visual output or full formatting context is claimed.
+
+The original specialized box and border builders consume canonical GroupValues
+through their pinned read masks. Box tests distinguish the transformed display
+from its separate before-transformation input, retain the real column-width
+value, and exercise content-visibility containment. Border tests retain the
+computed width even when none/hidden line styles suppress the used width,
+resolve currentcolor and explicit color, retain a parsed radius, and check
+parent sharing/final release. Explicit parsed superellipse values are already
+canonical computed inputs; raw initial corner-shape keywords are not. Missing
+other descriptor inputs use the original
+initial-value handles. This is native computed-value lowering, not page layout
+or newly rendered visual output.
+
+The native unified non-font assembly now drives one GroupValues table from
+actual selector/cascade winners for a single element and original initial
+handles for its other admitted longhands. The pinned non-font dispatcher
+builds the 21 payloads, using the original source color and scheme facts and
+display-before-transformation fact; the earlier restricted interaction gate
+still applies. The original GroupValues::put_into operation publishes the
+canonical trailing slots into retained StyleGroups. Each of those 21 payloads
+is independently rebuilt with its upstream read mask, and every stored
+non-font longhand is read back from the assembled style and compared.
+The native unified test now computes scalar line widths and corner shape
+keywords from actual specified cascade winners before writing canonical
+values. The extracted pinned Rust style_compute.rs scalar-width computation,
+device pixel snapping and corner-parameter mapping are the original code.
+Unit-zoom absolute lengths (including physical units), width keywords and
+corner keywords are admitted; the test checks subpixel rounding at two DPRs,
+absolute-unit resolution and negative-infinite corner parameters. Relative
+or calculated widths and repeating rule lists still require their complete
+resolution context and remain outside this fixture. Other dedicated
+normalization rules are not automatically computed yet. The font slot remains
+unbound and is deliberately not used for rendering. This is not the live style
+engine, a complete font cascade, or a rendered HTML page. The existing guest
+screenshots remain required; this scalar test adds no visual output.
+
+The original pinned inherited font group builder and its platform input
+structure now have a same-process native ownership test. The fixture reads
+absolute font size, line height, numeric weight/width and font/math keywords
+from actual parsed cascade winners and resolves the pinned Fira Code face
+locally using the real LibGfx/HarfBuzz Font and FrozenFontListRef. It supplies
+the actual measured ascent, descent, x-height, cap-height and zero advance
+and a retained local list to the original builder, publishes canonical
+longhands through GroupValuesWriter/put_into, and checks equal-parent
+sharing, changed line-height isolation, late access and final release.
+This is not font selection from the browser's private namespace: there is
+no new IPC, no cross-process pointer or fabricated font, and no font-backed
+page rendering. The private JetStream font resource bridge remains separate
+(#321/#299); all existing guest PNGs are still required.
+
+The combined native fixture now also builds all 22 original style groups
+from a single element's actual cascade winners and original initial values:
+the font resource inputs are the same live Fira Code font and retained
+cascade list as the font-only ownership test. Each group is independently
+built through its actual read mask, the complete canonical values are
+published by GroupValues::put_into, and all stored longhands (including
+font) are compared against the input table. The built StyleGroups owns its
+font after the dedicated font-only style and local caller release their
+references, and the last full-style release frees the retained list and
+face. The unbound 21-group test remains a separate negative resource
+boundary. The real local font metrics populate the element length context,
+but this controlled fixture still does not perform the full DOM style
+drive, private 9P resource acquisition or actual page formatting/paint.
+No new visual output is claimed; existing native guest captures remain
+required.
+
+The original transparent StyleRecordGroups wrapper and borrowed
+ComputedValuesView now read the live complete style, including the original
+scalar/reference getter macros and typed native group lookup. A seeded
+native regression reads width, height, column width, percentage margins
+and padding against two containing-block sizes, auto margin, used border
+widths, resolved currentcolor/background, real font identity and measured
+metrics after caller release. The pinned block formatting context's
+content_alignment_offset uses the view's borrowed AlignmentValues at the
+existing narrow alignment boundary, proving center placement and safe
+overflow without re-decoding style. Full layout arena, formatting context
+driver and page painting remain outstanding. No new visual output;
+existing native guest screenshots remain required.
+
+The pinned RootInputCells, BoxMetricCells and BoxSides now form a native
+retained-layout witness. The definite-size branch of cells_before_sizing
+consumes the actual computed view and keeps original percentage resolution,
+box-sizing adjustment, max-then-min clamping, side resolution, frame
+conversion and size-held bookkeeping; auto preferred and stretch-fit sizing
+still require the full arena/formatting context and are not admitted here.
+A real cascaded 80px width with max 70px/min 84px yields 84px content, plus
+actual margin, padding and used border widths. The native replay tape paints
+these cells with the retained style's resolved colors and asserts every
+pixel, then encodes and decodes the real seeded css-retained-layout-cells
+capture. The original eight unseeded and eleven seeded captures remain;
+the CI PR Artifact publisher requires the new seeded-only one too.
+This is a definite-layout box fixture, not a complete formatted webpage.
+
+The adjacent-block witness exercises two real parsed sibling elements in DOM
+order, each with its own cascade winners and full retained style. The original
+BlockMarginState transitions collapse the trailing positive and following
+negative margins, and original physical_offset converts each content position.
+Only the container identity is adapted to the parser's existing DOM slot;
+the full layout arena is not fabricated. The definite horizontal root/leaf
+profile has no floats, clearance, escaping top margins, fragmentation or
+inline formatting. The native Skia tape draws both computed border boxes
+and compares all pixels to independent geometry, with a new seeded-only
+css-sibling-block-flow PNG required by CI. Actual text layout, fragment
+tree, formatting-context driver and private compositor export remain open.
+
+The restricted native DOM text witness shapes actual text children of the
+two parsed siblings using each element's retained Fira font. Original
+ItemGlyphRun ownership, inline_advance and TextLayoutBounds with leading
+compute single-line metrics; original CommandPayloadBuilder packs
+DrawGlyphRun and the original replay dispatch paints actual pinned HarfBuzz
+outlines on the native SkCanvas. The local font ID must match the retained
+font, and an unbound/wrong ID is rejected. ICU4X compiled Unicode properties
+supply the original TextLayout.cpp script-extension/default-ignorable
+queries; the locale-free ASCII case-mapping ABI rejects unsupported inputs.
+This is a trusted horizontal, fixed-face, fill-only fixture, not general
+Unicode, line breaking, complete fragments or a page/compositor service.
+The new seeded css-dom-text-lines capture requires bounded nonblank ink
+in both lines and PNG round-trip validation; original captures remain.
+
+The next native subtree witness combines real parsed sibling text and
+computed block layout in one scene. Separately cascaded auto-height
+blocks use the pinned RootInputCells initialization, actual shaping and
+line-height bounds to populate original retained LineRecord values.
+Their last-line physical block ends determine content height; the
+original margin state collapses adjoining margins and original fragment
+coordinate conversion supplies content positions. The original glyph
+emission helper computes device baseline and bounds from these retained
+lines. Paint replays the actual backgrounds, borders and shaped words
+in a single native tape; a deterministic independent geometry/ink
+oracle and PNG decode verify the result. Native seeded-only
+css-integrated-text-flow is a restricted auto-block subtree witness,
+not full HTML page layout, wrapping, a complete fragment arena, or
+private compositor export. All earlier pixel captures remain required.
+
+The wrapped text witness adds a separately parsed paragraph whose real
+DOM text is `hello world`. The pinned ASCII line-break predicates and
+AvailableSize comparison determine a legal wrap at the actual space
+for the retained 80px width. The restricted greedy adapter shapes
+candidate runs with the actual retained local font, trims the break
+space and publishes original LineRecord, FragmentRecord and
+GlyphRunRecord values. The original lazy ClusterGeometry verifies
+caret positions and real DOM code-unit ranges (including the trimmed
+space). Isolated parser node slots map to original NodeSlotId values;
+there is still no full layout arena or DOM offset mapper. The last
+line sizes the auto-height block and original device glyph emission
+paints its two retained fragments on the same native background.
+Seeded-only css-wrapped-text-flow is a real guest capture with
+independent per-line ink/border checks and PNG decode, not an entire
+fetched web page. Non-ASCII wrapping, bidi, hyphenation, floats and
+other full formatting-context modes remain outside this profile.

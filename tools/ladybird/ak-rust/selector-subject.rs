@@ -401,7 +401,7 @@ pub(crate) fn run_cascade_fixture() {
         style_value::StyleValueData,
     };
     let parser = parse(&[
-        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
+        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><p id="wrapped">hello world</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
     ]);
     let dom = &parser.dom;
     let node_for = |id: &str| {
@@ -825,6 +825,236 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // One computed table combines winners from a real element, rather than
+    // building independent payloads in the per-group parity fixtures.
+    let nonfont_css = "#main {color:#123456; background-color:#abcdef; display:block; width:80px; column-width:42px; border-top-color:currentColor; border-top-style:solid; border-top-width:.25px; border-right-width:thick; border-bottom-width:3.75px; border-left-width:1mm; outline-width:thin; column-rule-width:thick; row-rule-width:medium; corner-top-left-shape:squircle; corner-top-right-shape:round; corner-bottom-left-shape:scoop; corner-bottom-right-shape:notch}";
+    let nonfont_properties: [&[u8]; 18] = [
+        b"color",
+        b"background-color",
+        b"display",
+        b"width",
+        b"column-width",
+        b"border-top-color",
+        b"border-top-style",
+        b"border-top-width",
+        b"border-right-width",
+        b"border-bottom-width",
+        b"border-left-width",
+        b"outline-width",
+        b"column-rule-width",
+        b"row-rule-width",
+        b"corner-top-left-shape",
+        b"corner-top-right-shape",
+        b"corner-bottom-left-shape",
+        b"corner-bottom-right-shape",
+    ];
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        crate::css::computed_values::verify_native_nonfont_assembly(
+            nonfont_properties
+                .into_iter()
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            winner("main", &[(nonfont_css, Author, 0)], id).unwrap(),
+                        ),
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    // Bind real, same-process font resources to the original font group.
+    // Neither a browser font service nor an interprocess pointer path.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let font_css = "#main, #other {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #other {line-height:28px}";
+        let properties: [&[u8]; 9] = [
+            b"font-family",
+            b"font-size",
+            b"font-weight",
+            b"font-width",
+            b"line-height",
+            b"font-variant-emoji",
+            b"math-style",
+            b"math-shift",
+            b"math-depth",
+        ];
+        let entries = |element| {
+            properties
+                .into_iter()
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            winner(element, &[(font_css, Author, 0)], id).unwrap(),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        let layout_css = "#main {margin-left:10%; margin-right:auto; padding-top:5%; align-content:center; height:48px; padding-left:4px; padding-right:6px; padding-bottom:3px; margin-top:2px; border-right-style:solid; min-width:84px; max-width:70px}";
+        let layout_properties: [&[u8]; 12] = [
+            b"margin-left",
+            b"margin-right",
+            b"padding-top",
+            b"align-content",
+            b"height",
+            b"padding-left",
+            b"padding-right",
+            b"padding-bottom",
+            b"margin-top",
+            b"border-right-style",
+            b"min-width",
+            b"max-width",
+        ];
+        let all_css = [
+            (nonfont_css, Author, 0),
+            (font_css, Author, 1),
+            (layout_css, Author, 2),
+        ];
+        let full = nonfont_properties
+            .into_iter()
+            .chain(properties)
+            .chain(layout_properties)
+            .map(|name| {
+                let id = property_id_from_name(name).unwrap();
+                (
+                    id,
+                    RetainedStyleValueData::from_arc(winner("main", &all_css, id).unwrap()),
+                )
+            })
+            .collect();
+        // Two actual adjacent DOM elements, in parsed order. Their CSS
+        // winners are separately materialized (no copied geometry or style).
+        let first = node_for("main");
+        let second = node_for("other");
+        let container = dom.node(first).parent.unwrap();
+        assert_eq!(dom.node(second).parent, Some(container));
+        let children = &dom.node(container).children;
+        assert!(children.windows(2).any(|pair| pair == [first, second]));
+        let common = nonfont_css.replace("#main", "#main,#other");
+        let flow_css = "#main,#other {margin-right:0px; padding-top:0px; padding-left:0px; padding-right:0px; padding-bottom:0px; line-height:24px} #main {height:12px; margin-top:3px; margin-bottom:10px; margin-left:6px} #other {height:15px; margin-top:-4px; margin-bottom:8px; margin-left:20px}";
+        let flow_properties: [&[u8]; 9] = [
+            b"height",
+            b"margin-top",
+            b"margin-bottom",
+            b"margin-left",
+            b"margin-right",
+            b"padding-top",
+            b"padding-left",
+            b"padding-right",
+            b"padding-bottom",
+        ];
+        let flow_sources = [
+            (common.as_str(), Author, 0),
+            (font_css, Author, 1),
+            (flow_css, Author, 2),
+        ];
+        let siblings = [first, second].map(|node| {
+            nonfont_properties
+                .into_iter()
+                .chain(properties)
+                .chain(flow_properties)
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            cascaded_winner(dom, node, &flow_sources, id).unwrap(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        // Same actual parsed siblings, separately cascaded as auto-height
+        // text-bearing blocks. Their line boxes, not hard-coded heights,
+        // determine the block flow and the foreground positions.
+        let integrated_css = "#main,#other {height:auto; margin-right:0px; padding-top:1px; padding-left:3px; padding-right:0px; padding-bottom:1px; line-height:24px} #main {margin-top:1px; margin-bottom:2px; margin-left:6px} #other {margin-top:-1px; margin-bottom:2px; margin-left:20px}";
+        let integrated_sources = [
+            (common.as_str(), Author, 0),
+            (font_css, Author, 1),
+            (integrated_css, Author, 2),
+        ];
+        let integrated = [first, second].map(|node| {
+            nonfont_properties
+                .into_iter()
+                .chain(properties)
+                .chain(flow_properties)
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            cascaded_winner(dom, node, &integrated_sources, id).unwrap(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let texts = [first, second].map(|node| {
+            let [text_node] = dom.node(node).children.as_slice() else {
+                panic!("single text node fixture");
+            };
+            let Kind::Text(text) = &dom.node(*text_node).kind else {
+                panic!("expected parsed text");
+            };
+            text.clone()
+        });
+        let wrap_node = node_for("wrapped");
+        let [wrap_text_node] = dom.node(wrap_node).children.as_slice() else {
+            panic!("wrapped text node");
+        };
+        let Kind::Text(wrap_text) = &dom.node(*wrap_text_node).kind else {
+            panic!("wrapped DOM text");
+        };
+        let wrap_common = nonfont_css.replace("#main", "#wrapped");
+        let wrap_font = font_css.replace("#main, #other", "#wrapped");
+        let wrap_css = "#wrapped {height:auto; margin-top:4px; margin-bottom:0px; margin-left:8px; margin-right:0px; padding-top:1px; padding-left:4px; padding-right:0px; padding-bottom:1px; line-height:24px; text-wrap-mode:wrap; word-break:normal; white-space-collapse:collapse}";
+        let sources = [
+            (wrap_common.as_str(), Author, 0),
+            (wrap_font.as_str(), Author, 1),
+            (wrap_css, Author, 2),
+        ];
+        let wrapped = nonfont_properties
+            .into_iter()
+            .chain(properties)
+            .chain(flow_properties)
+            .chain([
+                b"text-wrap-mode".as_slice(),
+                b"word-break".as_slice(),
+                b"white-space-collapse".as_slice(),
+            ])
+            .map(|name| {
+                let id = property_id_from_name(name).unwrap();
+                (
+                    id,
+                    RetainedStyleValueData::from_arc(
+                        cascaded_winner(dom, wrap_node, &sources, id).unwrap(),
+                    ),
+                )
+            })
+            .collect();
+        crate::css::computed_values::verify_native_font_group(
+            entries("main"),
+            entries("other"),
+            full,
+            container,
+            siblings,
+            texts,
+            crate::css::computed_values::NativeFlowFixtures {
+                integrated,
+                wrapped,
+                wrap_text: wrap_text.clone(),
+                wrap_node,
+                wrap_text_node: *wrap_text_node,
+            },
+        );
+    }
+
     // Original typed BoxValues with the actual display/column-width cascade.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
@@ -979,6 +1209,12 @@ pub(crate) fn run_cascade_fixture() {
             RetainedStyleValueData::from_arc(winner(id, &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap())
         }));
         println!("r9 actual retained visual groups: border layout/paint equality and background ownership ok");
+        let border = "#main {border-left-color:#123456; border-left-style:dashed; border-left-width:7px; border-top-color:currentColor; border-top-style:solid; border-top-width:3px; border-right-color:#abcdef; border-right-style:none; border-right-width:9px; border-bottom-color:#fedcba; border-bottom-style:hidden; border-bottom-width:11px; border-top-left-radius:5px 6px; corner-top-left-shape:superellipse(2); corner-top-right-shape:superellipse(1); corner-bottom-left-shape:superellipse(1); corner-bottom-right-shape:superellipse(1)}";
+        let names: [&[u8]; 17] = [b"border-left-color", b"border-left-style", b"border-left-width", b"border-top-color", b"border-top-style", b"border-top-width", b"border-right-color", b"border-right-style", b"border-right-width", b"border-bottom-color", b"border-bottom-style", b"border-bottom-width", b"border-top-left-radius", b"corner-top-left-shape", b"corner-top-right-shape", b"corner-bottom-left-shape", b"corner-bottom-right-shape"];
+        crate::css::computed_values::verify_native_border_descriptor(names.into_iter().map(|name| {
+            let id = property_id_from_name(name).unwrap();
+            (id, RetainedStyleValueData::from_arc(winner("main", &[(border, Author, 0)], id).unwrap()))
+        }).collect());
         let background = "#main {background-color:#345678; background-image:none,none,none; background-attachment:scroll,fixed; background-blend-mode:normal,multiply; background-clip:content-box,padding-box; background-origin:padding-box; background-position-x:10px; background-position-y:20px; background-repeat:no-repeat; background-size:12px 24px}";
         let names: [&[u8]; 10] = [b"background-color", b"background-image", b"background-attachment", b"background-blend-mode", b"background-clip", b"background-origin", b"background-position-x", b"background-position-y", b"background-repeat", b"background-size"];
         crate::css::computed_values::verify_native_background_descriptor(names.map(|name| {

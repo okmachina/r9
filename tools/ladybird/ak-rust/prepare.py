@@ -747,6 +747,7 @@ font-cascade-probe = []
 crate-type = ["staticlib"]
 [dependencies]
 smallvec = "=1.16.5"
+icu_properties = {{ version = "=2.2.0", default-features = false, features = ["compiled_data"] }}
 libweb_html_tokenizer = {{ path = "../Libraries/LibWeb/HTML/Parser/Rust", features = ["r9-standalone-names"] }}
 libweb_css_parser = {{ path = "../Libraries/LibWeb/CSS/Parser/Rust", features = ["r9-parse-only"] }}
 libweb_css_syntax = {{ path = "../Libraries/LibWeb/CSS/Syntax/Rust" }}

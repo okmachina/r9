@@ -10,7 +10,7 @@ use libcompositing_rust::{
         },
         commands::{
             Blend, ClipMode, ContextRef, DisplayListCommandType, DrawEllipse, EffectNodeIndex,
-            FillRect, InlineClipKind, ReplayClip, ReplayLayer,
+            FillRect, InlineClipKind, ReplayClip, ReplayLayer, DrawGlyphRun, DisplayListGlyph, FontResourceId, FontSmoothing,
         },
         raster_caches::RasterCaches,
         replay::{
@@ -24,9 +24,21 @@ use libcompositing_rust::{
 };
 use libgfx_rust::{
     AffineTransform, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect,
-    FloatVector3, IntRect, IntSize, WindingRule, image_frame::ImageFrameHandle, path::Path,
+    FloatVector3, FloatPoint, GlyphRunOrientation, IntRect, IntSize, WindingRule, font::FontHandle, image_frame::ImageFrameHandle, path::Path,
 };
 unsafe extern "C" {
+    fn r9_font_draw_replay_run(
+        ctx: *mut c_void,
+        bytes: *const u8,
+        len: usize,
+        glyphs: *const DisplayListGlyph,
+        count: usize,
+        pixel_size: f32,
+        x: f32,
+        baseline: f32,
+        ascent: f32,
+        color: u32,
+    ) -> bool;
     fn r9_cpu_canvas_new(pixels: *mut u32, count: usize) -> *mut c_void;
     fn r9_cpu_canvas_drop(ctx: *mut c_void);
     fn r9_cpu_canvas_finish(ctx: *mut c_void) -> bool;
@@ -54,12 +66,13 @@ unsafe extern "C" {
         aa: bool,
     ) -> bool;
 }
-struct CpuPainter {
+struct CpuPainter<'a> {
+    font: Option<&'a FontHandle>,
     ctx: *mut c_void,
     failed: bool,
     depth: usize,
 }
-impl CpuPainter {
+impl CpuPainter<'_> {
     fn mark(&mut self, ok: bool) {
         self.failed |= !ok;
     }
@@ -67,12 +80,12 @@ impl CpuPainter {
         self.failed = true;
     }
 }
-impl Drop for CpuPainter {
+impl Drop for CpuPainter<'_> {
     fn drop(&mut self) {
         unsafe { r9_cpu_canvas_drop(self.ctx) }
     }
 }
-impl ReplayPainter for CpuPainter {
+impl ReplayPainter for CpuPainter<'_> {
     type Raster = ();
     type Image = ();
     fn set_matrix(&mut self, m: &FloatMatrix4x4) {
@@ -135,8 +148,49 @@ impl ReplayPainter for CpuPainter {
     fn clip_path_bytes(&mut self, _: &[u8], _: WindingRule, _: ClipMode) {
         self.reject();
     }
-    fn draw_glyph_run(&mut self, _: &GlyphRunDraw<'_>, _: &Paint<'_, ()>) {
-        self.reject();
+    fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, ()>) {
+        let Some(font) = self.font else {
+            self.reject();
+            return;
+        };
+        let PaintSource::Color(color) = paint.source else {
+            self.reject();
+            return;
+        };
+        if draw.font_id != FontResourceId(font.id().0)
+            || draw.scale != 1.0
+            || draw.horizontal_scale != 1.0
+            || draw.stroke_width != 0.0
+            || draw.lcd_antialiased
+            || paint.blend != Blend::NORMAL
+            || paint.opacity != 1.0
+            || paint.blur_sigma != 0.0
+            || !paint.filter_bytes.is_empty()
+            || paint.color_glyphs_as_silhouettes
+            || self.failed
+        {
+            self.reject();
+            return;
+        }
+        let bytes = font.typeface().facts().font_data.as_slice();
+        let glyphs = draw.glyphs.as_slice();
+        let argb = u32::from_be_bytes([color.alpha(), color.red(), color.green(), color.blue()]);
+        // SAFETY: synchronous call borrows the local retained face, glyph
+        // span validated on admission, and this exclusive live SkCanvas.
+        self.mark(unsafe {
+            r9_font_draw_replay_run(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+                glyphs.as_ptr(),
+                glyphs.len(),
+                font.facts().pixel_size,
+                draw.baseline_start.x,
+                draw.baseline_start.y,
+                font.facts().metrics.ascent,
+                argb,
+            )
+        });
     }
     fn bounds_of_glyph_run(&mut self, _: &GlyphRunDraw<'_>) -> FloatRect {
         self.reject();
@@ -219,6 +273,9 @@ fn bounded_rect(r: FloatRect) -> bool {
 // This is admission policy for the fixture's narrow palette of actual
 // replay operations, not a second tape interpreter. No raw client intake.
 fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
+    admit_tape(tape, None)
+}
+fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool {
     let Ok(runs) = validate_tape(&tape.bytes, tape.command_runs.as_slice().as_bytes()) else {
         return false;
     };
@@ -229,6 +286,28 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
     let mut commands = 0u32;
     for_each_command(&tape.bytes, |header, _, payload| {
         commands += 1;
+        if header.command_type == DisplayListCommandType::DrawGlyphRun {
+            let command = read_command::<DrawGlyphRun>(payload);
+            let id = command.font_id;
+            let span = command.glyphs;
+            let orientation = command.orientation;
+            if font != Some(id)
+                || header.inline_clip_count != 0
+                || inline_transform_of(header, payload).is_some()
+                || orientation != GlyphRunOrientation::Horizontal
+                || command.font_smoothing != FontSmoothing::Auto
+                || command.scale != 1.0
+                || command.horizontal_scale != 1.0
+                || command.stroke_width != 0.0
+                || span.size == 0
+                || span.size as usize > 64 * size_of::<DisplayListGlyph>()
+                || !bounded_rect(command.rect.to_float())
+                || !bounded_rect(command.glyph_bounding_rect.to_float())
+            {
+                accepted = false;
+            }
+            return;
+        }
         if header.command_type != DisplayListCommandType::FillRect || header.inline_clip_count > 4 {
             accepted = false;
             return;
@@ -259,14 +338,22 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
 }
 
 unsafe fn render_rect_tape(tape: &RecordedDisplayList, pixels: *mut u32, count: usize) -> bool {
-    if !admit_rect_tape(tape) {
+    unsafe { render_tape(tape, pixels, count, None) }
+}
+unsafe fn render_tape(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<&FontHandle>,
+) -> bool {
+    if !admit_tape(tape, font.map(|f| FontResourceId(f.id().0))) {
         return false;
     }
     let ctx = unsafe { r9_cpu_canvas_new(pixels, count) };
     if ctx.is_null() {
         return false;
     }
-    let mut painter = CpuPainter { ctx, failed: false, depth: 0 };
+    let mut painter = CpuPainter { ctx, failed: false, depth: 0, font };
     painter.mark(unsafe { r9_cpu_canvas_init(ctx) });
     let rect = IntRect::new(0, 0, 127, 61);
     let start = CanvasAtStart {
@@ -563,13 +650,17 @@ pub(crate) fn paint_layout_fixture(actual: &[(IntRect, [u8; 4])]) {
             [255; 4]
         }
     };
-    paint_layout_rects(actual, expected);
+    paint_layout_rects("css-layout-primitives", actual, expected);
     println!(
         "r9 actual CSS layout primitives: replaced sizing and writing-mode geometry through replay and PNG ok"
     );
 }
 
-fn paint_layout_rects(actual: &[(IntRect, [u8; 4])], expected: impl Fn(usize, usize) -> [u8; 4]) {
+fn paint_layout_rects(
+    name: &str,
+    actual: &[(IntRect, [u8; 4])],
+    expected: impl Fn(usize, usize) -> [u8; 4],
+) {
     const W: usize = 127;
     const H: usize = 61;
     const STRIDE: usize = 131;
@@ -601,5 +692,467 @@ fn paint_layout_rects(actual: &[(IntRect, [u8; 4])], expected: impl Fn(usize, us
         assert!(row[W..].iter().all(|&pixel| pixel == PAD));
     }
 
-    emit_guest_png("css-layout-primitives", &pixels, expected);
+    emit_guest_png(name, &pixels, expected);
+}
+
+
+// The native guest's actual retained layout cells determine the border and
+// padding rectangles. The known solid two-sided fixture needs no full
+// paint tree or cross-process resource transport.
+pub(crate) fn paint_root_cells(
+    cells: &crate::layout::used_values::RootInputCells,
+    view: crate::css::computed_value_views::ComputedValuesView<'_>,
+) {
+    use crate::layout::used_values::BoxMetricCells;
+    let sides = cells.box_sides();
+    let border = sides.border_box_edges();
+    let x = cells.margins().left.to_int();
+    let y = cells.margins().top.to_int();
+    let w = cells.border_box_inline_size(false).to_int();
+    let h = cells.border_box_block_size(false).to_int();
+    let top = border.top.to_int();
+    let right = border.right.to_int();
+    let left = border.left.to_int();
+    let bottom = border.bottom.to_int();
+    assert_eq!((left, bottom), (0, 0));
+    let rgba = |color: u32| {
+        let [a, r, g, b] = color.to_be_bytes();
+        [r, g, b, a]
+    };
+    let rects = [
+        (IntRect::new(x, y, w, top), rgba(view.border_top_color())),
+        (
+            IntRect::new(x + w - right, y + top, right, h - top),
+            rgba(view.border_right_color()),
+        ),
+        (
+            IntRect::new(x, y + top, w - right, h - top),
+            rgba(view.background_color()),
+        ),
+    ];
+    // Expected pixel boundaries are independent of the returned geometry:
+    // margin 10,2; min-width wins at 84; L/R padding 4,6; R border 5;
+    // top border 1 and padding 5, bottom padding 3, content height 48.
+    let expected = |x, y| {
+        if ((10..109).contains(&x) && y == 2) || ((104..109).contains(&x) && (3..59).contains(&y)) {
+            [18, 52, 86, 255]
+        } else if (10..104).contains(&x) && (3..59).contains(&y) {
+            [171, 205, 239, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    paint_layout_rects("css-retained-layout-cells", &rects, expected);
+    println!("r9 actual retained layout cells: min-max geometry, native replay and PNG ok");
+}
+
+// Two adjacent retained boxes at the actual collapsed-margin positions.
+pub(crate) fn paint_sibling_flow(boxes: &[(i32, i32, i32, i32, u32, u32)]) {
+    let rgba = |color: u32| {
+        let [a, r, g, b] = color.to_be_bytes();
+        [r, g, b, a]
+    };
+    let rectangles: Vec<_> = boxes
+        .iter()
+        .flat_map(|&(x, y, w, h, border, background)| {
+            [
+                (IntRect::new(x, y, w, 1), rgba(border)),
+                (IntRect::new(x, y + 1, w, h - 1), rgba(background)),
+            ]
+        })
+        .collect();
+    let expected = |x, y| {
+        if ((6..86).contains(&x) && y == 3) || ((20..100).contains(&x) && y == 22) {
+            [18, 52, 86, 255]
+        } else if ((6..86).contains(&x) && (4..16).contains(&y))
+            || ((20..100).contains(&x) && (23..38).contains(&y))
+        {
+            [171, 205, 239, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    paint_layout_rects("css-sibling-block-flow", &rectangles, expected);
+    println!("r9 actual sibling block flow: collapsed margins, native replay and PNG ok");
+}
+
+// Restricted two independent retained text lines. The upstream recorder
+// packs real shaped glyphs into DrawGlyphRun; replay dispatches the tape
+// through the native SkCanvas adapter, not a parallel paint loop.
+pub(crate) fn paint_dom_text(runs: &[(crate::layout::line_glyphs::GlyphData, f32, f32, u32)]) {
+    use crate::layout::glyph_payload::CommandPayloadBuilder;
+    let mut builder = DisplayListBuilder::new();
+    builder.append(
+        &FillRect {
+            rect: IntRect::new(0, 0, 127, 61),
+            color: Color::from_rgb(255, 255, 255),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            background_color_animation_effect: EffectNodeIndex::NONE,
+        },
+        &[],
+        ContextRef::default(),
+    );
+    let font = &runs[0].0.font;
+    for (run, x, y, color) in runs {
+        assert_eq!(run.font.id(), font.id());
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs =
+            payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
+                |g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                },
+            ));
+        let [a, r, g, b] = color.to_be_bytes();
+        let rect = IntRect::new(*x as i32, (*y - 18.0) as i32, run.width.ceil() as i32, 24);
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs,
+                rect,
+                glyph_bounding_rect: rect,
+                translation: FloatPoint { x: *x, y: *y },
+                scale: 1.0,
+                horizontal_scale: run.horizontal_scale,
+                color: Color::from_rgba(r, g, b, a),
+                orientation: GlyphRunOrientation::Horizontal,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    assert!(!admit_rect_tape(&tape));
+    assert!(!admit_tape(&tape, Some(FontResourceId(font.id().0 ^ 1))));
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exact live exclusive pixel buffer and retained font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut coverage = [0usize; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let pixel = pixels[y * 131 + x];
+            if pixel != 0xffffffff {
+                // Independent bounded coverage oracle for the two 16px
+                // monochrome lines, not merely a nonblank surface.
+                let line = if (6..46).contains(&x) && (5..24).contains(&y) {
+                    0
+                } else if (20..70).contains(&x) && (29..48).contains(&y) {
+                    1
+                } else {
+                    panic!("unexpected text pixel {x},{y} {pixel:x}");
+                };
+                assert_eq!(pixel.to_le_bytes()[3], 255);
+                coverage[line] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(coverage.iter().all(|&n| n > 80));
+    emit_guest_png("css-dom-text-lines", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!("r9 actual DOM text lines: original shaping, line metrics and native glyph replay ok");
+}
+
+// Same retained line and block geometry that sized the DOM nodes are used
+// for both background and text. The original glyph emission routine
+// determines the absolute baseline and bounding rectangle.
+pub(crate) struct IntegratedTextBox {
+    pub border: IntRect,
+    pub top_border: i32,
+    pub border_color: u32,
+    pub background: u32,
+    pub foreground: u32,
+    pub glyphs: crate::layout::line_glyphs::GlyphData,
+    pub line: crate::layout::line_records::LineRecord,
+    pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+}
+
+pub(crate) fn paint_integrated_text_flow(boxes: &[IntegratedTextBox]) {
+    use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
+    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels};
+    let px = CssPixels::nearest_value_for;
+    let mut builder = DisplayListBuilder::new();
+    let color = |argb: u32| {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Color::from_rgba(r, g, b, a)
+    };
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    let font = &boxes[0].glyphs.font;
+    for b in boxes {
+        assert_eq!(font.id(), b.glyphs.font.id());
+        let r = b.border;
+        builder.append(
+            &fill(
+                IntRect::new(r.x, r.y, r.width, b.top_border),
+                color(b.border_color),
+            ),
+            &[],
+            ContextRef::default(),
+        );
+        builder.append(
+            &fill(
+                IntRect::new(r.x, r.y + b.top_border, r.width, r.height - b.top_border),
+                color(b.background),
+            ),
+            &[],
+            ContextRef::default(),
+        );
+        let line = &b.line;
+        let absolute = CssPixelRect::new(
+            b.content.x + line.rect.x,
+            b.content.y + line.rect.y,
+            line.rect.width,
+            line.rect.height,
+        );
+        let device = IntRect::new(
+            absolute.x.to_int(),
+            absolute.y.to_int(),
+            absolute.width.to_float().ceil() as i32,
+            absolute.height.to_float().ceil() as i32,
+        );
+        let bounds = FloatRect::from_array(libgfx_rust::text_layout::glyph_run_bounding_box(
+            font,
+            &b.glyphs.glyphs,
+            1.0,
+        ));
+        let emission = emission_of_glyphs(
+            bounds,
+            line.baseline,
+            line.writing_mode,
+            absolute,
+            device,
+            1.0,
+        );
+        assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+        assert_eq!(
+            emission.baseline_start.y,
+            (b.content.y + px(17.5)).to_float()
+        );
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs = payload.append_objects(
+            b.glyphs
+                .glyphs
+                .placed()
+                .filter(|g| g.glyph.should_paint())
+                .map(|g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                }),
+        );
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs,
+                rect: device,
+                glyph_bounding_rect: emission.glyph_bounding_rect,
+                translation: emission.baseline_start,
+                scale: 1.0,
+                horizontal_scale: b.glyphs.horizontal_scale,
+                color: color(b.foreground),
+                orientation: emission.orientation,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exclusive live pixel buffer and the actual retained local font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut text_coverage = [0usize; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let actual = pixels[y * 131 + x].to_le_bytes();
+            let in_first = (6..89).contains(&x) && (1..28).contains(&y);
+            let in_second = (20..103).contains(&x) && (29..56).contains(&y);
+            let base = if (in_first && y == 1) || (in_second && y == 29) {
+                [18, 52, 86, 255]
+            } else if in_first || in_second {
+                [171, 205, 239, 255]
+            } else {
+                [255; 4]
+            };
+            if actual != base {
+                let index = if (9..49).contains(&x) && (6..24).contains(&y) {
+                    0
+                } else if (23..73).contains(&x) && (34..52).contains(&y) {
+                    1
+                } else {
+                    panic!("unexpected integrated glyph pixel {x},{y} {actual:?}");
+                };
+                assert_eq!(base, [171, 205, 239, 255]);
+                assert!(
+                    actual[0] >= 18
+                        && actual[0] <= 171
+                        && actual[1] >= 52
+                        && actual[1] <= 205
+                        && actual[2] >= 86
+                        && actual[2] <= 239
+                        && actual[3] == 255
+                );
+                text_coverage[index] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(text_coverage.iter().all(|&n| n > 80));
+    emit_guest_png("css-integrated-text-flow", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!("r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok");
+}
+
+pub(crate) fn paint_wrapped_text_flow(
+    border: IntRect,
+    content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+    fragments: &[crate::layout::line_records::FragmentRecord],
+    border_color: u32,
+    background: u32,
+    foreground: u32,
+) {
+    use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
+    use libweb_css_parser::css::css_pixels::CssPixelRect;
+    let mut builder = DisplayListBuilder::new();
+    let color = |argb: u32| {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Color::from_rgba(r, g, b, a)
+    };
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    for (r, c) in [
+        (IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        (
+            IntRect::new(border.x, border.y, border.width, 1),
+            color(border_color),
+        ),
+        (
+            IntRect::new(border.x, border.y + 1, border.width, border.height - 1),
+            color(background),
+        ),
+    ] {
+        builder.append(&fill(r, c), &[], ContextRef::default());
+    }
+    let font = &fragments[0].glyph_run.as_ref().unwrap().font;
+    for fragment in fragments {
+        let run = fragment.glyph_run.as_ref().unwrap();
+        assert_eq!(run.font.id(), font.id());
+        let (x, y) = fragment.offset();
+        let (w, h) = fragment.size();
+        let absolute = CssPixelRect::new(content.x + x, content.y + y, w, h);
+        let device = IntRect::new(
+            absolute.x.to_int(),
+            absolute.y.to_int(),
+            w.to_float().ceil() as i32,
+            h.to_float().ceil() as i32,
+        );
+        let emission = emission_of_glyphs(
+            run.bounding_box,
+            fragment.baseline,
+            fragment.writing_mode,
+            absolute,
+            device,
+            1.0,
+        );
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs =
+            payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
+                |g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                },
+            ));
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs,
+                rect: device,
+                glyph_bounding_rect: emission.glyph_bounding_rect,
+                translation: emission.baseline_start,
+                scale: 1.0,
+                horizontal_scale: run.horizontal_scale,
+                color: color(foreground),
+                orientation: emission.orientation,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exclusive live pixel span and matching real local font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut coverage = [0; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let actual = pixels[y * 131 + x].to_le_bytes();
+            let expected = if (8..92).contains(&x) && y == 4 {
+                [18, 52, 86, 255]
+            } else if (8..92).contains(&x) && (5..55).contains(&y) {
+                [171, 205, 239, 255]
+            } else {
+                [255; 4]
+            };
+            if actual != expected {
+                assert_eq!(expected, [171, 205, 239, 255]);
+                let line = if (12..62).contains(&x) && (8..27).contains(&y) {
+                    0
+                } else if (12..62).contains(&x) && (32..51).contains(&y) {
+                    1
+                } else {
+                    panic!("unexpected wrapped glyph pixel {x},{y} {actual:?}");
+                };
+                assert!(
+                    actual[0] >= 18
+                        && actual[0] <= 171
+                        && actual[1] >= 52
+                        && actual[1] <= 205
+                        && actual[2] >= 86
+                        && actual[2] <= 239
+                        && actual[3] == 255
+                );
+                coverage[line] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(coverage.iter().all(|&n| n > 85));
+    emit_guest_png("css-wrapped-text-flow", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!(
+        "r9 actual wrapped text flow: upstream break opportunities, retained fragments and native replay ok"
+    );
 }

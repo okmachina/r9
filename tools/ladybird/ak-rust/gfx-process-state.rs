@@ -130,3 +130,90 @@ pub extern "C" fn ladybird_gfx_process_install_font_database(database: *const c_
 pub(crate) fn clear_font_observer() {
     *OBSERVER.lock().unwrap() = None;
 }
+
+// The pinned TextLayout.cpp bridge asks the Unicode property database for
+// cursive Script_Extensions and Default_Ignorable_Code_Point. Use the same
+// seven script names over the compiled ICU4X property data used by stdak;
+// no guessed Unicode tables. This mixed fixture admits only ASCII text.
+#[cfg(feature = "font-cascade-probe")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ladybird_gfx_code_point_has_cursive_script_extension(code_point: u32) -> bool {
+    use icu_properties::{props::Script, script::ScriptWithExtensions};
+    let data = ScriptWithExtensions::new();
+    [
+        Script::Arabic,
+        Script::HanifiRohingya,
+        Script::Mandaic,
+        Script::Mongolian,
+        Script::Nko,
+        Script::PhagsPa,
+        Script::Syriac,
+    ]
+    .into_iter()
+    .any(|script| data.has_script32(code_point, script))
+}
+
+#[cfg(feature = "font-cascade-probe")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ladybird_gfx_code_point_is_default_ignorable(code_point: u32) -> bool {
+    use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains32(code_point)
+}
+
+#[cfg(feature = "font-cascade-probe")]
+#[repr(C)]
+pub struct UnicodeTextMappingOutput {
+    context: *mut c_void,
+    allocate_text: unsafe extern "C" fn(*mut c_void, usize) -> *mut u16,
+    append_edit: unsafe extern "C" fn(*mut c_void, usize, usize, usize, usize),
+}
+
+// The upstream ABI supports locale-aware Unicode case mapping. For this
+// intentionally ASCII-only fixture implement locale-free ASCII mapping;
+// reject every other input rather than silently producing wrong glyphs.
+#[cfg(feature = "font-cascade-probe")]
+#[unsafe(no_mangle)]
+/// # Safety
+/// The input and output callbacks are the live synchronous upstream shaping ABI.
+pub unsafe extern "C" fn ladybird_gfx_apply_case_mapping(
+    text: *const u16,
+    length: usize,
+    mapping: u8,
+    _locale: *const u16,
+    locale_length: usize,
+    output: UnicodeTextMappingOutput,
+) {
+    assert!(locale_length == 0 && mapping <= 1 && length <= 4096);
+    if length == 0 {
+        return;
+    }
+    assert!(!text.is_null());
+    // SAFETY: caller lends length live UTF-16 units.
+    let text = unsafe { ak::slice_from_raw_parts(text, length) };
+    assert!(text.iter().all(|&c| c <= 0x7f));
+    // SAFETY: callback lends exactly length writable output units.
+    let mapped = unsafe { (output.allocate_text)(output.context, length) };
+    assert!(!mapped.is_null());
+    let map = |unit: u16| {
+        let ch = unit as u8;
+        u16::from(if mapping == 0 {
+            ch.to_ascii_lowercase()
+        } else {
+            ch.to_ascii_uppercase()
+        })
+    };
+    {
+        // SAFETY: callback lent a writable span; release the mutable borrow
+        // before another callback mutably borrows the same context.
+        let mapped = unsafe { ak::slice_from_raw_parts_mut(mapped, length) };
+        for (&unit, slot) in text.iter().zip(mapped) {
+            *slot = map(unit);
+        }
+    }
+    for (index, &unit) in text.iter().enumerate() {
+        if map(unit) != unit {
+            // SAFETY: this edit is within the exact source/mapped ranges.
+            unsafe { (output.append_edit)(output.context, index, 1, index, 1) };
+        }
+    }
+}

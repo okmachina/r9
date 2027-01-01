@@ -16,6 +16,14 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/text_chunker.rs": "69e75e66c50a1eb5a47c93ea3415b96b12d40e52f28419c83127b5fed08e16f8",
+    "layout/formatting_context.rs": "dd6e7c55c5775274f86691ad0b1e407d6db50f604c0ec470d9a3224c798359cd",
+    "layout/inline_content.rs": "a7d0b02b05ff53e14cf6c90e5c75b1c78f5121de753ef8df5201917d4ebb480f",
+    "painting/record/paint/text.rs": "66fe0e4e199282ba7ae097255b2e05ff82ce72dd4f85405e3fe178768cc1d9b0",
+    "layout/line_box_fragment.rs": "2ad3b98f1f549aad9bbdb5365bb676478e4182b38674407bfbbe957ef09d1edd",
+    "layout/line_box.rs": "144da2f47386f968546090d0b3e7c68634a2e021a4baf3276282c0120c5f2bb3",
+    "layout/line_builder.rs": "724481a9954c661e13bc92fe975ad191df228494ab2ef69a09556cbe0b369cce",
+    "painting/display_list/recorder.rs": "569408c57110773bd564f6167045939bef9332fbb01ce77f0a8d66895c3c558a",
     "layout/counters.rs": "ffdf6f08140ae700988a9779c7fa4f5b3ce02d21f25320f84b53ed746215490a",
     "layout/node_data.rs": "33a479029aee964aa21264e0a825508f92c623342f388b63a2a41dd18b8f613b",
     "layout/tree_builder.rs": "40ad0fb624943f9973f42b55d80f98e815e31e16e6a2c12a9f804beade945e44",
@@ -31,6 +39,8 @@ DIGESTS = {
     "layout/abspos_engine.rs": "b2b4bdf0747c908cc4aabbe3141fdc82ded10f9368bfccf10a58694c0e1001dc",
     "layout/geometry.rs": "a3e6359bf373a38a9119937d174745c63fa9ed7054b5cff02d23f5e141db2d75",
     "layout/replaced_sizing.rs": "0ab1aa8ca0c680d7393c75fccfa958ad3df66bdbea605f2d90490294c62e6570",
+    "layout/fragment_tree.rs": "52e4eaba7c24adf8ce21319d129ead4a2d94a749da6c386af86a38f22f2fff47",
+    "layout/sizing_context.rs": "172a4ea712000a06b2565d69d0e6fcd93888ca32d4992abff27d0dec214ddcf2",
     "layout/used_values.rs": "85249938e252ed4952c0690eac48be38c01d3aa258e97c0edfddacd341adbecc",
     "painting/host/paint.rs": "31e58519059f5161098b062ad343c90a56e5336f0b6b1320a0458c2dc229e6de",
 }
@@ -55,6 +65,47 @@ def select(source):
     if geometry.count(end) != 1:
         raise ValueError("unexpected pinned geometry boundary")
     used = between("layout/used_values.rs", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(C)]\npub struct OptionalCssPixels", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(C)]\npub struct OptionalCssPixelRect")
+    # The real used-size cells and fragment geometry, without the unavailable
+    # arena/fragment links. Only the style-reader type is adapted.
+    root = between("layout/used_values.rs", "/// The sizes, size constraints and box sides of a box.", "    /// The sizes and box sides `link` and its fragment show, read in `frame`, with both sizes definite.")
+    root += between("layout/used_values.rs", "    /// The cells, with the sizes, size constraints and box sides they hold in frame", "    fn available_inner_space_or_constraints_from(") + "}\n"
+    root += between("layout/used_values.rs", "impl BoxMetricCells for RootInputCells {", "impl BoxMetricCells for Cell<RootInputCells>")
+    root += between("layout/used_values.rs", "/// The part of a collapsed border that lies after", "/// The input cells of `node` before anything sizes the box")
+    root = root.replace("&StyleValues<'_>", "&ComputedValuesView<'_>")
+    # Extract the actual definite length/percentage branch and min/max
+    # clamping. Auto preferred widths and stretch-fit need arena/floats;
+    # refuse that profile explicitly rather than inventing NodeFacts.
+    definite = between("layout/used_values.rs", "    // NOTE: In the code below, we decide if `node`", "        if size.is_auto() {")
+    definite += """        if size.is_auto() { return None; }
+        assert!(!size.is_stretch(), "native definite profile does not admit stretch sizing");
+"""
+    definite += "        if !size.is_length_percentage() {" + originals["layout/used_values.rs"].split("        if !size.is_length_percentage() {", 1)[1]
+    # The preceding range ends at the next original item; retain the complete
+    # function only, guarding against unexpected source layout.
+    definite = definite[:definite.index("    cells\n}") + len("    cells\n}")]
+    definite = definite.replace("crate::layout::sizing_context::is_plain_auto", "is_plain_auto")
+    plain_auto = between("layout/sizing_context.rs", "/// Whether a size is `auto` itself", "/// The block axis margins that stretch-fit sizing subtracts")
+    used += "\nuse crate::css::computed_value_views::ComputedValuesView;\nuse crate::css::computed_value_types::ComputedSize;\nuse libweb_css_parser::css::css_enums::box_sizing;\n" + root + plain_auto + """
+pub(crate) fn definite_cells_before_sizing(
+    style: ComputedValuesView<'_>,
+    percentage_basis_inline_size: Option<CssPixels>,
+    percentage_basis_block_size: Option<CssPixels>,
+) -> RootInputCells {
+    assert!(style.width().is_length_percentage() && style.height().is_length_percentage(),
+        "native definite profile requires explicit length/percentage preferred sizes");
+    native_cells_before_sizing(style, percentage_basis_inline_size, percentage_basis_block_size)
+}
+
+pub(crate) fn native_cells_before_sizing(
+    style: ComputedValuesView<'_>,
+    percentage_basis_inline_size: Option<CssPixels>,
+    percentage_basis_block_size: Option<CssPixels>,
+) -> RootInputCells {
+    assert!(style.width().is_length_percentage() && (style.height().is_length_percentage() || style.height().is_auto()),
+        "native block profile admits definite inline and definite or auto block sizes only");
+""" + definite + "\n"
+    fragment = between("layout/fragment_tree.rs", "/// Which border model a box follows", "/// Whether fragmentation broke the box")
+    fragment += between("layout/fragment_tree.rs", "/// What the formatting context that placed a box holds of it:", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub(crate) enum ItemSizing")
     paint = between("painting/host/paint.rs", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(C)]\npub struct FfiNaturalSize", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\n#[repr(u8)]\n#[expect(dead_code, reason = \"C++ constructs the variants\")]\npub enum FfiVideoRepresentation")
     header = geometry.split("use super::*;", 1)[0]
     shape = between("layout/tree_shape.rs", "/// A field of a node the paint side reads.", "/// Writes the shape of one node, marking it in its chunk")
@@ -122,6 +173,11 @@ def select(source):
         raise ValueError("unexpected pinned alignment unit tests")
     alignment += "\nmod upstream_native_tests {" + tests.replace("    #[test]\n", "") + "\n    pub(super) fn run() {\n" + "".join(f"        {name}();\n" for name in names) + "    }\n}\n"
     alignment += "\npub(crate) fn run_original_tests() { upstream_native_tests::run(); }\n"
+    # The full retained style now feeds the genuine block-context offset.
+    # The narrower earlier alignment closure accepts its borrowed payload,
+    # so adapt only the argument, not overflow/offset behavior.
+    block_offset = between("layout/block_formatting_context.rs", "pub(crate) fn content_alignment_offset(", "impl<'pass> formatting_context::FormattingContextAlgorithm")
+    block_offset = block_offset.replace("block_container_content_alignment(style)", "block_container_content_alignment(style.alignment())")
     margins = between("layout/block_formatting_context.rs", "/// Margins that collapse together", "/// The margins that collapse into the block-start margin")
     for method in ("with_margin", "with_margin_of_box", "collapsed_with", "collapsed_margin", "collapsed_margin_without_quirky_margins"):
         old = f"    fn {method}("
@@ -129,6 +185,56 @@ def select(source):
             raise ValueError(f"unexpected pinned margin method {method}")
         margins = margins.replace(old, f"    pub(crate) fn {method}(")
     margins = margins.replace("pub(super) fn rise_of_reads_above_box", "pub(crate) fn rise_of_reads_above_box")
+    # Keep the upstream margin state transition for adjacent definite boxes.
+    # The restricted host names its container with the real DOM slot rather
+    # than a layout arena NodeSlotId; no NodeFacts or arena are fabricated.
+    margin_state = between("layout/block_formatting_context.rs", "/// The margins that collapse into the block-start margin", "/// A flow always has the margin state")
+    margin_state += between("layout/block_formatting_context.rs", "impl BlockMarginState {", "    /// The collapsed margin that stays inside")
+    margin_state += between("layout/block_formatting_context.rs", "    pub(crate) fn has_open_top_margin_group(", "    /// Collapses the margins of a box with clearance") + "}\n"
+    margin_state = margin_state.replace("block_container: Node", "block_container: usize").replace("root: Node", "root: usize")
+    for method in ("of_flow_root", "collapse_margins_after_block_level_box"):
+        old = f"    fn {method}("
+        if margin_state.count(old) != 1:
+            raise ValueError(f"unexpected pinned block margin method {method}")
+        margin_state = margin_state.replace(old, f"    pub(crate) fn {method}(")
+    margins += margin_state
+    # Original fragment coordinate conversion: no synthetic FragmentLink.
+    physical_offset = between("layout/fragment_tree.rs", "/// The physical offset of a content box of physical size", "/// A link the builder holds")
+    physical_offset = physical_offset.replace("fn physical_offset(", "pub(crate) fn physical_offset(")
+    fragment += physical_offset
+    # Actual upstream glyph ownership and one-line metrics; no fabricated
+    # LineBoxData/arena, fallback or wrapping.
+    line_glyphs = between("layout/line_box_fragment.rs", "pub(crate) const GLYPH_TEXT_TYPE_COMMON", "// The advance of a run's trailing whitespace")
+    line_glyphs += between("layout/line_box.rs", "// NB: Keep the addition order shared with intrinsic sizing", "#[derive(Default)]\npub(super) struct FragmentEdges")
+    line_glyphs += between("layout/line_builder.rs", "// https://drafts.csswg.org/css-inline-3/#inline-height", "    fn for_style(style: StyleValues") + "}\n"
+    line_glyphs += between("layout/line_builder.rs", "pub(crate) fn font_metric_in_whole_pixels(", "// https://drafts.csswg.org/css-inline-3/#text-box-edge")
+    line_glyphs = line_glyphs.replace("fn with_leading(", "pub(crate) fn with_leading(")
+    # Preserve the original retained line metrics and glyph emission,
+    # including the original physical-coordinate conversion. The real NodeSlotId
+    # from LibCompositing is available; no synthetic layout arena is used.
+    line_records = between("layout/inline_content.rs", "/// The <br> that ends a line,", "pub struct GlyphRunRecord {")
+    line_records = line_records.replace("used_values::FfiCssPixelRect", "FfiCssPixelRect")
+    # Pinned original retained glyph-run/cluster and fragment representations,
+    # including their read-side geometry. Only the arena-dependent DOM mapper
+    # is not staged: the restricted ASCII fixture has identity DOM offsets.
+    line_records += between("layout/inline_content.rs", "impl PartialEq for GlyphRunRecord {", "/// The <br> that ends a line,")
+    line_records += between("layout/inline_content.rs", "pub struct GlyphRunRecord {", "#[derive(Clone, Debug, Default, PartialEq, Eq)]\npub struct InlineBoxPieceRecord")
+    line_records += between("layout/inline_content.rs", "impl FragmentRecord {", "    fn finish_text_offsets(")
+    line_records += between("layout/inline_content.rs", "    pub(crate) fn offset(&self) -> (CssPixels, CssPixels) {", "pub(crate) struct PhysicalPlane<'content>")
+    line_records += between("layout/formatting_context.rs", "/// First and last baseline sets derived for one box", "/// The baselines of a block container whose lines")
+    line_records = line_records.replace("super::line_box_fragment::", "super::line_glyphs.").replace("super::line_glyphs.", "super::line_glyphs::")
+    line_records = line_records.replace("super::line_builder::font_metric_in_whole_pixels", "super::line_glyphs::font_metric_in_whole_pixels").replace("formatting_context::DerivedBaselines", "DerivedBaselines").replace("used_values::FfiCssPixelPoint", "FfiCssPixelPoint")
+    line_records = line_records.replace("    fn of(\n        mut glyphs:", "    pub(crate) fn of(\n        mut glyphs:").replace("pub(super) content_baselines:", "pub(crate) content_baselines:")
+    line_glyphs += between("layout/line_box_fragment.rs", "// The advance of a run's trailing whitespace", "#[derive(Clone, Default, PartialEq)]\npub(crate) struct BlockEllipsisText")
+    ascii_breaks = between("layout/text_chunker.rs", "// INTEROP: Use browser-compatible line-breaking rules for printable ASCII.", "/// Whether the line breaks between two characters of ordinary Latin text")
+    ascii_breaks += between("layout/text_chunker.rs", "/// Mirrors LibUnicode's compute_ascii_line_boundaries()", "// A chunk while it is still being accumulated:")
+    ascii_breaks = ascii_breaks.replace("fn ascii_line_break_at(", "pub(crate) fn ascii_line_break_at(").replace("fn ascii_line_break_at_whitespace_or_text_edge(", "pub(crate) fn ascii_line_break_at_whitespace_or_text_edge(")
+
+    glyph_emission = between("painting/record/paint/text.rs", "pub(crate) struct GlyphRunEmission {", "pub(crate) fn glyph_run_emission(")
+    glyph_emission += between("painting/record/paint/text.rs", "/// How to draw the glyphs bounded by", "pub(crate) fn paint_fragments_foreground<O: Observer>(")
+    glyph_emission = glyph_emission.replace("crate::css::css_enums::writing_mode", "libweb_css_parser::css::css_enums::writing_mode")
+    payload_builder = between("painting/display_list/recorder.rs", "pub struct CommandPayloadBuilder {", "#[derive(Clone, Debug, Default, PartialEq)]\npub struct ColorStops")
+    payload_builder = payload_builder.replace("super::builder::COMMAND_ALIGNMENT", "libcompositing_rust::display_list::builder::COMMAND_ALIGNMENT")
     abspos = "type AutoPx = Option<CssPixels>;\n\n" + between("layout/abspos_engine.rs", "fn resolve_margin_or_auto(", "impl AbsposEngine<'_> {\n    fn auto_margin_overflow")
     abspos = abspos.replace("fn resolve_margin_or_auto(", "pub(crate) fn resolve_margin_or_auto(")
     for method in ("has_both_insets", "stretch_fit_size", "unresolved", "solve"):
@@ -137,9 +243,15 @@ def select(source):
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
         "layout/inherited_values.rs": inherited,
+        "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
+        "layout/line_records.rs": header + "use super::*;\nuse libcompositing_rust::node_slot_id::NodeSlotId;\n" + line_records,
+        "layout/ascii_breaks.rs": header + "use ak::character_types::is_ascii_space;\n" + ascii_breaks,
+        "layout/glyph_emission.rs": header + "use super::*;\nuse libgfx_rust::{FloatPoint, IntRect, GlyphRunOrientation};\n" + glyph_emission,
+        "layout/glyph_payload.rs": header + "use libcompositing_rust::display_list::{Immutable, IntoBytes, builder::{DisplayListBuilder, HEADER_SIZE}, commands::*};\n" + payload_builder,
         "layout/box_alignment.rs": alignment,
+        "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
         "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
         "layout/axis_equation.rs": header + "use super::*;\nuse crate::css::computed_value_types::ComputedLengthPercentageOrAuto;\n" + abspos,
         "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
@@ -160,6 +272,7 @@ pub(crate) fn resolve_calc_with_unresolvable_anchor_functions(
         "layout/fork_vec.rs": originals["fork_vec.rs"],
         "layout/shape_writes.rs": header + "use crate::fork_vec::ForkVec;\n\n" + shape,
         "layout/replaced_sizing.rs": originals["layout/replaced_sizing.rs"],
+        "layout/fragment_tree.rs": header + "use super::*;\n" + fragment,
         "layout/used_values.rs": header + "use super::*;\n\n" + used,
         "painting/mod.rs": header + "pub(crate) mod host {\nuse crate::layout::used_values;\n" + paint + "}\n",
     }.items()}
@@ -209,7 +322,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:
@@ -219,7 +332,7 @@ def self_test(source):
             else:
                 raise RuntimeError("modified generated layout shape source accepted")
             stage(root, out)
-        for relative in ("layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
+        for relative in ("layout/text_chunker.rs", "layout/formatting_context.rs", "layout/inline_content.rs", "painting/record/paint/text.rs", "layout/fragment_tree.rs", "layout/sizing_context.rs", "layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
             pin = root / ROOT / relative
             original_data = pin.read_bytes()
             pin.write_bytes(original_data + b"\n")

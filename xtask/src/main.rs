@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 11] = [
+const GUEST_PNG_NAMES: [&str; 16] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1543,6 +1543,11 @@ const GUEST_PNG_NAMES: [&str; 11] = [
     "fontsrv-zero-advance",
     "css-cascade-paint",
     "css-box-model-paint",
+    "css-retained-layout-cells",
+    "css-sibling-block-flow",
+    "css-dom-text-lines",
+    "css-integrated-text-flow",
+    "css-wrapped-text-flow",
     "css-layout-primitives",
 ];
 
@@ -2716,6 +2721,143 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual box table builder: canonical display, column and containment ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native box table builder did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual border table builder: computed and used widths, radii and sharing ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native border table builder did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual scalar style computation: snapped widths and normalized corners ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native scalar style computation did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual font table builder: measured local font, canonical values, sharing and release ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native font table builder did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual unified full style assembly: 22 groups, real local font and canonical readback ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native full style assembly did not complete".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual wrapped text flow: upstream break opportunities, retained fragments and native replay ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-wrapped-text-flow "))))
+        {
+            Some("actual wrapped text flow did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-integrated-text-flow "))))
+        {
+            Some("actual integrated text flow did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual DOM text lines: original shaping, line metrics and native glyph replay ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-dom-text-lines "))))
+        {
+            Some("actual DOM text guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual sibling block flow: collapsed margins, native replay and PNG ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-sibling-block-flow "))))
+        {
+            Some("actual sibling block flow guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual retained layout cells: min-max geometry, native replay and PNG ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-retained-layout-cells "))))
+        {
+            Some("actual retained layout cells guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual computed style view: borrowed layout inputs and block alignment ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual native computed style view did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
+                    "r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual unified native nonfont style assembly did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"
@@ -3659,7 +3801,17 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 11);
+        assert_eq!(required_guest_png_names(true).count(), 16);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-wrapped-text-flow"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-wrapped-text-flow"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-integrated-text-flow"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-integrated-text-flow"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-dom-text-lines"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-dom-text-lines"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-sibling-block-flow"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-sibling-block-flow"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-retained-layout-cells"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-retained-layout-cells"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-cascade-paint"));
         assert!(required_guest_png_names(true).any(|name| name == "css-cascade-paint"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-box-model-paint"));

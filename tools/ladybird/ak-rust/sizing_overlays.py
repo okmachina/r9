@@ -11,6 +11,7 @@ ROOT = Path("Libraries/LibWeb/Rust/src/css")
 DIGESTS = {
     "computed_value_types.rs": "26a183cd40eed88af2c13e08a302b44cb5556ca5f467ecf1c2d9733db69bbf4a",
     "table_group_builder.rs": "f6d3acc37954e08bcd8af49c0cdd9e82252a72f4a822e26f8acebfb0af9d3702",
+    "style_compute.rs": "658bffbca8fa5ffff98f0bb49c03fae968e1171b62efbac54624f03f29d2c1df",
     "computed_values.rs": "33d62145b6adf8631da43191ef86c79cec2989d913ea3f2323a716f23da76935",
     "computed_value_views.rs": "a0ba3b4150883c7cd79b96dac4156ccaee9563b329a92ab717c1702bdc193a8c",
     "computed_longhand_table.rs": "0ecc7f26b202ba6bed96d045024288bef1c861ac7bf318c0e4045b788f2ac2c6",
@@ -46,7 +47,7 @@ def select(source):
         header + "use super::computed_value_types::{ComputedSize, ComputedSizeKind, ComputedStyleValueHandle, SizingValues, ComputedLengthPercentageOrAuto, ComputedLengthBox, SurroundValues, BoxValues, ComputedAspectRatio, ComputedVerticalAlign, ComputedContainIntrinsicSize, InheritedSetValues, AlignmentValues, ComputedFlexBasis, ComputedGap, BorderValues, BackgroundValues, InheritedListTableValues, InheritedUIValues, ComputedColorOrAuto, ComputedCursor, ComputedScrollbarColor, RetainedComputedCursorList, ContentValues, AnchorValues, ComputedPositionTryFallback, RetainedPositionAreaList, RetainedPositionTryFallbackList, TextResetValues, RetainedTextDecorationLineList, MaskValues, StyleColor, text_decoration_thickness_kind, SVGResetValues, MiscInteractionValues, RetainedWillChangePropertyList, MiscLayoutValues, ComputedOverflowClipMargin, ComputedOverflowClipMarginSide, ComputedGapRules, InheritedSVGValues, InheritedTextValues, ComputedSvgPaint, ComputedSvgDash, RetainedComputedSvgDashList, ComputedShadow, RetainedComputedShadowList, ComputedTextIndent, ComputedTextBoxEdge, ComputedTextUnderlinePosition, ComputedTextUnderlineOffset, SVG_PAINT_NONE, SVG_PAINT_COLOR, SVG_PAINT_URL, EffectsValues, AnimationValues, ComputedFilterOperation, RetainedComputedFilterOperationList, ComputedFilter, ComputedClipEdge, ComputedResolvedTransform, RetainedComputedResolvedTransformList, TransformValues, GridValues, ComputedGridTrackBreadth, ComputedGridTrackEntry, ComputedGridTrackEntryKind, ComputedGridTrackList, ComputedGridPlacement, ComputedGridPlacementKind, ComputedGridArea, RetainedGridTrackEntryList, RetainedGridNameIndexList, RetainedGridAreaList, GRID_NO_INDEX, FontValues, InheritedBits, ResetBits, StyleBits};\n"
         "use super::computed_value_views::InlineLengthPercentage;\n"
         "use libweb_css_parser::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};\n"
-        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload, RectPayload, CalculatedPayload, TransformationPayload, PositionPayload, GridTrackEntryKind, RetainedGridTrackEntry, GridTrackPlacementPayload, GridTrackSizeListPayload, GridTemplateAreaPayload, ScrollbarColorPayload, ColorSchemePayload};\n"
+        "use super::style_value::{FunctionPayload, RetainedStyleValueData, StyleValueData, retained_list, ContentPayload, CounterDefinitionsPayload, ShadowPayload, RectPayload, CalculatedPayload, TransformationPayload, PositionPayload, GridTrackEntryKind, RetainedGridTrackEntry, GridTrackPlacementPayload, GridTrackSizeListPayload, GridTemplateAreaPayload, ScrollbarColorPayload, ColorSchemePayload, RatioPayload, BorderRadiusPayload};\n"
         "use libweb_css_parser::css::style_value_arc::StyleValueArc;\n\n"
         + between(ownership, "impl ComputedStyleValueHandle {", "impl Clone for ComputedLengthPercentageOrAuto {")
         + between(ownership, "impl ComputedSize {\n    /// The computed value this size holds", "impl ComputedFlexBasis {")
@@ -234,6 +235,29 @@ def select(source):
         "use std::ffi::c_void;\n\n"
         + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "struct SyncComputedSize(")
     )
+    # Borrow the original StyleGroups record directly. Keep the pinned
+    # accessor macros and pointer lookup, rather than decoding longhands
+    # into another layout-side style representation.
+    view_file = "computed_value_views.rs"
+    views += (
+        "\nuse super::computed_value_types::{SizingValues, SurroundValues, AlignmentValues, BoxValues, BorderValues, BorderLayoutFacts, FontValues, InheritedTextValues, BackgroundValues, MiscLayoutValues};\n"
+        "use libweb_css_parser::css::{display::FfiDisplay, table_group_builder::group_index};\n"
+        "use libweb_css_parser::css::computed_values::StyleBitField;\n"
+        + between(view_file, "#[repr(transparent)]\npub(crate) struct StyleRecordGroups", "impl<'a> ComputedValuesView<'a> {\n    pub(crate) fn text_emphasis_style")
+        + "impl<'a> ComputedValuesView<'a> {\n"
+        + between(view_file, "    #[inline]\n    pub(crate) fn of(groups: &'a", "    pub(crate) fn text_decoration_color(")
+        + between(view_file, "    pub(crate) fn background_color(", "    #[inline]\n    fn content(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn sizing(", "    #[inline]\n    pub(crate) fn svg_reset(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn box_values(", "    #[inline]\n    pub(crate) fn grid_values(")
+        + between(view_file, "    #[inline]\n    fn border_facts(", "    #[inline]\n    pub(crate) fn content_visibility(")
+        + between(view_file, "    #[inline]\n    fn bit(", "    #[inline]\n    pub(crate) fn position(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn box_sizing(", "    #[inline]\n    pub(crate) fn overflow_x(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn border(", "    #[inline]\n    pub(crate) fn inherited_list(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn inherited_text(", "    #[inline]\n    pub(crate) fn effects(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn background(", "    #[inline]\n    pub(crate) fn misc_interaction(")
+        + between(view_file, "    pub(crate) fn first_available_font(", "    pub(crate) fn box_sizing_for_aspect_ratio(")
+        + "}\n"
+    )
     # Native store ownership, lookup, inheritance-chain compression and
     # overlay algorithms are the actual upstream code. Registry-aware CSS
     # registration and substitution are outside this closure.
@@ -309,6 +333,9 @@ pub(crate) fn verify_native_custom_property_reads() {
     a = static_source.index("    fn animated_overlay(")
     static_source = static_source[:a] + """
     // Original Values-source facts (there is no animated overlay here).
+    pub(super) fn display_before_box_type_transformation(&self) -> u32 {
+        match self { Self::Values { values, .. } => values.facts().display_before_box_type_transformation() }
+    }
     pub(super) fn native_appearance_disabled(&self) -> bool {
         match self { Self::Values { values, .. } => values.facts().native_appearance_disabled() }
     }
@@ -354,9 +381,20 @@ pub(crate) fn verify_native_custom_property_reads() {
     native_builders += interaction_builder
     native_builders += between(builder, "fn build_surround_group(", "fn build_svg_reset_group(")
     native_builders += between(builder, "/// The resolved integer of an integer-or-calc slot", "/// Builds the box group's payload from the table slots.")
+    native_builders += between(builder, "/// Builds the box group's payload from the table slots.", "/// Builds the inherited font group")
+    native_builders += between(builder, "/// Platform font resources and derived facts supplied", "/// Where a group build reads")
+    native_builders += between(builder, "/// Builds the inherited font group", "/// Builds the animation group")
+
+    native_builders += between(builder, "fn border_radius_is_initial(", "/// Builds the background group")
+    native_builders += between(builder, "/// Builds the border group from layout-facing side facts", "// --- SVG, list and content lowering")
     native_builders += between(builder, "/// Builds the misc layout group entirely from Rust-owned canonical values.", "/// Builds the misc interaction group entirely from Rust-owned canonical values.")
     native_builders += between(builder, "/// Builds the complete inherited UI payload in Rust.", "/// Resolves a computed length-percentage against the element")
 
+    dispatch = between(builder, "/// Rebuilds one of the groups whose payload is a function", "/// Builds every applied group's payload")
+    dispatch = dispatch.replace("build_effects_group(values,", "build_native_effects_group(values,")
+    dispatch = dispatch.replace("build_svg_reset_group(values, &input, parent)", "build_svg_reset_group_payload(group_index::SVG_RESET, lower_svg_reset_values(values, &input), parent)")
+    dispatch = dispatch.replace("build_misc_interaction_group(values,", "build_static_misc_interaction_group(values,")
+    native_builders += dispatch
     native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
     # The SVG payload builders use the same pinned lowerers for fixture and
     # actual computed values; the text spacing helpers take the font-size input.
@@ -369,10 +407,20 @@ pub(crate) fn verify_native_custom_property_reads() {
     svg_publish = between(ownership, "/// Interns a complete non-inherited SVG geometry", "/// Builds the complete text-decoration reset group")
     svg_publish = svg_publish.replace("abort_on_panic(|| share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent))", "share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent)")
     values += native_builders + svg_publish
+    # Original scalar line-width computation and snap rule, plus corner
+    # keyword normalization. The restricted fixture supplies a unit-zoom
+    # absolute input; relative lengths and list computation are not admitted.
+    values += (
+        "\nuse libweb_css_parser::css::style_compute::{FfiLengthResolutionContext,LengthUnitKind,length_unit_kinds};\n"
+        + between("style_compute.rs", "// https://drafts.csswg.org/css-backgrounds/#border-width", "// https://drafts.csswg.org/css-gaps-1/#propdef-column-rule-width")
+        + between("style_compute.rs", "// https://drafts.csswg.org/css-backgrounds/#compute-a-border-width", "/// Whether a calc() font size is a percentage alone")
+    )
+
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
         + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
         + static_source + native_colors
+        + between(builder, "/// The element's own resolved color as the group builders consume it", "/// One group's payload for a record assembled")
         + between(builder, "/// The groups that hold plain `currentcolor`", "/// The computed color `data` is, as a group holds it")
     )
     return {

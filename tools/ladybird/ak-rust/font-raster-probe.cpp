@@ -12,6 +12,7 @@
 #include "include/core/SkSurface.h"
 #include <cstdint>
 #include <cstddef>
+#include <cmath>
 
 namespace {
 struct Draw {
@@ -105,5 +106,56 @@ extern "C" bool r9_font_raster_fixture(const uint8_t* font_bytes, size_t bytes_l
             for(int x=0;x<7;++x) if(pixels[y*width+x]!=0xffffffffu)ok=false;
     }
     hb_draw_funcs_destroy(draw); hb_font_destroy(font); hb_face_destroy(face); hb_blob_destroy(blob);
+    return ok;
+}
+
+// The replay host gives actual shaped glyph IDs and offsets from its retained
+// local font. The native adapter rasterizes their original HarfBuzz outlines
+// into the existing SkCanvas; no alternate IPC or remote font identity.
+struct R9ReplayGlyph { float x, y; uint32_t glyph_id; };
+extern "C" SkCanvas* r9_cpu_canvas_native(void*);
+extern "C" bool r9_font_draw_replay_run(void* ctx, const uint8_t* bytes, size_t len,
+    const R9ReplayGlyph* glyphs, size_t count, float pixel_size, float x, float baseline,
+    float ascent, uint32_t color)
+{
+    auto* canvas = r9_cpu_canvas_native(ctx);
+    if (!canvas || !bytes || len != 57160 || !glyphs || count == 0 || count > 64
+        || !std::isfinite(pixel_size) || pixel_size != 16.0f
+        || !std::isfinite(x) || !std::isfinite(baseline) || !std::isfinite(ascent))
+        return false;
+    auto* blob = hb_blob_create_or_fail(reinterpret_cast<const char*>(bytes), static_cast<unsigned>(len),
+        HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+    if (!blob) return false;
+    auto* face = hb_face_create(blob, 0);
+    auto* font = hb_font_create(face);
+    auto* draw = hb_draw_funcs_create();
+    hb_ot_font_set_funcs(font);
+    hb_font_set_scale(font, 2000, 2000);
+    hb_draw_funcs_set_move_to_func(draw, move_to, nullptr, nullptr);
+    hb_draw_funcs_set_line_to_func(draw, line_to, nullptr, nullptr);
+    hb_draw_funcs_set_quadratic_to_func(draw, quad_to, nullptr, nullptr);
+    hb_draw_funcs_set_cubic_to_func(draw, cubic_to, nullptr, nullptr);
+    hb_draw_funcs_set_close_path_func(draw, close_path, nullptr, nullptr);
+    hb_draw_funcs_make_immutable(draw);
+    bool ok = hb_face_get_upem(face) == 2000 && hb_face_get_glyph_count(face) == 456;
+    SkPaint paint;
+    paint.setColor(color);
+    paint.setAntiAlias(true);
+    for (size_t i = 0; i < count && ok; ++i) {
+        const auto& g = glyphs[i];
+        if (!std::isfinite(g.x) || !std::isfinite(g.y) || g.glyph_id == 0 || g.glyph_id >= 456) {
+            ok = false;
+            break;
+        }
+        Draw d { SkPathBuilder(), pixel_size / 2000.0f, x + g.x, baseline + g.y + ascent };
+        hb_font_draw_glyph(font, g.glyph_id, draw, &d);
+        auto path = d.builder.snapshot();
+        if (path.isEmpty()) { ok = false; break; }
+        canvas->drawPath(path, paint);
+    }
+    hb_draw_funcs_destroy(draw);
+    hb_font_destroy(font);
+    hb_face_destroy(face);
+    hb_blob_destroy(blob);
     return ok;
 }
