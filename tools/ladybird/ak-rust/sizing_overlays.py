@@ -172,11 +172,11 @@ def select(source):
         + between(builder, "/// The computed color `data` is, as a group holds it:", "/// Resolve a computed color")
         + "fn fill_mask_fixture(values: &FixtureLonghands<'_>, payload: &mut MaskValues) {\n    let retained = |property| ComputedStyleValueHandle::from_retained(values.handle(property));\n"
         + mask + "}\n"
-        + "fn build_text_reset_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput, parent: GroupShares<'_>) -> *const c_void {\n"
+        + "fn build_text_reset_group(values: &impl NativeLonghandRead, input: &ColorResolutionInput, parent: GroupShares<'_>) -> *const c_void {\n"
         + text_reset
-        + between(builder, "/// The keyword code of a slot that must hold an enum keyword.", "/// The resolved integer of an integer-or-calc slot").replace("&LonghandSource", "&FixtureLonghands<'_>")
+        + between(builder, "/// The keyword code of a slot that must hold an enum keyword.", "/// The resolved integer of an integer-or-calc slot").replace("&LonghandSource", "&impl NativeLonghandRead")
         + between(builder, "/// The number inside a normalized opacity or a superellipse corner shape.", "/// Build a group whose descriptors account for all its fields.")
-        + "fn build_svg_reset_fixture(values: &FixtureLonghands<'_>, input: &ColorResolutionInput) -> SVGResetValues {\n"
+        + "fn lower_svg_reset_values(values: &impl NativeLonghandRead, input: &ColorResolutionInput) -> SVGResetValues {\n"
         + svg
         + "fn fill_misc_interaction_fixture(values: &FixtureLonghands<'_>, implicit_will_change: &[u16], payload: &mut MiscInteractionValues) {\n"
         + misc + misc_enums + misc_fields + "}\n"
@@ -330,6 +330,15 @@ pub(crate) fn verify_native_custom_property_reads() {
         + between(builder, "/// Builds the animation group from the canonical Rust longhand values.", "/// The element's own resolved color")
         + between(builder, "/// Builds the complete transform payload in Rust", "/// The shared prefix of every color style value variant.")
     )
+    interaction_builder = between(builder, "/// Builds the misc interaction group entirely from Rust-owned canonical values.", "/// The C++ StyleValueList::Separator::Comma discriminant")
+    original_overlay = """    let implicit_will_change = values
+        .animated_overlay()
+        .map_or(&[][..], |overlay| overlay.implicit_will_change.as_slice());"""
+    assert interaction_builder.count(original_overlay) == 1
+    # Values has no animated overlay in the original source. Do not fabricate
+    # animation-derived hints for the static native path.
+    interaction_builder = interaction_builder.replace(original_overlay, "    let implicit_will_change: &[u16] = &[];")
+    native_builders += interaction_builder
     native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
     # The SVG payload builders use the same pinned lowerers for fixture and
     # actual computed values; the text spacing helpers take the font-size input.
@@ -337,7 +346,11 @@ pub(crate) fn verify_native_custom_property_reads() {
         values = values.replace(f"fn {name}(values: &FixtureLonghands<'_>,", f"fn {name}(values: &impl NativeLonghandRead,")
     values = values.replace("fn fill_transform_functions(values: &FixtureLonghands<'_>,", "fn fill_transform_functions(values: &impl NativeLonghandRead,")
     values = values.replace("fn build_grid_group(values: &FixtureLonghands<'_>,", "fn build_grid_group(values: &impl NativeLonghandRead,")
-    values += native_builders
+    # The native panic-abort profile uses the same direct publication as the
+    # text-reset ABI adapter; there is no unwind boundary here.
+    svg_publish = between(ownership, "/// Interns a complete non-inherited SVG geometry", "/// Builds the complete text-decoration reset group")
+    svg_publish = svg_publish.replace("abort_on_panic(|| share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent))", "share_or_publish_group_payload::<SVGResetValues>(group_index, built, parent)")
+    values += native_builders + svg_publish
     currentcolor = (
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
         + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"

@@ -990,3 +990,15 @@ values. Grid uses the same pinned arena builder with the fit-tolerance
 correction, and verifies initial sharing, named tracks, areas, repeats,
 subgrid, deep cloning and final release against the fixture reader. This
 is retained style computation, not grid layout or transformed page paint.
+
+The genuine text and SVG reset specialized builders now read the original
+computed table with the same source interface as their earlier parity
+fixtures. Text tests auto/from-font/explicit thickness and real decoration
+fields; SVG tests canonical handles, color, opacity and geometry facts.
+Static interaction uses the original descriptor builder without an
+animation overlay (the upstream Values source has none). Actual table
+tests assert scroll snapping, parent sharing, ownership and explicit native
+admission rejection of noninitial touch-action rather than silently dropping
+it. Upstream descriptor constraints only select the specialized slow path;
+the restricted native boundary refuses unsupported consumers. The separate
+trusted animation-hint fixture remains; animation sampling is not admitted.
