@@ -2298,30 +2298,39 @@ impl SmokeStep {
         {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
-            && ((self.entropy_smoke && !before(
-                "r9 compositor multi-font 9P: two scoped IDs, distinct sizes, missing and unused resources rejected, pixels equal ok",
+            && (!before(
+                "r9 compositor atomic commit: rejected valid wire tape leaves both retained frames, directory and event sequence unchanged ok",
                 "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
-            )) || (!self.entropy_smoke && !before(
-                "r9 compositor font server: entropy gate rejected before font realization",
-                "r9 compositor font 9P: unseeded resource rejected before font realization",
-            )) || !before(
-                "r9 compositor event 9P: broadcast, flush, clunk, bounded gap and terminal EOF ok",
-                if self.entropy_smoke {
-                    "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
-                } else {
-                    "r9 compositor font 9P: unseeded resource rejected before font realization"
-                },
-            ) || !before(
-                if self.entropy_smoke {
-                    "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
-                } else {
-                    "r9 compositor font 9P: unseeded resource rejected before font realization"
-                },
-                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
-            ) || !before(
-                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
-                "stdgfx: exited",
-            ))
+            ) || (self.entropy_smoke
+                && !before(
+                    "r9 compositor multi-font 9P: two scoped IDs, distinct sizes, missing and unused resources rejected, pixels equal ok",
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                ))
+                || (!self.entropy_smoke
+                    && !before(
+                        "r9 compositor font server: entropy gate rejected before font realization",
+                        "r9 compositor font 9P: unseeded resource rejected before font realization",
+                    ))
+                || !before(
+                    "r9 compositor event 9P: broadcast, flush, clunk, bounded gap and terminal EOF ok",
+                    if self.entropy_smoke {
+                        "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                    } else {
+                        "r9 compositor font 9P: unseeded resource rejected before font realization"
+                    },
+                )
+                || !before(
+                    if self.entropy_smoke {
+                        "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                    } else {
+                        "r9 compositor font 9P: unseeded resource rejected before font realization"
+                    },
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                )
+                || !before(
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                    "stdgfx: exited",
+                ))
         {
             Some("native trusted compositor frame guest smoke did not complete".to_string())
         } else if self.std_smoke

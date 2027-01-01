@@ -751,11 +751,9 @@ impl Server {
                 let seq = c.seq.checked_add(1).ok_or("too-large")?;
                 let tape = decode_tape(&s.data).ok_or("invalid")?;
                 let fonts = s.bound_fonts()?;
-                if c.frames.len() == 2 {
-                    if Arc::strong_count(&c.frames[0].pixels) > 1 {
-                        return Err("busy");
-                    }
-                    c.frames.remove(0);
+                let replace_oldest = c.frames.len() == 2;
+                if replace_oldest && Arc::strong_count(&c.frames[0].pixels) > 1 {
+                    return Err("busy");
                 }
                 let (w, h) = s.extent;
                 let refs: Vec<_> = fonts.iter().map(|(id, font)| (*id, font)).collect();
@@ -765,6 +763,12 @@ impl Server {
                     render_resource_frame(&tape, w as i32, h as i32, &refs)
                 }
                 .ok_or("invalid")?;
+                // The serial dispatcher prevents a lease change during
+                // replay. Keep both committed frames until admission and
+                // rendering succeed; only then replace the oldest.
+                if replace_oldest {
+                    c.frames.remove(0);
+                }
                 c.frames.push(Frame {
                     id,
                     extent: s.extent,
@@ -2462,6 +2466,82 @@ fn client_fixture() -> Option<(Vec<u8>, Option<FontFrames>)> {
         ctl(&format!("abandon {bad}\n")),
         "abandon malformed generation",
     )?;
+    // Structurally valid upstream tape, but one command beyond the
+    // renderer's bounded admission profile. Both retained frames are
+    // unleased: the invalid replacement must never evict the older one.
+    let mut builder = DisplayListBuilder::new();
+    for _ in 0..65 {
+        builder.append(
+            &FillRect {
+                rect: IntRect::new(0, 0, 1, 1),
+                color: Color::from_rgb(0, 0, 0),
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                background_color_animation_effect: EffectNodeIndex::NONE,
+            },
+            &[],
+            ContextRef::default(),
+        );
+    }
+    let rejected = packed_tape(&builder.finish());
+    check(
+        decode_tape(&rejected).is_some(),
+        "well-formed rejected tape",
+    )?;
+    check(ctl("begin\n"), "begin rejected replacement")?;
+    let bad = current()?;
+    let fd = display(bad)?;
+    write_all(&fd, &rejected)?;
+    drop(fd);
+    let files = format!("{root}/frames");
+    let second_path = frame(second);
+    let third_path = frame(third);
+    let second_pixels = read_file(&second_path)?;
+    let before = info()?;
+    let directory = read_file(&files)?;
+    let directory_qid = file_stat(&files)?.qid;
+    let event_qid = file_stat(&format!("{root}/event"))?.qid;
+    let second_qid = file_stat(&second_path)?.qid;
+    let third_qid = file_stat(&third_path)?.qid;
+    check(
+        !ctl(&format!("commit {bad}\n")),
+        "valid wire tape rejected by render admission",
+    )?;
+    check(
+        file_stat(&second_path).is_some_and(|s| s.qid == second_qid),
+        "rejected replacement preserves older unleased frame",
+    )?;
+    check(
+        file_stat(&third_path)?.qid == third_qid
+            && read_file(&second_path)? == second_pixels
+            && read_file(&third_path)? == third_pixels
+            && read_file(&files)? == directory
+            && file_stat(&files)?.qid == directory_qid
+            && file_stat(&format!("{root}/event"))?.qid == event_qid
+            && info()? == before
+            && current()? == bad,
+        "failed commit preserves both frames, directory, versions, event cursor and stage",
+    )?;
+    check(
+        ctl(&format!("abandon {bad}\n")),
+        "abandon rejected replacement",
+    )?;
+    let fourth = stage(Color::from_rgb(255, 255, 0))?;
+    check(
+        ctl(&format!("commit {fourth}\n")),
+        "valid replacement commits after rejection",
+    )?;
+    check(
+        file_stat(&second_path).is_none()
+            && read_file(&third_path)? == third_pixels
+            && read_file(&frame(fourth))?[..4] == [255, 255, 0, 255],
+        "successful replacement alone evicts older frame",
+    )?;
+    r9_native::fprint(
+        2,
+        format_args!(
+            "r9 compositor atomic commit: rejected valid wire tape leaves both retained frames, directory and event sequence unchanged ok\n"
+        ),
+    );
     let mut entropy = [0u8; 16];
     let glyph_png = if r9_native::secure_random(&mut entropy) {
         Some(FontFrames {

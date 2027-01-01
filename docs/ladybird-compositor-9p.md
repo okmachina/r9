@@ -482,3 +482,14 @@ after just one descriptor is rejected even with the face present. The
 separate server's actual frame and decoded PNG must equal the local
 native replay, with distinct-size fragment and pixel region assertions.
 Neither fetched fixture admits arbitrary CSS or arbitrary font files.
+
+A replacement commit checks the oldest frame's lease before replay, but
+does not remove it until the replacement has successfully rendered. The
+single serial dispatcher holds the context across this operation; no new
+lease can appear between the check and publication. At most one bounded
+temporary raster exists in addition to the two published frames. A native
+mounted regression submits an upstream-packed 65-command tape (valid wire
+framing, outside the 64-command admission profile) with two unleased frames
+retained; both original pixels, directory and Qid versions, event sequence,
+latest pointer and active stage must survive the failed commit. A subsequent
+valid replacement alone may evict the oldest frame.
