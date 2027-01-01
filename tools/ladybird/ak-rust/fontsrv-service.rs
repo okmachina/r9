@@ -103,7 +103,7 @@ fn reap_service(pid: i32) -> bool {
 // Only on an exceptional fixture failure (e.g. no response before the
 // deadline), stop our own unreaped child using the native process control
 // file. Never kill an arbitrary process or poll/remove another #s name.
-fn abort_service(pid: i32) {
+pub(crate) fn abort_service(pid: i32) {
     if let Ok(path) = CString::new(format!("/proc/{pid}/ctl")) {
         let ctl = open(&path, OWRITE);
         if ctl >= 0 {

@@ -38,15 +38,33 @@ fn write_exact(fd: i32, mut bytes: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Runs one installed read-only font server over a native 9P stream.
-/// EOF tears down every fid and its immutable snapshot before closing.
-/// The fd must be an owned descriptor intentionally delegated by its caller.
+/// The serial native runner is shared by the trusted single-channel
+/// fixtures. It does not implement outstanding-operation cancellation.
+pub(crate) trait StreamService {
+    fn frame_limit(&self) -> usize;
+    fn dispatch(&mut self, msg: p9::Tmessage) -> p9::Rmessage;
+}
+
+impl StreamService for Server<'_> {
+    fn frame_limit(&self) -> usize {
+        Server::frame_limit(self)
+    }
+    fn dispatch(&mut self, msg: p9::Tmessage) -> p9::Rmessage {
+        Server::dispatch(self, msg)
+    }
+}
+
 pub fn serve_fd(fd: i32, face: &Face<'_>) -> Result<(), &'static str> {
+    serve_stream(fd, Server::new(face))
+}
+
+/// Own the deliberately delegated native descriptor; EOF drops each
+/// service's per-session fids and backing before closing the channel.
+pub(crate) fn serve_stream(fd: i32, mut server: impl StreamService) -> Result<(), &'static str> {
     if fd < 0 {
         return Err("bad service fd");
     }
     let fd = OwnedFd(fd);
-    let mut server = Server::new(face);
     let mut buf = vec![0u8; MAXRPC];
     loop {
         // Distinguish clean peer close at the frame boundary from a
@@ -67,7 +85,10 @@ pub fn serve_fd(fd: i32, face: &Face<'_>) -> Result<(), &'static str> {
         if used != size {
             return Err("partial 9P frame");
         }
-        let reply = p9::Rframe { tag: frame.tag, msg: server.dispatch(frame.msg) };
+        let reply = p9::Rframe {
+            tag: frame.tag,
+            msg: server.dispatch(frame.msg),
+        };
         let n = p9::encode_rframe(&reply, &mut buf).map_err(|_| "9P encode failed")?;
         if n > server.frame_limit() {
             return Err("9P reply exceeds negotiated msize");

@@ -390,3 +390,28 @@ WebContent integration, which remain under #240 and #88. The first service
 conformance PR may exercise an explicitly labeled real compatibility
 payload, but must not claim actual rendering until real upstream rasterizer
 and readback execute natively.
+
+## First trusted native writer fixture (implementation slice)
+
+The separate `stdgfx compositor-fixture <fd>` process (numeric
+inherited fd argument, not a resource name) receives only one delegated native
+JetStream 9P channel. This fixture does not activate untrusted client admission:
+no independent principal/reader grants, supervisor revocation, asynchronous
+events/flush, resource creation, or lazy PNG file is implemented yet. Its
+configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
+staged display-list and two retained frames. The service renders only the
+already validated resource-free rectangle replay profile. It exposes the
+corresponding subset of the relative files above; unsupported operations fail.
+No public #s publication or alternative compositor transport exists.
+
+For this first one-chunk compatibility payload, `display-list` holds the
+original pinned LibIPC encoding of exactly one LibCompositing
+`PackedChunkSize`, followed by its original packed record bytes and command
+runs. The upstream `receive_packed_chunks` validates the complete bytes and
+returns the actual native tape; no raw descriptor attachment or shared memory
+is encoded. The native renderer then produces a checked, packed RGBA frame.
+All other resources/codecs are out of this fixture profile. The presenter
+test uses ordinary mounted reads of the real frame pixels and independently
+verifies those pixels before encoding the guest PR screenshot. This is a
+restricted real compositor service path, **not** an implemented full v1
+contract, browser page, or security boundary.

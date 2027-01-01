@@ -711,7 +711,7 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\nmod font_cascade_probe;\n")
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\nmod font_cascade_probe;\nmod compositor_probe;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
 (mixed / "src/font_unpack_probe.rs").write_bytes((here / "font-unpack-probe.rs").read_bytes())
@@ -732,7 +732,7 @@ stage_layout(source, mixed / "src")
 (mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
 (mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())
 for file in ("fontsrv-codec", "fontsrv-native-face", "fontsrv-classic-server",
-             "fontsrv-runner", "fontsrv-client", "fontsrv-service", "font-cascade-probe"):
+             "fontsrv-runner", "fontsrv-client", "fontsrv-service", "font-cascade-probe", "compositor-probe"):
     (mixed / "src" / (file.replace("-", "_") + ".rs")).write_bytes((here / (file + ".rs")).read_bytes())
 jetstream = native.parent.parent / "vendor/jetstream/components"
 
@@ -756,6 +756,7 @@ libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
 libcompositing_rust = {{ path = "../Libraries/LibCompositing/Rust" }}
+libipc_rust = {{ path = "../Libraries/LibIPC/Rust", default-features = false, features = ["r9-data-only"] }}
 png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}

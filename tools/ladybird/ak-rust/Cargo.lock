@@ -1367,6 +1367,7 @@ dependencies = [
  "libgc_rust",
  "libgfx_rust",
  "libhttp_rust",
+ "libipc_rust",
  "libtextcodec_rust",
  "libweb_css_parser",
  "libweb_css_syntax",

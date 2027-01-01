@@ -1532,12 +1532,13 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 19] = [
+const GUEST_PNG_NAMES: [&str; 20] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
     "skia-canvas",
     "skia-replay",
+    "compositor-frame",
     "font-glyph-raster",
     "fontsrv-client",
     "fontsrv-zero-advance",
@@ -2244,6 +2245,13 @@ impl SmokeStep {
             )
         {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                "r9 actual compositor 9P: delegated process, frame commit, immutable lease, busy retry and native pixels ok",
+                "stdgfx: exited",
+            )
+        {
+            Some("native trusted compositor frame guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok",
@@ -3941,8 +3949,8 @@ mod tests {
 
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
-        assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 19);
+        assert_eq!(required_guest_png_names(false).count(), 9);
+        assert_eq!(required_guest_png_names(true).count(), 20);
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
         assert!(required_guest_png_names(true).any(|name| name == "css-fetched-document"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-wrapped-tree"));

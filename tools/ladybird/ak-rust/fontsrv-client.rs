@@ -19,7 +19,7 @@ impl Drop for Fd {
 // Deliberately exercise the genuine JetStream framing over the delegated
 // native 9P connection before mounting it. This is a protocol regression,
 // not an alternative font IPC interface.
-fn protocol_rpc(
+pub(crate) fn protocol_rpc(
     fd: i32,
     msg: jetstream_9p::core::Tmessage,
 ) -> Option<jetstream_9p::core::Rmessage> {

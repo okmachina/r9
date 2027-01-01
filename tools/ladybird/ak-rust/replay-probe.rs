@@ -428,6 +428,26 @@ unsafe fn render_tape_in(
     !painter.failed && painter.depth == 0 && unsafe { r9_cpu_canvas_finish(ctx) }
 }
 
+// The compositor's restricted real renderer returns exactly packed
+// RGBA pixels. Only the previously verified resource-free tape profile
+// is admitted here, not a general WebContent display list.
+pub(crate) fn render_rect_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+) -> Option<Vec<u32>> {
+    let size = SurfaceSize { width, height, stride: usize::try_from(width).ok()? };
+    let count = size.stride.checked_mul(usize::try_from(height).ok()?)?;
+    if !size.valid(count) || !admit_rect_tape(tape) {
+        return None;
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(count).ok()?;
+    pixels.resize(count, 0);
+    // SAFETY: exclusively owned full-stride backing.
+    unsafe { render_tape_in(tape, pixels.as_mut_ptr(), count, None, size) }.then_some(pixels)
+}
+
 /// # Safety
 /// If non-null and count is the accepted size, pixels names that many
 /// writable, aligned u32 values and remains exclusive until return.
@@ -627,7 +647,7 @@ pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
 
 // Encode the verified surface with the pinned PNG encoder, decode it back,
 // check every pixel again, and emit the capture for the host smoke lane.
-fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
+pub(crate) fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
     use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
     use std::io::Cursor;
     const W: usize = 127;

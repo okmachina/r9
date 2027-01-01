@@ -198,8 +198,13 @@ static void check_path()
     puts("r9 actual C++ Path FFI: native decoded contours and lifetime ok");
 }
 
+extern "C" int r9_compositor_child(char const*);
+extern "C" bool r9_compositor_probe();
+
 extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
+    if (argc == 3 && strcmp(argv[1], "compositor-fixture") == 0)
+        return r9_compositor_child(argv[2]);
     if (argc == 2 && strcmp(argv[1], "fetched") == 0) {
         auto result = r9_fetched_document_probe();
         expect(result == 0 || result == 1, "native fetched document fixture");
@@ -221,6 +226,7 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
     puts("r9 actual SkSL numeric: pinned classic-locale reference and bounded format failure ok");
     check_canvas();
     check_replay();
+    expect(r9_compositor_probe(), "actual trusted native compositor file service");
     expect(r9_actual_harfbuzz_shape(), "actual HarfBuzz OpenType glyph shaping");
     puts("r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok");
     expect(r9_actual_font_unpack(), "actual Rust SFNT WOFF and WOFF2 decoding");
