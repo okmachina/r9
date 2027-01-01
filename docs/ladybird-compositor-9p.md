@@ -397,7 +397,7 @@ The separate `stdgfx compositor-fixture <fd>` process (numeric
 inherited fd argument, not a resource name) receives only one delegated native
 JetStream 9P channel. This fixture does not activate untrusted client admission:
 no independent principal/reader grants, supervisor revocation, asynchronous
-events/flush, resource creation, or lazy PNG file is implemented yet. Its
+events/flush or resource creation is implemented yet. Its
 configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
 staged display-list and two retained frames. The service renders only the
 already validated resource-free rectangle replay profile. It exposes the
@@ -412,6 +412,12 @@ returns the actual native tape; no raw descriptor attachment or shared memory
 is encoded. The native renderer then produces a checked, packed RGBA frame.
 All other resources/codecs are out of this fixture profile. The presenter
 test uses ordinary mounted reads of the real frame pixels and independently
-verifies those pixels before encoding the guest PR screenshot. This is a
+verifies those pixels and decodes the exact PNG served by the compositor
+before publishing that same PNG as the guest PR screenshot. Opening a PNG
+lazily invokes the actual pinned LibGfx encoder, with a 512 KiB output cap
+per retained frame; stat and directory reads leave it lazy. The PNG and
+pixel fids share one generation lease count, and the PNG qid version
+increments once on materialization. The serial encoder is restricted to
+the trusted fixture, not the full worker reservation/cancellation contract. This is a
 restricted real compositor service path, **not** an implemented full v1
 contract, browser page, or security boundary.

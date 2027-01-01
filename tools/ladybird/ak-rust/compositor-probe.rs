@@ -1,9 +1,9 @@
 // First trusted native compositor file slice of docs/ladybird-compositor-9p.md.
 // One context, resource-free real upstream rectangle tapes, no reader grants,
-// events, PNG file materialization, or untrusted admission. The serial
+// events or untrusted admission. The serial
 // runner cannot claim pending-operation cancellation or #299 isolation.
 use crate::fontsrv_runner::{StreamService, serve_stream};
-use crate::replay_probe::{emit_guest_png, render_rect_frame};
+use crate::replay_probe::render_rect_frame;
 use jetstream_9p::core as p9;
 use jetstream_wireformat::{Data, WireFormat};
 use libcompositing_rust::display_list::{
@@ -22,6 +22,9 @@ use std::{
 const MAXRPC: usize = crate::fontsrv_classic_server::MAXRPC;
 const MAX_EXTENT: u32 = 256;
 const MAX_STAGE: usize = 64 * 1024;
+// Two retained encodings, at most 512 KiB apiece; the restricted 256²
+// extent permits even incompressible RGBA within this output cap.
+const MAX_PNG: usize = 512 * 1024;
 const MAX_FIDS: usize = 64;
 const MAX_ID: u64 = u64::MAX >> 8;
 
@@ -166,15 +169,104 @@ struct Frame {
     id: u64,
     extent: (u32, u32),
     pixels: Arc<Vec<u32>>,
+    png: PngState,
+}
+enum PngState {
+    Lazy,
+    Ready(Arc<Vec<u8>>),
+    Unsupported,
+}
+impl PngState {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Lazy => "lazy",
+            Self::Ready(_) => "ready",
+            Self::Unsupported => "unsupported",
+        }
+    }
+    fn version(&self) -> u32 {
+        u32::from(!matches!(self, Self::Lazy))
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Ready(bytes) => bytes.len(),
+            _ => 0,
+        }
+    }
+}
+fn encode_png(frame: &Frame) -> Result<Vec<u8>, &'static str> {
+    use core::ffi::c_void;
+    use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
+    struct Sink {
+        bytes: Vec<u8>,
+        error: Option<&'static str>,
+    }
+    unsafe extern "C" fn append(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
+        // SAFETY: synchronous upstream callback, valid context and lent slice.
+        let sink = unsafe { &mut *ctx.cast::<Sink>() };
+        if len > MAX_PNG - sink.bytes.len() {
+            sink.error = Some("too-large");
+            return false;
+        }
+        if sink.bytes.try_reserve_exact(len).is_err() {
+            sink.error = Some("busy");
+            return false;
+        }
+        sink.bytes
+            .extend_from_slice(unsafe { ak::slice_from_raw_parts(data, len) });
+        true
+    }
+    let (w, h) = frame.extent;
+    if w == 0
+        || h == 0
+        || w > MAX_EXTENT
+        || h > MAX_EXTENT
+        || frame.pixels.len() != w as usize * h as usize
+    {
+        return Err("invalid");
+    }
+    let options = PNGEncodeOptions {
+        icc_profile: core::ptr::null(),
+        icc_profile_len: 0,
+        has_cicp: false,
+        cicp_color_primaries: 0,
+        cicp_transfer_function: 0,
+        cicp_matrix_coefficients: 0,
+        cicp_video_full_range_flag: 0,
+        fast: false,
+        premultiplied: true,
+    };
+    let mut sink = Sink {
+        bytes: Vec::new(),
+        error: None,
+    };
+    // SAFETY: checked packed extent and stride; live options and synchronous sink.
+    let ok = unsafe {
+        png_rust_encode(
+            frame.pixels.as_ptr().cast(),
+            w,
+            h,
+            w as usize * 4,
+            false,
+            &raw const options,
+            (&raw mut sink).cast(),
+            append,
+        )
+    };
+    if !ok || sink.bytes.is_empty() {
+        return Err(sink.error.unwrap_or("unsupported"));
+    }
+    Ok(sink.bytes)
 }
 impl Frame {
     fn info(&self) -> String {
         let (w, h) = self.extent;
         format!(
-            "v1 generation={} width={w} height={h} stride={} format=RGBA8888 bytes={} png=unsupported commit-time=0\n",
+            "v1 generation={} width={w} height={h} stride={} format=RGBA8888 bytes={} png={} commit-time=0\n",
             self.id,
             w * 4,
-            self.pixels.len() * 4
+            self.pixels.len() * 4,
+            self.png.label()
         )
     }
 }
@@ -200,6 +292,10 @@ impl Context {
 enum Open {
     Snapshot(Vec<u8>, Vec<usize>),
     Pixels(Arc<Vec<u32>>),
+    Png {
+        bytes: Arc<Vec<u8>>,
+        _pixels: Arc<Vec<u32>>,
+    },
     Write,
 }
 struct Fid {
@@ -320,9 +416,17 @@ impl Server {
             _ => None,
         }
     }
+    fn qid(&self, n: Node) -> p9::Qid {
+        let mut qid = n.qid(self.version);
+        if matches!(n.kind, Kind::Frame | Kind::FrameInfo | Kind::Png) {
+            qid.version = self.frame(n).map_or(0, |f| f.png.version());
+        }
+        qid
+    }
     fn stat(&self, n: Node) -> p9::Stat {
         let length = match n.kind {
             Kind::Pixels => self.frame(n).map_or(0, |f| f.pixels.len() * 4),
+            Kind::Png => self.frame(n).map_or(0, |f| f.png.len()),
             Kind::Display => self
                 .context
                 .as_ref()
@@ -333,7 +437,7 @@ impl Server {
         p9::Stat {
             ty: 0,
             dev: 0,
-            qid: n.qid(self.version),
+            qid: self.qid(n),
             mode: n.mode(),
             atime: 0,
             mtime: 0,
@@ -431,6 +535,7 @@ impl Server {
                     id,
                     extent: s.extent,
                     pixels: Arc::new(pixels),
+                    png: PngState::Lazy,
                 });
                 c.stage = None;
                 c.seq = seq;
@@ -493,7 +598,37 @@ impl Server {
             }
             Kind::Ctl => Open::Write,
             Kind::Pixels => Open::Pixels(self.frame(n).unwrap().pixels.clone()),
-            Kind::Png => return err("unsupported"),
+            Kind::Png => {
+                let frame = self
+                    .context
+                    .as_mut()
+                    .unwrap()
+                    .frames
+                    .iter_mut()
+                    .find(|f| f.id == n.generation)
+                    .unwrap();
+                if matches!(frame.png, PngState::Lazy) {
+                    match encode_png(frame) {
+                        Ok(bytes) => {
+                            frame.png = PngState::Ready(Arc::new(bytes));
+                            self.version = self.version.wrapping_add(1);
+                        }
+                        Err("busy") => return err("busy"),
+                        Err(code) => {
+                            frame.png = PngState::Unsupported;
+                            self.version = self.version.wrapping_add(1);
+                            return err(code);
+                        }
+                    }
+                }
+                match &frame.png {
+                    PngState::Ready(bytes) => Open::Png {
+                        bytes: bytes.clone(),
+                        _pixels: frame.pixels.clone(),
+                    },
+                    _ => return err("unsupported"),
+                }
+            }
             _ if n.directory() => {
                 let mut bytes = Vec::new();
                 let mut ends = Vec::new();
@@ -514,7 +649,7 @@ impl Server {
                 None => return err("invalid"),
             },
         };
-        let qid = n.qid(self.version);
+        let qid = self.qid(n);
         self.fids[i].open = Some(data);
         self.fids[i].open_qid = Some(qid);
         p9::Rmessage::Open {
@@ -618,7 +753,7 @@ impl StreamService for Server {
                         };
                     };
                     n = next;
-                    qids.push(n.qid(self.version));
+                    qids.push(self.qid(n));
                 }
                 if newfid == fid {
                     self.fids[i].node = n;
@@ -645,6 +780,10 @@ impl StreamService for Server {
                         stat.length = bytes.len() as u64;
                         stat.qid = f.open_qid.expect("snapshot qid");
                     }
+                    Some(Open::Png { bytes, .. }) => {
+                        stat.length = bytes.len() as u64;
+                        stat.qid = f.open_qid.expect("PNG lease qid");
+                    }
                     Some(Open::Pixels(pixels)) => {
                         stat.length = (pixels.len() * 4) as u64;
                         stat.qid = f.open_qid.expect("lease qid");
@@ -663,6 +802,7 @@ impl StreamService for Server {
                 }
                 let count = count.min(self.msize - 24) as usize;
                 match &f.open {
+                    Some(Open::Png { bytes, .. }) => read_reply(bytes, offset, count),
                     Some(Open::Pixels(pixels)) => {
                         read_reply(pixels.as_slice().as_bytes(), offset, count)
                     }
@@ -797,9 +937,7 @@ impl Fd {
             if count == 0 {
                 return Some(bytes);
             }
-            if count > buf.len()
-                || bytes.len() + count > MAX_EXTENT as usize * MAX_EXTENT as usize * 4
-            {
+            if count > buf.len() || bytes.len() + count > MAX_PNG {
                 return None;
             }
             bytes.extend_from_slice(&buf[..count]);
@@ -815,6 +953,23 @@ fn read_file(path: &str) -> Option<Vec<u8>> {
     Fd::open(path, r9_native::OREAD)?.bytes()
 }
 
+fn file_stat(path: &str) -> Option<p9::Stat> {
+    let mut buf = [0; 512];
+    let path = CString::new(path).ok()?;
+    let n = usize::try_from(r9_native::stat(&path, &mut buf)).ok()?;
+    p9::Stat::decode(&mut buf.get(..n)?).ok()
+}
+fn listed_png(path: &str) -> Option<p9::Stat> {
+    let bytes = read_file(path)?;
+    let mut records = bytes.as_slice();
+    while !records.is_empty() {
+        let stat = p9::Stat::decode(&mut records).ok()?;
+        if stat.name == "png" {
+            return Some(stat);
+        }
+    }
+    None
+}
 fn client_fixture() -> Option<Vec<u8>> {
     let check = |ok: bool, label: &str| {
         if !ok {
@@ -882,10 +1037,78 @@ fn client_fixture() -> Option<Vec<u8>> {
     check(!ctl(&format!("commit {first}\n")), "unsealed commit")?;
     drop(fd);
     check(ctl(&format!("commit {first}\n")), "publish first")?;
-    let metadata = read_file(&format!("{root}/frames/{first}/info"))?;
-    check(metadata==format!("v1 generation={first} width=127 height=61 stride=508 format=RGBA8888 bytes=30988 png=unsupported commit-time=0\n").into_bytes(),"frame metadata")?;
+    let meta_path = format!("{root}/frames/{first}/info");
+    let png_path = format!("{root}/frames/{first}/png");
+    let lazy_meta = Fd::open(&meta_path, r9_native::OREAD)?;
+    let metadata = read_file(&meta_path)?;
+    check(metadata==format!("v1 generation={first} width=127 height=61 stride=508 format=RGBA8888 bytes=30988 png=lazy commit-time=0\n").into_bytes(),"frame metadata")?;
+    let frame_dir = format!("{root}/frames/{first}");
+    let lazy = file_stat(&png_path)?;
+    let listed = listed_png(&frame_dir)?;
+    check(
+        lazy.length == 0 && lazy.qid.version == 0 && listed.length == 0 && listed.qid == lazy.qid,
+        "stat and directory leave PNG lazy",
+    )?;
+    check(
+        Fd::open(&png_path, r9_native::OWRITE).is_none(),
+        "reject PNG write",
+    )?;
+    check(
+        file_stat(&png_path)?.qid == lazy.qid && file_stat(&png_path)?.length == 0,
+        "failed open leaves PNG lazy",
+    )?;
+    let old_png = Fd::open(&png_path, r9_native::OREAD)?;
+    let png = read_file(&png_path)?;
+    check(
+        !png.is_empty() && {
+            let ready = file_stat(&png_path)?;
+            let listed = listed_png(&frame_dir)?;
+            let mut buf = [0; 512];
+            let n = usize::try_from(r9_native::fstat(old_png.0, &mut buf)).ok()?;
+            let open_stat = p9::Stat::decode(&mut buf.get(..n)?).ok()?;
+            ready.qid.path == lazy.qid.path
+                && ready.qid.version == 1
+                && ready.length == png.len() as u64
+                && listed.qid == ready.qid
+                && listed.length == ready.length
+                && open_stat.qid == ready.qid
+                && open_stat.length == ready.length
+        },
+        "materialized PNG length and version",
+    )?;
+    check(
+        lazy_meta.bytes()? == metadata,
+        "open lazy metadata preserved",
+    )?;
+    drop(lazy_meta);
+    check(
+        read_file(&meta_path)?.windows(9).any(|w| w == b"png=ready"),
+        "new metadata advertises PNG ready",
+    )?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&png))
+        .read_info()
+        .ok()?;
+    check(
+        (
+            decoder.info().width,
+            decoder.info().height,
+            decoder.info().color_type,
+            decoder.info().bit_depth,
+        ) == (127, 61, png::ColorType::Rgba, png::BitDepth::Eight),
+        "service PNG dimensions and format",
+    )?;
+    let mut decoded = vec![0; 127 * 61 * 4];
+    check(
+        decoder.next_frame(&mut decoded).ok()?.buffer_size() == decoded.len(),
+        "decode service PNG",
+    )?;
+    decoder.finish().ok()?;
     let old = Fd::open(&frame(first), r9_native::OREAD)?;
     let first_pixels = read_file(&frame(first))?;
+    check(
+        decoded == first_pixels,
+        "9P PNG matches all independently read raster bytes",
+    )?;
     check(first_pixels.len() == 127 * 61 * 4, "packed pixel extent")?;
     for (index, pixel) in first_pixels.as_chunks::<4>().0.iter().enumerate() {
         let x = index % 127;
@@ -931,6 +1154,12 @@ fn client_fixture() -> Option<Vec<u8>> {
         "failed commit preserves latest",
     )?;
     drop(old);
+    check(
+        !ctl(&format!("commit {third}\n")),
+        "PNG lease alone pins old frame",
+    )?;
+    check(old_png.bytes()? == png, "immutable PNG across later commit")?;
+    drop(old_png);
     check(ctl(&format!("commit {third}\n")), "retry after lease clunk")?;
     check(
         Fd::open(&frame(first), r9_native::OREAD).is_none(),
@@ -963,7 +1192,7 @@ fn client_fixture() -> Option<Vec<u8>> {
         Fd::open(&frame(third), r9_native::OREAD).is_none(),
         "released context inaccessible",
     )?;
-    Some(first_pixels)
+    Some(png)
 }
 
 #[unsafe(no_mangle)]
@@ -1039,7 +1268,7 @@ extern "C" fn r9_compositor_probe() -> bool {
         crate::fontsrv_service::abort_service(pid);
         return false;
     }
-    let pixels = client_fixture();
+    let png = client_fixture();
     if unmount(None, c"/env") != 0 {
         crate::fontsrv_service::abort_service(pid);
         return false;
@@ -1047,26 +1276,21 @@ extern "C" fn r9_compositor_probe() -> bool {
     if !wait().is_some_and(|w| w.pid == pid && w.msg().is_empty()) {
         return false;
     }
-    let Some(pixels) = pixels else {
+    let Some(png) = png else {
         return false;
     };
-    // Actual client-read bytes from the separate compositor's native
-    // rasterizer, copied into the existing PNG readback fixture stride.
-    let mut padded = vec![0xdeadbeef; 131 * 61];
-    for (i, bytes) in pixels.as_chunks::<4>().0.iter().enumerate() {
-        padded[(i / 127) * 131 + i % 127] = u32::from_le_bytes(*bytes);
+    // Publish the exact encoded PNG retrieved through the mounted 9P file,
+    // independently decoded and compared against the native pixel readback.
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(png.len() * 2);
+    for byte in png {
+        write!(&mut hex, "{byte:02x}").unwrap();
     }
-    emit_guest_png("compositor-frame", &padded, |x, y| {
-        if (7..86).contains(&x) && (8..45).contains(&y) {
-            [255, 0, 0, 255]
-        } else {
-            [0, 0, 255, 255]
-        }
-    });
+    println!("r9 guest-png compositor-frame {hex}");
     r9_native::fprint(
         2,
         format_args!(
-            "r9 actual compositor 9P: delegated process, frame commit, immutable lease, busy retry and native pixels ok\n"
+            "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok\n"
         ),
     );
     true

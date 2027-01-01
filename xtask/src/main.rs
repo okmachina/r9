@@ -2247,7 +2247,7 @@ impl SmokeStep {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
-                "r9 actual compositor 9P: delegated process, frame commit, immutable lease, busy retry and native pixels ok",
+                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
                 "stdgfx: exited",
             )
         {
