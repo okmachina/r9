@@ -1554,6 +1554,57 @@ pub(crate) fn verify_content_anchor_publication(
     );
 }
 
+pub(crate) fn verify_native_ui_table(
+    primary: [(u16, RetainedStyleValueData); 8],
+    alternate: [(u16, RetainedStyleValueData); 8],
+) {
+    use libweb_css_parser::css::{color_resolution::{EMPTY_INPUT, PREFERRED_COLOR_SCHEME_DARK, accent_color}, css_enums as enums};
+    fn borrow(group: &HeldGroup) -> GroupPayloadRef<'_> {
+        unsafe { GroupPayloadRef::new(group.group, group.as_ptr()).unwrap() }
+    }
+    let g = group_index::INHERITED_UI;
+    let initial = unsafe { HeldGroup::adopt(g, publish_group_payload(g, InheritedUIValues::initial())) };
+    let defaults = GroupShares { parent: None, default: borrow(&initial) };
+    let dark = PREFERRED_COLOR_SCHEME_DARK;
+    let input = ColorResolutionInput { scheme: Some(dark), ..EMPTY_INPUT };
+    let owned = native_retained_group_with_facts(g, &primary, &input, defaults, Some((false, 0, dark)), build_inherited_ui_group).unwrap();
+    let actual = borrow(&owned).values::<InheritedUIValues>();
+    assert_eq!(actual.color_scheme, dark);
+    assert!(actual.color_scheme_only);
+    let names: Vec<_> = actual.color_schemes.as_slice().iter().map(|name| String::from_utf16_lossy(&name.to_utf16())).collect();
+    assert_eq!(names, ["light", "dark"]);
+    assert!(!actual.scrollbar_color.is_auto);
+    assert_eq!(actual.scrollbar_color.thumb_color, 0xff11_2233);
+    assert_eq!(actual.scrollbar_color.track_color, 0xff44_5566);
+    assert!(!actual.caret_color.is_auto && !actual.accent_color.is_auto);
+    assert_eq!(actual.caret_color.color, StyleColor::CURRENT_COLOR);
+    assert_eq!(actual.accent_color.color.resolve(0), 0xff12_3456);
+    assert_eq!(actual.cursor.as_slice()[0].predefined, enums::cursor_predefined::POINTER);
+    assert_eq!(actual.forced_color_adjust, enums::forced_color_adjust::NONE);
+    assert_eq!(actual.interpolate_size, enums::interpolate_size::ALLOW_KEYWORDS);
+    assert_eq!(actual.image_rendering, enums::image_rendering::PIXELATED);
+    let shared = native_retained_group_with_facts(g, &primary, &input, GroupShares { parent: Some(borrow(&owned)), ..defaults }, Some((false, 0, dark)), build_inherited_ui_group).unwrap();
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    let other = native_retained_group_with_facts(g, &alternate, &input, defaults, Some((false, 0, dark)), build_inherited_ui_group).unwrap();
+    assert_ne!(other.as_ptr(), owned.as_ptr());
+    let alt = borrow(&other).values::<InheritedUIValues>();
+    assert!(alt.scrollbar_color.is_auto && alt.accent_color.is_auto && alt.caret_color.is_auto);
+    assert_eq!(alt.accent_color.color.resolve(0), packed_color(accent_color(true)));
+    assert!(alt.color_schemes.as_slice().is_empty() && !alt.color_scheme_only);
+    drop(other);
+    let copy = unsafe { HeldGroup::adopt(g, clone_group_payload(g, shared.as_ptr()).cast_const()) };
+    assert!(borrow(&copy).equals(borrow(&shared)));
+    assert_ne!(borrow(&copy).values::<InheritedUIValues>().cursor.pointer, actual.cursor.pointer);
+    assert_ne!(borrow(&copy).values::<InheritedUIValues>().color_schemes.raws().as_ptr(), actual.color_schemes.raws().as_ptr());
+    drop(shared);
+    drop(owned);
+    drop(primary);
+    drop(alternate);
+    assert_eq!(borrow(&copy).values::<InheritedUIValues>().color_schemes.as_slice().len(), 2);
+    drop(copy);
+    println!("r9 actual inherited UI table builder: resolved colors, scheme and ownership ok");
+}
+
 const TEXT_RESET_VALUE_COUNT: usize = count_group_slots(group_index::TEXT_RESET);
 const MASK_VALUE_COUNT: usize = count_group_slots(group_index::MASK);
 
@@ -1973,22 +2024,66 @@ pub(crate) fn verify_misc_layout_publication(values: [RetainedStyleValueData; 30
     assert!(!built.layout_inputs_equal(&width_changed));
     drop(width_changed);
 
-    let owned = unsafe {
-        HeldGroup::adopt(group, share_or_publish_group_payload(group, built.clone(), defaults))
-    };
+    let mut entries = vec![
+        (property_id::COLUMN_SPAN, column_span_value),
+        (property_id::BREAK_BEFORE, break_before_value),
+        (property_id::BREAK_AFTER, break_after_value),
+        (property_id::BREAK_INSIDE, break_inside_value),
+        (property_id::COLUMN_RULE_STYLE, column_rule_style_value.clone()),
+        (property_id::BOX_DECORATION_BREAK, box_decoration_break_value),
+        (property_id::COLUMN_FILL, column_fill_value),
+        (property_id::APPEARANCE, appearance_value),
+        (property_id::OUTLINE_STYLE, outline_style_value),
+        (property_id::OBJECT_FIT, object_fit_value),
+        (property_id::COLUMN_HEIGHT, column_height_value),
+        (property_id::OUTLINE_COLOR, outline_color_value),
+        (property_id::OUTLINE_WIDTH, outline_width_value),
+        (property_id::COLUMN_RULE_COLOR, column_rule_color_value.clone()),
+        (property_id::COLUMN_RULE_WIDTH, column_rule_width_value.clone()),
+        (property_id::OUTLINE_OFFSET, outline_offset_value.clone()),
+        (property_id::OBJECT_POSITION, object_position_value.clone()),
+        (property_id::SHAPE_IMAGE_THRESHOLD, shape_threshold_value.clone()),
+        (property_id::SHAPE_MARGIN, shape_margin_value.clone()),
+        (property_id::SHAPE_OUTSIDE, shape_source.clone()),
+        (property_id::CONTENT_VISIBILITY, content_visibility_value),
+        (property_id::OVERFLOW_CLIP_MARGIN_TOP, overflow_clip_margin_top_value.clone()),
+        (property_id::COLUMN_RULE_BREAK, column_rule_break_value),
+        (property_id::ROW_RULE_BREAK, row_rule_break_value),
+        (property_id::RULE_OVERLAP, rule_overlap_value),
+        (property_id::ROW_RULE_COLOR, row_rule_color_value.clone()),
+        (property_id::ROW_RULE_STYLE, row_rule_style_value.clone()),
+        (property_id::ROW_RULE_WIDTH, row_rule_width_value.clone()),
+    ];
+    // The native default group seed has empty trailing longhand slots until
+    // table computation. Materialize the actual upstream initial values for
+    // every remaining descriptor, not a fabricated payload/default.
+    for field in group_field_descriptors(group) {
+        if !entries.iter().any(|(property, _)| *property == field.property_id) {
+            let initial = super::style_compute::initial_value_handle(field.property_id);
+            assert!(initial.optional_data().is_some());
+            entries.push((field.property_id, initial.clone()));
+        }
+    }
+    let owned = native_retained_group(group, &entries, &EMPTY_INPUT, defaults, build_misc_layout_group);
+    assert!(borrowed(&owned).values::<MiscLayoutValues>() == &built);
+    let flagged = native_retained_group_with_facts(
+        group, &entries, &EMPTY_INPUT, defaults, Some((true, 0b0101, 0)), build_misc_layout_group
+    ).unwrap();
+    let facts = borrowed(&flagged).values::<MiscLayoutValues>();
+    assert!(facts.native_appearance_disabled);
+    assert_eq!(facts.user_agent_margin_sides, 0b0101);
+    assert!(!facts.layout_inputs_equal(&built));
+    assert_ne!(flagged.as_ptr(), owned.as_ptr());
+    drop(flagged);
+    drop(built);
     assert_ne!(owned.as_ptr(), initial.as_ptr());
     assert_eq!(borrowed(&owned).group_values().len(), MISC_LAYOUT_VALUE_COUNT);
     assert!(borrowed(&owned).group_values().iter().all(|value| value.optional_data().is_none()));
-    let shared = unsafe {
-        HeldGroup::adopt(
-            group,
-            share_or_publish_group_payload(
-                group,
-                built,
-                GroupShares { parent: Some(borrowed(&owned)), default: borrowed(&initial) },
-            ),
-        )
-    };
+    let shared = native_retained_group(
+        group, &entries, &EMPTY_INPUT, GroupShares { parent: Some(borrowed(&owned)), ..defaults },
+        build_misc_layout_group
+    );
+    drop(entries);
     assert_eq!(shared.as_ptr(), owned.as_ptr());
     assert_eq!(count(&owned), 2);
     drop(owned);
@@ -2061,6 +2156,7 @@ pub(crate) fn verify_misc_layout_publication(values: [RetainedStyleValueData; 30
         "last misc-layout group release must retire shape-outside"
     );
     println!("r9 misc-layout group native trailing slots: {MISC_LAYOUT_VALUE_COUNT}");
+    println!("r9 actual misc layout table builder: canonical values and origin facts ok");
 }
 
 const SVG_RESET_VALUE_COUNT: usize = count_group_slots(group_index::SVG_RESET);
@@ -3954,6 +4050,22 @@ fn try_native_retained_group<'a>(
         GroupShares<'a>,
     ) -> *const c_void,
 ) -> Option<HeldGroup> {
+    native_retained_group_with_facts(group, entries, input, shares, None, builder)
+}
+
+fn native_retained_group_with_facts<'a>(
+    group: usize,
+    entries: &[(u16, RetainedStyleValueData)],
+    input: &ColorResolutionInput,
+    shares: GroupShares<'a>,
+    facts: Option<(bool, u8, u8)>,
+    builder: impl FnOnce(
+        &crate::css::table_group_builder::LonghandSource<'_>,
+        &ColorResolutionInput,
+        u8,
+        GroupShares<'a>,
+    ) -> *const c_void,
+) -> Option<HeldGroup> {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
     let defaults = DefaultGroups::default();
@@ -3968,6 +4080,11 @@ fn try_native_retained_group<'a>(
         for (property, value) in entries {
             writer.set(*property, value.clone());
         }
+        if let Some((disabled, sides, scheme)) = facts {
+            writer.set_native_appearance_disabled(disabled);
+            writer.set_user_agent_margin_sides(sides);
+            writer.set_effective_color_scheme(i16::from(scheme));
+        }
         let (written, ..) = writer.finish(&[seed]);
         let source = LonghandSource::Values {
             values: &written,
@@ -3976,7 +4093,10 @@ fn try_native_retained_group<'a>(
         for (property, value) in entries {
             assert!(source.unmapped_handle(*property).data() == value.data());
         }
-        let pointer = builder(&source, input, 0, shares);
+        let scheme = if facts.is_some() {
+            u8::try_from(source.effective_color_scheme()).unwrap()
+        } else { 0 };
+        let pointer = builder(&source, input, scheme, shares);
         if pointer.is_null() { return None; }
         // SAFETY: the genuine builder returns one live owned group reference.
         Some(unsafe { HeldGroup::adopt(group, pointer) })

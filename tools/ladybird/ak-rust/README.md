@@ -1002,3 +1002,12 @@ admission rejection of noninitial touch-action rather than silently dropping
 it. Upstream descriptor constraints only select the specialized slow path;
 the restricted native boundary refuses unsupported consumers. The separate
 trusted animation-hint fixture remains; animation sampling is not admitted.
+
+The original misc-layout and inherited UI specialized builders also consume
+canonical GroupValues through their actual group masks. The native Values
+source reads the writer's native-appearance-disabled, user-agent margin
+side and used-color-scheme facts, rather than inventing a host overlay.
+Misc-layout tests compare earlier field lowering, rule handles, retained
+shape and origin flags; UI tests real parsed scrollbar and color-scheme
+values, dark accent resolution, cursor ownership and parent sharing. These
+are retained computed facts, not an implemented UI widget or layout engine.
