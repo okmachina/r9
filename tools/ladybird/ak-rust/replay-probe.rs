@@ -73,7 +73,7 @@ unsafe extern "C" {
     ) -> bool;
 }
 struct CpuPainter<'a> {
-    font: Option<&'a FontHandle>,
+    font: Option<(FontResourceId, &'a FontHandle)>,
     ctx: *mut c_void,
     failed: bool,
     depth: usize,
@@ -155,7 +155,7 @@ impl ReplayPainter for CpuPainter<'_> {
         self.reject();
     }
     fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, ()>) {
-        let Some(font) = self.font else {
+        let Some((resource_id, font)) = self.font else {
             self.reject();
             return;
         };
@@ -163,7 +163,7 @@ impl ReplayPainter for CpuPainter<'_> {
             self.reject();
             return;
         };
-        if draw.font_id != FontResourceId(font.id().0)
+        if draw.font_id != resource_id
             || draw.scale != 1.0
             || draw.horizontal_scale != 1.0
             || draw.stroke_width != 0.0
@@ -180,6 +180,16 @@ impl ReplayPainter for CpuPainter<'_> {
         }
         let bytes = font.typeface().facts().font_data.as_slice();
         let glyphs = draw.glyphs.as_slice();
+        if glyphs.iter().any(|g| {
+            !g.position.x.is_finite()
+                || !g.position.y.is_finite()
+                || g.position.x.abs() > 4096.0
+                || g.position.y.abs() > 4096.0
+                || g.glyph_id > u16::MAX as u32
+        }) {
+            self.reject();
+            return;
+        }
         let argb = u32::from_be_bytes([color.alpha(), color.red(), color.green(), color.blue()]);
         // SAFETY: synchronous call borrows the local retained face, glyph
         // span validated on admission, and this exclusive live SkCanvas.
@@ -290,9 +300,11 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
     }
     let mut accepted = true;
     let mut commands = 0u32;
+    let mut glyph_run = false;
     for_each_command(&tape.bytes, |header, _, payload| {
         commands += 1;
         if header.command_type == DisplayListCommandType::DrawGlyphRun {
+            glyph_run = true;
             let command = read_command::<DrawGlyphRun>(payload);
             let id = command.font_id;
             let span = command.glyphs;
@@ -340,7 +352,7 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
             accepted = false;
         }
     });
-    accepted && (1..=64).contains(&commands)
+    accepted && (1..=64).contains(&commands) && (font.is_none() || glyph_run)
 }
 
 unsafe fn render_rect_tape(tape: &RecordedDisplayList, pixels: *mut u32, count: usize) -> bool {
@@ -387,9 +399,28 @@ unsafe fn render_tape_in(
     font: Option<&FontHandle>,
     size: SurfaceSize,
 ) -> bool {
+    // SAFETY: forwarded exclusive surface and local retained face.
+    unsafe {
+        render_tape_bound(
+            tape,
+            pixels,
+            count,
+            font.map(|f| (FontResourceId(f.id().0), f)),
+            size,
+        )
+    }
+}
+
+unsafe fn render_tape_bound(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<(FontResourceId, &FontHandle)>,
+    size: SurfaceSize,
+) -> bool {
     if pixels.is_null()
         || !size.valid(count)
-        || !admit_tape(tape, font.map(|f| FontResourceId(f.id().0)))
+        || !admit_tape(tape, font.map(|(id, _)| id))
     {
         return false;
     }
@@ -429,23 +460,37 @@ unsafe fn render_tape_in(
 }
 
 // The compositor's restricted real renderer returns exactly packed
-// RGBA pixels. Only the previously verified resource-free tape profile
+// RGBA pixels. Only the validated rectangle or single-font glyph profile
 // is admitted here, not a general WebContent display list.
 pub(crate) fn render_rect_frame(
     tape: &RecordedDisplayList,
     width: i32,
     height: i32,
 ) -> Option<Vec<u32>> {
-    let size = SurfaceSize { width, height, stride: usize::try_from(width).ok()? };
+    render_bound_frame(tape, width, height, None)
+}
+
+/// The wire identifier is scoped to a staged resource, never the local FontHandle ID.
+pub(crate) fn render_bound_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+    font: Option<(FontResourceId, &FontHandle)>,
+) -> Option<Vec<u32>> {
+    let size = SurfaceSize {
+        width,
+        height,
+        stride: usize::try_from(width).ok()?,
+    };
     let count = size.stride.checked_mul(usize::try_from(height).ok()?)?;
-    if !size.valid(count) || !admit_rect_tape(tape) {
+    if !size.valid(count) || !admit_tape(tape, font.map(|(id, _)| id)) {
         return None;
     }
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(count).ok()?;
     pixels.resize(count, 0);
     // SAFETY: exclusively owned full-stride backing.
-    unsafe { render_tape_in(tape, pixels.as_mut_ptr(), count, None, size) }.then_some(pixels)
+    unsafe { render_tape_bound(tape, pixels.as_mut_ptr(), count, font, size) }.then_some(pixels)
 }
 
 /// # Safety

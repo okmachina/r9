@@ -537,8 +537,9 @@ assert original_build.count('ladybird_build_support::generate_crate_ffi_header("
 
 # Genuine LibCompositing tape/data-only slice. Keep the actual builder,
 # command records, chunks and validation algorithms; omit the compositor
-# runtime, fonts, media, host IPC, WebGL, and generated C++ API until those
-# prerequisites are real. The root manifest explicitly disables build.rs:
+# runtime, media, host IPC, WebGL, and generated C++ API until those
+# prerequisites are real. Keep the original data-only FontDescription
+# codec and native realization, not the upstream descriptor transport. The root manifest explicitly disables build.rs:
 # its WebGL/FFI generators are not needed by the pure Rust data proof.
 compositing = source / "Libraries/LibCompositing/Rust"
 compositing_manifest = (compositing / "Cargo.toml").read_text()
@@ -564,7 +565,7 @@ comp_original = comp_root.read_text()
 assert comp_original.count("pub mod display_list;") == 1
 comp_root.write_text(comp_original.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod force_dark;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
+    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod font_description;\npub mod force_dark;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
 # Use original upstream host/replay.rs and its real callback structs.
 # No transport implementation or generated service IPC is enabled.
 # The upstream scale helper is re-exported for the still-unused

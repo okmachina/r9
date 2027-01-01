@@ -397,10 +397,10 @@ The separate `stdgfx compositor-fixture <fd>` process (numeric
 inherited fd argument, not a resource name) receives only one delegated native
 JetStream 9P channel. This fixture does not activate untrusted client admission:
 no independent principal/reader grants, supervisor revocation, asynchronous
-worker flush or resource creation is implemented yet. Its
+worker flush is implemented yet. Its
 configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
 staged display-list and two retained frames. The service renders only the
-already validated resource-free rectangle replay profile. It exposes the
+already validated rectangle and restricted single-font glyph replay profile. It exposes the
 corresponding subset of the relative files above; unsupported operations fail.
 No public #s publication or alternative compositor transport exists.
 
@@ -410,7 +410,20 @@ original pinned LibIPC encoding of exactly one LibCompositing
 runs. The upstream `receive_packed_chunks` validates the complete bytes and
 returns the actual native tape; no raw descriptor attachment or shared memory
 is encoded. The native renderer then produces a checked, packed RGBA frame.
-All other resources/codecs are out of this fixture profile. The presenter
+The trusted font closure has precisely one write-once typeface-<id> and
+font-<id> file per generation. The former carries the actual pinned Fira
+WOFF2 bytes (currently only that exact face is accepted); the latter is
+the original pinned LibCompositing FontDescription data codec without
+attachments, referencing that stage-local typeface ID. The compositor
+independently unpacks and realizes the actual face from the staged bytes.
+Both resource IDs are opaque stage-scoped wire identifiers, not local font
+handles. Font admission checks native secure entropy before realization;
+an unseeded writer receives a remote entropy-required error (the native
+mount currently maps it to a generic mount error) rather than a guessed
+hash seed or a renderer panic. The current profile rejects arbitrary fonts, synthetic/variable
+font settings, sizes other than 12pt (16px), unknown references and unsealed/surplus resources. Other
+resources/codecs are outside this fixture profile; system font authority
+and private font service integration remain prerequisites. The presenter
 test uses ordinary mounted reads of the real frame pixels and independently
 verifies those pixels and decodes the exact PNG served by the compositor
 before publishing that same PNG as the guest PR screenshot. Opening a PNG

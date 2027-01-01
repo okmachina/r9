@@ -60,7 +60,7 @@ def expected_files():
         "display_list/plane_spaces.rs", "display_list/raster_caches.rs", "display_list/reach.rs",
         "display_list/replay.rs", "display_list/storage.rs", "display_list/summary.rs",
         "display_list/tile_keys.rs", "display_list/tiles.rs", "display_list/window_server_placement.rs",
-        "host/mod.rs", "host/replay.rs", "force_dark.rs",
+        "host/mod.rs", "host/replay.rs", "force_dark.rs", "font_description.rs",
     ):
         paths[comp + path] = ()
     paths[comp + "visual_animation.rs"] = (b"fn values_padded_with_zeros(",)

@@ -1532,13 +1532,14 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 20] = [
+const GUEST_PNG_NAMES: [&str; 21] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
     "skia-canvas",
     "skia-replay",
     "compositor-frame",
+    "compositor-glyph-frame",
     "font-glyph-raster",
     "fontsrv-client",
     "fontsrv-zero-advance",
@@ -1556,7 +1557,7 @@ const GUEST_PNG_NAMES: [&str; 20] = [
 ];
 
 fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
-    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || !name.starts_with("css-"))
+    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && *name != "compositor-glyph-frame"))
 }
 
 /// Read named captures from boot-time stdgfx or the bounded shell render.
@@ -2246,8 +2247,22 @@ impl SmokeStep {
         {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
-            && (!before(
+            && ((!self.entropy_smoke && !before(
+                "r9 compositor font server: entropy gate rejected before font realization",
+                "r9 compositor font 9P: unseeded resource rejected before font realization",
+            )) || !before(
                 "r9 compositor event 9P: broadcast, flush, clunk, bounded gap and terminal EOF ok",
+                if self.entropy_smoke {
+                    "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                } else {
+                    "r9 compositor font 9P: unseeded resource rejected before font realization"
+                },
+            ) || !before(
+                if self.entropy_smoke {
+                    "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                } else {
+                    "r9 compositor font 9P: unseeded resource rejected before font realization"
+                },
                 "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
             ) || !before(
                 "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
@@ -3953,7 +3968,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 20);
+        assert_eq!(required_guest_png_names(true).count(), 21);
+        assert!(!required_guest_png_names(false).any(|name| name == "compositor-glyph-frame"));
+        assert!(required_guest_png_names(true).any(|name| name == "compositor-glyph-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
         assert!(required_guest_png_names(true).any(|name| name == "css-fetched-document"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-wrapped-tree"));
