@@ -235,6 +235,26 @@ def select(source):
         "use std::ffi::c_void;\n\n"
         + between("computed_value_views.rs", "pub(crate) fn resolve_calc_to_px_without_rounding", "struct SyncComputedSize(")
     )
+    # Borrow the original StyleGroups record directly. Keep the pinned
+    # accessor macros and pointer lookup, rather than decoding longhands
+    # into another layout-side style representation.
+    view_file = "computed_value_views.rs"
+    views += (
+        "\nuse super::computed_value_types::{SizingValues, SurroundValues, AlignmentValues, BoxValues, BorderValues, BorderLayoutFacts, FontValues, InheritedTextValues, BackgroundValues, MiscLayoutValues};\n"
+        "use libweb_css_parser::css::{display::FfiDisplay, table_group_builder::group_index};\n"
+        + between(view_file, "#[repr(transparent)]\npub(crate) struct StyleRecordGroups", "impl<'a> ComputedValuesView<'a> {\n    pub(crate) fn text_emphasis_style")
+        + "impl<'a> ComputedValuesView<'a> {\n"
+        + between(view_file, "    #[inline]\n    pub(crate) fn of(groups: &'a", "    pub(crate) fn text_decoration_color(")
+        + between(view_file, "    pub(crate) fn background_color(", "    #[inline]\n    fn content(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn sizing(", "    #[inline]\n    pub(crate) fn svg_reset(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn box_values(", "    #[inline]\n    pub(crate) fn grid_values(")
+        + between(view_file, "    #[inline]\n    fn border_facts(", "    #[inline]\n    pub(crate) fn content_visibility(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn border(", "    #[inline]\n    pub(crate) fn inherited_list(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn inherited_text(", "    #[inline]\n    pub(crate) fn effects(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn background(", "    #[inline]\n    pub(crate) fn misc_interaction(")
+        + between(view_file, "    pub(crate) fn first_available_font(", "    pub(crate) fn box_sizing_for_aspect_ratio(")
+        + "}\n"
+    )
     # Native store ownership, lookup, inheritance-chain compression and
     # overlay algorithms are the actual upstream code. Registry-aware CSS
     # registration and substitution are outside this closure.

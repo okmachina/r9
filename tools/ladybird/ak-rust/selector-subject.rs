@@ -896,10 +896,23 @@ pub(crate) fn run_cascade_fixture() {
                 })
                 .collect()
         };
-        let all_css = [(nonfont_css, Author, 0), (font_css, Author, 1)];
+        let layout_css = "#main {margin-left:10%; margin-right:auto; padding-top:5%; align-content:center; height:48px}";
+        let layout_properties: [&[u8]; 5] = [
+            b"margin-left",
+            b"margin-right",
+            b"padding-top",
+            b"align-content",
+            b"height",
+        ];
+        let all_css = [
+            (nonfont_css, Author, 0),
+            (font_css, Author, 1),
+            (layout_css, Author, 2),
+        ];
         let full = nonfont_properties
             .into_iter()
             .chain(properties)
+            .chain(layout_properties)
             .map(|name| {
                 let id = property_id_from_name(name).unwrap();
                 (

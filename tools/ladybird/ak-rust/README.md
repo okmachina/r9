@@ -1085,3 +1085,16 @@ but this controlled fixture still does not perform the full DOM style
 drive, private 9P resource acquisition or actual page formatting/paint.
 No new visual output is claimed; existing native guest captures remain
 required.
+
+The original transparent StyleRecordGroups wrapper and borrowed
+ComputedValuesView now read the live complete style, including the original
+scalar/reference getter macros and typed native group lookup. A seeded
+native regression reads width, height, column width, percentage margins
+and padding against two containing-block sizes, auto margin, used border
+widths, resolved currentcolor/background, real font identity and measured
+metrics after caller release. The pinned block formatting context's
+content_alignment_offset uses the view's borrowed AlignmentValues at the
+existing narrow alignment boundary, proving center placement and safe
+overflow without re-decoding style. Full layout arena, formatting context
+driver and page painting remain outstanding. No new visual output;
+existing native guest screenshots remain required.

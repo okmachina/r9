@@ -4550,6 +4550,38 @@ pub(crate) fn verify_native_font_group(
     assert!(
         matches!(full_style.value(p::WIDTH).data(), StyleValueData::Length { value, .. } if *value == 80.0)
     );
+    // Read the complete live style through upstream's actual borrowed view.
+    // Percentage margins/padding resolve against the caller's inline basis,
+    // not a predecoded fixture; the block algorithm handles safe overflow.
+    {
+        use super::computed_value_views::ComputedValuesView;
+        use crate::layout::block_offset::content_alignment_offset;
+        let view = ComputedValuesView::of(&full_style);
+        let px = CssPixels::nearest_value_for;
+        assert_eq!(view.width().to_px(px(200.0)), px(80.0));
+        assert_eq!(view.height().to_px(px(200.0)), px(48.0));
+        assert_eq!(view.column_width().to_px(px(200.0)), px(42.0));
+        assert!(view.margin_right().is_auto());
+        assert_eq!(view.margin_left().to_px(px(200.0)), px(20.0));
+        assert_eq!(view.margin_left().to_px(px(400.0)), px(40.0));
+        assert_eq!(view.padding_top().to_px(px(200.0)), px(10.0));
+        assert_eq!(view.padding_top().to_px(px(400.0)), px(20.0));
+        assert_eq!(view.border_top_width(), px(1.0));
+        assert_eq!(view.border_right_width(), px(0.0));
+        assert_eq!(view.current_color(), 0xff123456);
+        assert_eq!(view.border_top_color(), 0xff123456);
+        assert_eq!(view.background_color(), 0xffabcdef);
+        assert_eq!(view.font_size(), px(16.0));
+        assert_eq!(view.line_height(), px(24.0));
+        assert_eq!(view.first_available_font().id(), id);
+        assert_eq!(view.frozen_font_list().first_available_font().id(), id);
+        assert!(view.font_ascent() > 0.0 && view.font_zero_advance() > 0.0);
+        assert_eq!(content_alignment_offset(view, px(40.0)), px(20.0));
+        assert_eq!(content_alignment_offset(view, px(-40.0)), px(0.0));
+        let copied = full_style.clone();
+        assert!(view.shares_all_groups_with(ComputedValuesView::of(&copied)));
+    }
+    println!("r9 actual computed style view: borrowed layout inputs and block alignment ok");
     drop(full_style);
     assert!(weak_list.upgrade().is_none());
     crate::gfx_process_state::release_recent_fonts();

@@ -122,6 +122,11 @@ def select(source):
         raise ValueError("unexpected pinned alignment unit tests")
     alignment += "\nmod upstream_native_tests {" + tests.replace("    #[test]\n", "") + "\n    pub(super) fn run() {\n" + "".join(f"        {name}();\n" for name in names) + "    }\n}\n"
     alignment += "\npub(crate) fn run_original_tests() { upstream_native_tests::run(); }\n"
+    # The full retained style now feeds the genuine block-context offset.
+    # The narrower earlier alignment closure accepts its borrowed payload,
+    # so adapt only the argument, not overflow/offset behavior.
+    block_offset = between("layout/block_formatting_context.rs", "pub(crate) fn content_alignment_offset(", "impl<'pass> formatting_context::FormattingContextAlgorithm")
+    block_offset = block_offset.replace("block_container_content_alignment(style)", "block_container_content_alignment(style.alignment())")
     margins = between("layout/block_formatting_context.rs", "/// Margins that collapse together", "/// The margins that collapse into the block-start margin")
     for method in ("with_margin", "with_margin_of_box", "collapsed_with", "collapsed_margin", "collapsed_margin_without_quirky_margins"):
         old = f"    fn {method}("
@@ -137,9 +142,10 @@ def select(source):
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\n",
         "layout/inherited_values.rs": inherited,
         "layout/box_alignment.rs": alignment,
+        "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
         "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
         "layout/axis_equation.rs": header + "use super::*;\nuse crate::css::computed_value_types::ComputedLengthPercentageOrAuto;\n" + abspos,
         "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
@@ -209,7 +215,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:
