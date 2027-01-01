@@ -401,7 +401,7 @@ pub(crate) fn run_cascade_fixture() {
         style_value::StyleValueData,
     };
     let parser = parse(&[
-        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
+        r#"<!doctype html><p id="main" class="note">text</p><p id="other" class="note">other</p><p id="wrapped">hello world</p><img id="layout-a"><img id="layout-b"><img id="layout-c"><img id="layout-d"><img id="layout-e"><fieldset id="field"><legend id="legend">L</legend></fieldset><input id="control" type="checkbox"><wbr id="break">"#,
     ]);
     let dom = &parser.dom;
     let node_for = |id: &str| {
@@ -1004,6 +1004,40 @@ pub(crate) fn run_cascade_fixture() {
             };
             text.clone()
         });
+        let wrap_node = node_for("wrapped");
+        let [wrap_text_node] = dom.node(wrap_node).children.as_slice() else {
+            panic!("wrapped text node");
+        };
+        let Kind::Text(wrap_text) = &dom.node(*wrap_text_node).kind else {
+            panic!("wrapped DOM text");
+        };
+        let wrap_common = nonfont_css.replace("#main", "#wrapped");
+        let wrap_font = font_css.replace("#main, #other", "#wrapped");
+        let wrap_css = "#wrapped {height:auto; margin-top:4px; margin-bottom:0px; margin-left:8px; margin-right:0px; padding-top:1px; padding-left:4px; padding-right:0px; padding-bottom:1px; line-height:24px; text-wrap-mode:wrap; word-break:normal; white-space-collapse:collapse}";
+        let sources = [
+            (wrap_common.as_str(), Author, 0),
+            (wrap_font.as_str(), Author, 1),
+            (wrap_css, Author, 2),
+        ];
+        let wrapped = nonfont_properties
+            .into_iter()
+            .chain(properties)
+            .chain(flow_properties)
+            .chain([
+                b"text-wrap-mode".as_slice(),
+                b"word-break".as_slice(),
+                b"white-space-collapse".as_slice(),
+            ])
+            .map(|name| {
+                let id = property_id_from_name(name).unwrap();
+                (
+                    id,
+                    RetainedStyleValueData::from_arc(
+                        cascaded_winner(dom, wrap_node, &sources, id).unwrap(),
+                    ),
+                )
+            })
+            .collect();
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),
@@ -1011,7 +1045,13 @@ pub(crate) fn run_cascade_fixture() {
             container,
             siblings,
             texts,
-            integrated,
+            crate::css::computed_values::NativeFlowFixtures {
+                integrated,
+                wrapped,
+                wrap_text: wrap_text.clone(),
+                wrap_node,
+                wrap_text_node: *wrap_text_node,
+            },
         );
     }
 

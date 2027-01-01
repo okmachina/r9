@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 15] = [
+const GUEST_PNG_NAMES: [&str; 16] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1547,6 +1547,7 @@ const GUEST_PNG_NAMES: [&str; 15] = [
     "css-sibling-block-flow",
     "css-dom-text-lines",
     "css-integrated-text-flow",
+    "css-wrapped-text-flow",
     "css-layout-primitives",
 ];
 
@@ -2775,6 +2776,18 @@ impl SmokeStep {
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
+                    "r9 actual wrapped text flow: upstream break opportunities, retained fragments and native replay ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-wrapped-text-flow "))))
+        {
+            Some("actual wrapped text flow did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
                     "r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok"
                 } else {
                     "r9 actual descriptor retained groups: unseeded rejected before parsing"
@@ -3788,7 +3801,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 15);
+        assert_eq!(required_guest_png_names(true).count(), 16);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-wrapped-text-flow"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-wrapped-text-flow"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-integrated-text-flow"));
         assert!(required_guest_png_names(true).any(|name| name == "css-integrated-text-flow"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-dom-text-lines"));

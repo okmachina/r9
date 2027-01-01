@@ -1153,3 +1153,20 @@ oracle and PNG decode verify the result. Native seeded-only
 css-integrated-text-flow is a restricted auto-block subtree witness,
 not full HTML page layout, wrapping, a complete fragment arena, or
 private compositor export. All earlier pixel captures remain required.
+
+The wrapped text witness adds a separately parsed paragraph whose real
+DOM text is `hello world`. The pinned ASCII line-break predicates and
+AvailableSize comparison determine a legal wrap at the actual space
+for the retained 80px width. The restricted greedy adapter shapes
+candidate runs with the actual retained local font, trims the break
+space and publishes original LineRecord, FragmentRecord and
+GlyphRunRecord values. The original lazy ClusterGeometry verifies
+caret positions and real DOM code-unit ranges (including the trimmed
+space). Isolated parser node slots map to original NodeSlotId values;
+there is still no full layout arena or DOM offset mapper. The last
+line sizes the auto-height block and original device glyph emission
+paints its two retained fragments on the same native background.
+Seeded-only css-wrapped-text-flow is a real guest capture with
+independent per-line ink/border checks and PNG decode, not an entire
+fetched web page. Non-ASCII wrapping, bidi, hyphenation, floats and
+other full formatting-context modes remain outside this profile.

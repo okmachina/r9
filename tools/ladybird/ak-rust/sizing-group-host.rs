@@ -4288,6 +4288,14 @@ unsafe fn assemble_native_fixture(
     })
 }
 
+pub(crate) struct NativeFlowFixtures {
+    pub integrated: [Vec<(u16, RetainedStyleValueData)>; 2],
+    pub wrapped: Vec<(u16, RetainedStyleValueData)>,
+    pub wrap_text: Vec<u16>,
+    pub wrap_node: usize,
+    pub wrap_text_node: usize,
+}
+
 // A restricted ownership witness using a trusted pinned font in this process.
 // The future private 9P resource path is deliberately NOT implemented here.
 pub(crate) fn verify_native_font_group(
@@ -4297,7 +4305,7 @@ pub(crate) fn verify_native_font_group(
     container: usize,
     siblings: [Vec<(u16, RetainedStyleValueData)>; 2],
     texts: [Vec<u16>; 2],
-    integrated: [Vec<(u16, RetainedStyleValueData)>; 2],
+    flow: NativeFlowFixtures,
 ) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
@@ -4431,10 +4439,19 @@ pub(crate) fn verify_native_font_group(
                 verify_native_text_lines(&children, &texts);
                 // SAFETY: the same live local font resources remain retained
                 // through the native style builder.
-                let auto_children = integrated
+                let auto_children = flow.integrated
                     .each_ref()
                     .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
                 verify_native_integrated_flow(container, &auto_children, &texts);
+                // SAFETY: the original group builder retains the actual
+                // local face/list for the separate wrapped DOM element.
+                let wrapped = unsafe { assemble_native_fixture(&flow.wrapped, Some(&inputs)) };
+                verify_native_wrapped_flow(
+                    &wrapped,
+                    &flow.wrap_text,
+                    flow.wrap_node,
+                    flow.wrap_text_node,
+                );
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -4952,6 +4969,203 @@ fn verify_native_integrated_flow(
     assert_eq!(flow_position, px(56.0));
     crate::replay_probe::paint_integrated_text_flow(&placed);
     drop(placed);
+    libgfx_rust::text_layout::clear_shaping_cache();
+}
+
+// Narrow printable-ASCII, single-font, normal-wrap profile. Visible text
+// offsets map 1:1 to the DOM except the actual trimmed break space. Break
+// opportunities are the original ASCII chunker predicates; the nonempty
+// line fit test is the original AvailableSize::pixels_greater_than.
+fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, text_node: usize) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::{
+        ascii_breaks::{ascii_line_break_at, ascii_line_break_at_whitespace_or_text_edge},
+        geometry::AvailableSize,
+        line_glyphs::{ItemGlyphRun, TextLayoutBounds, TrailingWhitespace, inline_advance},
+        line_records::{FragmentRecord, GlyphRunRecord, LineRecord},
+        used_values::{BoxMetricCells, native_cells_before_sizing},
+    };
+    use libcompositing_rust::node_slot_id::NodeSlotId;
+    use libgfx_rust::text_layout::{ShapingLanguage, TextType, shape_text};
+    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels, FfiCssPixelPoint};
+    let px = CssPixels::nearest_value_for;
+    assert!(text.iter().all(|&c| (0x20..=0x7e).contains(&c)));
+    let view = ComputedValuesView::of(style);
+    use libweb_css_parser::css::{computed_values::StyleBitField as Field, css_enums::keyword};
+    for (field, value) in [
+        (Field::TextWrapMode, keyword::WRAP),
+        (Field::WordBreak, keyword::NORMAL),
+        (Field::WhiteSpaceCollapse, keyword::COLLAPSE),
+    ] {
+        assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
+    }
+
+    assert!(view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none());
+    let mut cells = native_cells_before_sizing(view, Some(px(120.0)), Some(px(61.0)));
+    cells.resolve_box_model(&view, px(120.0));
+    assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
+    let font = view.first_available_font();
+    let language = ShapingLanguage::default();
+    let available = AvailableSize::definite(cells.content_inline_size());
+    let shape = |range: std::ops::Range<usize>| {
+        shape_text(&font, &text[range], TextType::Ltr, 0.0, 0.0, 0.0, language)
+    };
+    let boundaries: Vec<_> = (1..=text.len())
+        .filter(|&i| {
+            ascii_line_break_at(text, i)
+                .or_else(|| ascii_line_break_at_whitespace_or_text_edge(text, i))
+                .expect("printable ASCII line-break profile")
+        })
+        .collect();
+    assert_eq!(boundaries, [6, 11]);
+    // Greedy restricted normal-flow line adapter, independent of the full
+    // arena: no floats, hyphenation, bidi, or break-inside-word support.
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut last_fit = None;
+        for &end in boundaries.iter().filter(|&&end| end > start) {
+            let mut visible = end;
+            while visible > start && text[visible - 1] == u16::from(b' ') {
+                visible -= 1;
+            }
+            let candidate = shape(start..visible);
+            let advance = inline_advance(
+                px(0.0),
+                px(0.0),
+                px(f64::from(candidate.width())),
+                px(0.0),
+                px(0.0),
+            );
+            if available.pixels_greater_than(advance) {
+                // The upstream nonempty-line decision breaks before the
+                // following item. Unbreakable overflow is not admitted.
+                assert!(last_fit.is_some(), "word wider than restricted line");
+                break;
+            }
+            last_fit = Some((visible, end));
+        }
+        let (visible, end) = last_fit.expect("normal wrap requires a fitting item");
+        ranges.push((start, visible, end));
+        start = end;
+    }
+    assert_eq!(ranges, [(0, 5, 6), (6, 11, 11)]);
+    let bounds =
+        TextLayoutBounds::with_leading(view.font_ascent(), view.font_descent(), view.line_height());
+    let block_length = bounds.ascent + bounds.descent;
+    let mut lines = Vec::new();
+    let mut fragments = Vec::new();
+    // DOM identity offsets in this isolated fixture correspond to the
+    // actual parsed slots; no fake layout arena or process-local IPC IDs.
+    let node = NodeSlotId::new(u32::try_from(node).unwrap(), 1);
+    let text_node = NodeSlotId::new(u32::try_from(text_node).unwrap(), 1);
+    for (i, (start, visible, end)) in ranges.into_iter().enumerate() {
+        let shaped = shape(start..visible);
+        let width = shaped.width();
+        let trailing = shape(start..end);
+        let trailing_width = trailing.trailing_whitespace_advance();
+        assert_eq!(
+            trailing.trailing_whitespace_length_in_code_units(),
+            end - visible
+        );
+        let glyphs = ItemGlyphRun {
+            glyphs: std::borrow::Cow::Owned(shaped.into_glyphs()),
+            font: &font,
+            language,
+            text_type: TextType::Ltr as u8,
+            width,
+            is_upright: false,
+        }
+        .into_glyph_data();
+        let run = GlyphRunRecord::of(glyphs.glyphs.clone(), &glyphs);
+        // Real upstream cluster/caret geometry survives the shaping input.
+        let geometry = run.cluster_geometry();
+        assert_eq!(geometry.x_for_offset(0, true), Some(0.0));
+        assert!((geometry.end_x(visible - start) - width).abs() < 0.03);
+        assert_eq!(
+            geometry.offset_for_x(1.0, visible - start, |j| Some(j + 1)),
+            0
+        );
+        let inline = px(f64::from(width));
+        let block = block_length * i;
+        let writing_mode = libweb_css_parser::css::css_enums::writing_mode::HORIZONTAL_TB;
+        let direction = libweb_css_parser::css::css_enums::direction::LTR;
+        let line = LineRecord {
+            rect: CssPixelRect::new(px(0.0), block, inline, block_length).into(),
+            first_fragment: i as u32,
+            fragment_count: 1,
+            is_empty: false,
+            horizontal_extent: inline,
+            inline_length: inline,
+            block_length,
+            block_start: block,
+            block_end: block + block_length,
+            baseline: bounds.ascent,
+            direction,
+            writing_mode,
+            ..Default::default()
+        };
+        let fragment = FragmentRecord {
+            layout_node: text_node,
+            style_source: node,
+            start: start as u32,
+            length_in_code_units: (visible - start) as u32,
+            inline_offset: px(0.0),
+            block_offset: block,
+            relpos_delta: Default::default(),
+            inline_length: inline,
+            block_length,
+            border_box_block_start: block,
+            baseline: bounds.ascent,
+            accumulated_vertical_shift: px(0.0),
+            direction,
+            writing_mode,
+            is_block_ellipsis: false,
+            is_text_overflow_ellipsis: false,
+            is_atomic_inline: false,
+            white_space_collapse: libweb_css_parser::css::css_enums::white_space_collapse::COLLAPSE,
+            content_baselines: None,
+            line_index: i as u32,
+            dom_start_offset_in_node: start as u32,
+            dom_end_offset_in_node: visible as u32,
+            dom_end_offset_with_trailing_whitespace: end as u32,
+            trimmed_trailing_whitespace: TrailingWhitespace {
+                length_in_code_units: (end - visible) as u32,
+                inline_size: px(f64::from(trailing_width)),
+                ascii_inline_size: px(f64::from(trailing.trailing_ascii_whitespace_advance())),
+            },
+            glyph_run: Some(run),
+        };
+        assert_eq!(fragment.start(), start);
+        assert_eq!(fragment.length_in_code_units(), visible - start);
+        assert_eq!(fragment.dom_end_offset_with_trailing_whitespace(), end);
+        assert_eq!(fragment.offset(), (px(0.0), block));
+        assert_eq!(fragment.physical_vertical_extent(), block_length);
+        lines.push(line);
+        fragments.push(fragment);
+    }
+    cells.set_content_block_size(lines.last().unwrap().physical_vertical_end());
+    assert_eq!(cells.content_block_size(), px(48.0));
+    let border = libgfx_rust::IntRect::new(
+        cells.margin_left().to_int(),
+        cells.margin_top().to_int(),
+        cells.border_box_inline_size(false).to_int(),
+        cells.border_box_block_size(false).to_int(),
+    );
+    assert_eq!(border, libgfx_rust::IntRect::new(8, 4, 84, 51));
+    let content = FfiCssPixelPoint {
+        x: cells.margin_left() + cells.border_box_left(false),
+        y: cells.margin_top() + cells.border_box_top(false),
+    };
+    crate::replay_probe::paint_wrapped_text_flow(
+        border,
+        content,
+        &fragments,
+        view.border_top_color(),
+        view.background_color(),
+        view.current_color(),
+    );
+    drop(fragments);
     libgfx_rust::text_layout::clear_shaping_cache();
 }
 

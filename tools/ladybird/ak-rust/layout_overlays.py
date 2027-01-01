@@ -16,6 +16,8 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/text_chunker.rs": "69e75e66c50a1eb5a47c93ea3415b96b12d40e52f28419c83127b5fed08e16f8",
+    "layout/formatting_context.rs": "dd6e7c55c5775274f86691ad0b1e407d6db50f604c0ec470d9a3224c798359cd",
     "layout/inline_content.rs": "a7d0b02b05ff53e14cf6c90e5c75b1c78f5121de753ef8df5201917d4ebb480f",
     "painting/record/paint/text.rs": "66fe0e4e199282ba7ae097255b2e05ff82ce72dd4f85405e3fe178768cc1d9b0",
     "layout/line_box_fragment.rs": "2ad3b98f1f549aad9bbdb5365bb676478e4182b38674407bfbbe957ef09d1edd",
@@ -212,6 +214,22 @@ pub(crate) fn native_cells_before_sizing(
     # from LibCompositing is available; no synthetic layout arena is used.
     line_records = between("layout/inline_content.rs", "/// The <br> that ends a line,", "pub struct GlyphRunRecord {")
     line_records = line_records.replace("used_values::FfiCssPixelRect", "FfiCssPixelRect")
+    # Pinned original retained glyph-run/cluster and fragment representations,
+    # including their read-side geometry. Only the arena-dependent DOM mapper
+    # is not staged: the restricted ASCII fixture has identity DOM offsets.
+    line_records += between("layout/inline_content.rs", "impl PartialEq for GlyphRunRecord {", "/// The <br> that ends a line,")
+    line_records += between("layout/inline_content.rs", "pub struct GlyphRunRecord {", "#[derive(Clone, Debug, Default, PartialEq, Eq)]\npub struct InlineBoxPieceRecord")
+    line_records += between("layout/inline_content.rs", "impl FragmentRecord {", "    fn finish_text_offsets(")
+    line_records += between("layout/inline_content.rs", "    pub(crate) fn offset(&self) -> (CssPixels, CssPixels) {", "pub(crate) struct PhysicalPlane<'content>")
+    line_records += between("layout/formatting_context.rs", "/// First and last baseline sets derived for one box", "/// The baselines of a block container whose lines")
+    line_records = line_records.replace("super::line_box_fragment::", "super::line_glyphs.").replace("super::line_glyphs.", "super::line_glyphs::")
+    line_records = line_records.replace("super::line_builder::font_metric_in_whole_pixels", "super::line_glyphs::font_metric_in_whole_pixels").replace("formatting_context::DerivedBaselines", "DerivedBaselines").replace("used_values::FfiCssPixelPoint", "FfiCssPixelPoint")
+    line_records = line_records.replace("    fn of(\n        mut glyphs:", "    pub(crate) fn of(\n        mut glyphs:").replace("pub(super) content_baselines:", "pub(crate) content_baselines:")
+    line_glyphs += between("layout/line_box_fragment.rs", "// The advance of a run's trailing whitespace", "#[derive(Clone, Default, PartialEq)]\npub(crate) struct BlockEllipsisText")
+    ascii_breaks = between("layout/text_chunker.rs", "// INTEROP: Use browser-compatible line-breaking rules for printable ASCII.", "/// Whether the line breaks between two characters of ordinary Latin text")
+    ascii_breaks += between("layout/text_chunker.rs", "/// Mirrors LibUnicode's compute_ascii_line_boundaries()", "// A chunk while it is still being accumulated:")
+    ascii_breaks = ascii_breaks.replace("fn ascii_line_break_at(", "pub(crate) fn ascii_line_break_at(").replace("fn ascii_line_break_at_whitespace_or_text_edge(", "pub(crate) fn ascii_line_break_at_whitespace_or_text_edge(")
+
     glyph_emission = between("painting/record/paint/text.rs", "pub(crate) struct GlyphRunEmission {", "pub(crate) fn glyph_run_emission(")
     glyph_emission += between("painting/record/paint/text.rs", "/// How to draw the glyphs bounded by", "pub(crate) fn paint_fragments_foreground<O: Observer>(")
     glyph_emission = glyph_emission.replace("crate::css::css_enums::writing_mode", "libweb_css_parser::css::css_enums::writing_mode")
@@ -225,10 +243,11 @@ pub(crate) fn native_cells_before_sizing(
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
         "layout/inherited_values.rs": inherited,
         "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
         "layout/line_records.rs": header + "use super::*;\nuse libcompositing_rust::node_slot_id::NodeSlotId;\n" + line_records,
+        "layout/ascii_breaks.rs": header + "use ak::character_types::is_ascii_space;\n" + ascii_breaks,
         "layout/glyph_emission.rs": header + "use super::*;\nuse libgfx_rust::{FloatPoint, IntRect, GlyphRunOrientation};\n" + glyph_emission,
         "layout/glyph_payload.rs": header + "use libcompositing_rust::display_list::{Immutable, IntoBytes, builder::{DisplayListBuilder, HEADER_SIZE}, commands::*};\n" + payload_builder,
         "layout/box_alignment.rs": alignment,
@@ -303,7 +322,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:
@@ -313,7 +332,7 @@ def self_test(source):
             else:
                 raise RuntimeError("modified generated layout shape source accepted")
             stage(root, out)
-        for relative in ("layout/inline_content.rs", "painting/record/paint/text.rs", "layout/fragment_tree.rs", "layout/sizing_context.rs", "layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
+        for relative in ("layout/text_chunker.rs", "layout/formatting_context.rs", "layout/inline_content.rs", "painting/record/paint/text.rs", "layout/fragment_tree.rs", "layout/sizing_context.rs", "layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
             pin = root / ROOT / relative
             original_data = pin.read_bytes()
             pin.write_bytes(original_data + b"\n")
