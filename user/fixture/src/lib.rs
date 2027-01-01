@@ -83,7 +83,7 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         {
             b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n".to_vec()
         }
-        "/render" | "/render-multi" => ok(
+        "/render" | "/render-multi" | "/render-fixed" => ok(
             "",
             &concat!(
                 "<!doctype html><title>Native render fixture</title><style>",
@@ -91,7 +91,7 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 "#scene {background-color:#f4e4c8; padding:2px} #middle {width:60px; display:block; background-color:#89b5a0; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#3c5360; padding:2px}",
                 "{extra}",
                 r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
-            ).replace("{extra}", if path == "/render-multi" { "#middle {font-size:12px; line-height:12px}" } else { "" }),
+            ).replace("{extra}", match path { "/render-multi" => "#middle {font-size:12px; line-height:12px}", "/render-fixed" => "#middle {font-size:12px; line-height:12px} #leaf {height:28px}", _ => "" }),
         ),
         "/render-boxes" => ok(
             "",
@@ -738,6 +738,9 @@ mod tests {
             multi.replace("#middle {font-size:12px; line-height:12px}", ""),
             response
         );
+        let fixed = get("/render-fixed", None);
+        assert!(fixed.contains("#leaf {height:28px}"));
+        assert_eq!(fixed.replace(" #leaf {height:28px}", ""), multi);
         let boxes = get("/render-boxes", None);
         assert!(boxes.contains("width:auto; height:25px; background-color:transparent"));
         assert!(boxes.contains(r#"<div id="c"></div>"#));

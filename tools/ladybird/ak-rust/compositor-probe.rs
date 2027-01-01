@@ -2690,6 +2690,7 @@ extern "C" fn r9_compositor_probe() -> bool {
 pub(crate) enum FetchedFrame {
     Text,
     Multi,
+    Fixed,
     Boxes,
 }
 
@@ -2703,8 +2704,9 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::Text => (127, 61, 1, "css-fetched-compositor"),
         FetchedFrame::Multi => (127, 61, 2, "css-fetched-multi-compositor"),
         FetchedFrame::Boxes => (207, 85, 0, "css-fetched-boxes-compositor"),
+        FetchedFrame::Fixed => (127, 61, 2, "css-fetched-fixed-compositor"),
     };
-    let multi = matches!(frame, FetchedFrame::Multi);
+    let multi = matches!(frame, FetchedFrame::Multi | FetchedFrame::Fixed);
     let before = read_file("/proc/tabs/1/html")?;
     if before.is_empty()
         || before.len() > 4096
@@ -2841,6 +2843,10 @@ pub(crate) fn render_fetched_compositor(
     if matches!(frame, FetchedFrame::Boxes) {
         println!(
             "r9 fetched boxes compositor: no font resources, actual variable extent and detached pixels equal ok"
+        );
+    } else if matches!(frame, FetchedFrame::Fixed) {
+        println!(
+            "r9 fetched fixed compositor: definite text height and detached PNG pixels equal ok"
         );
     } else if multi {
         println!(

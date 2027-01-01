@@ -504,7 +504,14 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
 pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
     let document = parse_document(html);
     match mode {
-        0 | 1 => crate::css::computed_values::verify_fetched_document(&document, mode == 1),
+        0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
+            &document,
+            match mode {
+                0 => crate::replay_probe::DocumentScene::Fetched,
+                1 => crate::replay_probe::DocumentScene::FetchedMulti,
+                _ => crate::replay_probe::DocumentScene::FetchedFixed,
+            },
+        ),
         2 => crate::css::computed_values::verify_fetched_boxes(&document),
         _ => panic!("unsupported trusted document fixture"),
     }

@@ -1295,6 +1295,7 @@ pub(crate) enum DocumentScene {
     Wrapped,
     Fetched,
     FetchedMulti,
+    FetchedFixed,
 }
 
 impl DocumentScene {
@@ -1302,10 +1303,16 @@ impl DocumentScene {
         !matches!(self, Self::Plain)
     }
     pub(crate) fn multi(self) -> bool {
-        matches!(self, Self::FetchedMulti)
+        matches!(self, Self::FetchedMulti | Self::FetchedFixed)
+    }
+    pub(crate) fn fixed(self) -> bool {
+        matches!(self, Self::FetchedFixed)
     }
     fn fetched(self) -> bool {
-        matches!(self, Self::Fetched | Self::FetchedMulti)
+        matches!(
+            self,
+            Self::Fetched | Self::FetchedMulti | Self::FetchedFixed
+        )
     }
 }
 
@@ -1410,8 +1417,20 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     });
     let mut coverage = [0usize; 3];
     assert_eq!(fonts.len(), if scene.multi() { 2 } else { 1 });
-    let middle_end = if wrapped && !scene.multi() { 38 } else { 30 };
-    let root_end = if scene.multi() { 52 } else { 60 };
+    let middle_end = if scene.fixed() {
+        34
+    } else if wrapped && !scene.multi() {
+        38
+    } else {
+        30
+    };
+    let root_end = if scene.fixed() {
+        56
+    } else if scene.multi() {
+        52
+    } else {
+        60
+    };
     let leaf_end = middle_end - 2;
     let (root, middle, sibling) = match scene {
         DocumentScene::Plain | DocumentScene::Wrapped => (
@@ -1419,7 +1438,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             [116, 149, 179, 255],
             [36, 56, 74, 255],
         ),
-        DocumentScene::Fetched | DocumentScene::FetchedMulti => (
+        DocumentScene::Fetched | DocumentScene::FetchedMulti | DocumentScene::FetchedFixed => (
             [244, 228, 200, 255],
             [137, 181, 160, 255],
             [60, 83, 96, 255],
@@ -1439,7 +1458,9 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 let (i, foreground) = match (scene.multi(), wrapped, x, y) {
                     (true, true, 4..=45, 4..=15) => (0, [18, 52, 86, 255]),
                     (true, true, 4..=45, 16..=27) => (1, [18, 52, 86, 255]),
-                    (true, true, 4..=53, 32..=47) => (2, [170, 187, 204, 255]),
+                    (true, true, 4..=53, y) if (middle_end + 2..middle_end + 18).contains(&y) => {
+                        (2, [170, 187, 204, 255])
+                    }
                     (true, _, _, _) => {
                         panic!("unexpected multi-font glyph pixel {x},{y} {actual:?}")
                     }
@@ -1481,6 +1502,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             DocumentScene::Wrapped => "css-document-wrapped-tree",
             DocumentScene::Fetched => "css-fetched-document",
             DocumentScene::FetchedMulti => "css-fetched-multi-document",
+            DocumentScene::FetchedFixed => "css-fetched-fixed-document",
         },
         &pixels,
         |x, y| pixels[y * 131 + x].to_le_bytes(),
@@ -1494,7 +1516,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
             );
         }
-        DocumentScene::Fetched | DocumentScene::FetchedMulti => {
+        DocumentScene::Fetched | DocumentScene::FetchedMulti | DocumentScene::FetchedFixed => {
             // Retain the actual computed layout tape and its font. The
             // separate service receives these bytes, not a client screenshot.
             let packed: Vec<u32> = pixels
@@ -1507,7 +1529,9 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 &tape,
                 &fonts,
                 &packed,
-                if scene.multi() {
+                if scene.fixed() {
+                    crate::compositor_probe::FetchedFrame::Fixed
+                } else if scene.multi() {
                     crate::compositor_probe::FetchedFrame::Multi
                 } else {
                     crate::compositor_probe::FetchedFrame::Text

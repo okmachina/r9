@@ -4554,13 +4554,7 @@ fn layout_native_document(
         text: Vec::new(),
     });
     let mut height = px(0.0);
-    if cells.has_definite_block_size {
-        // This restricted path supports explicit-height, textless leaves.
-        // The upstream size cells resolve the absolute height.
-        assert!(children.is_empty() && document[index].text.is_empty());
-        height = cells.content_block_size();
-    } else if let [(text_node, text)] = document[index].text.as_slice() {
-        assert!(view.height().is_auto());
+    if let [(text_node, text)] = document[index].text.as_slice() {
         assert!(children.is_empty() && *text_node != document[index].node);
         let (lines, fragments) = native_text_layout(
             style,
@@ -4569,8 +4563,23 @@ fn layout_native_document(
             *text_node,
             cells.content_inline_size(),
         );
-        height = lines.last().expect("nonempty leaf").physical_vertical_end();
+        let text_height = lines.last().expect("nonempty leaf").physical_vertical_end();
+        height = if cells.has_definite_block_size {
+            // Retain the actual specified content height even when the text
+            // occupies less space. Overflow painting is outside this profile.
+            assert!(
+                text_height <= cells.content_block_size(),
+                "text overflows definite block"
+            );
+            cells.content_block_size()
+        } else {
+            assert!(view.height().is_auto());
+            text_height
+        };
         boxes[slot].text = fragments;
+    } else if cells.has_definite_block_size {
+        assert!(children.is_empty() && document[index].text.is_empty());
+        height = cells.content_block_size();
     } else {
         assert!(view.height().is_auto() && document[index].text.is_empty() && !children.is_empty());
         for child in children {
@@ -4622,8 +4631,24 @@ fn verify_native_document_flow(
         &mut boxes,
     );
     let multi = scene.multi();
-    assert_eq!(height, px(if multi { 52.0 } else { 60.0 }));
-    let expected = if multi {
+    assert_eq!(
+        height,
+        px(if scene.fixed() {
+            56.0
+        } else if multi {
+            52.0
+        } else {
+            60.0
+        })
+    );
+    let expected = if scene.fixed() {
+        [
+            libgfx_rust::IntRect::new(0, 0, 84, 56),
+            libgfx_rust::IntRect::new(2, 2, 64, 32),
+            libgfx_rust::IntRect::new(4, 4, 60, 28),
+            libgfx_rust::IntRect::new(2, 34, 80, 20),
+        ]
+    } else if multi {
         [
             libgfx_rust::IntRect::new(0, 0, 84, 52),
             libgfx_rust::IntRect::new(2, 2, 64, 28),
@@ -4812,7 +4837,11 @@ fn native_fixture_font_inputs(
     }
 }
 
-pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement], multi: bool) {
+pub(crate) fn verify_fetched_document(
+    document: &[NativeDocumentElement],
+    scene: crate::replay_probe::DocumentScene,
+) {
+    let multi = scene.multi();
     use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
     use libgfx_rust::font_data::FontData;
     use libweb_css_parser::css::{
@@ -4877,11 +4906,7 @@ pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement], multi:
         document,
         &inputs,
         alternate.as_ref().map(|(_, _, inputs)| inputs),
-        if multi {
-            crate::replay_probe::DocumentScene::FetchedMulti
-        } else {
-            crate::replay_probe::DocumentScene::Fetched
-        },
+        scene,
     );
 }
 
