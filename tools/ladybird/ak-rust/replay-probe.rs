@@ -859,3 +859,168 @@ pub(crate) fn paint_dom_text(runs: &[(crate::layout::line_glyphs::GlyphData, f32
     });
     println!("r9 actual DOM text lines: original shaping, line metrics and native glyph replay ok");
 }
+
+// Same retained line and block geometry that sized the DOM nodes are used
+// for both background and text. The original glyph emission routine
+// determines the absolute baseline and bounding rectangle.
+pub(crate) struct IntegratedTextBox {
+    pub border: IntRect,
+    pub top_border: i32,
+    pub border_color: u32,
+    pub background: u32,
+    pub foreground: u32,
+    pub glyphs: crate::layout::line_glyphs::GlyphData,
+    pub line: crate::layout::line_records::LineRecord,
+    pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+}
+
+pub(crate) fn paint_integrated_text_flow(boxes: &[IntegratedTextBox]) {
+    use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
+    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels};
+    let px = CssPixels::nearest_value_for;
+    let mut builder = DisplayListBuilder::new();
+    let color = |argb: u32| {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Color::from_rgba(r, g, b, a)
+    };
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    let font = &boxes[0].glyphs.font;
+    for b in boxes {
+        assert_eq!(font.id(), b.glyphs.font.id());
+        let r = b.border;
+        builder.append(
+            &fill(
+                IntRect::new(r.x, r.y, r.width, b.top_border),
+                color(b.border_color),
+            ),
+            &[],
+            ContextRef::default(),
+        );
+        builder.append(
+            &fill(
+                IntRect::new(r.x, r.y + b.top_border, r.width, r.height - b.top_border),
+                color(b.background),
+            ),
+            &[],
+            ContextRef::default(),
+        );
+        let line = &b.line;
+        let absolute = CssPixelRect::new(
+            b.content.x + line.rect.x,
+            b.content.y + line.rect.y,
+            line.rect.width,
+            line.rect.height,
+        );
+        let device = IntRect::new(
+            absolute.x.to_int(),
+            absolute.y.to_int(),
+            absolute.width.to_float().ceil() as i32,
+            absolute.height.to_float().ceil() as i32,
+        );
+        let bounds = FloatRect::from_array(libgfx_rust::text_layout::glyph_run_bounding_box(
+            font,
+            &b.glyphs.glyphs,
+            1.0,
+        ));
+        let emission = emission_of_glyphs(
+            bounds,
+            line.baseline,
+            line.writing_mode,
+            absolute,
+            device,
+            1.0,
+        );
+        assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+        assert_eq!(
+            emission.baseline_start.y,
+            (b.content.y + px(17.5)).to_float()
+        );
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs = payload.append_objects(
+            b.glyphs
+                .glyphs
+                .placed()
+                .filter(|g| g.glyph.should_paint())
+                .map(|g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                }),
+        );
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs,
+                rect: device,
+                glyph_bounding_rect: emission.glyph_bounding_rect,
+                translation: emission.baseline_start,
+                scale: 1.0,
+                horizontal_scale: b.glyphs.horizontal_scale,
+                color: color(b.foreground),
+                orientation: emission.orientation,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exclusive live pixel buffer and the actual retained local font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut text_coverage = [0usize; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let actual = pixels[y * 131 + x].to_le_bytes();
+            let in_first = (6..89).contains(&x) && (1..28).contains(&y);
+            let in_second = (20..103).contains(&x) && (29..56).contains(&y);
+            let base = if (in_first && y == 1) || (in_second && y == 29) {
+                [18, 52, 86, 255]
+            } else if in_first || in_second {
+                [171, 205, 239, 255]
+            } else {
+                [255; 4]
+            };
+            if actual != base {
+                let index = if (9..49).contains(&x) && (6..24).contains(&y) {
+                    0
+                } else if (23..73).contains(&x) && (34..52).contains(&y) {
+                    1
+                } else {
+                    panic!("unexpected integrated glyph pixel {x},{y} {actual:?}");
+                };
+                assert_eq!(base, [171, 205, 239, 255]);
+                assert!(
+                    actual[0] >= 18
+                        && actual[0] <= 171
+                        && actual[1] >= 52
+                        && actual[1] <= 205
+                        && actual[2] >= 86
+                        && actual[2] <= 239
+                        && actual[3] == 255
+                );
+                text_coverage[index] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(text_coverage.iter().all(|&n| n > 80));
+    emit_guest_png("css-integrated-text-flow", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!("r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok");
+}

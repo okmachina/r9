@@ -4297,6 +4297,7 @@ pub(crate) fn verify_native_font_group(
     container: usize,
     siblings: [Vec<(u16, RetainedStyleValueData)>; 2],
     texts: [Vec<u16>; 2],
+    integrated: [Vec<(u16, RetainedStyleValueData)>; 2],
 ) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
@@ -4428,6 +4429,12 @@ pub(crate) fn verify_native_font_group(
                     .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
                 verify_native_sibling_flow(container, &children);
                 verify_native_text_lines(&children, &texts);
+                // SAFETY: the same live local font resources remain retained
+                // through the native style builder.
+                let auto_children = integrated
+                    .each_ref()
+                    .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
+                verify_native_integrated_flow(container, &auto_children, &texts);
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -4808,6 +4815,143 @@ fn verify_native_text_lines(children: &[StyleGroups; 2], texts: &[Vec<u16>; 2]) 
     drop(runs);
     // The shaping cache retains glyph buffers but must not keep a font
     // alive after the last owning retained style.
+    libgfx_rust::text_layout::clear_shaping_cache();
+}
+
+// A restricted actual DOM subtree: two adjacent horizontal auto-height
+// blocks, each containing a single unbroken text run. Build original
+// retained LineRecords, size each block from its last line edge, advance
+// block margin state, then emit actual glyphs at the content-box offset.
+fn verify_native_integrated_flow(
+    container: usize,
+    children: &[StyleGroups; 2],
+    texts: &[Vec<u16>; 2],
+) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::{
+        collapsed_margins::BlockMarginState,
+        fragment_tree::physical_offset,
+        geometry::Frame,
+        line_glyphs::{ItemGlyphRun, TextLayoutBounds, inline_advance},
+        line_records::LineRecord,
+        used_values::{BoxMetricCells, native_cells_before_sizing},
+    };
+    use libgfx_rust::text_layout::{ShapingLanguage, TextType, shape_text};
+    use libweb_css_parser::css::css_pixels::{
+        CssPixelRect, CssPixels, FfiCssPixelPoint, FfiCssPixelSize,
+    };
+    let px = CssPixels::nearest_value_for;
+    let parent = FfiCssPixelSize {
+        width: px(120.0),
+        height: px(61.0),
+    };
+    let mut state = BlockMarginState::of_flow_root(container);
+    let mut flow_position = px(0.0);
+    let mut placed = Vec::new();
+    for (index, (child, text)) in children.iter().zip(texts).enumerate() {
+        let view = ComputedValuesView::of(child);
+        assert!(view.height().is_auto());
+        assert!(view.min_height().is_auto());
+        assert!(view.max_height().is_none());
+        let mut cells = native_cells_before_sizing(view, Some(parent.width), Some(parent.height));
+        cells.resolve_box_model(&view, parent.width);
+        assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
+        let font = view.first_available_font();
+        let language = ShapingLanguage::default();
+        assert!(text.iter().all(|&c| c <= 0x7f));
+        let shaped = shape_text(&font, text, TextType::Ltr, 0.0, 0.0, 0.0, language);
+        let width = shaped.width();
+        let glyphs = ItemGlyphRun {
+            glyphs: std::borrow::Cow::Owned(shaped.into_glyphs()),
+            font: &font,
+            language,
+            text_type: TextType::Ltr as u8,
+            width,
+            is_upright: false,
+        }
+        .into_glyph_data();
+        let bounds = TextLayoutBounds::with_leading(
+            view.font_ascent(),
+            view.font_descent(),
+            view.line_height(),
+        );
+        let inline_length =
+            inline_advance(px(0.0), px(0.0), px(f64::from(width)), px(0.0), px(0.0));
+        assert!(inline_length <= cells.content_inline_size());
+        let block_length = bounds.ascent + bounds.descent;
+        let line = LineRecord {
+            rect: CssPixelRect::new(px(0.0), px(0.0), inline_length, block_length).into(),
+            first_fragment: 0,
+            fragment_count: 1,
+            is_empty: false,
+            inline_length,
+            horizontal_extent: inline_length,
+            block_length,
+            block_start: px(0.0),
+            block_end: block_length,
+            baseline: bounds.ascent,
+            writing_mode: libweb_css_parser::css::css_enums::writing_mode::HORIZONTAL_TB,
+            direction: libweb_css_parser::css::css_enums::direction::LTR,
+            ..Default::default()
+        };
+        // The original CSS2 normal-block automatic-height branch returns
+        // last_line.physical_vertical_end() for inline children without a
+        // block interruption. There are no min/max overrides in this profile.
+        assert!(!line.has_block_level_box && !line.is_empty);
+        cells.set_content_block_size(line.physical_vertical_end());
+        assert_eq!(cells.content_block_size(), px(24.0));
+        assert_eq!(line.physical_horizontal_extent(), inline_length);
+        assert!(!state.has_open_top_margin_group());
+        state.add_margin_of_box(cells.margin_top(), false);
+        let border_start = flow_position + state.pending_margin_for_next_box();
+        let content = FfiCssPixelPoint {
+            x: cells.margin_left() + cells.border_box_left(false),
+            y: border_start + cells.border_box_top(false),
+        };
+        let physical = physical_offset(
+            content,
+            Frame::PHYSICAL,
+            cells.box_sides().content_size,
+            parent,
+        );
+        let x = physical.x - cells.border_box_left(false);
+        let y = physical.y - cells.border_box_top(false);
+        let w = cells.border_box_inline_size(false);
+        let h = cells.border_box_block_size(false);
+        assert_eq!(
+            (x, y, w, h),
+            if index == 0 {
+                (px(6.0), px(1.0), px(83.0), px(27.0))
+            } else {
+                (px(20.0), px(29.0), px(83.0), px(27.0))
+            }
+        );
+        assert_eq!(cells.border_box_top(false), px(2.0));
+        // BoxMetricCells includes padding in border_box_*; the actual top
+        // border width comes from the independently retained border style.
+        assert_eq!(view.border_top_width(), px(1.0));
+        placed.push(crate::replay_probe::IntegratedTextBox {
+            border: libgfx_rust::IntRect::new(x.to_int(), y.to_int(), w.to_int(), h.to_int()),
+            top_border: view.border_top_width().to_int(),
+            border_color: view.border_top_color(),
+            background: view.background_color(),
+            foreground: view.current_color(),
+            glyphs,
+            line,
+            content: physical,
+        });
+        flow_position = physical.y + cells.content_block_size() + cells.border_box_bottom(false);
+        state.collapse_margins_after_block_level_box(
+            None,
+            false,
+            false,
+            cells.margin_bottom(),
+            false,
+        );
+    }
+    assert_eq!(flow_position, px(56.0));
+    crate::replay_probe::paint_integrated_text_flow(&placed);
+    drop(placed);
     libgfx_rust::text_layout::clear_shaping_cache();
 }
 

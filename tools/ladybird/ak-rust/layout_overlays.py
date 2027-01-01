@@ -16,6 +16,8 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/inline_content.rs": "a7d0b02b05ff53e14cf6c90e5c75b1c78f5121de753ef8df5201917d4ebb480f",
+    "painting/record/paint/text.rs": "66fe0e4e199282ba7ae097255b2e05ff82ce72dd4f85405e3fe178768cc1d9b0",
     "layout/line_box_fragment.rs": "2ad3b98f1f549aad9bbdb5365bb676478e4182b38674407bfbbe957ef09d1edd",
     "layout/line_box.rs": "144da2f47386f968546090d0b3e7c68634a2e021a4baf3276282c0120c5f2bb3",
     "layout/line_builder.rs": "724481a9954c661e13bc92fe975ad191df228494ab2ef69a09556cbe0b369cce",
@@ -89,6 +91,16 @@ pub(crate) fn definite_cells_before_sizing(
 ) -> RootInputCells {
     assert!(style.width().is_length_percentage() && style.height().is_length_percentage(),
         "native definite profile requires explicit length/percentage preferred sizes");
+    native_cells_before_sizing(style, percentage_basis_inline_size, percentage_basis_block_size)
+}
+
+pub(crate) fn native_cells_before_sizing(
+    style: ComputedValuesView<'_>,
+    percentage_basis_inline_size: Option<CssPixels>,
+    percentage_basis_block_size: Option<CssPixels>,
+) -> RootInputCells {
+    assert!(style.width().is_length_percentage() && (style.height().is_length_percentage() || style.height().is_auto()),
+        "native block profile admits definite inline and definite or auto block sizes only");
 """ + definite + "\n"
     fragment = between("layout/fragment_tree.rs", "/// Which border model a box follows", "/// Whether fragmentation broke the box")
     fragment += between("layout/fragment_tree.rs", "/// What the formatting context that placed a box holds of it:", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub(crate) enum ItemSizing")
@@ -195,6 +207,14 @@ pub(crate) fn definite_cells_before_sizing(
     line_glyphs += between("layout/line_builder.rs", "// https://drafts.csswg.org/css-inline-3/#inline-height", "    fn for_style(style: StyleValues") + "}\n"
     line_glyphs += between("layout/line_builder.rs", "pub(crate) fn font_metric_in_whole_pixels(", "// https://drafts.csswg.org/css-inline-3/#text-box-edge")
     line_glyphs = line_glyphs.replace("fn with_leading(", "pub(crate) fn with_leading(")
+    # Preserve the original retained line metrics and glyph emission,
+    # including the original physical-coordinate conversion. The real NodeSlotId
+    # from LibCompositing is available; no synthetic layout arena is used.
+    line_records = between("layout/inline_content.rs", "/// The <br> that ends a line,", "pub struct GlyphRunRecord {")
+    line_records = line_records.replace("used_values::FfiCssPixelRect", "FfiCssPixelRect")
+    glyph_emission = between("painting/record/paint/text.rs", "pub(crate) struct GlyphRunEmission {", "pub(crate) fn glyph_run_emission(")
+    glyph_emission += between("painting/record/paint/text.rs", "/// How to draw the glyphs bounded by", "pub(crate) fn paint_fragments_foreground<O: Observer>(")
+    glyph_emission = glyph_emission.replace("crate::css::css_enums::writing_mode", "libweb_css_parser::css::css_enums::writing_mode")
     payload_builder = between("painting/display_list/recorder.rs", "pub struct CommandPayloadBuilder {", "#[derive(Clone, Debug, Default, PartialEq)]\npub struct ColorStops")
     payload_builder = payload_builder.replace("super::builder::COMMAND_ALIGNMENT", "libcompositing_rust::display_list::builder::COMMAND_ALIGNMENT")
     abspos = "type AutoPx = Option<CssPixels>;\n\n" + between("layout/abspos_engine.rs", "fn resolve_margin_or_auto(", "impl AbsposEngine<'_> {\n    fn auto_margin_overflow")
@@ -205,9 +225,11 @@ pub(crate) fn definite_cells_before_sizing(
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\n",
         "layout/inherited_values.rs": inherited,
         "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
+        "layout/line_records.rs": header + "use super::*;\nuse libcompositing_rust::node_slot_id::NodeSlotId;\n" + line_records,
+        "layout/glyph_emission.rs": header + "use super::*;\nuse libgfx_rust::{FloatPoint, IntRect, GlyphRunOrientation};\n" + glyph_emission,
         "layout/glyph_payload.rs": header + "use libcompositing_rust::display_list::{Immutable, IntoBytes, builder::{DisplayListBuilder, HEADER_SIZE}, commands::*};\n" + payload_builder,
         "layout/box_alignment.rs": alignment,
         "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
@@ -281,7 +303,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:
@@ -291,7 +313,7 @@ def self_test(source):
             else:
                 raise RuntimeError("modified generated layout shape source accepted")
             stage(root, out)
-        for relative in ("layout/fragment_tree.rs", "layout/sizing_context.rs", "layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
+        for relative in ("layout/inline_content.rs", "painting/record/paint/text.rs", "layout/fragment_tree.rs", "layout/sizing_context.rs", "layout/counters.rs", "fork_vec.rs", "layout/tree_shape.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan/mod.rs", "css/style_compute.rs"):
             pin = root / ROOT / relative
             original_data = pin.read_bytes()
             pin.write_bytes(original_data + b"\n")

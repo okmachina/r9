@@ -1138,3 +1138,18 @@ This is a trusted horizontal, fixed-face, fill-only fixture, not general
 Unicode, line breaking, complete fragments or a page/compositor service.
 The new seeded css-dom-text-lines capture requires bounded nonblank ink
 in both lines and PNG round-trip validation; original captures remain.
+
+The next native subtree witness combines real parsed sibling text and
+computed block layout in one scene. Separately cascaded auto-height
+blocks use the pinned RootInputCells initialization, actual shaping and
+line-height bounds to populate original retained LineRecord values.
+Their last-line physical block ends determine content height; the
+original margin state collapses adjoining margins and original fragment
+coordinate conversion supplies content positions. The original glyph
+emission helper computes device baseline and bounds from these retained
+lines. Paint replays the actual backgrounds, borders and shaped words
+in a single native tape; a deterministic independent geometry/ink
+oracle and PNG decode verify the result. Native seeded-only
+css-integrated-text-flow is a restricted auto-block subtree witness,
+not full HTML page layout, wrapping, a complete fragment arena, or
+private compositor export. All earlier pixel captures remain required.

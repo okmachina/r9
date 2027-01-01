@@ -970,6 +970,31 @@ pub(crate) fn run_cascade_fixture() {
                 })
                 .collect::<Vec<_>>()
         });
+        // Same actual parsed siblings, separately cascaded as auto-height
+        // text-bearing blocks. Their line boxes, not hard-coded heights,
+        // determine the block flow and the foreground positions.
+        let integrated_css = "#main,#other {height:auto; margin-right:0px; padding-top:1px; padding-left:3px; padding-right:0px; padding-bottom:1px; line-height:24px} #main {margin-top:1px; margin-bottom:2px; margin-left:6px} #other {margin-top:-1px; margin-bottom:2px; margin-left:20px}";
+        let integrated_sources = [
+            (common.as_str(), Author, 0),
+            (font_css, Author, 1),
+            (integrated_css, Author, 2),
+        ];
+        let integrated = [first, second].map(|node| {
+            nonfont_properties
+                .into_iter()
+                .chain(properties)
+                .chain(flow_properties)
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            cascaded_winner(dom, node, &integrated_sources, id).unwrap(),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
         let texts = [first, second].map(|node| {
             let [text_node] = dom.node(node).children.as_slice() else {
                 panic!("single text node fixture");
@@ -986,6 +1011,7 @@ pub(crate) fn run_cascade_fixture() {
             container,
             siblings,
             texts,
+            integrated,
         );
     }
 
