@@ -4052,6 +4052,19 @@ unsafe fn assemble_native_fixture(
     entries: &[(u16, RetainedStyleValueData)],
     font: Option<&FfiFontGroupBuildInputs>,
 ) -> StyleGroups {
+    // SAFETY: forwards the same local font lifetime contract.
+    unsafe { assemble_native_style(entries, font, None, true) }
+}
+
+// Restricted style materialization for an actual parsed element. With a
+// parent, the original writer seeds inherited groups from that parent and
+// reset groups from the initial style; input entries are computed winners.
+unsafe fn assemble_native_style(
+    entries: &[(u16, RetainedStyleValueData)],
+    font: Option<&FfiFontGroupBuildInputs>,
+    parent: Option<&StyleGroups>,
+    fixture_assertions: bool,
+) -> StyleGroups {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::{LonghandSource, assembly_color_inputs_from_source};
     use libweb_css_parser::css::{
@@ -4060,13 +4073,18 @@ unsafe fn assemble_native_fixture(
         display::FfiDisplay,
         property_metadata::{
             FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_id as p,
+            property_is_inherited,
         },
         style_compute::{FfiFontMetrics, FfiLengthResolutionContext},
     };
     let defaults = DefaultGroups::default();
     with_default_seed(&defaults, |seed| {
+        let facts = GroupValueFacts::empty();
+        let inherited = parent
+            .map(|style| GroupSeed::new(style, &facts))
+            .unwrap_or(seed);
         let mut writer = GroupValuesWriter::seeded_for_child(
-            seed,
+            inherited,
             seed,
             std::iter::empty(),
             LonghandTableFlags::empty(),
@@ -4078,16 +4096,24 @@ unsafe fn assemble_native_fixture(
             }
             if let Some((_, value)) = entries.iter().find(|(id, _)| *id == property) {
                 writer.set(property, normalize_native_scalar(property, value, 1.0));
-            } else {
+            } else if parent.is_none() || !property_is_inherited(property) {
                 let initial = super::style_compute::initial_value_handle(property);
                 if initial.optional_data().is_some() {
                     writer.set(property, normalize_native_scalar(property, initial, 1.0));
                 }
             }
         }
-        writer.set_display_before_box_type_transformation(FfiDisplay::inline().encoded());
+        let display_before = if fixture_assertions {
+            FfiDisplay::inline().encoded()
+        } else {
+            let StyleValueData::Display { raw } = writer.value(p::DISPLAY).data() else {
+                panic!("expected computed display");
+            };
+            *raw
+        };
+        writer.set_display_before_box_type_transformation(display_before);
         writer.set_effective_color_scheme(i16::from(PREFERRED_COLOR_SCHEME_LIGHT));
-        let (values, ..) = writer.finish(&[seed]);
+        let (values, ..) = writer.finish(&[inherited, seed]);
         let source = LonghandSource::Values {
             values: &values,
             reads: None,
@@ -4109,51 +4135,56 @@ unsafe fn assemble_native_fixture(
             );
         }
         let (scheme, color) = assembly_color_inputs_from_source(&source, &length);
-        assert_eq!(color, 0xff123456);
-        for (property, expected) in [
-            (p::BORDER_TOP_WIDTH, 1.0),
-            (p::BORDER_RIGHT_WIDTH, 5.0),
-            (p::BORDER_BOTTOM_WIDTH, 3.0),
-            (p::BORDER_LEFT_WIDTH, 3.0),
-            (p::OUTLINE_WIDTH, 1.0),
-            (p::COLUMN_RULE_WIDTH, 5.0),
-            (p::ROW_RULE_WIDTH, 3.0),
-        ] {
-            assert!(
-                matches!(values.value(property).data(), StyleValueData::Length { value, unit }
+        if fixture_assertions {
+            assert_eq!(color, 0xff123456);
+            for (property, expected) in [
+                (p::BORDER_TOP_WIDTH, 1.0),
+                (p::BORDER_RIGHT_WIDTH, 5.0),
+                (p::BORDER_BOTTOM_WIDTH, 3.0),
+                (p::BORDER_LEFT_WIDTH, 3.0),
+                (p::OUTLINE_WIDTH, 1.0),
+                (p::COLUMN_RULE_WIDTH, 5.0),
+                (p::ROW_RULE_WIDTH, 3.0),
+            ] {
+                assert!(
+                    matches!(values.value(property).data(), StyleValueData::Length { value, unit }
                 if *value == expected && *unit == super::style_compute::px_length_unit())
-            );
-        }
-        for (property, expected) in [
-            (p::CORNER_TOP_LEFT_SHAPE, 2.0),
-            (p::CORNER_TOP_RIGHT_SHAPE, 1.0),
-            (p::CORNER_BOTTOM_LEFT_SHAPE, -1.0),
-            (p::CORNER_BOTTOM_RIGHT_SHAPE, f64::NEG_INFINITY),
-        ] {
-            let StyleValueData::Superellipse { parameter } = values.value(property).data() else {
-                panic!("corner shape was not normalized");
-            };
+                );
+            }
+            for (property, expected) in [
+                (p::CORNER_TOP_LEFT_SHAPE, 2.0),
+                (p::CORNER_TOP_RIGHT_SHAPE, 1.0),
+                (p::CORNER_BOTTOM_LEFT_SHAPE, -1.0),
+                (p::CORNER_BOTTOM_RIGHT_SHAPE, f64::NEG_INFINITY),
+            ] {
+                let StyleValueData::Superellipse { parameter } = values.value(property).data()
+                else {
+                    panic!("corner shape was not normalized");
+                };
+                assert!(
+                    matches!(parameter.data(), StyleValueData::Number { value } if *value == expected)
+                );
+            }
+            // At two device pixels per CSS pixel, .25px snaps to .5px;
+            // the same specified width computes to 1px at DPR 1.
+            let input = entries
+                .iter()
+                .find(|(property, _)| *property == p::BORDER_TOP_WIDTH)
+                .unwrap();
             assert!(
-                matches!(parameter.data(), StyleValueData::Number { value } if *value == expected)
+                matches!(normalize_native_scalar(input.0, &input.1, 2.0).data(), StyleValueData::Length { value, .. } if *value == 0.5)
+            );
+            println!(
+                "r9 actual scalar style computation: snapped widths and normalized corners ok"
             );
         }
-        // At two device pixels per CSS pixel, .25px snaps to .5px;
-        // the same specified width computes to 1px at DPR 1.
-        let input = entries
-            .iter()
-            .find(|(property, _)| *property == p::BORDER_TOP_WIDTH)
-            .unwrap();
-        assert!(
-            matches!(normalize_native_scalar(input.0, &input.1, 2.0).data(), StyleValueData::Length { value, .. } if *value == 0.5)
-        );
-        println!("r9 actual scalar style computation: snapped widths and normalized corners ok");
         let held: Vec<_> = (0..group_index::COUNT)
             .map(|group| {
                 if group == group_index::FONT && font.is_none() {
                     return defaults.groups().group(StyleGroupIndex::new(group)).held();
                 }
                 let shares = GroupShares {
-                    parent: None,
+                    parent: parent.map(|style| style.group(StyleGroupIndex::new(group))),
                     default: defaults.groups().group(StyleGroupIndex::new(group)),
                 };
                 let build = |source: &LonghandSource<'_>| {
@@ -4207,7 +4238,8 @@ unsafe fn assemble_native_fixture(
         };
         unsafe { values.put_into(&mut payloads, holding) };
         // SAFETY: all pointers retain one live group, transferred into the style.
-        let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) };
+        let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) }
+            .with_current_color(color);
         let payload = assembled
             .group(StyleGroupIndex::new(group_index::FONT))
             .values::<FontValues>();
@@ -4228,39 +4260,41 @@ unsafe fn assemble_native_fixture(
         } else {
             assert!(payload.first_available_font().is_none());
         }
-        assert_eq!(
-            assembled
-                .group(StyleGroupIndex::new(group_index::BOX))
-                .values::<BoxValues>()
-                .column_width
-                .to_px(CssPixels::from_integer(100)),
-            CssPixels::from_integer(42)
-        );
-        assert_eq!(
-            assembled
-                .group(StyleGroupIndex::new(group_index::SIZING))
-                .values::<SizingValues>()
-                .width
-                .to_px(CssPixels::from_integer(100)),
-            CssPixels::from_integer(80)
-        );
-        assert_eq!(
-            assembled
-                .group(StyleGroupIndex::new(group_index::BACKGROUND))
-                .values::<BackgroundValues>()
-                .background_color
-                .resolve(color),
-            0xffabcdef
-        );
-        assert_eq!(
-            assembled
-                .group(StyleGroupIndex::new(group_index::BORDER))
-                .values::<BorderValues>()
-                .border_top
-                .color
-                .resolve(color),
-            color
-        );
+        if fixture_assertions {
+            assert_eq!(
+                assembled
+                    .group(StyleGroupIndex::new(group_index::BOX))
+                    .values::<BoxValues>()
+                    .column_width
+                    .to_px(CssPixels::from_integer(100)),
+                CssPixels::from_integer(42)
+            );
+            assert_eq!(
+                assembled
+                    .group(StyleGroupIndex::new(group_index::SIZING))
+                    .values::<SizingValues>()
+                    .width
+                    .to_px(CssPixels::from_integer(100)),
+                CssPixels::from_integer(80)
+            );
+            assert_eq!(
+                assembled
+                    .group(StyleGroupIndex::new(group_index::BACKGROUND))
+                    .values::<BackgroundValues>()
+                    .background_color
+                    .resolve(color),
+                0xffabcdef
+            );
+            assert_eq!(
+                assembled
+                    .group(StyleGroupIndex::new(group_index::BORDER))
+                    .values::<BorderValues>()
+                    .border_top
+                    .color
+                    .resolve(color),
+                color
+            );
+        }
         assert!(assembled.value(p::COLOR).data() == values.value(p::COLOR).data());
         for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
             let layout = GroupValueLayout::get();
@@ -4288,12 +4322,310 @@ unsafe fn assemble_native_fixture(
     })
 }
 
+// Preorder extracted from the real DOM; parent indices always name an
+// earlier element. Text nodes remain in the DOM rather than acquiring
+// their own artificial computed style.
+pub(crate) struct NativeDocumentElement {
+    pub node: usize,
+    pub parent: Option<usize>,
+    pub winners: Vec<(u16, RetainedStyleValueData)>,
+    pub text: Vec<(usize, Vec<u16>)>,
+}
+
+fn verify_native_document_styles(
+    document: &[NativeDocumentElement],
+    inputs: &FfiFontGroupBuildInputs,
+    wrapped: bool,
+) {
+    use crate::layout::inherited_values::{ParentValue, resolve_computed_value};
+    use libweb_css_parser::css::{
+        css_enums::keyword, css_pixels::CssPixels, property_metadata::property_id as p,
+    };
+    let mut styles: Vec<StyleGroups> = Vec::new();
+    for entry in document {
+        let parent = entry.parent.map(|index| &styles[index]);
+        let mut computed = Vec::new();
+        for (property, value) in &entry.winners {
+            let value = if matches!(
+                *property,
+                p::COLOR | p::WIDTH | p::MARGIN_LEFT | p::VISIBILITY
+            ) {
+                resolve_computed_value(
+                    *property,
+                    Some(value.clone()),
+                    parent.map_or(ParentValue::Root, |style| {
+                        ParentValue::Computed(style.value(*property))
+                    }),
+                )
+                .expect("admitted document property")
+            } else {
+                value.clone()
+            };
+            computed.push((*property, value));
+        }
+        let line_height = computed
+            .iter()
+            .find(|(id, _)| *id == p::LINE_HEIGHT)
+            .map(|(_, value)| value.clone())
+            .or_else(|| parent.map(|style| style.value(p::LINE_HEIGHT).clone()))
+            .expect("document line height");
+        let StyleValueData::Length { value, unit } = line_height.data() else {
+            panic!("restricted absolute line height");
+        };
+        assert_eq!(*unit, super::style_compute::px_length_unit());
+        let local_inputs = FfiFontGroupBuildInputs {
+            line_height_used_raw: CssPixels::nearest_value_for(*value).raw_value(),
+            ..*inputs
+        };
+        // SAFETY: the caller owns the font/list for this entire subtree.
+        let style = unsafe { assemble_native_style(&computed, Some(&local_inputs), parent, false) };
+        styles.push(style);
+    }
+    assert_eq!(styles.len(), 4);
+    assert_eq!(
+        document.iter().map(|item| item.parent).collect::<Vec<_>>(),
+        [None, Some(0), Some(1), Some(0)]
+    );
+    assert!(document.windows(2).all(|pair| pair[0].node != pair[1].node));
+    assert_eq!(
+        styles
+            .iter()
+            .map(StyleGroups::current_color)
+            .collect::<Vec<_>>(),
+        [0xff123456, 0xff123456, 0xff123456, 0xffaabbcc]
+    );
+    let width = |index: usize| {
+        styles[index]
+            .group(StyleGroupIndex::new(group_index::SIZING))
+            .values::<SizingValues>()
+            .width
+            .to_px(CssPixels::from_integer(100))
+    };
+    assert_eq!(width(0), CssPixels::from_integer(80));
+    assert_eq!(width(1), CssPixels::from_integer(60));
+    assert_eq!(width(2), CssPixels::from_integer(60));
+    assert!(
+        matches!(styles[3].value(p::WIDTH).data(), StyleValueData::Keyword { keyword: word } if *word == keyword::AUTO)
+    );
+    let box_group = StyleGroupIndex::new(group_index::BOX);
+    assert!(styles.iter().all(|style| {
+        let box_values = style.group(box_group).values::<BoxValues>();
+        box_values.display.is_block_outside()
+            && box_values
+                .display_before_box_type_transformation
+                .is_block_outside()
+    }));
+    let font_group = StyleGroupIndex::new(group_index::FONT);
+    assert!(styles.iter().all(|style| {
+        style
+            .group(font_group)
+            .values::<FontValues>()
+            .frozen_font_list
+            .as_raw()
+            == inputs.font_cascade_list
+    }));
+    // Parent values remain intact after assembling descendants. A retained
+    // child owns its inherited values even after dropping all other styles.
+    verify_native_document_flow(document, &styles, wrapped);
+    let leaf = styles[2].clone();
+    drop(styles);
+    assert_eq!(leaf.current_color(), 0xff123456);
+    assert_eq!(
+        leaf.group(font_group)
+            .values::<FontValues>()
+            .frozen_font_list
+            .as_raw(),
+        inputs.font_cascade_list
+    );
+    println!(
+        "r9 actual document style tree: preorder, inherited winners, reset and retained font ok"
+    );
+}
+
+// Recursively place a bounded, horizontal normal-flow DOM tree. This
+// adapter uses actual retained style cells and native shaping/line records;
+// it admits no mixed inline/block children, floats, positioned boxes,
+// nonzero vertical margins, or text outside the collapsed ASCII profile.
+fn verify_native_document_flow(
+    document: &[NativeDocumentElement],
+    styles: &[StyleGroups],
+    wrapped: bool,
+) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
+    use crate::replay_probe::DocumentBox;
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    let px = CssPixels::nearest_value_for;
+    fn layout(
+        index: usize,
+        document: &[NativeDocumentElement],
+        styles: &[StyleGroups],
+        origin: FfiCssPixelPoint,
+        basis: CssPixels,
+        boxes: &mut Vec<DocumentBox>,
+    ) -> CssPixels {
+        let px = CssPixels::nearest_value_for;
+        let style = &styles[index];
+        let view = ComputedValuesView::of(style);
+        use libweb_css_parser::css::{computed_values::StyleBitField as Field, css_enums::keyword};
+        for (field, value) in [
+            (Field::WritingMode, keyword::HORIZONTAL_TB),
+            (Field::Direction, keyword::LTR),
+            (Field::Position, keyword::STATIC),
+            (Field::Float, keyword::NONE),
+            (Field::Clear, keyword::NONE),
+            (Field::BoxSizing, keyword::CONTENT_BOX),
+            (Field::Visibility, keyword::VISIBLE),
+        ] {
+            assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
+        }
+        assert_eq!(
+            (
+                view.border_top_width(),
+                view.border_right_width(),
+                view.border_bottom_width(),
+                view.border_left_width()
+            ),
+            (px(0.0), px(0.0), px(0.0), px(0.0))
+        );
+        assert!(
+            view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none()
+        );
+        assert!(view.min_width().is_auto() && view.max_width().is_none());
+        let mut cells = native_cells_before_sizing(view, Some(basis), None);
+        cells.resolve_box_model(&view, basis);
+        assert_eq!(
+            (
+                cells.margin_top(),
+                cells.margin_bottom(),
+                cells.margin_left(),
+                cells.margin_right()
+            ),
+            (px(0.0), px(0.0), px(0.0), px(0.0))
+        );
+        assert!(!cells.has_definite_block_size);
+        // Original block_formatting_context.rs CSS 2.2 10.3.3
+        // underflow rule, specialized to LTR, zero definite margins and
+        // no floats or min/max overrides.
+        if view.width().is_auto() {
+            assert!(!cells.has_definite_inline_size);
+            let underflow = basis - cells.border_box_left(false) - cells.border_box_right(false);
+            cells.set_content_inline_size(underflow.max(CssPixels::default()));
+        }
+        assert!(cells.has_definite_inline_size);
+        let content = FfiCssPixelPoint {
+            x: origin.x + cells.border_box_left(false),
+            y: origin.y + cells.border_box_top(false),
+        };
+        let children: Vec<_> = document
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (e.parent == Some(index)).then_some(i))
+            .collect();
+        let slot = boxes.len();
+        boxes.push(DocumentBox {
+            rect: libgfx_rust::IntRect::new(origin.x.to_int(), origin.y.to_int(), 0, 0),
+            background: view.background_color(),
+            foreground: view.current_color(),
+            content,
+            text: Vec::new(),
+        });
+        let mut height = px(0.0);
+        if let [(text_node, text)] = document[index].text.as_slice() {
+            assert!(children.is_empty() && *text_node != document[index].node);
+            let (lines, fragments) = native_text_layout(
+                style,
+                text,
+                document[index].node,
+                *text_node,
+                cells.content_inline_size(),
+            );
+            height = lines.last().expect("nonempty leaf").physical_vertical_end();
+            boxes[slot].text = fragments;
+        } else {
+            assert!(document[index].text.is_empty() && !children.is_empty());
+            for child in children {
+                height += layout(
+                    child,
+                    document,
+                    styles,
+                    FfiCssPixelPoint {
+                        x: content.x,
+                        y: content.y + height,
+                    },
+                    cells.content_inline_size(),
+                    boxes,
+                );
+            }
+        }
+        cells.set_content_block_size(height);
+        boxes[slot].rect = libgfx_rust::IntRect::new(
+            origin.x.to_int(),
+            origin.y.to_int(),
+            cells.border_box_inline_size(false).to_int(),
+            cells.border_box_block_size(false).to_int(),
+        );
+        cells.border_box_block_size(false)
+    }
+    let mut boxes = Vec::new();
+    let height = layout(
+        0,
+        document,
+        styles,
+        FfiCssPixelPoint {
+            x: px(0.0),
+            y: px(0.0),
+        },
+        px(127.0),
+        &mut boxes,
+    );
+    assert_eq!(height, px(60.0));
+    let expected = if wrapped {
+        [
+            libgfx_rust::IntRect::new(0, 0, 84, 60),
+            libgfx_rust::IntRect::new(2, 2, 64, 36),
+            libgfx_rust::IntRect::new(4, 4, 60, 32),
+            libgfx_rust::IntRect::new(2, 38, 80, 20),
+        ]
+    } else {
+        [
+            libgfx_rust::IntRect::new(0, 0, 84, 60),
+            libgfx_rust::IntRect::new(2, 2, 64, 28),
+            libgfx_rust::IntRect::new(4, 4, 60, 24),
+            libgfx_rust::IntRect::new(2, 30, 80, 28),
+        ]
+    };
+    assert_eq!(boxes.iter().map(|b| b.rect).collect::<Vec<_>>(), expected);
+    assert_eq!(boxes[2].text.len(), if wrapped { 2 } else { 1 });
+    assert_eq!(boxes[3].text.len(), 1);
+    if wrapped {
+        assert_eq!(
+            boxes[2]
+                .text
+                .iter()
+                .map(|f| (
+                    f.start(),
+                    f.start() + f.length_in_code_units(),
+                    f.dom_end_offset_with_trailing_whitespace()
+                ))
+                .collect::<Vec<_>>(),
+            [(0, 5, 6), (6, 11, 11)]
+        );
+        assert_eq!(boxes[2].text[1].offset(), (px(0.0), px(16.0)));
+    }
+    crate::replay_probe::paint_document_flow(&boxes, wrapped);
+    drop(boxes);
+    libgfx_rust::text_layout::clear_shaping_cache();
+}
+
 pub(crate) struct NativeFlowFixtures {
     pub integrated: [Vec<(u16, RetainedStyleValueData)>; 2],
     pub wrapped: Vec<(u16, RetainedStyleValueData)>,
     pub wrap_text: Vec<u16>,
     pub wrap_node: usize,
     pub wrap_text_node: usize,
+    pub document: Vec<NativeDocumentElement>,
+    pub wrapped_document: Vec<NativeDocumentElement>,
 }
 
 // A restricted ownership witness using a trusted pinned font in this process.
@@ -4452,6 +4784,8 @@ pub(crate) fn verify_native_font_group(
                     flow.wrap_node,
                     flow.wrap_text_node,
                 );
+                verify_native_document_styles(&flow.document, &inputs, false);
+                verify_native_document_styles(&flow.wrapped_document, &inputs, true);
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -4976,20 +5310,31 @@ fn verify_native_integrated_flow(
 // offsets map 1:1 to the DOM except the actual trimmed break space. Break
 // opportunities are the original ASCII chunker predicates; the nonempty
 // line fit test is the original AvailableSize::pixels_greater_than.
-fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, text_node: usize) {
+fn native_text_layout(
+    style: &StyleGroups,
+    text: &[u16],
+    node: usize,
+    text_node: usize,
+    inline_size: libweb_css_parser::css::css_pixels::CssPixels,
+) -> (
+    Vec<crate::layout::line_records::LineRecord>,
+    Vec<crate::layout::line_records::FragmentRecord>,
+) {
     use crate::css::computed_value_views::ComputedValuesView;
     use crate::layout::{
         ascii_breaks::{ascii_line_break_at, ascii_line_break_at_whitespace_or_text_edge},
         geometry::AvailableSize,
         line_glyphs::{ItemGlyphRun, TextLayoutBounds, TrailingWhitespace, inline_advance},
         line_records::{FragmentRecord, GlyphRunRecord, LineRecord},
-        used_values::{BoxMetricCells, native_cells_before_sizing},
     };
     use libcompositing_rust::node_slot_id::NodeSlotId;
     use libgfx_rust::text_layout::{ShapingLanguage, TextType, shape_text};
-    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels, FfiCssPixelPoint};
+    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels};
     let px = CssPixels::nearest_value_for;
-    assert!(text.iter().all(|&c| (0x20..=0x7e).contains(&c)));
+    assert!(!text.is_empty() && text.iter().all(|&c| (0x20..=0x7e).contains(&c)));
+    // This profile accepts already-collapsed ASCII text only.
+    assert!(text[0] != 32 && text[text.len() - 1] != 32);
+    assert!(!text.windows(2).any(|pair| pair == [32, 32]));
     let view = ComputedValuesView::of(style);
     use libweb_css_parser::css::{computed_values::StyleBitField as Field, css_enums::keyword};
     for (field, value) in [
@@ -5000,13 +5345,9 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
     }
 
-    assert!(view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none());
-    let mut cells = native_cells_before_sizing(view, Some(px(120.0)), Some(px(61.0)));
-    cells.resolve_box_model(&view, px(120.0));
-    assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
     let font = view.first_available_font();
     let language = ShapingLanguage::default();
-    let available = AvailableSize::definite(cells.content_inline_size());
+    let available = AvailableSize::definite(inline_size);
     let shape = |range: std::ops::Range<usize>| {
         shape_text(&font, &text[range], TextType::Ltr, 0.0, 0.0, 0.0, language)
     };
@@ -5017,7 +5358,7 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
                 .expect("printable ASCII line-break profile")
         })
         .collect();
-    assert_eq!(boundaries, [6, 11]);
+    assert_eq!(boundaries.last(), Some(&text.len()));
     // Greedy restricted normal-flow line adapter, independent of the full
     // arena: no floats, hyphenation, bidi, or break-inside-word support.
     let mut ranges = Vec::new();
@@ -5049,7 +5390,7 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         ranges.push((start, visible, end));
         start = end;
     }
-    assert_eq!(ranges, [(0, 5, 6), (6, 11, 11)]);
+
     let bounds =
         TextLayoutBounds::with_leading(view.font_ascent(), view.font_descent(), view.line_height());
     let block_length = bounds.ascent + bounds.descent;
@@ -5144,6 +5485,32 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         lines.push(line);
         fragments.push(fragment);
     }
+    (lines, fragments)
+}
+
+fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, text_node: usize) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    let px = CssPixels::nearest_value_for;
+    let view = ComputedValuesView::of(style);
+    assert!(view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none());
+    let mut cells = native_cells_before_sizing(view, Some(px(120.0)), Some(px(61.0)));
+    cells.resolve_box_model(&view, px(120.0));
+    assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
+    let (lines, fragments) =
+        native_text_layout(style, text, node, text_node, cells.content_inline_size());
+    assert_eq!(
+        fragments
+            .iter()
+            .map(|f| (
+                f.start(),
+                f.start() + f.length_in_code_units(),
+                f.dom_end_offset_with_trailing_whitespace()
+            ))
+            .collect::<Vec<_>>(),
+        [(0, 5, 6), (6, 11, 11)]
+    );
     cells.set_content_block_size(lines.last().unwrap().physical_vertical_end());
     assert_eq!(cells.content_block_size(), px(48.0));
     let border = libgfx_rust::IntRect::new(

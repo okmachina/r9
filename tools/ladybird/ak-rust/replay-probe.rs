@@ -1025,6 +1025,159 @@ pub(crate) fn paint_integrated_text_flow(boxes: &[IntegratedTextBox]) {
     println!("r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok");
 }
 
+pub(crate) struct DocumentBox {
+    pub rect: IntRect,
+    pub background: u32,
+    pub foreground: u32,
+    pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+    pub text: Vec<crate::layout::line_records::FragmentRecord>,
+}
+
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
+    use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
+    use libweb_css_parser::css::css_pixels::CssPixelRect;
+    let mut builder = DisplayListBuilder::new();
+    let color = |argb: u32| {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Color::from_rgba(r, g, b, a)
+    };
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    let font = boxes
+        .iter()
+        .find_map(|b| b.text.first().map(|f| &f.glyph_run.as_ref().unwrap().font))
+        .unwrap();
+    for b in boxes {
+        builder.append(
+            &fill(b.rect, color(b.background)),
+            &[],
+            ContextRef::default(),
+        );
+        for fragment in &b.text {
+            let run = fragment.glyph_run.as_ref().unwrap();
+            assert_eq!(run.font.id(), font.id());
+            let (x, y) = fragment.offset();
+            let (w, h) = fragment.size();
+            let absolute = CssPixelRect::new(b.content.x + x, b.content.y + y, w, h);
+            let device = IntRect::new(
+                absolute.x.to_int(),
+                absolute.y.to_int(),
+                absolute.width.to_float().ceil() as i32,
+                absolute.height.to_float().ceil() as i32,
+            );
+            let emission = emission_of_glyphs(
+                run.bounding_box,
+                fragment.baseline,
+                fragment.writing_mode,
+                absolute,
+                device,
+                1.0,
+            );
+            assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+            let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+            let objects =
+                payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
+                    |g| DisplayListGlyph {
+                        position: FloatPoint { x: g.x, y: g.y },
+                        glyph_id: u32::from(g.glyph.glyph_id),
+                    },
+                ));
+            builder.append(
+                &DrawGlyphRun {
+                    stroke_width: 0.0,
+                    font_id: FontResourceId(font.id().0),
+                    glyphs: objects,
+                    rect: device,
+                    glyph_bounding_rect: emission.glyph_bounding_rect,
+                    translation: emission.baseline_start,
+                    scale: 1.0,
+                    horizontal_scale: run.horizontal_scale,
+                    color: color(b.foreground),
+                    orientation: emission.orientation,
+                    font_smoothing: FontSmoothing::Auto,
+                },
+                payload.inline_data(),
+                ContextRef::default(),
+            );
+        }
+    }
+    let tape = builder.finish();
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exclusive full-stride surface and retained same-process font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut coverage = [0usize; 3];
+    let middle_end = if wrapped { 38 } else { 30 };
+    let leaf_end = middle_end - 2;
+    for y in 0..61 {
+        for x in 0..127 {
+            let base = match (x, y) {
+                (4..=63, 4..) if y < leaf_end => [255; 4],
+                (2..=65, 2..) if y < middle_end => [116, 149, 179, 255],
+                (2..=81, ..=57) if y >= middle_end => [36, 56, 74, 255],
+                (..=83, ..=59) => [220, 230, 239, 255],
+                _ => [255; 4],
+            };
+            let actual = pixels[y * 131 + x].to_le_bytes();
+            if actual != base {
+                let (i, foreground) = match (wrapped, x, y) {
+                    (true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
+                    (true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
+                    (true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
+                    (false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
+                    (false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
+                    (true, _, _) => {
+                        panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
+                    }
+                    (false, _, _) => {
+                        panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                    }
+                };
+                assert!((0..4).all(|c| {
+                    (base[c].min(foreground[c])..=base[c].max(foreground[c])).contains(&actual[c])
+                }));
+                coverage[i] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(
+        coverage[..if wrapped { 3 } else { 2 }]
+            .iter()
+            .all(|&n| n > 80)
+    );
+    emit_guest_png(
+        if wrapped {
+            "css-document-wrapped-tree"
+        } else {
+            "css-document-tree"
+        },
+        &pixels,
+        |x, y| pixels[y * 131 + x].to_le_bytes(),
+    );
+    if wrapped {
+        println!(
+            "r9 actual wrapped document tree: retained fragments, recursive auto height and native replay ok"
+        );
+    } else {
+        println!(
+            "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
+        );
+    }
+}
+
 pub(crate) fn paint_wrapped_text_flow(
     border: IntRect,
     content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,

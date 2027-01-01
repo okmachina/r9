@@ -73,8 +73,9 @@ def select(source):
     root += between("layout/used_values.rs", "/// The part of a collapsed border that lies after", "/// The input cells of `node` before anything sizes the box")
     root = root.replace("&StyleValues<'_>", "&ComputedValuesView<'_>")
     # Extract the actual definite length/percentage branch and min/max
-    # clamping. Auto preferred widths and stretch-fit need arena/floats;
-    # refuse that profile explicitly rather than inventing NodeFacts.
+    # clamping. Leave auto preferred sizes unresolved for the restricted
+    # normal-block adapter; stretch-fit still needs arena/floats and is
+    # explicitly refused rather than inventing NodeFacts.
     definite = between("layout/used_values.rs", "    // NOTE: In the code below, we decide if `node`", "        if size.is_auto() {")
     definite += """        if size.is_auto() { return None; }
         assert!(!size.is_stretch(), "native definite profile does not admit stretch sizing");
@@ -101,8 +102,8 @@ pub(crate) fn native_cells_before_sizing(
     percentage_basis_inline_size: Option<CssPixels>,
     percentage_basis_block_size: Option<CssPixels>,
 ) -> RootInputCells {
-    assert!(style.width().is_length_percentage() && (style.height().is_length_percentage() || style.height().is_auto()),
-        "native block profile admits definite inline and definite or auto block sizes only");
+    assert!((style.width().is_length_percentage() || style.width().is_auto()) && (style.height().is_length_percentage() || style.height().is_auto()),
+        "native block profile admits only length/percentage or auto sizes");
 """ + definite + "\n"
     fragment = between("layout/fragment_tree.rs", "/// Which border model a box follows", "/// Whether fragmentation broke the box")
     fragment += between("layout/fragment_tree.rs", "/// What the formatting context that placed a box holds of it:", "#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]\npub(crate) enum ItemSizing")
