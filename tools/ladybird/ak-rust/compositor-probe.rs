@@ -1,7 +1,7 @@
 // First trusted native compositor file slice of docs/ladybird-compositor-9p.md.
 // One context, resource-free real upstream rectangle tapes, no reader grants,
-// events or untrusted admission. The serial
-// runner cannot claim pending-operation cancellation or #299 isolation.
+// untrusted admission. Event reads support tag-specific cancellation;
+// the serial raster/PNG operations do not yet support worker cancellation or #299 isolation.
 use crate::fontsrv_runner::{StreamService, serve_stream};
 use crate::replay_probe::render_rect_frame;
 use jetstream_9p::core as p9;
@@ -15,6 +15,7 @@ use libcompositing_rust::display_list::{
 use libgfx_rust::{Color, CompositingAndBlendingOperator, IntRect};
 use libipc_rust::wire::{Decoder, Encoder};
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString},
     sync::Arc,
 };
@@ -26,6 +27,8 @@ const MAX_STAGE: usize = 64 * 1024;
 // extent permits even incompressible RGBA within this output cap.
 const MAX_PNG: usize = 512 * 1024;
 const MAX_FIDS: usize = 64;
+const MAX_EVENTS: usize = 64;
+const MAX_EVENT_FIDS: usize = 8;
 const MAX_ID: u64 = u64::MAX >> 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,7 @@ enum Kind {
     FrameInfo,
     Pixels,
     Png,
+    Event,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +101,7 @@ impl Node {
             Frames => "frames".into(),
             Pixels => "pixels".into(),
             Png => "png".into(),
+            Event => "event".into(),
         }
     }
     fn directory(self) -> bool {
@@ -117,7 +122,7 @@ impl Node {
         match self.kind {
             Root | Contexts => Self::root(Root),
             New | Context => Self::root(Contexts),
-            Ctl | Info | Staging | Frames => Self::context(self.context, Context),
+            Ctl | Info | Staging | Frames | Event => Self::context(self.context, Context),
             Current | Stage => Self::context(self.context, Staging),
             Display | Resources => self.within(Stage),
             Frame => Self::context(self.context, Frames),
@@ -276,8 +281,28 @@ struct Context {
     stage: Option<Stage>,
     frames: Vec<Frame>,
     seq: u64,
+    events: VecDeque<(u64, String)>,
+}
+#[derive(Clone, Copy)]
+struct PendingEvent {
+    tag: u16,
+    fid: u32,
+    count: usize,
+}
+struct EventCursor {
+    seq: u64,
+    terminal: Option<(u64, bool)>,
 }
 impl Context {
+    fn publish_event(&mut self, seq: u64, message: String) {
+        debug_assert_eq!(self.seq.checked_add(1), Some(seq));
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events
+            .push_back((seq, format!("v1 {seq} {message}\n")));
+        self.seq = seq;
+    }
     fn info(&self) -> String {
         format!(
             "v1 latest={} desired={}x{} staging={} seq={} state=active\n",
@@ -296,6 +321,7 @@ enum Open {
         bytes: Arc<Vec<u8>>,
         _pixels: Arc<Vec<u32>>,
     },
+    Event(EventCursor),
     Write,
 }
 struct Fid {
@@ -313,6 +339,7 @@ struct Server {
     next_generation: u64,
     context: Option<Context>,
     fids: Vec<Fid>,
+    pending: Vec<PendingEvent>,
 }
 fn err(code: &str) -> p9::Rmessage {
     p9::Rmessage::Error { ename: code.into() }
@@ -344,6 +371,7 @@ impl Server {
             next_generation: 1,
             context: None,
             fids: Vec::new(),
+            pending: Vec::new(),
         }
     }
     fn valid(&self, n: Node) -> bool {
@@ -381,7 +409,9 @@ impl Server {
                 }
                 children
             }
-            Context => [Ctl, Info, Staging, Frames].map(|k| n.within(k)).to_vec(),
+            Context => [Ctl, Info, Staging, Frames, Event]
+                .map(|k| n.within(k))
+                .to_vec(),
             Staging => {
                 let mut children = vec![n.within(Current)];
                 if let Some(s) = self.context.as_ref().and_then(|c| c.stage.as_ref()) {
@@ -418,7 +448,9 @@ impl Server {
     }
     fn qid(&self, n: Node) -> p9::Qid {
         let mut qid = n.qid(self.version);
-        if matches!(n.kind, Kind::Frame | Kind::FrameInfo | Kind::Png) {
+        if n.kind == Kind::Event {
+            qid.version = self.context.as_ref().map_or(0, |c| c.seq as u32);
+        } else if matches!(n.kind, Kind::Frame | Kind::FrameInfo | Kind::Png) {
             qid.version = self.frame(n).map_or(0, |f| f.png.version());
         }
         qid
@@ -463,6 +495,50 @@ impl Server {
     fn find(&self, id: u32) -> Option<usize> {
         self.fids.iter().position(|f| f.id == id)
     }
+    // A pending read owns only a tag/fid/count, not a cursor advance.
+    // The serial dispatcher linearizes reply delivery before reading another
+    // request; canceling before this point leaves the cursor unchanged.
+    fn event_reply(&mut self, fid: u32, count: usize) -> Option<p9::Rmessage> {
+        let i = self.find(fid)?;
+        let f = &mut self.fids[i];
+        let Some(Open::Event(cursor)) = &mut f.open else {
+            return Some(err("permission"));
+        };
+        if count == 0 {
+            return Some(read_reply(&[], 0, 0));
+        }
+        let (seq, line) = if let Some((seq, delivered)) = cursor.terminal {
+            if delivered {
+                return Some(read_reply(&[], 0, 0));
+            }
+            (seq, format!("v1 {seq} error released\n"))
+        } else {
+            let Some(c) = self.context.as_ref().filter(|c| c.id == f.node.context) else {
+                return Some(err("stale"));
+            };
+            if cursor.seq == c.seq {
+                return None;
+            }
+            let next = cursor.seq.checked_add(1)?;
+            if c.events.front().is_some_and(|(seq, _)| next < *seq) {
+                (
+                    c.seq,
+                    format!("v1 {} gap {}\n", c.seq, c.frames.last().map_or(0, |f| f.id)),
+                )
+            } else {
+                let (seq, line) = c.events.iter().find(|(seq, _)| *seq == next)?;
+                (*seq, line.clone())
+            }
+        };
+        if line.len() > count {
+            return Some(err("too-small"));
+        }
+        cursor.seq = seq;
+        if let Some((_, delivered)) = &mut cursor.terminal {
+            *delivered = true;
+        }
+        Some(read_reply(line.as_bytes(), 0, count))
+    }
     fn control(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         let command = std::str::from_utf8(bytes).map_err(|_| "invalid")?;
         if bytes.len() > 256 || !command.is_ascii() {
@@ -490,7 +566,7 @@ impl Server {
                 let seq = c.seq.checked_add(1).ok_or("too-large")?;
                 c.extent = (w, h);
                 c.stage = None;
-                c.seq = seq;
+                c.publish_event(seq, format!("resize {w} {h}"));
             }
             ["begin"] => {
                 if c.extent == (0, 0) {
@@ -538,14 +614,19 @@ impl Server {
                     png: PngState::Lazy,
                 });
                 c.stage = None;
-                c.seq = seq;
+                c.publish_event(seq, format!("frame {id}"));
             }
             ["release"] => {
+                let terminal = c.seq.saturating_add(1);
                 self.context = None;
                 // Only writer fids exist in this profile. Revoke their
                 // backing even if the client keeps stale fid numbers.
                 for f in &mut self.fids {
-                    if f.node.context != 0 {
+                    if let Some(Open::Event(cursor)) = &mut f.open {
+                        if cursor.terminal.is_none() {
+                            cursor.terminal = Some((terminal, false));
+                        }
+                    } else if f.node.context != 0 {
                         f.open = None;
                         f.open_qid = None;
                     }
@@ -584,6 +665,7 @@ impl Server {
                     stage: None,
                     frames: Vec::new(),
                     seq: 0,
+                    events: VecDeque::new(),
                 });
                 self.version = self.version.wrapping_add(1);
                 Open::Snapshot(format!("{id}\n").into_bytes(), Vec::new())
@@ -597,6 +679,21 @@ impl Server {
                 Open::Write
             }
             Kind::Ctl => Open::Write,
+            Kind::Event => {
+                if self
+                    .fids
+                    .iter()
+                    .filter(|f| matches!(f.open, Some(Open::Event(_))))
+                    .count()
+                    >= MAX_EVENT_FIDS
+                {
+                    return err("busy");
+                }
+                Open::Event(EventCursor {
+                    seq: self.context.as_ref().unwrap().seq,
+                    terminal: None,
+                })
+            }
             Kind::Pixels => Open::Pixels(self.frame(n).unwrap().pixels.clone()),
             Kind::Png => {
                 let frame = self
@@ -684,6 +781,78 @@ impl StreamService for Server {
         } else {
             MAXRPC
         }
+    }
+    fn dispatch_frame(&mut self, frame: p9::Tframe) -> Result<Vec<p9::Rframe>, &'static str> {
+        use p9::{Rmessage as R, Tmessage as T};
+        if !self.negotiated && !matches!(frame.msg, T::Version { .. }) {
+            return Ok(vec![p9::Rframe {
+                tag: frame.tag,
+                msg: err("invalid"),
+            }]);
+        }
+        if self.pending.iter().any(|p| p.tag == frame.tag) {
+            return Err("duplicate outstanding 9P tag");
+        }
+        let tag = frame.tag;
+        let mut replies = Vec::new();
+        let msg = match frame.msg {
+            T::Flush { oldtag } => {
+                self.pending.retain(|p| p.tag != oldtag);
+                R::Flush
+            }
+            T::Read { fid, count, .. }
+                if self
+                    .find(fid)
+                    .is_some_and(|i| matches!(self.fids[i].open, Some(Open::Event(_)))) =>
+            {
+                if self.pending.iter().any(|p| p.fid == fid) {
+                    err("busy")
+                } else {
+                    let count = count.min(self.msize - 24) as usize;
+                    match self.event_reply(fid, count) {
+                        Some(reply) => reply,
+                        None => {
+                            if self.pending.len() >= MAX_EVENT_FIDS {
+                                err("busy")
+                            } else {
+                                self.pending.push(PendingEvent { tag, fid, count });
+                                return Ok(replies);
+                            }
+                        }
+                    }
+                }
+            }
+            T::Clunk { fid } => {
+                if let Some(i) = self.pending.iter().position(|p| p.fid == fid) {
+                    let canceled = self.pending.remove(i);
+                    replies.push(p9::Rframe {
+                        tag: canceled.tag,
+                        msg: err("interrupted"),
+                    });
+                }
+                self.dispatch(T::Clunk { fid })
+            }
+            T::Version { .. } => {
+                self.pending.clear();
+                self.dispatch(frame.msg)
+            }
+            _ => self.dispatch(frame.msg),
+        };
+        replies.push(p9::Rframe { tag, msg });
+        let mut i = 0;
+        while i < self.pending.len() {
+            let pending = self.pending[i];
+            if let Some(msg) = self.event_reply(pending.fid, pending.count) {
+                self.pending.remove(i);
+                replies.push(p9::Rframe {
+                    tag: pending.tag,
+                    msg,
+                });
+            } else {
+                i += 1;
+            }
+        }
+        Ok(replies)
     }
     fn dispatch(&mut self, msg: p9::Tmessage) -> p9::Rmessage {
         use p9::{Rmessage as R, Tmessage as T};
@@ -881,8 +1050,7 @@ impl StreamService for Server {
                 }
                 R::Clunk
             }
-            // Serial trusted fixture: never has an outstanding decoder or
-            // event operation. Not the contract's tag-specific Tflush.
+            // Tagged flush is handled in dispatch_frame; no worker operations.
             T::Flush { .. } => R::Flush,
             _ => err("unsupported"),
         }
@@ -920,6 +1088,337 @@ fn encode_fixture_tape(background: Color) -> Vec<u8> {
     bytes.extend_from_slice(&tape.bytes);
     bytes.extend_from_slice(tape.command_runs.as_slice().as_bytes());
     bytes
+}
+
+// Test the actual delegated 9P channel before mounting it. Explicit tags
+// permit multiple outstanding reads on a single native transport.
+struct EventWire(i32);
+impl EventWire {
+    fn send(&self, tag: u16, msg: p9::Tmessage) -> Option<()> {
+        let mut buf = vec![0; MAXRPC];
+        let n = p9::encode_tframe(&p9::Tframe { tag, msg }, &mut buf).ok()?;
+        let mut left = &buf[..n];
+        while !left.is_empty() {
+            let n = usize::try_from(r9_native::write(self.0, left)).ok()?;
+            if n == 0 || n > left.len() {
+                return None;
+            }
+            left = &left[n..];
+        }
+        Some(())
+    }
+    fn recv(&self, tag: u16) -> Option<p9::Rmessage> {
+        let mask = 1u64.checked_shl(self.0.try_into().ok()?)?;
+        let read_exact = |mut left: &mut [u8]| {
+            while !left.is_empty() {
+                if r9_native::waitread(mask, 10_000) != mask as i64 {
+                    return None;
+                }
+                let n = usize::try_from(r9_native::read(self.0, left)).ok()?;
+                if n == 0 || n > left.len() {
+                    return None;
+                }
+                left = &mut left[n..];
+            }
+            Some(())
+        };
+        let mut buf = vec![0; MAXRPC];
+        read_exact(&mut buf[..4])?;
+        let size = u32::from_le_bytes(buf[..4].try_into().ok()?) as usize;
+        if !(7..=MAXRPC).contains(&size) {
+            return None;
+        }
+        read_exact(&mut buf[4..size])?;
+        let (reply, used) = p9::decode_rframe(&buf[..size]).ok()?;
+        if used != size || reply.tag != tag {
+            r9_native::fprint(
+                2,
+                format_args!(
+                    "compositor event fixture: expected reply tag {tag}, got {}\n",
+                    reply.tag
+                ),
+            );
+            return None;
+        }
+        Some(reply.msg)
+    }
+    fn rpc(&self, msg: p9::Tmessage) -> Option<p9::Rmessage> {
+        let tag = if matches!(msg, p9::Tmessage::Version { .. }) {
+            p9::NOTAG
+        } else {
+            17
+        };
+        self.send(tag, msg)?;
+        self.recv(tag)
+    }
+}
+
+fn event_protocol_fixture(fd: i32) -> Option<()> {
+    use p9::{Rmessage as R, Tmessage as T};
+    let wire = EventWire(fd);
+    let check = |ok: bool, label: &str| {
+        if !ok {
+            r9_native::fprint(
+                2,
+                format_args!("compositor event fixture: failed {label}\n"),
+            );
+        }
+        ok.then_some(())
+    };
+    let walk = |fid, names: &[&str]| T::Walk {
+        fid: 1,
+        newfid: fid,
+        wname: names.iter().map(|s| (*s).into()).collect(),
+    };
+    let open = |fid, mode| T::Open { fid, mode };
+    let read = |fid, count| T::Read {
+        fid,
+        count,
+        offset: 777,
+    }; // event offset is ignored
+    let record = |msg: R, text: &str| matches!(msg,R::Read{data} if data.0==text.as_bytes());
+    let ctl = |command: &str| matches!(wire.rpc(T::Write{fid:3,offset:0,data:Data(command.as_bytes().to_vec())}),Some(R::Write{count}) if count as usize==command.len());
+    let version = || T::Version {
+        msize: MAXRPC as u32,
+        version: p9::VERSION_9P2000.into(),
+    };
+    check(
+        matches!(
+            wire.rpc(T::Attach {
+                fid: 1,
+                afid: u32::MAX,
+                uname: "fixture".into(),
+                aname: "".into()
+            })?,
+            R::Attach { .. }
+        ),
+        "attach",
+    )?;
+    check(
+        matches!(wire.rpc(walk(2,&["contexts","new"]))?,R::Walk{qid} if qid.len()==2),
+        "new walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(2, p9::P9_OREAD))?, R::Open { .. }),
+        "allocate context",
+    )?;
+    let R::Read { data } = wire.rpc(T::Read {
+        fid: 2,
+        count: 32,
+        offset: 0,
+    })?
+    else {
+        return None;
+    };
+    let id = std::str::from_utf8(&data.0).ok()?.trim().to_owned();
+    check(
+        matches!(wire.rpc(walk(3,&["contexts",&id,"ctl"]))?,R::Walk{qid} if qid.len()==3),
+        "ctl walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(3, p9::P9_OWRITE))?, R::Open { .. }),
+        "ctl open",
+    )?;
+    for fid in 4..=11 {
+        check(
+            matches!(wire.rpc(walk(fid,&["contexts",&id,"event"]))?,R::Walk{qid} if qid.len()==3),
+            "event walk",
+        )?;
+        check(
+            matches!(wire.rpc(open(fid, p9::P9_OREAD))?, R::Open { .. }),
+            "event open",
+        )?;
+    }
+    check(
+        matches!(wire.rpc(walk(12,&["contexts",&id,"event"]))?,R::Walk{qid} if qid.len()==3),
+        "ninth event walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(12, p9::P9_OREAD))?, R::Error { .. }),
+        "event fid cap",
+    )?;
+    check(record(wire.rpc(read(4, 0))?, ""), "zero read")?;
+    wire.send(40, read(4, 128))?;
+    wire.send(41, read(5, 128))?;
+    check(
+        matches!(wire.rpc(read(4, 128))?, R::Error { .. }),
+        "second pending read rejected",
+    )?;
+    check(
+        matches!(wire.rpc(T::Flush { oldtag: 40 })?, R::Flush),
+        "flush first tag",
+    )?;
+    check(ctl("resize 127 61\n"), "resize publishes one event")?;
+    check(
+        record(wire.recv(41)?, "v1 1 resize 127 61\n"),
+        "only unflushed fid wakes",
+    )?;
+    check(
+        matches!(wire.rpc(read(4, 1))?, R::Error { .. }),
+        "short read preserves event",
+    )?;
+    check(
+        record(wire.rpc(read(4, 128))?, "v1 1 resize 127 61\n"),
+        "flushed cursor unchanged",
+    )?;
+    check(
+        matches!(wire.rpc(T::Stat{fid:4})?,R::Stat{stat} if stat.qid.version==1),
+        "event qid sequence",
+    )?;
+    // Later open starts at current sequence, never replays the previous one.
+    check(
+        matches!(wire.rpc(T::Clunk { fid: 11 })?, R::Clunk),
+        "clunk event slot",
+    )?;
+    check(
+        matches!(wire.rpc(open(12, p9::P9_OREAD))?, R::Open { .. }),
+        "reuse event slot",
+    )?;
+    wire.send(42, read(12, 128))?;
+    check(!ctl("resize 0 61\n"), "invalid ctl no event")?;
+    check(ctl("begin\n"), "stage actual tape")?;
+    // Staging generation is server-assigned; read its ID through 9P.
+    check(
+        matches!(wire.rpc(walk(13,&["contexts",&id,"staging","current"]))?,R::Walk{qid} if qid.len()==4),
+        "current walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(13, p9::P9_OREAD))?, R::Open { .. }),
+        "current open",
+    )?;
+    let R::Read { data } = wire.rpc(T::Read {
+        fid: 13,
+        count: 32,
+        offset: 0,
+    })?
+    else {
+        return None;
+    };
+    let generation = std::str::from_utf8(&data.0).ok()?.trim().to_owned();
+    check(
+        matches!(wire.rpc(walk(14,&["contexts",&id,"staging",&generation,"display-list"]))?,R::Walk{qid} if qid.len()==5),
+        "display walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(14, p9::P9_OWRITE))?, R::Open { .. }),
+        "display open",
+    )?;
+    let tape = encode_fixture_tape(Color::from_rgb(0, 0, 255));
+    let len = tape.len();
+    check(
+        matches!(wire.rpc(T::Write{fid:14,offset:0,data:Data(tape)})?,R::Write{count} if count as usize==len),
+        "actual tape write",
+    )?;
+    check(
+        !ctl(&format!("commit {generation}\n")),
+        "unsealed commit emits no event",
+    )?;
+    check(
+        matches!(wire.rpc(T::Clunk { fid: 14 })?, R::Clunk),
+        "seal tape",
+    )?;
+    check(
+        ctl(&format!("commit {generation}\n")),
+        "actual frame commit",
+    )?;
+    let frame = format!("v1 2 frame {generation}\n");
+    check(
+        record(wire.recv(42)?, &frame),
+        "late subscriber gets only new frame",
+    )?;
+    check(
+        record(wire.rpc(read(4, 128))?, &frame),
+        "existing fid gets frame",
+    )?;
+    // A pending read on another fid can be clunked, not flushed.
+    wire.send(43, read(4, 128))?;
+    wire.send(44, T::Clunk { fid: 4 })?;
+    check(
+        matches!(wire.recv(43)?, R::Error { .. }) && matches!(wire.recv(44)?, R::Clunk),
+        "clunk cancels only its pending read",
+    )?;
+    // Retained history has exactly 64 entries. A slow fid skips to
+    // current state with one gap record, then sees only the next record.
+    for _ in 0..65 {
+        check(ctl("resize 127 61\n"), "bounded history resize")?;
+    }
+    check(
+        record(
+            wire.rpc(read(5, 128))?,
+            &format!("v1 67 gap {generation}\n"),
+        ),
+        "bounded gap",
+    )?;
+    wire.send(45, read(5, 128))?;
+    check(ctl("resize 127 61\n"), "resize after gap")?;
+    check(
+        record(wire.recv(45)?, "v1 68 resize 127 61\n"),
+        "gap resumes at next seq",
+    )?;
+    wire.send(46, read(5, 128))?;
+    check(ctl("release\n"), "release context")?;
+    check(
+        record(wire.recv(46)?, "v1 69 error released\n"),
+        "pending reader sees terminal",
+    )?;
+    check(record(wire.rpc(read(5, 128))?, ""), "terminal EOF")?;
+    check(
+        record(wire.rpc(read(6, 128))?, "v1 69 error released\n"),
+        "slow fid gets sticky terminal not stale history",
+    )?;
+    check(
+        record(wire.rpc(read(6, 128))?, ""),
+        "sticky terminal only once",
+    )?;
+    check(
+        matches!(wire.rpc(walk(15,&["contexts","new"]))?,R::Walk{qid} if qid.len()==2),
+        "new context walk after release",
+    )?;
+    check(
+        matches!(wire.rpc(open(15, p9::P9_OREAD))?, R::Open { .. }),
+        "new context after release",
+    )?;
+    let R::Read { data } = wire.rpc(T::Read {
+        fid: 15,
+        count: 32,
+        offset: 0,
+    })?
+    else {
+        return None;
+    };
+    let new_id = std::str::from_utf8(&data.0).ok()?.trim().to_owned();
+    check(new_id != id, "context ID never reused")?;
+    check(
+        matches!(wire.rpc(walk(16,&["contexts",&new_id,"event"]))?,R::Walk{qid} if qid.len()==3),
+        "new context event walk",
+    )?;
+    check(
+        matches!(wire.rpc(open(16, p9::P9_OREAD))?, R::Open { .. }),
+        "new context event open",
+    )?;
+    wire.send(47, read(16, 128))?;
+    check(
+        matches!(wire.rpc(T::Stat { fid: 16 })?, R::Stat { .. }),
+        "pending read and stat coexist",
+    )?;
+    check(
+        matches!(wire.rpc(version())?, R::Version { .. }),
+        "reset attachment with pending tag",
+    )?;
+    check(
+        matches!(wire.rpc(T::Flush { oldtag: 47 })?, R::Flush),
+        "old tag discarded on version reset",
+    )?;
+
+    // Mount renegotiates on this same delegated channel; no stale fids
+    // from the raw client are retained.
+    r9_native::fprint(
+        2,
+        format_args!(
+            "r9 compositor event 9P: broadcast, flush, clunk, bounded gap and terminal EOF ok\n"
+        ),
+    );
+    Some(())
 }
 
 struct Fd(i32);
@@ -1259,6 +1758,11 @@ extern "C" fn r9_compositor_probe() -> bool {
         msize:MAXRPC as u32,version:p9::VERSION_9P2000.into()
     }),Some(p9::Rmessage::Version{version,..}) if version==p9::VERSION_9P2000)
     {
+        close(client);
+        crate::fontsrv_service::abort_service(pid);
+        return false;
+    }
+    if event_protocol_fixture(client).is_none() {
         close(client);
         crate::fontsrv_service::abort_service(pid);
         return false;

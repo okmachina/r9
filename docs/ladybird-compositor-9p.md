@@ -397,7 +397,7 @@ The separate `stdgfx compositor-fixture <fd>` process (numeric
 inherited fd argument, not a resource name) receives only one delegated native
 JetStream 9P channel. This fixture does not activate untrusted client admission:
 no independent principal/reader grants, supervisor revocation, asynchronous
-events/flush or resource creation is implemented yet. Its
+worker flush or resource creation is implemented yet. Its
 configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
 staged display-list and two retained frames. The service renders only the
 already validated resource-free rectangle replay profile. It exposes the
@@ -418,6 +418,14 @@ lazily invokes the actual pinned LibGfx encoder, with a 512 KiB output cap
 per retained frame; stat and directory reads leave it lazy. The PNG and
 pixel fids share one generation lease count, and the PNG qid version
 increments once on materialization. The serial encoder is restricted to
-the trusted fixture, not the full worker reservation/cancellation contract. This is a
+the trusted fixture, not the full worker reservation/cancellation contract.
+The writer event file does support bounded 64-record history, up to eight
+open event fids and pending tagged reads. The shared native stream runner
+keeps pending event reads distinct from synchronous requests. Tflush
+suppresses only the target pending event reply without moving its cursor;
+clunk cancels its own pending read, version reset discards pending tags,
+and release delivers a sticky terminal then EOF. The native raw protocol
+fixture exercises outstanding tags before the same connection is mounted.
+This does not implement independent reader grants or cancellable workers. This is a
 restricted real compositor service path, **not** an implemented full v1
 contract, browser page, or security boundary.

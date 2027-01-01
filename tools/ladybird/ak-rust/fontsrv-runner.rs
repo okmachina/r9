@@ -39,10 +39,17 @@ fn write_exact(fd: i32, mut bytes: &[u8]) -> Result<(), &'static str> {
 }
 
 /// The serial native runner is shared by the trusted single-channel
-/// fixtures. It does not implement outstanding-operation cancellation.
+/// fixtures. Serial services reply immediately; services with pending
+/// reads can dispatch tagged frames and return zero or several replies.
 pub(crate) trait StreamService {
     fn frame_limit(&self) -> usize;
     fn dispatch(&mut self, msg: p9::Tmessage) -> p9::Rmessage;
+    fn dispatch_frame(&mut self, frame: p9::Tframe) -> Result<Vec<p9::Rframe>, &'static str> {
+        Ok(vec![p9::Rframe {
+            tag: frame.tag,
+            msg: self.dispatch(frame.msg),
+        }])
+    }
 }
 
 impl StreamService for Server<'_> {
@@ -85,14 +92,12 @@ pub(crate) fn serve_stream(fd: i32, mut server: impl StreamService) -> Result<()
         if used != size {
             return Err("partial 9P frame");
         }
-        let reply = p9::Rframe {
-            tag: frame.tag,
-            msg: server.dispatch(frame.msg),
-        };
-        let n = p9::encode_rframe(&reply, &mut buf).map_err(|_| "9P encode failed")?;
-        if n > server.frame_limit() {
-            return Err("9P reply exceeds negotiated msize");
+        for reply in server.dispatch_frame(frame)? {
+            let n = p9::encode_rframe(&reply, &mut buf).map_err(|_| "9P encode failed")?;
+            if n > server.frame_limit() {
+                return Err("9P reply exceeds negotiated msize");
+            }
+            write_exact(fd.0, &buf[..n])?;
         }
-        write_exact(fd.0, &buf[..n])?;
     }
 }
