@@ -39,7 +39,13 @@ unsafe extern "C" {
         ascent: f32,
         color: u32,
     ) -> bool;
-    fn r9_cpu_canvas_new(pixels: *mut u32, count: usize) -> *mut c_void;
+    fn r9_cpu_canvas_new(
+        pixels: *mut u32,
+        count: usize,
+        width: i32,
+        height: i32,
+        stride: usize,
+    ) -> *mut c_void;
     fn r9_cpu_canvas_drop(ctx: *mut c_void);
     fn r9_cpu_canvas_finish(ctx: *mut c_void) -> bool;
     fn r9_cpu_canvas_init(ctx: *mut c_void) -> bool;
@@ -346,16 +352,60 @@ unsafe fn render_tape(
     count: usize,
     font: Option<&FontHandle>,
 ) -> bool {
-    if !admit_tape(tape, font.map(|f| FontResourceId(f.id().0))) {
+    // Preserve the original fixture ABI; all dimensions are now explicit
+    // at the internal replay boundary.
+    unsafe { render_tape_in(tape, pixels, count, font, SurfaceSize::FIXTURE) }
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceSize {
+    width: i32,
+    height: i32,
+    stride: usize,
+}
+
+impl SurfaceSize {
+    const FIXTURE: Self = Self {
+        width: 127,
+        height: 61,
+        stride: 131,
+    };
+
+    fn valid(self, count: usize) -> bool {
+        (1..=4096).contains(&self.width)
+            && (1..=4096).contains(&self.height)
+            && self.stride >= self.width as usize
+            && self.stride.checked_mul(self.height as usize) == Some(count)
+            && count <= 64 * 1024 * 1024 / size_of::<u32>()
+    }
+}
+
+unsafe fn render_tape_in(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<&FontHandle>,
+    size: SurfaceSize,
+) -> bool {
+    if pixels.is_null()
+        || !size.valid(count)
+        || !admit_tape(tape, font.map(|f| FontResourceId(f.id().0)))
+    {
         return false;
     }
-    let ctx = unsafe { r9_cpu_canvas_new(pixels, count) };
+    // SAFETY: caller lends an exclusive surface of the validated extent.
+    let ctx = unsafe { r9_cpu_canvas_new(pixels, count, size.width, size.height, size.stride) };
     if ctx.is_null() {
         return false;
     }
-    let mut painter = CpuPainter { ctx, failed: false, depth: 0, font };
+    let mut painter = CpuPainter {
+        ctx,
+        failed: false,
+        depth: 0,
+        font,
+    };
     painter.mark(unsafe { r9_cpu_canvas_init(ctx) });
-    let rect = IntRect::new(0, 0, 127, 61);
+    let rect = IntRect::new(0, 0, size.width, size.height);
     let start = CanvasAtStart {
         matrix: FloatMatrix4x4::identity(),
         clip_bounds: rect,
@@ -364,7 +414,11 @@ unsafe fn render_tape(
     };
     let tree = VisualContextTree::create_identity();
     let frame = ReplayFrame::unscrolled(0);
-    let records = RecordsContext { tree: &tree, frame: &frame, scrollbar_part: None };
+    let records = RecordsContext {
+        tree: &tree,
+        frame: &frame,
+        scrollbar_part: None,
+    };
     let mut rasters = RasterCaches::default();
     replay_records(
         &tape.bytes,
@@ -387,7 +441,11 @@ pub unsafe extern "C" fn r9_actual_replay_fixture(pixels: *mut u32, count: usize
         compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
         background_color_animation_effect: EffectNodeIndex::NONE,
     };
-    builder.append(&fill(rect, Color::from_rgb(0, 0, 255)), &[], ContextRef::default());
+    builder.append(
+        &fill(rect, Color::from_rgb(0, 0, 255)),
+        &[],
+        ContextRef::default(),
+    );
     let clip = PendingInlineClip::intersecting_float_rect(FloatRect::new(7.0, 8.0, 79.0, 37.0));
     builder.append_with_inline_state(
         &fill(IntRect::new(0, 0, 100, 50), Color::from_rgb(255, 0, 0)),
@@ -397,13 +455,97 @@ pub unsafe extern "C" fn r9_actual_replay_fixture(pixels: *mut u32, count: usize
         Some(AffineTransform::new(1., 0., 0., 1., 7., 8.)),
     );
     builder.append(
-        &fill(IntRect::new(53, 23, 61, 31), Color::from_rgba(0, 255, 0, 128)),
+        &fill(
+            IntRect::new(53, 23, 61, 31),
+            Color::from_rgba(0, 255, 0, 128),
+        ),
         &[],
         ContextRef::default(),
     );
-    unsafe { render_rect_tape(&builder.finish(), pixels, count) }
+    let tape = builder.finish();
+    // The same actual upstream display list must clip to a second target
+    // without writing its row padding or either surrounding guard.
+    let ok = unsafe { render_rect_tape(&tape, pixels, count) };
+    ok && verify_dynamic_surface(&tape)
 }
 
+fn verify_dynamic_surface(tape: &RecordedDisplayList) -> bool {
+    const GUARD: u32 = 0xcafebabe;
+    const PAD: u32 = 0xdeadbeef;
+    let size = SurfaceSize {
+        width: 32,
+        height: 24,
+        stride: 37,
+    };
+    let count = size.stride * size.height as usize;
+    let mut backing = vec![GUARD; count + 2];
+    // Exercise rejection on both sides of the native boundary. In all
+    // invalid cases the supplied backing must remain entirely unchanged.
+    for (invalid, supplied) in [
+        (SurfaceSize { width: 0, ..size }, count),
+        (SurfaceSize { height: -1, ..size }, count),
+        (
+            SurfaceSize {
+                width: 4097,
+                ..size
+            },
+            count,
+        ),
+        (SurfaceSize { stride: 31, ..size }, count),
+        (
+            SurfaceSize {
+                stride: usize::MAX,
+                ..size
+            },
+            count,
+        ),
+        (
+            SurfaceSize {
+                stride: 64 * 1024 * 1024,
+                ..size
+            },
+            count,
+        ),
+        (size, count - 1),
+        (size, count + 1),
+    ] {
+        let ptr = backing[1..].as_mut_ptr();
+        // SAFETY: invalid extents must be refused before accessing pixels.
+        let rust_ok = unsafe { render_tape_in(tape, ptr, supplied, None, invalid) };
+        let native = unsafe {
+            r9_cpu_canvas_new(ptr, supplied, invalid.width, invalid.height, invalid.stride)
+        };
+        if !native.is_null() {
+            unsafe { r9_cpu_canvas_drop(native) };
+            return false;
+        }
+        if rust_ok || backing.iter().any(|&pixel| pixel != GUARD) {
+            return false;
+        }
+    }
+    let ptr = backing[1..=count].as_mut_ptr();
+    // SAFETY: the middle count pixels are exclusive, between two guards.
+    if !unsafe { render_tape_in(tape, ptr, count, None, size) } {
+        return false;
+    }
+    if backing[0] != GUARD || backing[count + 1] != GUARD {
+        return false;
+    }
+    for (y, row) in backing[1..=count].chunks_exact(size.stride).enumerate() {
+        for (x, &pixel) in row.iter().enumerate() {
+            let expected = match (x, y) {
+                (32.., _) => PAD,
+                (7.., 8..) => u32::from_le_bytes([255, 0, 0, 255]),
+                _ => u32::from_le_bytes([0, 0, 255, 255]),
+            };
+            if pixel != expected {
+                return false;
+            }
+        }
+    }
+    println!("r9 actual replay: bounded variable surface, clip and stride guards ok");
+    true
+}
 /// # Safety
 /// Same buffer ownership contract as r9_actual_replay_fixture.
 #[unsafe(no_mangle)]

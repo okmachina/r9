@@ -2232,6 +2232,13 @@ impl SmokeStep {
             Some("actual SkSL numeric guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual replay: bounded variable surface, clip and stride guards ok",
+                "r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok",
+            )
+        {
+            Some("bounded native replay surface guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )
