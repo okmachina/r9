@@ -1031,6 +1031,18 @@ pub(crate) fn run_cascade_fixture() {
         println!("r9 actual retained inherited groups: list-table and UI sharing and ownership ok");
     }
 
+    // Genuine canonical scrollbar and color-scheme winners, not fabricated values.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "#main {caret-color:currentColor; accent-color:#123456; cursor:pointer; forced-color-adjust:none; interpolate-size:allow-keywords; scrollbar-color:#112233 #445566; color-scheme:only light dark; image-rendering:pixelated} #other {caret-color:auto; accent-color:auto; cursor:auto; forced-color-adjust:auto; interpolate-size:numeric-only; scrollbar-color:auto; color-scheme:normal; image-rendering:auto}";
+        let names: [&[u8]; 8] = [b"caret-color", b"accent-color", b"cursor", b"forced-color-adjust", b"interpolate-size", b"scrollbar-color", b"color-scheme", b"image-rendering"];
+        let entry = |id, name| {
+            let property = property_id_from_name(name).unwrap();
+            (property, RetainedStyleValueData::from_arc(winner(id, &[(css, Author, 0)], property).unwrap()))
+        };
+        crate::css::computed_values::verify_native_ui_table(names.map(|name| entry("main", name)), names.map(|name| entry("other", name)));
+    }
+
     // Canonical content and genuine anchor materialization from parsed cascade winners.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;
