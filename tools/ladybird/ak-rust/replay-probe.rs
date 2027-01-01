@@ -39,7 +39,13 @@ unsafe extern "C" {
         ascent: f32,
         color: u32,
     ) -> bool;
-    fn r9_cpu_canvas_new(pixels: *mut u32, count: usize) -> *mut c_void;
+    fn r9_cpu_canvas_new(
+        pixels: *mut u32,
+        count: usize,
+        width: i32,
+        height: i32,
+        stride: usize,
+    ) -> *mut c_void;
     fn r9_cpu_canvas_drop(ctx: *mut c_void);
     fn r9_cpu_canvas_finish(ctx: *mut c_void) -> bool;
     fn r9_cpu_canvas_init(ctx: *mut c_void) -> bool;
@@ -67,7 +73,7 @@ unsafe extern "C" {
     ) -> bool;
 }
 struct CpuPainter<'a> {
-    font: Option<&'a FontHandle>,
+    fonts: &'a [(FontResourceId, &'a FontHandle)],
     ctx: *mut c_void,
     failed: bool,
     depth: usize,
@@ -149,7 +155,7 @@ impl ReplayPainter for CpuPainter<'_> {
         self.reject();
     }
     fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, ()>) {
-        let Some(font) = self.font else {
+        let Some((_, font)) = self.fonts.iter().find(|(id, _)| *id == draw.font_id) else {
             self.reject();
             return;
         };
@@ -157,8 +163,7 @@ impl ReplayPainter for CpuPainter<'_> {
             self.reject();
             return;
         };
-        if draw.font_id != FontResourceId(font.id().0)
-            || draw.scale != 1.0
+        if draw.scale != 1.0
             || draw.horizontal_scale != 1.0
             || draw.stroke_width != 0.0
             || draw.lcd_antialiased
@@ -174,6 +179,16 @@ impl ReplayPainter for CpuPainter<'_> {
         }
         let bytes = font.typeface().facts().font_data.as_slice();
         let glyphs = draw.glyphs.as_slice();
+        if glyphs.iter().any(|g| {
+            !g.position.x.is_finite()
+                || !g.position.y.is_finite()
+                || g.position.x.abs() > 4096.0
+                || g.position.y.abs() > 4096.0
+                || g.glyph_id > u16::MAX as u32
+        }) {
+            self.reject();
+            return;
+        }
         let argb = u32::from_be_bytes([color.alpha(), color.red(), color.green(), color.blue()]);
         // SAFETY: synchronous call borrows the local retained face, glyph
         // span validated on admission, and this exclusive live SkCanvas.
@@ -276,6 +291,13 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
     admit_tape(tape, None)
 }
 fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool {
+    admit_tape_resources(tape, font.as_slice())
+}
+fn admit_tape_resources(tape: &RecordedDisplayList, fonts: &[FontResourceId]) -> bool {
+    // A bounded resource closure; duplicate and missing references must fail.
+    if fonts.len() > 2 || (fonts.len() == 2 && fonts[0] == fonts[1]) {
+        return false;
+    }
     let Ok(runs) = validate_tape(&tape.bytes, tape.command_runs.as_slice().as_bytes()) else {
         return false;
     };
@@ -284,6 +306,7 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
     }
     let mut accepted = true;
     let mut commands = 0u32;
+    let mut used = [false; 2];
     for_each_command(&tape.bytes, |header, _, payload| {
         commands += 1;
         if header.command_type == DisplayListCommandType::DrawGlyphRun {
@@ -291,8 +314,12 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
             let id = command.font_id;
             let span = command.glyphs;
             let orientation = command.orientation;
-            if font != Some(id)
-                || header.inline_clip_count != 0
+            let Some(index) = fonts.iter().position(|candidate| *candidate == id) else {
+                accepted = false;
+                return;
+            };
+            used[index] = true;
+            if header.inline_clip_count != 0
                 || inline_transform_of(header, payload).is_some()
                 || orientation != GlyphRunOrientation::Horizontal
                 || command.font_smoothing != FontSmoothing::Auto
@@ -334,7 +361,7 @@ fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool 
             accepted = false;
         }
     });
-    accepted && (1..=64).contains(&commands)
+    accepted && (1..=64).contains(&commands) && used[..fonts.len()].iter().all(|&used| used)
 }
 
 unsafe fn render_rect_tape(tape: &RecordedDisplayList, pixels: *mut u32, count: usize) -> bool {
@@ -346,16 +373,90 @@ unsafe fn render_tape(
     count: usize,
     font: Option<&FontHandle>,
 ) -> bool {
-    if !admit_tape(tape, font.map(|f| FontResourceId(f.id().0))) {
+    // Preserve the original fixture ABI; all dimensions are now explicit
+    // at the internal replay boundary.
+    unsafe { render_tape_in(tape, pixels, count, font, SurfaceSize::FIXTURE) }
+}
+
+#[derive(Clone, Copy)]
+struct SurfaceSize {
+    width: i32,
+    height: i32,
+    stride: usize,
+}
+
+impl SurfaceSize {
+    const FIXTURE: Self = Self {
+        width: 127,
+        height: 61,
+        stride: 131,
+    };
+
+    fn valid(self, count: usize) -> bool {
+        (1..=4096).contains(&self.width)
+            && (1..=4096).contains(&self.height)
+            && self.stride >= self.width as usize
+            && self.stride.checked_mul(self.height as usize) == Some(count)
+            && count <= 64 * 1024 * 1024 / size_of::<u32>()
+    }
+}
+
+unsafe fn render_tape_in(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<&FontHandle>,
+    size: SurfaceSize,
+) -> bool {
+    // SAFETY: forwarded exclusive surface and local retained face.
+    unsafe {
+        render_tape_bound(
+            tape,
+            pixels,
+            count,
+            font.map(|f| (FontResourceId(f.id().0), f)),
+            size,
+        )
+    }
+}
+
+unsafe fn render_tape_bound(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<(FontResourceId, &FontHandle)>,
+    size: SurfaceSize,
+) -> bool {
+    // SAFETY: same exclusive surface and borrowed retained resource.
+    unsafe { render_tape_resources(tape, pixels, count, font.as_slice(), size) }
+}
+unsafe fn render_tape_resources(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    fonts: &[(FontResourceId, &FontHandle)],
+    size: SurfaceSize,
+) -> bool {
+    if pixels.is_null()
+        || !size.valid(count)
+        || fonts.len() > 2
+        || !admit_tape_resources(tape, &fonts.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+    {
         return false;
     }
-    let ctx = unsafe { r9_cpu_canvas_new(pixels, count) };
+    // SAFETY: caller lends an exclusive surface of the validated extent.
+    let ctx = unsafe { r9_cpu_canvas_new(pixels, count, size.width, size.height, size.stride) };
     if ctx.is_null() {
         return false;
     }
-    let mut painter = CpuPainter { ctx, failed: false, depth: 0, font };
+    let mut painter = CpuPainter {
+        ctx,
+        failed: false,
+        depth: 0,
+        fonts,
+    };
     painter.mark(unsafe { r9_cpu_canvas_init(ctx) });
-    let rect = IntRect::new(0, 0, 127, 61);
+    let rect = IntRect::new(0, 0, size.width, size.height);
     let start = CanvasAtStart {
         matrix: FloatMatrix4x4::identity(),
         clip_bounds: rect,
@@ -364,7 +465,11 @@ unsafe fn render_tape(
     };
     let tree = VisualContextTree::create_identity();
     let frame = ReplayFrame::unscrolled(0);
-    let records = RecordsContext { tree: &tree, frame: &frame, scrollbar_part: None };
+    let records = RecordsContext {
+        tree: &tree,
+        frame: &frame,
+        scrollbar_part: None,
+    };
     let mut rasters = RasterCaches::default();
     replay_records(
         &tape.bytes,
@@ -372,6 +477,52 @@ unsafe fn render_tape(
         &mut ReplayCanvas::new(start, &mut painter, &mut rasters),
     );
     !painter.failed && painter.depth == 0 && unsafe { r9_cpu_canvas_finish(ctx) }
+}
+
+// The compositor's restricted real renderer returns exactly packed
+// RGBA pixels. Only the validated rectangle or bounded two-font glyph profile
+// is admitted here, not a general WebContent display list.
+pub(crate) fn render_rect_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+) -> Option<Vec<u32>> {
+    render_bound_frame(tape, width, height, None)
+}
+
+/// The wire identifier is scoped to a staged resource, never the local FontHandle ID.
+pub(crate) fn render_bound_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+    font: Option<(FontResourceId, &FontHandle)>,
+) -> Option<Vec<u32>> {
+    render_resource_frame(tape, width, height, font.as_slice())
+}
+pub(crate) fn render_resource_frame(
+    tape: &RecordedDisplayList,
+    width: i32,
+    height: i32,
+    fonts: &[(FontResourceId, &FontHandle)],
+) -> Option<Vec<u32>> {
+    let size = SurfaceSize {
+        width,
+        height,
+        stride: usize::try_from(width).ok()?,
+    };
+    let count = size.stride.checked_mul(usize::try_from(height).ok()?)?;
+    if !size.valid(count)
+        || fonts.len() > 2
+        || !admit_tape_resources(tape, &fonts.iter().map(|(id, _)| *id).collect::<Vec<_>>())
+    {
+        return None;
+    }
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(count).ok()?;
+    pixels.resize(count, 0);
+    // SAFETY: exclusively owned full-stride backing and retained local fonts.
+    unsafe { render_tape_resources(tape, pixels.as_mut_ptr(), count, fonts, size) }
+        .then_some(pixels)
 }
 
 /// # Safety
@@ -387,7 +538,11 @@ pub unsafe extern "C" fn r9_actual_replay_fixture(pixels: *mut u32, count: usize
         compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
         background_color_animation_effect: EffectNodeIndex::NONE,
     };
-    builder.append(&fill(rect, Color::from_rgb(0, 0, 255)), &[], ContextRef::default());
+    builder.append(
+        &fill(rect, Color::from_rgb(0, 0, 255)),
+        &[],
+        ContextRef::default(),
+    );
     let clip = PendingInlineClip::intersecting_float_rect(FloatRect::new(7.0, 8.0, 79.0, 37.0));
     builder.append_with_inline_state(
         &fill(IntRect::new(0, 0, 100, 50), Color::from_rgb(255, 0, 0)),
@@ -397,13 +552,97 @@ pub unsafe extern "C" fn r9_actual_replay_fixture(pixels: *mut u32, count: usize
         Some(AffineTransform::new(1., 0., 0., 1., 7., 8.)),
     );
     builder.append(
-        &fill(IntRect::new(53, 23, 61, 31), Color::from_rgba(0, 255, 0, 128)),
+        &fill(
+            IntRect::new(53, 23, 61, 31),
+            Color::from_rgba(0, 255, 0, 128),
+        ),
         &[],
         ContextRef::default(),
     );
-    unsafe { render_rect_tape(&builder.finish(), pixels, count) }
+    let tape = builder.finish();
+    // The same actual upstream display list must clip to a second target
+    // without writing its row padding or either surrounding guard.
+    let ok = unsafe { render_rect_tape(&tape, pixels, count) };
+    ok && verify_dynamic_surface(&tape)
 }
 
+fn verify_dynamic_surface(tape: &RecordedDisplayList) -> bool {
+    const GUARD: u32 = 0xcafebabe;
+    const PAD: u32 = 0xdeadbeef;
+    let size = SurfaceSize {
+        width: 32,
+        height: 24,
+        stride: 37,
+    };
+    let count = size.stride * size.height as usize;
+    let mut backing = vec![GUARD; count + 2];
+    // Exercise rejection on both sides of the native boundary. In all
+    // invalid cases the supplied backing must remain entirely unchanged.
+    for (invalid, supplied) in [
+        (SurfaceSize { width: 0, ..size }, count),
+        (SurfaceSize { height: -1, ..size }, count),
+        (
+            SurfaceSize {
+                width: 4097,
+                ..size
+            },
+            count,
+        ),
+        (SurfaceSize { stride: 31, ..size }, count),
+        (
+            SurfaceSize {
+                stride: usize::MAX,
+                ..size
+            },
+            count,
+        ),
+        (
+            SurfaceSize {
+                stride: 64 * 1024 * 1024,
+                ..size
+            },
+            count,
+        ),
+        (size, count - 1),
+        (size, count + 1),
+    ] {
+        let ptr = backing[1..].as_mut_ptr();
+        // SAFETY: invalid extents must be refused before accessing pixels.
+        let rust_ok = unsafe { render_tape_in(tape, ptr, supplied, None, invalid) };
+        let native = unsafe {
+            r9_cpu_canvas_new(ptr, supplied, invalid.width, invalid.height, invalid.stride)
+        };
+        if !native.is_null() {
+            unsafe { r9_cpu_canvas_drop(native) };
+            return false;
+        }
+        if rust_ok || backing.iter().any(|&pixel| pixel != GUARD) {
+            return false;
+        }
+    }
+    let ptr = backing[1..=count].as_mut_ptr();
+    // SAFETY: the middle count pixels are exclusive, between two guards.
+    if !unsafe { render_tape_in(tape, ptr, count, None, size) } {
+        return false;
+    }
+    if backing[0] != GUARD || backing[count + 1] != GUARD {
+        return false;
+    }
+    for (y, row) in backing[1..=count].chunks_exact(size.stride).enumerate() {
+        for (x, &pixel) in row.iter().enumerate() {
+            let expected = match (x, y) {
+                (32.., _) => PAD,
+                (7.., 8..) => u32::from_le_bytes([255, 0, 0, 255]),
+                _ => u32::from_le_bytes([0, 0, 255, 255]),
+            };
+            if pixel != expected {
+                return false;
+            }
+        }
+    }
+    println!("r9 actual replay: bounded variable surface, clip and stride guards ok");
+    true
+}
 /// # Safety
 /// Same buffer ownership contract as r9_actual_replay_fixture.
 #[unsafe(no_mangle)]
@@ -485,7 +724,7 @@ pub(crate) fn paint_css_fixture(width: i32, colors: [[u8; 4]; 2]) {
 
 // Encode the verified surface with the pinned PNG encoder, decode it back,
 // check every pixel again, and emit the capture for the host smoke lane.
-fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
+pub(crate) fn emit_guest_png(name: &str, pixels: &[u32], expected: impl Fn(usize, usize) -> [u8; 4]) {
     use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
     use std::io::Cursor;
     const W: usize = 127;
@@ -1033,7 +1272,28 @@ pub(crate) struct DocumentBox {
     pub text: Vec<crate::layout::line_records::FragmentRecord>,
 }
 
-pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
+#[derive(Clone, Copy)]
+pub(crate) enum DocumentScene {
+    Plain,
+    Wrapped,
+    Fetched,
+    FetchedMulti,
+}
+
+impl DocumentScene {
+    pub(crate) fn wrapped(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+    pub(crate) fn multi(self) -> bool {
+        matches!(self, Self::FetchedMulti)
+    }
+    fn fetched(self) -> bool {
+        matches!(self, Self::Fetched | Self::FetchedMulti)
+    }
+}
+
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
+    let wrapped = scene.wrapped();
     use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
     use libweb_css_parser::css::css_pixels::CssPixelRect;
     let mut builder = DisplayListBuilder::new();
@@ -1052,10 +1312,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
         &[],
         ContextRef::default(),
     );
-    let font = boxes
-        .iter()
-        .find_map(|b| b.text.first().map(|f| &f.glyph_run.as_ref().unwrap().font))
-        .unwrap();
+    let mut fonts: Vec<(FontResourceId, &FontHandle)> = Vec::new();
     for b in boxes {
         builder.append(
             &fill(b.rect, color(b.background)),
@@ -1064,7 +1321,19 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
         );
         for fragment in &b.text {
             let run = fragment.glyph_run.as_ref().unwrap();
-            assert_eq!(run.font.id(), font.id());
+            let font_id =
+                if let Some((id, _)) = fonts.iter().find(|(_, font)| font.id() == run.font.id()) {
+                    *id
+                } else {
+                    assert!(fonts.len() < 2, "bounded document font profile");
+                    let id = if scene.fetched() {
+                        FontResourceId(17777 + fonts.len() as u64)
+                    } else {
+                        FontResourceId(run.font.id().0)
+                    };
+                    fonts.push((id, &run.font));
+                    id
+                };
             let (x, y) = fragment.offset();
             let (w, h) = fragment.size();
             let absolute = CssPixelRect::new(b.content.x + x, b.content.y + y, w, h);
@@ -1094,7 +1363,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
             builder.append(
                 &DrawGlyphRun {
                     stroke_width: 0.0,
-                    font_id: FontResourceId(font.id().0),
+                    font_id,
                     glyphs: objects,
                     rect: device,
                     glyph_bounding_rect: emission.glyph_bounding_rect,
@@ -1113,31 +1382,59 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
     let tape = builder.finish();
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
-    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    assert!(unsafe {
+        render_tape_resources(
+            &tape,
+            pixels.as_mut_ptr(),
+            pixels.len(),
+            &fonts,
+            SurfaceSize::FIXTURE,
+        )
+    });
     let mut coverage = [0usize; 3];
-    let middle_end = if wrapped { 38 } else { 30 };
+    assert_eq!(fonts.len(), if scene.multi() { 2 } else { 1 });
+    let middle_end = if wrapped && !scene.multi() { 38 } else { 30 };
+    let root_end = if scene.multi() { 52 } else { 60 };
     let leaf_end = middle_end - 2;
+    let (root, middle, sibling) = match scene {
+        DocumentScene::Plain | DocumentScene::Wrapped => (
+            [220, 230, 239, 255],
+            [116, 149, 179, 255],
+            [36, 56, 74, 255],
+        ),
+        DocumentScene::Fetched | DocumentScene::FetchedMulti => (
+            [244, 228, 200, 255],
+            [137, 181, 160, 255],
+            [60, 83, 96, 255],
+        ),
+    };
     for y in 0..61 {
         for x in 0..127 {
             let base = match (x, y) {
                 (4..=63, 4..) if y < leaf_end => [255; 4],
-                (2..=65, 2..) if y < middle_end => [116, 149, 179, 255],
-                (2..=81, ..=57) if y >= middle_end => [36, 56, 74, 255],
-                (..=83, ..=59) => [220, 230, 239, 255],
+                (2..=65, 2..) if y < middle_end => middle,
+                (2..=81, _) if y >= middle_end && y < root_end - 2 => sibling,
+                (..=83, _) if y < root_end => root,
                 _ => [255; 4],
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
             if actual != base {
-                let (i, foreground) = match (wrapped, x, y) {
-                    (true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
-                    (true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
-                    (true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
-                    (false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
-                    (false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
-                    (true, _, _) => {
+                let (i, foreground) = match (scene.multi(), wrapped, x, y) {
+                    (true, true, 4..=45, 4..=15) => (0, [18, 52, 86, 255]),
+                    (true, true, 4..=45, 16..=27) => (1, [18, 52, 86, 255]),
+                    (true, true, 4..=53, 32..=47) => (2, [170, 187, 204, 255]),
+                    (true, _, _, _) => {
+                        panic!("unexpected multi-font glyph pixel {x},{y} {actual:?}")
+                    }
+                    (false, true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
+                    (false, true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
+                    (false, true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
+                    (false, false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
+                    (false, false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
+                    (false, true, _, _) => {
                         panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
                     }
-                    (false, _, _) => {
+                    (false, false, _, _) => {
                         panic!("unexpected document glyph pixel {x},{y} {actual:?}");
                     }
                 };
@@ -1156,25 +1453,47 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
     assert!(
         coverage[..if wrapped { 3 } else { 2 }]
             .iter()
-            .all(|&n| n > 80)
+            .all(|&n| n > if scene.multi() { 45 } else { 80 })
     );
+    if scene.multi() {
+        assert!(coverage[0] < coverage[2] && coverage[1] < coverage[2]);
+    }
     emit_guest_png(
-        if wrapped {
-            "css-document-wrapped-tree"
-        } else {
-            "css-document-tree"
+        match scene {
+            DocumentScene::Plain => "css-document-tree",
+            DocumentScene::Wrapped => "css-document-wrapped-tree",
+            DocumentScene::Fetched => "css-fetched-document",
+            DocumentScene::FetchedMulti => "css-fetched-multi-document",
         },
         &pixels,
         |x, y| pixels[y * 131 + x].to_le_bytes(),
     );
-    if wrapped {
-        println!(
+    match scene {
+        DocumentScene::Wrapped => println!(
             "r9 actual wrapped document tree: retained fragments, recursive auto height and native replay ok"
-        );
-    } else {
-        println!(
-            "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
-        );
+        ),
+        DocumentScene::Plain => {
+            println!(
+                "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
+            );
+        }
+        DocumentScene::Fetched | DocumentScene::FetchedMulti => {
+            // Retain the actual computed layout tape and its font. The
+            // separate service receives these bytes, not a client screenshot.
+            let packed: Vec<u32> = pixels
+                .as_chunks::<131>()
+                .0
+                .iter()
+                .flat_map(|row| row[..127].iter().copied())
+                .collect();
+            crate::compositor_probe::render_fetched_compositor(
+                &tape,
+                &fonts,
+                &packed,
+                scene.multi(),
+            )
+            .expect("actual fetched document through native compositor");
+        }
     }
 }
 

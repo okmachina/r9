@@ -251,12 +251,23 @@ impl<'a> Server<'a> {
         if let p9::Tmessage::Version { msize, ref version } = msg {
             self.fids.clear();
             self.negotiated = false;
-            if msize < 256 || version != p9::VERSION_9P2000 {
-                return err("bad version or msize");
+            if msize < 256 {
+                return err("bad msize");
             }
             self.msize = msize.min(MAXRPC as u32);
-            self.negotiated = true;
-            return p9::Rmessage::Version { msize: self.msize, version: version.to_string() };
+            // Plan 9 version(5): an unknown version receives Rversion
+            // "unknown", not Rerror. A period suffix may be negotiated
+            // down to the supported base protocol. No fid survives reset.
+            self.negotiated = version.split('.').next() == Some(p9::VERSION_9P2000);
+            return p9::Rmessage::Version {
+                msize: self.msize,
+                version: if self.negotiated {
+                    p9::VERSION_9P2000
+                } else {
+                    "unknown"
+                }
+                .to_string(),
+            };
         }
         if !self.negotiated {
             return err("version required");

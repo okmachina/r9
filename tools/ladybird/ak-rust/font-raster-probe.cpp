@@ -120,7 +120,7 @@ extern "C" bool r9_font_draw_replay_run(void* ctx, const uint8_t* bytes, size_t 
 {
     auto* canvas = r9_cpu_canvas_native(ctx);
     if (!canvas || !bytes || len != 57160 || !glyphs || count == 0 || count > 64
-        || !std::isfinite(pixel_size) || pixel_size != 16.0f
+        || !std::isfinite(pixel_size) || pixel_size < 8.0f || pixel_size > 32.0f
         || !std::isfinite(x) || !std::isfinite(baseline) || !std::isfinite(ascent))
         return false;
     auto* blob = hb_blob_create_or_fail(reinterpret_cast<const char*>(bytes), static_cast<unsigned>(len),

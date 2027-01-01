@@ -390,3 +390,106 @@ WebContent integration, which remain under #240 and #88. The first service
 conformance PR may exercise an explicitly labeled real compatibility
 payload, but must not claim actual rendering until real upstream rasterizer
 and readback execute natively.
+
+## First trusted native writer fixture (implementation slice)
+
+The separate `stdgfx compositor-fixture <fd>` process (numeric
+inherited fd argument, not a resource name) receives only one delegated native
+JetStream 9P channel. This fixture does not activate untrusted client admission:
+no independent principal/reader grants, supervisor revocation, asynchronous
+worker flush is implemented yet. Its
+configured limits are one writer context, 64 fids, 256×256 extent, 64 KiB
+staged display-list and two retained frames. The service renders only the
+already validated rectangle and restricted two-font glyph replay profile. It exposes the
+corresponding subset of the relative files above; unsupported operations fail.
+No public #s publication or alternative compositor transport exists.
+
+For this first one-chunk compatibility payload, `display-list` holds the
+original pinned LibIPC encoding of exactly one LibCompositing
+`PackedChunkSize`, followed by its original packed record bytes and command
+runs. The upstream `receive_packed_chunks` validates the complete bytes and
+returns the actual native tape; no raw descriptor attachment or shared memory
+is encoded. The native renderer then produces a checked, packed RGBA frame.
+The trusted font closure has one write-once typeface-<id> and at most two write-once
+font-<id> files per generation, sharing that face. The former carries the actual pinned Fira
+WOFF2 bytes (currently only that exact face is accepted); the latter is
+the original pinned LibCompositing FontDescription data codec without
+attachments, referencing that stage-local typeface ID. The compositor
+independently unpacks and realizes the actual face from the staged bytes.
+Both resource IDs are opaque stage-scoped wire identifiers, not local font
+handles. Font admission checks native secure entropy before realization;
+an unseeded writer receives a remote entropy-required error (the native
+mount currently maps it to a generic mount error) rather than a guessed
+hash seed or a renderer panic. The current profile rejects arbitrary fonts, synthetic/variable
+font settings, sizes outside 6–24pt (8–32px), unknown references and unsealed/surplus resources. Other
+resources/codecs are outside this fixture profile; system font authority
+and private font service integration remain prerequisites. The presenter
+test uses ordinary mounted reads of the real frame pixels and independently
+verifies those pixels and decodes the exact PNG served by the compositor
+before publishing that same PNG as the guest PR screenshot. Opening a PNG
+lazily invokes the actual pinned LibGfx encoder, with a 512 KiB output cap
+per retained frame; stat and directory reads leave it lazy. The PNG and
+pixel fids share one generation lease count, and the PNG qid version
+increments once on materialization. The serial encoder is restricted to
+the trusted fixture, not the full worker reservation/cancellation contract.
+The writer event file does support bounded 64-record history, up to eight
+open event fids and pending tagged reads. The shared native stream runner
+keeps pending event reads distinct from synchronous requests. Tflush
+suppresses only the target pending event reply without moving its cursor;
+clunk cancels its own pending read, version reset discards pending tags,
+and release delivers a sticky terminal then EOF. The native raw protocol
+fixture exercises outstanding tags before the same connection is mounted.
+This does not implement independent reader grants or cancellable workers. This is a
+restricted real compositor service path, **not** an implemented full v1
+contract, browser page, or security boundary.
+
+
+### Trusted fetched page across the native compositor
+
+The seeded shell fixture navigates a real tab through DNS/TCP, reads its
+mounted HTML, computes the admitted Ladybird subtree (including wrapped
+text), and records the actual display list. It then creates a private
+namespace and mounts the separately exec'd compositor at /env while the
+source tab remains mounted at /proc. The same recorded tape and the actual
+Fira WOFF2 bytes plus upstream FontDescription are staged over this mount;
+the writer never uploads pixels. The compositor rejects the tape without
+its resources, realizes the staged face, paints, and returns immutable pixel
+and PNG files. The writer verifies all returned pixels against independent
+same-process native replay, decodes the returned PNG, releases the context,
+and unmounts/reaps the service; the original mounted tab is still readable.
+CI requires both local and detached guest PNGs within the bounded fetched
+shell command and rejects them unseeded. This is the trusted deterministic
+four-element page profile, not general site support, arbitrary fonts, JS,
+or secure reader/writer admission. Private fontsrv and principal authority
+remain tracked requirements.
+
+
+The bounded font closure now admits two font descriptions for the same
+pinned face, with independent stable resource Qids, size and opaque wire
+IDs. A tape must reference every staged font (no unused descriptors) and
+cannot name a missing or foreign resource. A trusted two-size fixture
+creates the larger descriptor first, checks the missing smaller descriptor,
+refuses a third one, rejects a tape with an unused descriptor, and renders
+actual shaped glyphs at 12pt/18pt through the same native Skia/HarfBuzz
+adapter. No general typeface discovery or arbitrary web font admission.
+
+The second trusted HTTP fixture changes the parsed middle element's
+font-size and line-height to 12px. The leaf inherits that actual retained
+font list, and its sibling retains the root's 16px font. The layout
+reflows from 60px to 52px high; both retained glyph resources become
+stage-scoped descriptors sharing the same pinned typeface. A commit
+after just one descriptor is rejected even with the face present. The
+separate server's actual frame and decoded PNG must equal the local
+native replay, with distinct-size fragment and pixel region assertions.
+Neither fetched fixture admits arbitrary CSS or arbitrary font files.
+
+A replacement commit checks the oldest frame's lease before replay, but
+does not remove it until the replacement has successfully rendered. The
+single serial dispatcher holds the context across this operation; no new
+lease can appear between the check and publication. At most one bounded
+temporary raster exists in addition to the two published frames. A native
+mounted regression submits an upstream-packed 65-command tape (valid wire
+framing, outside the 64-command admission profile) with two unleased frames
+retained; both original pixels, directory and Qid versions, event sequence,
+latest pointer and active stage must survive the failed commit. A subsequent
+valid replacement alone may evict the oldest frame.

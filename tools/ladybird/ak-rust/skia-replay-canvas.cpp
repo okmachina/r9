@@ -1,5 +1,5 @@
 // Native C ABI only; CPU surface retains real Skia objects.
-// This is a fixed trusted fixture, not an externally exposed frame service.
+// Internal bounded CPU surface; not an externally exposed frame service.
 #include "include/core/SkCanvas.h"
 #include "include/core/SkColor.h"
 #include "include/core/SkColorSpace.h"
@@ -17,18 +17,26 @@
 struct NativeCpuSurface {
     sk_sp<SkSurface> surface;
     uint32_t* pixels;
+    int width;
+    int height;
+    size_t stride;
 };
-static constexpr int width=127, height=61, stride=131;
 static constexpr uint32_t sentinel=0xdeadbeefU;
-extern "C" void* r9_cpu_canvas_new(uint32_t* pixels,size_t count) {
-    if(!pixels || count!=size_t(stride*height))return nullptr;
+extern "C" void* r9_cpu_canvas_new(uint32_t* pixels, size_t count, int width, int height, size_t stride) {
+    // The stride is in pixels, including any padding. Bound the complete
+    // backing allocation (not just the visible pixels) before touching it.
+    constexpr size_t max_pixels = 64 * 1024 * 1024 / sizeof(uint32_t);
+    if (!pixels || width <= 0 || height <= 0 || width > 4096 || height > 4096
+        || stride < static_cast<size_t>(width) || stride > max_pixels / static_cast<size_t>(height)
+        || count != stride * static_cast<size_t>(height))
+        return nullptr;
     for(size_t i=0;i<count;++i)pixels[i]=sentinel;
     // Upstream PaintingSurface::wrap_bitmap uses sRGB and ordinary CPU surface props.
     const auto info=SkImageInfo::Make(width,height,kRGBA_8888_SkColorType,kPremul_SkAlphaType,SkColorSpace::MakeSRGB());
     const SkSurfaceProps props(0,kUnknown_SkPixelGeometry);
     auto surface=SkSurfaces::WrapPixels(info,pixels,stride*sizeof(uint32_t),&props);
     if(!surface)return nullptr;
-    return new NativeCpuSurface{std::move(surface),pixels};
+    return new NativeCpuSurface{std::move(surface), pixels, width, height, stride};
 }
 extern "C" void r9_cpu_canvas_drop(void* ctx){delete static_cast<NativeCpuSurface*>(ctx);}
 static SkCanvas* canvas(void* ctx){return static_cast<NativeCpuSurface*>(ctx)->surface->getCanvas();}
@@ -36,9 +44,10 @@ static bool finite(float x,float y,float w,float h) {
     return std::isfinite(x)&&std::isfinite(y)&&std::isfinite(w)&&std::isfinite(h)&&w>=0&&h>=0;
 }
 extern "C" bool r9_cpu_canvas_init(void* ctx){
+    auto* native = static_cast<NativeCpuSurface*>(ctx);
     auto* c=canvas(ctx);
     c->resetMatrix();
-    c->clipRect(SkRect::MakeWH(width,height),SkClipOp::kIntersect,false);
+    c->clipRect(SkRect::MakeWH(native->width,native->height),SkClipOp::kIntersect,false);
     c->clear(SK_ColorTRANSPARENT);
     return true;
 }
@@ -75,12 +84,12 @@ extern "C" bool r9_cpu_canvas_finish(void* ctx) {
     auto* native = static_cast<NativeCpuSurface*>(ctx);
     SkPixmap pixmap;
     if (native->surface->getCanvas()->getSaveCount() != 1 ||
-        !native->surface->peekPixels(&pixmap) || pixmap.width()!=width || pixmap.height()!=height ||
-        pixmap.rowBytes()!=stride*sizeof(uint32_t) || pixmap.addr()!=native->pixels)
+        !native->surface->peekPixels(&pixmap) || pixmap.width()!=native->width || pixmap.height()!=native->height ||
+        pixmap.rowBytes()!=native->stride*sizeof(uint32_t) || pixmap.addr()!=native->pixels)
         return false;
-    for(int y=0;y<height;++y)
-        for(int x=width;x<stride;++x)
-            if(native->pixels[y*stride+x]!=sentinel)return false;
+    for (int y = 0; y < native->height; ++y)
+        for (size_t x = native->width; x < native->stride; ++x)
+            if (native->pixels[y * native->stride + x] != sentinel)return false;
     return true;
 }
 

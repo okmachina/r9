@@ -1532,12 +1532,15 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 18] = [
+const GUEST_PNG_NAMES: [&str; 25] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
     "skia-canvas",
     "skia-replay",
+    "compositor-frame",
+    "compositor-glyph-frame",
+    "compositor-multi-font-frame",
     "font-glyph-raster",
     "fontsrv-client",
     "fontsrv-zero-advance",
@@ -1550,24 +1553,90 @@ const GUEST_PNG_NAMES: [&str; 18] = [
     "css-wrapped-text-flow",
     "css-document-tree",
     "css-document-wrapped-tree",
+    "css-fetched-document",
+    "css-fetched-compositor",
+    "css-fetched-multi-document",
+    "css-fetched-multi-compositor",
     "css-layout-primitives",
 ];
 
 fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
-    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || !name.starts_with("css-"))
+    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && !matches!(*name, "compositor-glyph-frame" | "compositor-multi-font-frame")))
 }
 
-/// Read only the named guest captures emitted by stdgfx before exit.
+fn fetched_capture_name(name: &str) -> bool {
+    matches!(
+        name,
+        "css-fetched-document"
+            | "css-fetched-compositor"
+            | "css-fetched-multi-document"
+            | "css-fetched-multi-compositor"
+    )
+}
+
+fn fetched_capture_record(line: &str) -> bool {
+    line.starts_with("r9 guest-png css-fetched-document ")
+        || line.starts_with("r9 guest-png css-fetched-compositor ")
+        || line.starts_with("r9 guest-png css-fetched-multi-document ")
+        || line.starts_with("r9 guest-png css-fetched-multi-compositor ")
+}
+
+/// Read named captures from boot-time stdgfx or the bounded shell render.
 /// These are actual PNG bytes from the previously decoded and asserted
 /// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
-    let end =
-        lines.iter().position(|line| line == "stdgfx: exited").ok_or("missing stdgfx exit")?;
+    let (start, end) = if fetched_capture_name(name) {
+        let (command, success) = if name.starts_with("css-fetched-multi-") {
+            (
+                "% stdgfx fetched-multi",
+                "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+            )
+        } else {
+            (
+                "% stdgfx fetched",
+                "r9 fetched document: mounted tab HTML, native layout and replay ok",
+            )
+        };
+        let start = lines
+            .iter()
+            .position(|line| line == command)
+            .ok_or("missing fetched document command")?;
+        let end = lines
+            .iter()
+            .position(|line| line == success)
+            .ok_or("missing fetched document success")?;
+        (start, end)
+    } else {
+        (
+            0,
+            lines
+                .iter()
+                .position(|line| line == "stdgfx: exited")
+                .ok_or("missing stdgfx exit")?,
+        )
+    };
     let prefix = format!("r9 guest-png {name} ");
-    let mut records = lines[..end].iter().filter_map(|line| line.strip_prefix(&prefix));
+    let mut records = lines
+        .get(start..end)
+        .ok_or("misordered guest capture")?
+        .iter()
+        .filter_map(|line| line.strip_prefix(&prefix));
     let encoded = records.next().ok_or("missing guest PNG capture")?;
-    let max_hex = if name == "fontsrv-client" { 32768 } else { 8192 };
-    if records.next().is_some() || encoded.len() > max_hex || encoded.len() % 2 != 0 {
+    let max_hex = if name == "fontsrv-client" {
+        32768
+    } else {
+        8192
+    };
+    if records.next().is_some()
+        || encoded.len() > max_hex
+        || encoded.len() % 2 != 0
+        || (fetched_capture_name(name)
+            && lines
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .count()
+                != 1)
+    {
         return Err("ambiguous or oversized guest PNG capture".into());
     }
     let bytes = encoded
@@ -1743,6 +1812,25 @@ impl SmokeStep {
                 [b"stdhttp network\r".as_slice(), b"cat /env/status\r".as_slice()],
             );
         }
+        if self.std_smoke {
+            let at = shell_input
+                .iter()
+                .position(|&line| line == b"unmount /proc\r")
+                .expect("tab mount command");
+            shell_input.splice(
+                at..at,
+                [
+                    b"echo http://fixture.r9.test/render > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/render-multi > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched-multi\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                ],
+            );
+        }
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
@@ -1829,7 +1917,7 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == "unmount")
                 .expect("boot directory listing");
-            bind_output.insert(at, "stdhttp");
+            bind_output.splice(at..at, ["stdgfx", "stdhttp"]);
             let at = bind_output.iter().position(|&line| line == "fixture").expect("boot listing");
             bind_output.insert(at + 1, "fontsrv");
         }
@@ -1859,7 +1947,7 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == "unmount")
                 .expect("mounted boot directory listing");
-            serve_output.insert(at, "stdhttp");
+            serve_output.splice(at..at, ["stdgfx", "stdhttp"]);
             let at = serve_output
                 .iter()
                 .position(|&line| line == "fixture")
@@ -1871,9 +1959,54 @@ impl SmokeStep {
                 .expect("DNS mount output");
             serve_output.splice(at + 1..at + 1, ["% stdhttp network", "r9 actual LibHTTP client: mounted DNS, native /net TCP, GET/HEAD/chunked/404 and malformed responses ok", "% cat /env/status"]);
         }
+        if self.std_smoke {
+            let at = serve_output
+                .iter()
+                .position(|&line| line == "% unmount /proc")
+                .expect("tab unmount output");
+            let mut fetched = vec![
+                "% echo http://fixture.r9.test/render > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native render fixture",
+                "% stdgfx fetched",
+            ];
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok",
+                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+                    "r9 fetched document: mounted tab HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched document: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/render-multi > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native render fixture",
+                "% stdgfx fetched-multi",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok",
+                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+                    "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched multi-font document: unseeded rejected before open");
+            }
+            fetched.push("% cat /env/status");
+            serve_output.splice(at..at, fetched);
+        }
         let serve_ok = env_at.is_some_and(|p| {
-            lines.len() >= p + serve_output.len()
-                && lines[p..p + serve_output.len()] == serve_output
+            lines[p..]
+                .iter()
+                .filter(|line| !self.std_smoke || !fetched_capture_record(line))
+                .take(serve_output.len())
+                .map(String::as_str)
+                .eq(serve_output.iter().copied())
         });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
@@ -2152,11 +2285,54 @@ impl SmokeStep {
             Some("actual SkSL numeric guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
+                "r9 actual replay: bounded variable surface, clip and stride guards ok",
+                "r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok",
+            )
+        {
+            Some("bounded native replay surface guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
                 "r9 actual upstream LibCompositing replay + SkCanvas native full clip/translate/paint/PNG pixel readback ok",
                 "stdgfx: exited",
             )
         {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
+        } else if self.std_smoke
+            && (!before(
+                "r9 compositor atomic commit: rejected valid wire tape leaves both retained frames, directory and event sequence unchanged ok",
+                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+            ) || (self.entropy_smoke
+                && !before(
+                    "r9 compositor multi-font 9P: two scoped IDs, distinct sizes, missing and unused resources rejected, pixels equal ok",
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                ))
+                || (!self.entropy_smoke
+                    && !before(
+                        "r9 compositor font server: entropy gate rejected before font realization",
+                        "r9 compositor font 9P: unseeded resource rejected before font realization",
+                    ))
+                || !before(
+                    "r9 compositor event 9P: broadcast, flush, clunk, bounded gap and terminal EOF ok",
+                    if self.entropy_smoke {
+                        "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                    } else {
+                        "r9 compositor font 9P: unseeded resource rejected before font realization"
+                    },
+                )
+                || !before(
+                    if self.entropy_smoke {
+                        "r9 compositor font 9P: typed resource create, staged font bytes, foreign reference rejection and detached glyph pixels ok"
+                    } else {
+                        "r9 compositor font 9P: unseeded resource rejected before font realization"
+                    },
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                )
+                || !before(
+                    "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+                    "stdgfx: exited",
+                ))
+        {
+            Some("native trusted compositor frame guest smoke did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual HarfBuzz OpenType: memory font, GSUB ligature and native glyph advances ok",
@@ -2189,6 +2365,16 @@ impl SmokeStep {
             )
         {
             Some("native fontsrv actual font cascade guest proof did not complete".to_string())
+        } else if self.std_smoke
+            && (!before(
+                "r9 actual fontsrv JetStream lifecycle: negotiation, partial walks, open modes, directory boundaries, fid limit, clunk and reset ok",
+                "r9 actual fontsrv: failed attach and mount drop delegated transport, child reaped ok",
+            ) || !before(
+                "r9 actual fontsrv: failed attach and mount drop delegated transport, child reaped ok",
+                "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
+            ))
+        {
+            Some("native fontsrv lifecycle or failed-mount cleanup did not complete".to_string())
         } else if self.std_smoke
             && !before(
                 "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
@@ -3063,6 +3249,10 @@ impl SmokeStep {
         match failure {
             None => {
                 if self.std_smoke {
+                    if !self.entropy_smoke && lines.iter().any(|line| fetched_capture_record(line))
+                    {
+                        return Err("unseeded fetched document unexpectedly rendered".into());
+                    }
                     let captures = required_guest_png_names(self.entropy_smoke)
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
@@ -3837,8 +4027,20 @@ mod tests {
 
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
-        assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 18);
+        assert_eq!(required_guest_png_names(false).count(), 9);
+        assert_eq!(required_guest_png_names(true).count(), 25);
+        assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
+        assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-fetched-compositor"));
+        for name in ["css-fetched-multi-document", "css-fetched-multi-compositor"] {
+            assert!(!required_guest_png_names(false).any(|n| name == n));
+            assert!(required_guest_png_names(true).any(|n| name == n));
+        }
+        assert!(!required_guest_png_names(false).any(|name| name == "compositor-glyph-frame"));
+        assert!(required_guest_png_names(true).any(|name| name == "compositor-glyph-frame"));
+        assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-fetched-document"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-wrapped-tree"));
         assert!(required_guest_png_names(true).any(|name| name == "css-document-wrapped-tree"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-tree"));
@@ -3894,6 +4096,46 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fetched_png_requires_the_shell_command_and_success() {
+        for name in [
+            "css-fetched-document",
+            "css-fetched-compositor",
+            "css-fetched-multi-document",
+            "css-fetched-multi-compositor",
+        ] {
+            let (start, end, wrong) = if name.starts_with("css-fetched-multi-") {
+                (
+                    "% stdgfx fetched-multi",
+                    "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+                    "% stdgfx fetched",
+                )
+            } else {
+                (
+                    "% stdgfx fetched",
+                    "r9 fetched document: mounted tab HTML, native layout and replay ok",
+                    "% stdgfx fetched-multi",
+                )
+            };
+            let record = format!("r9 guest-png {name} 89504e470d0a1a0a0000000049454e44ae426082");
+            let capture = |lines: &[&str]| {
+                guest_png_capture(
+                    &lines
+                        .iter()
+                        .map(|line| (*line).to_string())
+                        .collect::<Vec<_>>(),
+                    name,
+                )
+            };
+            assert!(capture(&["stdgfx: exited", start, &record, end]).is_ok());
+            assert!(capture(&[&record, start, end]).is_err());
+            assert!(capture(&[start, end, &record]).is_err());
+            assert!(capture(&[start, &record]).is_err());
+            assert!(capture(&[start, &record, end, &record]).is_err());
+            assert!(capture(&[wrong, &record, end]).is_err());
+        }
     }
 
     #[test]

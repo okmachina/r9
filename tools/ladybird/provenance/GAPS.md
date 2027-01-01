@@ -1438,14 +1438,21 @@ protocol, bitmap packing and process lifetime. The initial trusted FiraCode
 fixture has no webfont admission or client-side font parsing.
 
 The opt-in native std guest builds a separate fontsrv executable and a
-client in the existing stdgfx fixture. The client mounts the intentionally
-exported installed-face service in its own composed name space, reads
+client in the existing stdgfx fixture. The client delegates exactly one
+native anonymous full-duplex channel to each child and mounts the
+read-only installed-face service in its own composed name space, without
+an ambient #s entry. The guest exercises JetStream frame negotiation,
+unknown-version recovery, fid limits/reset, partial walks, open modes
+and directory record boundaries over that actual channel, followed by
+failed-attach and failed-target cleanup with child reap. This trusted
+endpoint delegation does NOT establish #299 process authority. It reads
 actual classic descriptor/k8/k1 files and compares both sizes and five
 ranges to independent FontTools metrics, including visible zero-advance
 combining marks and fraction slash; a separate 40×22 client-read capture
 proves this ink survives export. The capture is of the genuine
 client-read subfont bitmap using the native PNG writer, with separate PNG
-decode/pixel comparison. There is no animation, browser page, style or
+decode/pixel comparison. The merged #340 exact-head report contained 16
+native PNGs across both entropy modes. There is no animation, browser page, style or
 layout claim. This is a bounded test service, not general installed-font
 discovery, full libc/GUI support or the modern private font admission and
 shaping extension. The latter depends on the reviewed #299 authority and

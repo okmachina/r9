@@ -7,39 +7,38 @@ use crate::fontsrv_native_face::Face;
 use crate::fontsrv_runner::serve_fd;
 use core::ffi::{CStr, c_char, c_int};
 use r9_native::{
-    Errstr, MREPL, ORDWR, OREAD, RFNAMEG, close, create, exec, exits, fork, fprint, mount, open,
-    remove, rfork, sleep, unmount, wait,
+    Errstr, MREPL, OWRITE, RFNAMEG, close, exec, exits, fork, fprint, mount, open, pipe, rfork,
+    unmount, wait, write,
 };
+use std::ffi::CString;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn r9_fontsrv_main(argc: c_int, argv: *const *const c_char) -> c_int {
-    if argc != 2 || argv.is_null() {
+    if argc != 3 || argv.is_null() {
         return 1;
     }
-    // SAFETY: C ABI supplies argc live C strings.
-    let path = unsafe { CStr::from_ptr(*argv.add(1)) };
-    // Explicit caller-selected export of the read-only installed face;
-    // no hardcoded service path in server and no webfont admission.
-    let Some(name) = path.to_bytes().strip_prefix(b"#s/") else { return 1 };
-    if name.is_empty()
-        || name.len() > 64
-        || !name.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_'))
-    {
+    // SAFETY: C ABI supplies argc live C strings. The supervisor delegates
+    // an inherited native transport descriptor, not a globally named #s
+    // endpoint or a resource authority supplied by a remote client.
+    let option = unsafe { CStr::from_ptr(*argv.add(1)) };
+    let number = unsafe { CStr::from_ptr(*argv.add(2)) };
+    if option != c"--fd" {
+        return 1;
+    }
+    let Some(fd) = number.to_str().ok().and_then(|n| n.parse::<i32>().ok()) else {
+        return 1;
+    };
+    if !(3..64).contains(&fd) {
         return 1;
     }
     crate::font_cascade_probe::run();
-    let Ok(bytes) = own_sfnt(FIRA, OUTPUT_CAP) else { return 1 };
+    let Ok(bytes) = own_sfnt(FIRA, OUTPUT_CAP) else {
+        return 1;
+    };
     let Some(face) = Face::installed(&bytes) else {
         fprint(2, format_args!("fontsrv: installed face metadata failed\n"));
         return 1;
     };
-    // r9 currently evaluates group permission bits (no user model).
-    // Explicitly export this trusted read-only fixture to its client.
-    let fd = create(path, ORDWR, 0o660);
-    if fd < 0 {
-        fprint(2, format_args!("fontsrv: create: {Errstr}\n"));
-        return 1;
-    }
     fprint(
         2,
         format_args!(
@@ -60,6 +59,98 @@ unsafe extern "C" fn r9_fontsrv_main(argc: c_int, argv: *const *const c_char) ->
     }
 }
 
+// The fixture now owns one native anonymous full-duplex channel per
+// spawned service. No readiness polling or #s registry entry survives
+// failure. This is trusted endpoint delegation, not #299 authorization.
+fn start_service() -> Option<(i32, i32)> {
+    let mut fds = [-1; 2];
+    if pipe(&mut fds) < 0 {
+        return None;
+    }
+    let [client, server] = fds;
+    let argument = CString::new(server.to_string()).ok();
+    let Some(argument) = argument else {
+        close(client);
+        close(server);
+        return None;
+    };
+    if !(3..64).contains(&server) || !(3..64).contains(&client) {
+        close(client);
+        close(server);
+        return None;
+    }
+    let pid = fork();
+    if pid < 0 {
+        close(client);
+        close(server);
+        return None;
+    }
+    if pid == 0 {
+        close(client);
+        exec(c"/bin/fontsrv", &[c"fontsrv", c"--fd", &argument]);
+        exits("fontsrv exec failed");
+    }
+    close(server);
+    Some((pid, client))
+}
+
+fn reap_service(pid: i32) -> bool {
+    wait()
+        .as_ref()
+        .is_some_and(|w| w.pid == pid && w.msg().is_empty())
+}
+
+// Only on an exceptional fixture failure (e.g. no response before the
+// deadline), stop our own unreaped child using the native process control
+// file. Never kill an arbitrary process or poll/remove another #s name.
+pub(crate) fn abort_service(pid: i32) {
+    if let Ok(path) = CString::new(format!("/proc/{pid}/ctl")) {
+        let ctl = open(&path, OWRITE);
+        if ctl >= 0 {
+            write(ctl, b"kill");
+            close(ctl);
+        }
+    }
+    let _ = wait();
+}
+
+fn verify_failed_mount_cleanup() -> bool {
+    let Some((pid, fd)) = start_service() else {
+        return false;
+    };
+    if fontsrv_client::verify_protocol(fd).is_none() {
+        close(fd);
+        abort_service(pid);
+        return false;
+    }
+    // Failed attach leaves the fd owned by the caller. A failed bind
+    // after a successful attach can consume it: test both native paths.
+    if mount(fd, -1, c"/env", MREPL, Some(c"foreign")) >= 0 {
+        unmount(None, c"/env");
+        abort_service(pid);
+        return false;
+    }
+    let missing = c"/no-such-fontsrv-mount";
+    if mount(fd, -1, missing, MREPL, None) >= 0 {
+        unmount(None, missing);
+        abort_service(pid);
+        return false;
+    }
+    // sysmount consumes the fd after successful attach, before resolving
+    // the target. No unrelated fd can have been allocated in this client.
+    let consumed = close(fd) < 0;
+    let reaped = reap_service(pid);
+    if consumed && reaped {
+        fprint(
+            2,
+            format_args!(
+                "r9 actual fontsrv: failed attach and mount drop delegated transport, child reaped ok\n"
+            ),
+        );
+    }
+    consumed && reaped
+}
+
 // This executes in stdgfx's process (separate from the server child).
 // The client verifies actual mounted file data and returns the resulting
 // 12pt glyph sheet to its native PNG writer. It does not hold SFNT bytes.
@@ -76,59 +167,47 @@ unsafe extern "C" fn r9_classic_font_client(pixels: *mut u32, count: usize) -> b
         fprint(2, format_args!("fontsrv client: rfork: {Errstr}\n"));
         return false;
     }
-    let service = c"#s/r9-font-fixture";
+    if !verify_failed_mount_cleanup() {
+        return false;
+    }
+    let Some((pid, fd)) = start_service() else {
+        return false;
+    };
     let target = c"/env";
-    // Current test owns this fresh name. Never overwrite another service.
-    let prior = open(service, OREAD);
-    if prior >= 0 {
-        close(prior);
-        return false;
-    }
-    let pid = fork();
-    if pid < 0 {
-        fprint(2, format_args!("fontsrv client: fork: {Errstr}\n"));
-        return false;
-    }
-    if pid == 0 {
-        exec(c"/bin/fontsrv", &[c"fontsrv", service]);
-        exits("fontsrv exec failed");
-    }
-    let mut fd = -1;
-    for _ in 0..100 {
-        fd = open(service, ORDWR);
-        if fd >= 0 {
-            break;
-        }
-        sleep(10);
-    }
-    if fd < 0 {
-        fprint(2, format_args!("fontsrv client: open: {Errstr}\n"));
+    // A real bounded RPC establishes readiness before handing the channel
+    // to the kernel mount client, whose version negotiation resets fids.
+    if fontsrv_client::verify_protocol(fd).is_none() {
+        close(fd);
+        abort_service(pid);
         return false;
     }
     if mount(fd, -1, target, MREPL, None) < 0 {
         fprint(2, format_args!("fontsrv client: mount: {Errstr}\n"));
         close(fd);
-        remove(service);
+        abort_service(pid);
         return false;
     }
     // mount consumed the fd on success. These are ordinary file reads.
     fprint(2, format_args!("fontsrv client: mounted\n"));
     let rendered = fontsrv_client::verify("/env");
-    fprint(2, format_args!("fontsrv client: verified {}\n", rendered.is_some()));
-    let unmounted = unmount(None, target) == 0;
-    let removed = remove(service) == 0;
-    // Reap the actual service; it should exit successfully on closed
-    // connection with its per-fid snapshots released.
-    let w = wait();
-    let exited = w.as_ref().is_some_and(|w| w.pid == pid && w.msg().is_empty());
     fprint(
         2,
-        format_args!("fontsrv client: unmount {unmounted}, remove {removed}, exit {exited}\n"),
+        format_args!("fontsrv client: verified {}\n", rendered.is_some()),
     );
-    let Some(rendered) = rendered else { return false };
-    if !unmounted
-        || !removed
-        || !exited
+    let unmounted = unmount(None, target) == 0;
+    if !unmounted {
+        abort_service(pid);
+        return false;
+    }
+    let exited = reap_service(pid);
+    fprint(
+        2,
+        format_args!("fontsrv client: unmount {unmounted}, exit {exited}\n"),
+    );
+    let Some(rendered) = rendered else {
+        return false;
+    };
+    if !exited
         || rendered.width != WIDTH
         || rendered.height != HEIGHT
         || rendered.coverage.len() != count

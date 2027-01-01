@@ -537,8 +537,9 @@ assert original_build.count('ladybird_build_support::generate_crate_ffi_header("
 
 # Genuine LibCompositing tape/data-only slice. Keep the actual builder,
 # command records, chunks and validation algorithms; omit the compositor
-# runtime, fonts, media, host IPC, WebGL, and generated C++ API until those
-# prerequisites are real. The root manifest explicitly disables build.rs:
+# runtime, media, host IPC, WebGL, and generated C++ API until those
+# prerequisites are real. Keep the original data-only FontDescription
+# codec and native realization, not the upstream descriptor transport. The root manifest explicitly disables build.rs:
 # its WebGL/FFI generators are not needed by the pure Rust data proof.
 compositing = source / "Libraries/LibCompositing/Rust"
 compositing_manifest = (compositing / "Cargo.toml").read_text()
@@ -564,7 +565,7 @@ comp_original = comp_root.read_text()
 assert comp_original.count("pub mod display_list;") == 1
 comp_root.write_text(comp_original.split("// The unit tests")[0] +
     '#![cfg_attr(target_os = "r9", feature(restricted_std))]\n'
-    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod force_dark;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
+    + "pub mod animation_timing;\npub mod css_pixels;\npub mod display_list;\npub mod easing;\npub mod fast_hash;\npub mod filter_bytes;\npub mod font_description;\npub mod force_dark;\npub mod host;\npub mod node_slot_id;\npub mod visual_animation;\npub mod visual_context;\n")
 # Use original upstream host/replay.rs and its real callback structs.
 # No transport implementation or generated service IPC is enabled.
 # The upstream scale helper is re-exported for the still-unused
@@ -711,7 +712,7 @@ replace(validator, "    validate_records(tape, TapeKind::Canvas2D, &mut pending,
 
 mixed = source / "r9-mixed"
 (mixed / "src").mkdir(parents=True, exist_ok=True)
-(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\nmod font_cascade_probe;\n")
+(mixed / "src/lib.rs").write_bytes((here / "textcodec-probe.rs").read_bytes() + b"\nmod replay_probe;\nmod font_unpack_probe;\nmod css_parse_probe;\nmod fontsrv_codec;\nmod fontsrv_native_face;\nmod fontsrv_classic_server;\nmod fontsrv_runner;\nmod fontsrv_client;\nmod fontsrv_service;\nmod font_cascade_probe;\nmod compositor_probe;\n")
 (mixed / "src/gfx-process-state.rs").write_bytes((here / "gfx-process-state.rs").read_bytes())
 (mixed / "src/replay_probe.rs").write_bytes((here / "replay-probe.rs").read_bytes())
 (mixed / "src/font_unpack_probe.rs").write_bytes((here / "font-unpack-probe.rs").read_bytes())
@@ -727,12 +728,12 @@ stage_layout(source, mixed / "src")
 # its complete tests remain independent.
 (mixed / "src/html_tree_probe.rs").write_bytes(
     (here / "html-tree-probe.rs").read_bytes()
-    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::{run_selector_fixture, run_cascade_fixture, run_inheritance_fixture};\n"
+    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::{run_selector_fixture, run_cascade_fixture, run_inheritance_fixture, run_fetched_document_fixture};\n"
 )
 (mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
 (mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())
 for file in ("fontsrv-codec", "fontsrv-native-face", "fontsrv-classic-server",
-             "fontsrv-runner", "fontsrv-client", "fontsrv-service", "font-cascade-probe"):
+             "fontsrv-runner", "fontsrv-client", "fontsrv-service", "font-cascade-probe", "compositor-probe"):
     (mixed / "src" / (file.replace("-", "_") + ".rs")).write_bytes((here / (file + ".rs")).read_bytes())
 jetstream = native.parent.parent / "vendor/jetstream/components"
 
@@ -756,6 +757,7 @@ libtextcodec_rust = {{ path = "../Libraries/LibTextCodec/Rust" }}
 libgc_rust = {{ path = "../Libraries/LibGC/Rust", default-features = false }}
 libgfx_rust = {{ path = "../Libraries/LibGfx/Rust" }}
 libcompositing_rust = {{ path = "../Libraries/LibCompositing/Rust" }}
+libipc_rust = {{ path = "../Libraries/LibIPC/Rust", default-features = false, features = ["r9-data-only"] }}
 png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
