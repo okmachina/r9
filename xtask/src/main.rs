@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 23] = [
+const GUEST_PNG_NAMES: [&str; 25] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1555,6 +1555,8 @@ const GUEST_PNG_NAMES: [&str; 23] = [
     "css-document-wrapped-tree",
     "css-fetched-document",
     "css-fetched-compositor",
+    "css-fetched-multi-document",
+    "css-fetched-multi-compositor",
     "css-layout-primitives",
 ];
 
@@ -1563,12 +1565,20 @@ fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> 
 }
 
 fn fetched_capture_name(name: &str) -> bool {
-    matches!(name, "css-fetched-document" | "css-fetched-compositor")
+    matches!(
+        name,
+        "css-fetched-document"
+            | "css-fetched-compositor"
+            | "css-fetched-multi-document"
+            | "css-fetched-multi-compositor"
+    )
 }
 
 fn fetched_capture_record(line: &str) -> bool {
     line.starts_with("r9 guest-png css-fetched-document ")
         || line.starts_with("r9 guest-png css-fetched-compositor ")
+        || line.starts_with("r9 guest-png css-fetched-multi-document ")
+        || line.starts_with("r9 guest-png css-fetched-multi-compositor ")
 }
 
 /// Read named captures from boot-time stdgfx or the bounded shell render.
@@ -1576,15 +1586,24 @@ fn fetched_capture_record(line: &str) -> bool {
 /// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     let (start, end) = if fetched_capture_name(name) {
+        let (command, success) = if name.starts_with("css-fetched-multi-") {
+            (
+                "% stdgfx fetched-multi",
+                "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+            )
+        } else {
+            (
+                "% stdgfx fetched",
+                "r9 fetched document: mounted tab HTML, native layout and replay ok",
+            )
+        };
         let start = lines
             .iter()
-            .position(|line| line == "% stdgfx fetched")
+            .position(|line| line == command)
             .ok_or("missing fetched document command")?;
         let end = lines
             .iter()
-            .position(|line| {
-                line == "r9 fetched document: mounted tab HTML, native layout and replay ok"
-            })
+            .position(|line| line == success)
             .ok_or("missing fetched document success")?;
         (start, end)
     } else {
@@ -1805,6 +1824,10 @@ impl SmokeStep {
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched\r".as_slice(),
                     b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/render-multi > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched-multi\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
                 ],
             );
         }
@@ -1956,6 +1979,23 @@ impl SmokeStep {
                 ]);
             } else {
                 fetched.push("r9 fetched document: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/render-multi > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native render fixture",
+                "% stdgfx fetched-multi",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok",
+                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+                    "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched multi-font document: unseeded rejected before open");
             }
             fetched.push("% cat /env/status");
             serve_output.splice(at..at, fetched);
@@ -3979,11 +4019,15 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 23);
+        assert_eq!(required_guest_png_names(true).count(), 25);
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
         assert!(required_guest_png_names(true).any(|name| name == "css-fetched-compositor"));
+        for name in ["css-fetched-multi-document", "css-fetched-multi-compositor"] {
+            assert!(!required_guest_png_names(false).any(|n| name == n));
+            assert!(required_guest_png_names(true).any(|n| name == n));
+        }
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-glyph-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-glyph-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
@@ -4047,9 +4091,25 @@ mod tests {
 
     #[test]
     fn fetched_png_requires_the_shell_command_and_success() {
-        let start = "% stdgfx fetched";
-        let end = "r9 fetched document: mounted tab HTML, native layout and replay ok";
-        for name in ["css-fetched-document", "css-fetched-compositor"] {
+        for name in [
+            "css-fetched-document",
+            "css-fetched-compositor",
+            "css-fetched-multi-document",
+            "css-fetched-multi-compositor",
+        ] {
+            let (start, end, wrong) = if name.starts_with("css-fetched-multi-") {
+                (
+                    "% stdgfx fetched-multi",
+                    "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+                    "% stdgfx fetched",
+                )
+            } else {
+                (
+                    "% stdgfx fetched",
+                    "r9 fetched document: mounted tab HTML, native layout and replay ok",
+                    "% stdgfx fetched-multi",
+                )
+            };
             let record = format!("r9 guest-png {name} 89504e470d0a1a0a0000000049454e44ae426082");
             let capture = |lines: &[&str]| {
                 guest_png_capture(
@@ -4065,6 +4125,7 @@ mod tests {
             assert!(capture(&[start, end, &record]).is_err());
             assert!(capture(&[start, &record]).is_err());
             assert!(capture(&[start, &record, end, &record]).is_err());
+            assert!(capture(&[wrong, &record, end]).is_err());
         }
     }
 

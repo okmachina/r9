@@ -1277,11 +1277,18 @@ pub(crate) enum DocumentScene {
     Plain,
     Wrapped,
     Fetched,
+    FetchedMulti,
 }
 
 impl DocumentScene {
     pub(crate) fn wrapped(self) -> bool {
         !matches!(self, Self::Plain)
+    }
+    pub(crate) fn multi(self) -> bool {
+        matches!(self, Self::FetchedMulti)
+    }
+    fn fetched(self) -> bool {
+        matches!(self, Self::Fetched | Self::FetchedMulti)
     }
 }
 
@@ -1305,16 +1312,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
         &[],
         ContextRef::default(),
     );
-    let font = boxes
-        .iter()
-        .find_map(|b| b.text.first().map(|f| &f.glyph_run.as_ref().unwrap().font))
-        .unwrap();
-    let font_id = if matches!(scene, DocumentScene::Fetched) {
-        // Stable, scoped on the writer side of this trusted transaction.
-        FontResourceId(17777)
-    } else {
-        FontResourceId(font.id().0)
-    };
+    let mut fonts: Vec<(FontResourceId, &FontHandle)> = Vec::new();
     for b in boxes {
         builder.append(
             &fill(b.rect, color(b.background)),
@@ -1323,7 +1321,19 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
         );
         for fragment in &b.text {
             let run = fragment.glyph_run.as_ref().unwrap();
-            assert_eq!(run.font.id(), font.id());
+            let font_id =
+                if let Some((id, _)) = fonts.iter().find(|(_, font)| font.id() == run.font.id()) {
+                    *id
+                } else {
+                    assert!(fonts.len() < 2, "bounded document font profile");
+                    let id = if scene.fetched() {
+                        FontResourceId(17777 + fonts.len() as u64)
+                    } else {
+                        FontResourceId(run.font.id().0)
+                    };
+                    fonts.push((id, &run.font));
+                    id
+                };
             let (x, y) = fragment.offset();
             let (w, h) = fragment.size();
             let absolute = CssPixelRect::new(b.content.x + x, b.content.y + y, w, h);
@@ -1373,16 +1383,18 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
     assert!(unsafe {
-        render_tape_bound(
+        render_tape_resources(
             &tape,
             pixels.as_mut_ptr(),
             pixels.len(),
-            Some((font_id, font)),
+            &fonts,
             SurfaceSize::FIXTURE,
         )
     });
     let mut coverage = [0usize; 3];
-    let middle_end = if wrapped { 38 } else { 30 };
+    assert_eq!(fonts.len(), if scene.multi() { 2 } else { 1 });
+    let middle_end = if wrapped && !scene.multi() { 38 } else { 30 };
+    let root_end = if scene.multi() { 52 } else { 60 };
     let leaf_end = middle_end - 2;
     let (root, middle, sibling) = match scene {
         DocumentScene::Plain | DocumentScene::Wrapped => (
@@ -1390,7 +1402,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             [116, 149, 179, 255],
             [36, 56, 74, 255],
         ),
-        DocumentScene::Fetched => (
+        DocumentScene::Fetched | DocumentScene::FetchedMulti => (
             [244, 228, 200, 255],
             [137, 181, 160, 255],
             [60, 83, 96, 255],
@@ -1401,22 +1413,28 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             let base = match (x, y) {
                 (4..=63, 4..) if y < leaf_end => [255; 4],
                 (2..=65, 2..) if y < middle_end => middle,
-                (2..=81, ..=57) if y >= middle_end => sibling,
-                (..=83, ..=59) => root,
+                (2..=81, _) if y >= middle_end && y < root_end - 2 => sibling,
+                (..=83, _) if y < root_end => root,
                 _ => [255; 4],
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
             if actual != base {
-                let (i, foreground) = match (wrapped, x, y) {
-                    (true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
-                    (true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
-                    (true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
-                    (false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
-                    (false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
-                    (true, _, _) => {
+                let (i, foreground) = match (scene.multi(), wrapped, x, y) {
+                    (true, true, 4..=45, 4..=15) => (0, [18, 52, 86, 255]),
+                    (true, true, 4..=45, 16..=27) => (1, [18, 52, 86, 255]),
+                    (true, true, 4..=53, 32..=47) => (2, [170, 187, 204, 255]),
+                    (true, _, _, _) => {
+                        panic!("unexpected multi-font glyph pixel {x},{y} {actual:?}")
+                    }
+                    (false, true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
+                    (false, true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
+                    (false, true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
+                    (false, false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
+                    (false, false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
+                    (false, true, _, _) => {
                         panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
                     }
-                    (false, _, _) => {
+                    (false, false, _, _) => {
                         panic!("unexpected document glyph pixel {x},{y} {actual:?}");
                     }
                 };
@@ -1435,13 +1453,17 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     assert!(
         coverage[..if wrapped { 3 } else { 2 }]
             .iter()
-            .all(|&n| n > 80)
+            .all(|&n| n > if scene.multi() { 45 } else { 80 })
     );
+    if scene.multi() {
+        assert!(coverage[0] < coverage[2] && coverage[1] < coverage[2]);
+    }
     emit_guest_png(
         match scene {
             DocumentScene::Plain => "css-document-tree",
             DocumentScene::Wrapped => "css-document-wrapped-tree",
             DocumentScene::Fetched => "css-fetched-document",
+            DocumentScene::FetchedMulti => "css-fetched-multi-document",
         },
         &pixels,
         |x, y| pixels[y * 131 + x].to_le_bytes(),
@@ -1455,7 +1477,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
             );
         }
-        DocumentScene::Fetched => {
+        DocumentScene::Fetched | DocumentScene::FetchedMulti => {
             // Retain the actual computed layout tape and its font. The
             // separate service receives these bytes, not a client screenshot.
             let packed: Vec<u32> = pixels
@@ -1464,8 +1486,13 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 .iter()
                 .flat_map(|row| row[..127].iter().copied())
                 .collect();
-            crate::compositor_probe::render_fetched_compositor(&tape, font_id, font, &packed)
-                .expect("actual fetched document through native compositor");
+            crate::compositor_probe::render_fetched_compositor(
+                &tape,
+                &fonts,
+                &packed,
+                scene.multi(),
+            )
+            .expect("actual fetched document through native compositor");
         }
     }
 }

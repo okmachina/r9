@@ -4335,6 +4335,7 @@ pub(crate) struct NativeDocumentElement {
 fn verify_native_document_styles(
     document: &[NativeDocumentElement],
     inputs: &FfiFontGroupBuildInputs,
+    alternate: Option<&FfiFontGroupBuildInputs>,
     scene: crate::replay_probe::DocumentScene,
 ) {
     use crate::layout::inherited_values::{ParentValue, resolve_computed_value};
@@ -4342,6 +4343,7 @@ fn verify_native_document_styles(
         css_enums::keyword, css_pixels::CssPixels, property_metadata::property_id as p,
     };
     let mut styles: Vec<StyleGroups> = Vec::new();
+    let mut expected_lists = Vec::new();
     for entry in document {
         let parent = entry.parent.map(|index| &styles[index]);
         let mut computed = Vec::new();
@@ -4373,11 +4375,29 @@ fn verify_native_document_styles(
             panic!("restricted absolute line height");
         };
         assert_eq!(*unit, super::style_compute::px_length_unit());
+        let size = computed
+            .iter()
+            .find(|(id, _)| *id == p::FONT_SIZE)
+            .map(|(_, value)| value.clone())
+            .or_else(|| parent.map(|style| style.value(p::FONT_SIZE).clone()))
+            .expect("document font size");
+        let StyleValueData::Length { value: size, unit } = size.data() else {
+            panic!("restricted absolute font size");
+        };
+        assert_eq!(*unit, super::style_compute::px_length_unit());
+        let chosen = if *size == inputs.font_size {
+            inputs
+        } else {
+            alternate
+                .filter(|other| other.font_size == *size)
+                .expect("admitted second native font size")
+        };
+        expected_lists.push(chosen.font_cascade_list);
         let local_inputs = FfiFontGroupBuildInputs {
             line_height_used_raw: CssPixels::nearest_value_for(*value).raw_value(),
-            ..*inputs
+            ..*chosen
         };
-        // SAFETY: the caller owns the font/list for this entire subtree.
+        // SAFETY: the caller owns the font/lists for this entire subtree.
         let style = unsafe { assemble_native_style(&computed, Some(&local_inputs), parent, false) };
         styles.push(style);
     }
@@ -4416,13 +4436,25 @@ fn verify_native_document_styles(
                 .is_block_outside()
     }));
     let font_group = StyleGroupIndex::new(group_index::FONT);
-    assert!(styles.iter().all(|style| {
+    if let Some(alternate) = alternate {
+        assert_ne!(inputs.font_cascade_list, alternate.font_cascade_list);
+        assert_eq!(
+            expected_lists,
+            [
+                inputs.font_cascade_list,
+                alternate.font_cascade_list,
+                alternate.font_cascade_list,
+                inputs.font_cascade_list
+            ]
+        );
+    }
+    assert!(styles.iter().zip(&expected_lists).all(|(style, expected)| {
         style
             .group(font_group)
             .values::<FontValues>()
             .frozen_font_list
             .as_raw()
-            == inputs.font_cascade_list
+            == *expected
     }));
     // Parent values remain intact after assembling descendants. A retained
     // child owns its inherited values even after dropping all other styles.
@@ -4435,7 +4467,7 @@ fn verify_native_document_styles(
             .values::<FontValues>()
             .frozen_font_list
             .as_raw(),
-        inputs.font_cascade_list
+        expected_lists[2]
     );
     println!(
         "r9 actual document style tree: preorder, inherited winners, reset and retained font ok"
@@ -4580,8 +4612,16 @@ fn verify_native_document_flow(
         px(127.0),
         &mut boxes,
     );
-    assert_eq!(height, px(60.0));
-    let expected = if wrapped {
+    let multi = scene.multi();
+    assert_eq!(height, px(if multi { 52.0 } else { 60.0 }));
+    let expected = if multi {
+        [
+            libgfx_rust::IntRect::new(0, 0, 84, 52),
+            libgfx_rust::IntRect::new(2, 2, 64, 28),
+            libgfx_rust::IntRect::new(4, 4, 60, 24),
+            libgfx_rust::IntRect::new(2, 30, 80, 20),
+        ]
+    } else if wrapped {
         [
             libgfx_rust::IntRect::new(0, 0, 84, 60),
             libgfx_rust::IntRect::new(2, 2, 64, 36),
@@ -4612,7 +4652,18 @@ fn verify_native_document_flow(
                 .collect::<Vec<_>>(),
             [(0, 5, 6), (6, 11, 11)]
         );
-        assert_eq!(boxes[2].text[1].offset(), (px(0.0), px(16.0)));
+        assert_eq!(
+            boxes[2].text[1].offset(),
+            (px(0.0), px(if multi { 12.0 } else { 16.0 }))
+        );
+        if multi {
+            let font = |i: usize| &boxes[i].text[0].glyph_run.as_ref().unwrap().font;
+            assert_eq!(
+                (font(2).facts().pixel_size, font(3).facts().pixel_size),
+                (12.0, 16.0)
+            );
+            assert_ne!(font(2).id(), font(3).id());
+        }
     }
     crate::replay_probe::paint_document_flow(&boxes, scene);
     drop(boxes);
@@ -4701,7 +4752,7 @@ fn native_fixture_font_inputs(
     }
 }
 
-pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement]) {
+pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement], multi: bool) {
     use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
     use libgfx_rust::font_data::FontData;
     use libweb_css_parser::css::{
@@ -4727,10 +4778,50 @@ pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement]) {
     builder.set_last_resort_font(font.clone());
     let frozen = FrozenFontListRef::new(builder.build());
     let inputs = native_fixture_font_inputs(entries, &font, &frozen);
+    let alternate = multi.then(|| {
+        // The parsed middle element overrides only size and line height.
+        // Its leaf inherits those values; the sibling keeps the root font.
+        let mut entries = entries.clone();
+        for property in [p::FONT_SIZE, p::LINE_HEIGHT] {
+            let (_, value) = document[1]
+                .winners
+                .iter()
+                .find(|(id, _)| *id == property)
+                .unwrap();
+            entries
+                .iter_mut()
+                .find(|(id, _)| *id == property)
+                .unwrap()
+                .1 = value.clone();
+        }
+        let StyleValueData::Length { value, unit } = entries
+            .iter()
+            .find(|(id, _)| *id == p::FONT_SIZE)
+            .unwrap()
+            .1
+            .data()
+        else {
+            panic!("expected second computed font size");
+        };
+        assert_eq!(*unit, px_length_unit());
+        assert_eq!(*value, 12.0);
+        let font = face.font_for(&FfiFontRequest::at_size((*value * 0.75) as f32));
+        let mut builder = FontCascadeListBuilder::default();
+        builder.add(font.clone(), &[]);
+        builder.set_last_resort_font(font.clone());
+        let frozen = FrozenFontListRef::new(builder.build());
+        let inputs = native_fixture_font_inputs(&entries, &font, &frozen);
+        (font, frozen, inputs)
+    });
     verify_native_document_styles(
         document,
         &inputs,
-        crate::replay_probe::DocumentScene::Fetched,
+        alternate.as_ref().map(|(_, _, inputs)| inputs),
+        if multi {
+            crate::replay_probe::DocumentScene::FetchedMulti
+        } else {
+            crate::replay_probe::DocumentScene::Fetched
+        },
     );
 }
 
@@ -4847,11 +4938,13 @@ pub(crate) fn verify_native_font_group(
                 verify_native_document_styles(
                     &flow.document,
                     &inputs,
+                    None,
                     crate::replay_probe::DocumentScene::Plain,
                 );
                 verify_native_document_styles(
                     &flow.wrapped_document,
                     &inputs,
+                    None,
                     crate::replay_probe::DocumentScene::Wrapped,
                 );
                 full_style

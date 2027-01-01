@@ -2609,12 +2609,16 @@ extern "C" fn r9_compositor_probe() -> bool {
 // compositor's local font allocator; the tape already refers to font_id.
 pub(crate) fn render_fetched_compositor(
     tape: &RecordedDisplayList,
-    font_id: FontResourceId,
-    font: &FontHandle,
+    fonts: &[(FontResourceId, &FontHandle)],
     reference: &[u32],
+    multi: bool,
 ) -> Option<()> {
     let before = read_file("/proc/tabs/1/html")?;
-    if before.is_empty() || before.len() > 4096 || reference.len() != 127 * 61 {
+    if before.is_empty()
+        || before.len() > 4096
+        || reference.len() != 127 * 61
+        || fonts.len() != if multi { 2 } else { 1 }
+    {
         return None;
     }
     let png = with_compositor_mount(false, || {
@@ -2661,20 +2665,6 @@ pub(crate) fn render_fetched_compositor(
             "document with missing resources rejected",
         )?;
         let typeface_id = 27777;
-        let mut description = FontDescription::of(font);
-        description.id = font_id;
-        description.typeface_id = typeface_id;
-        let mut encoder = Encoder::new();
-        encoder.encode(&description).ok()?;
-        let (bytes, attachments) = encoder.finish();
-        check(attachments.is_empty(), "no font descriptor attachments")?;
-        let descriptor = Fd::create(
-            &format!("{base}/resources/font-{}", font_id.0),
-            r9_native::OWRITE,
-            0o200,
-        )?;
-        write_all(&descriptor, &bytes)?;
-        drop(descriptor);
         let face = Fd::create(
             &format!("{base}/resources/typeface-{typeface_id}"),
             r9_native::OWRITE,
@@ -2682,6 +2672,28 @@ pub(crate) fn render_fetched_compositor(
         )?;
         write_all(&face, crate::font_unpack_probe::FIRA)?;
         drop(face);
+        for (index, &(font_id, font)) in fonts.iter().enumerate() {
+            let mut description = FontDescription::of(font);
+            description.id = font_id;
+            description.typeface_id = typeface_id;
+            let mut encoder = Encoder::new();
+            encoder.encode(&description).ok()?;
+            let (bytes, attachments) = encoder.finish();
+            check(attachments.is_empty(), "no font descriptor attachments")?;
+            let descriptor = Fd::create(
+                &format!("{base}/resources/font-{}", font_id.0),
+                r9_native::OWRITE,
+                0o200,
+            )?;
+            write_all(&descriptor, &bytes)?;
+            drop(descriptor);
+            if multi && index == 0 {
+                check(
+                    !ctl(&format!("commit {generation}\n")),
+                    "document missing second font rejected",
+                )?;
+            }
+        }
         check(
             ctl(&format!("commit {generation}\n")),
             "commit actual document tape",
@@ -2731,9 +2743,20 @@ pub(crate) fn render_fetched_compositor(
     for byte in png {
         write!(&mut hex, "{byte:02x}").unwrap();
     }
-    println!("r9 guest-png css-fetched-compositor {hex}");
-    println!(
-        "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok"
-    );
+    let name = if multi {
+        "css-fetched-multi-compositor"
+    } else {
+        "css-fetched-compositor"
+    };
+    println!("r9 guest-png {name} {hex}");
+    if multi {
+        println!(
+            "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok"
+        );
+    } else {
+        println!(
+            "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok"
+        );
+    }
     Some(())
 }

@@ -472,3 +472,13 @@ creates the larger descriptor first, checks the missing smaller descriptor,
 refuses a third one, rejects a tape with an unused descriptor, and renders
 actual shaped glyphs at 12pt/18pt through the same native Skia/HarfBuzz
 adapter. No general typeface discovery or arbitrary web font admission.
+
+The second trusted HTTP fixture changes the parsed middle element's
+font-size and line-height to 12px. The leaf inherits that actual retained
+font list, and its sibling retains the root's 16px font. The layout
+reflows from 60px to 52px high; both retained glyph resources become
+stage-scoped descriptors sharing the same pinned typeface. A commit
+after just one descriptor is rejected even with the face present. The
+separate server's actual frame and decoded PNG must equal the local
+native replay, with distinct-size fragment and pixel region assertions.
+Neither fetched fixture admits arbitrary CSS or arbitrary font files.

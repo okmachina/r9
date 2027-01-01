@@ -500,9 +500,9 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
 }
 
 // This is only the trusted CI route. It is not an untrusted WebContent API.
-pub(crate) fn run_fetched_document_fixture(html: &str) {
+pub(crate) fn run_fetched_document_fixture(html: &str, multi: bool) {
     let document = parse_document(html);
-    crate::css::computed_values::verify_fetched_document(&document);
+    crate::css::computed_values::verify_fetched_document(&document, multi);
 }
 
 pub(crate) fn run_cascade_fixture() {

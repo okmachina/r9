@@ -26,7 +26,7 @@ extern "C" bool r9_actual_font_unpack();
 extern "C" int r9_css_parse_probe();
 extern "C" int r9_selector_match_probe();
 extern "C" int r9_cascade_match_probe();
-extern "C" int r9_fetched_document_probe();
+extern "C" int r9_fetched_document_probe(bool);
 extern "C" bool r9_classic_font_client(u32*, size_t);
 extern "C" bool r9_fontsrv_png_check(u8 const*, size_t, u32 const*, size_t);
 extern "C" bool r9_actual_font_raster(u32*, size_t);
@@ -205,12 +205,18 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
     if (argc == 3 && strcmp(argv[1], "compositor-fixture") == 0)
         return r9_compositor_child(argv[2]);
-    if (argc == 2 && strcmp(argv[1], "fetched") == 0) {
-        auto result = r9_fetched_document_probe();
+    if (argc == 2 && (strcmp(argv[1], "fetched") == 0 || strcmp(argv[1], "fetched-multi") == 0)) {
+        bool multi = strcmp(argv[1], "fetched-multi") == 0;
+        auto result = r9_fetched_document_probe(multi);
         expect(result == 0 || result == 1, "native fetched document fixture");
-        puts(result == 1
-            ? "r9 fetched document: mounted tab HTML, native layout and replay ok"
-            : "r9 fetched document: unseeded rejected before open");
+        if (multi)
+            puts(result == 1
+                ? "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok"
+                : "r9 fetched multi-font document: unseeded rejected before open");
+        else
+            puts(result == 1
+                ? "r9 fetched document: mounted tab HTML, native layout and replay ok"
+                : "r9 fetched document: unseeded rejected before open");
         return 0;
     }
     check_path();

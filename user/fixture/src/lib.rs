@@ -83,14 +83,15 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         {
             b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n".to_vec()
         }
-        "/render" => ok(
+        "/render" | "/render-multi" => ok(
             "",
-            concat!(
+            &concat!(
                 "<!doctype html><title>Native render fixture</title><style>",
                 "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:16px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2}",
                 "#scene {background-color:#f4e4c8; padding:2px} #middle {width:60px; display:block; background-color:#89b5a0; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#3c5360; padding:2px}",
+                "{extra}",
                 r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
-            ),
+            ).replace("{extra}", if path == "/render-multi" { "#middle {font-size:12px; line-height:12px}" } else { "" }),
         ),
         "/http-fixed" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
         "/http-ambiguous" => {
@@ -720,6 +721,12 @@ mod tests {
         assert!(head.contains("Content-Type: text/html"));
         assert!(body.contains("background-color:#f4e4c8"));
         assert!(body.contains(r#"id="leaf">world hello</p>"#));
+        let multi = get("/render-multi", None);
+        assert!(multi.contains("#middle {font-size:12px; line-height:12px}"));
+        assert_eq!(
+            multi.replace("#middle {font-size:12px; line-height:12px}", ""),
+            response
+        );
     }
 
     #[test]
