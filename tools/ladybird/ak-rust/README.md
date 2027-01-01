@@ -1020,3 +1020,15 @@ Flex scalar inputs remain actual parsed retained values through table constructi
 and the upstream numeric readers perform the conversion. The tests require
 default/parent sharing and preserve the existing layout-equation assertions.
 No new visual output or full formatting context is claimed.
+
+The original specialized box and border builders consume canonical GroupValues
+through their pinned read masks. Box tests distinguish the transformed display
+from its separate before-transformation input, retain the real column-width
+value, and exercise content-visibility containment. Border tests retain the
+computed width even when none/hidden line styles suppress the used width,
+resolve currentcolor and explicit color, retain a parsed radius, and check
+parent sharing/final release. Explicit parsed superellipse values are already
+canonical computed inputs; raw initial corner-shape keywords are not. Missing
+other descriptor inputs use the original
+initial-value handles. This is native computed-value lowering, not page layout
+or newly rendered visual output.

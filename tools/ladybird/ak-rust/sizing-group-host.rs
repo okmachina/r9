@@ -522,6 +522,46 @@ pub(crate) fn verify_box_publication(
     let source = RetainedStyleValueData::from_arc(witness.clone());
     let owned = unsafe { HeldGroup::adopt(group, rust_build_box_group(group, make(&source), defaults)) };
     assert_ne!(owned.as_ptr(), initial.as_ptr());
+    // The original table builder reads the actual computed display and the
+    // rest of its canonical longhands, including cross-group content-visibility.
+    let entries: Vec<_> = [
+        property_id::DISPLAY, property_id::GRID_AUTO_FLOW, property_id::COLUMN_COUNT,
+        property_id::Z_INDEX, property_id::VERTICAL_ALIGN, property_id::CONTAIN_INTRINSIC_WIDTH,
+        property_id::CONTAIN_INTRINSIC_HEIGHT, property_id::CONTENT_VISIBILITY, property_id::ASPECT_RATIO,
+        property_id::CONTAIN, property_id::CONTAINER_TYPE, property_id::CONTAINER_NAME,
+        property_id::FIELD_SIZING, property_id::BASELINE_SOURCE, property_id::TEXT_BOX_TRIM,
+        property_id::RESIZE, property_id::TEXT_OVERFLOW, property_id::COLUMN_WIDTH,
+        property_id::CONTINUE, property_id::MAX_LINES,
+    ].into_iter().map(|id| (id, match id {
+        property_id::DISPLAY => RetainedStyleValueData::from_owned(StyleValueData::Display { raw: display.encoded() }),
+        property_id::COLUMN_WIDTH => source.clone(),
+        _ => super::style_compute::initial_value_handle(id).clone(),
+    })).collect();
+    let build = |values: &crate::css::table_group_builder::LonghandSource<'_>, _: &ColorResolutionInput, _: u8, shares|
+        build_box_group(values, display.encoded(), shares);
+    let table = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults, build);
+    assert!(borrow(&owned).equals(borrow(&table)), "original box table must match the typed payload");
+    let table_shared = native_retained_group(group, &entries, &libweb_css_parser::css::color_resolution::EMPTY_INPUT,
+        GroupShares { parent: Some(borrow(&table)), ..defaults }, build);
+    assert_eq!(table.as_ptr(), table_shared.as_ptr());
+    drop(table_shared);
+    // Pre-transformation display is an independent input, not inferred from
+    // the canonical final display. Hidden visibility turns on containment.
+    let mut hidden = entries.clone();
+    hidden.iter_mut().find(|entry| entry.0 == property_id::CONTENT_VISIBILITY).unwrap().1 =
+        RetainedStyleValueData::shared_keyword(libweb_css_parser::css::css_enums::keyword::HIDDEN).clone();
+    let different = native_retained_group(group, &hidden, &libweb_css_parser::css::color_resolution::EMPTY_INPUT, defaults,
+        |values, _, _, shares| build_box_group(values, FfiDisplay::inline().encoded(), shares));
+    let payload = borrow(&different).values::<BoxValues>();
+    assert_eq!(payload.display, display);
+    assert_eq!(payload.display_before_box_type_transformation, FfiDisplay::inline());
+    assert!(payload.size_containment && payload.layout_containment && payload.style_containment && payload.paint_containment);
+    drop(different);
+    drop(hidden);
+    drop(entries);
+    drop(owned);
+    let owned = table;
+    println!("r9 actual box table builder: canonical display, column and containment ok");
     let borrowed = borrow(&owned);
     assert_eq!(borrowed.group_values().len(), BOX_VALUE_COUNT);
     assert!(borrowed.group_values().iter().all(|value| value.optional_data().is_none()));
@@ -4140,6 +4180,55 @@ fn native_retained_group_with_facts<'a>(
         // SAFETY: the genuine builder returns one live owned group reference.
         Some(unsafe { HeldGroup::adopt(group, pointer) })
     })
+}
+
+pub(crate) fn verify_native_border_descriptor(mut entries: Vec<(u16, RetainedStyleValueData)>) {
+    use libweb_css_parser::css::{color_resolution::EMPTY_INPUT, css_enums::line_style, css_pixels::CssPixels, property_metadata::property_id as p};
+    let group = group_index::BORDER;
+    let defaults = DefaultGroups::default();
+    let shares = GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+    for field in group_field_descriptors(group) {
+        if !entries.iter().any(|(id, _)| *id == field.property_id) {
+            let initial = super::style_compute::initial_value_handle(field.property_id);
+            assert!(initial.optional_data().is_some());
+            entries.push((field.property_id, initial.clone()));
+        }
+    }
+    let radius = entries.iter_mut().find(|(id, _)| *id == p::BORDER_TOP_LEFT_RADIUS).unwrap();
+    let witness = StyleValueArc::new(radius.1.data().clone());
+    radius.1 = RetainedStyleValueData::from_arc(witness.clone());
+    let owned = native_retained_group(group, &entries, &EMPTY_INPUT, shares, build_border_group);
+    let borrow = |owned: &HeldGroup| {
+        // SAFETY: owned retains the registered border payload.
+        unsafe { GroupPayloadRef::new(group, owned.as_ptr()).unwrap() }
+    };
+    let view = borrow(&owned);
+    let payload = view.values::<BorderValues>();
+    assert_eq!(payload.border_left.line_style, line_style::DASHED);
+    assert_eq!(payload.border_left.width, CssPixels::from_integer(7));
+    assert_eq!(payload.border_left.color.resolve(0xff000000), 0xff123456);
+    assert_eq!(payload.border_top.line_style, line_style::SOLID);
+    assert_eq!(payload.border_top.width, CssPixels::from_integer(3));
+    assert_eq!(payload.border_top.color.resolve(0xff112233), 0xff112233);
+    assert_eq!(payload.border_right.line_style, line_style::NONE);
+    assert_eq!(payload.border_bottom.line_style, line_style::HIDDEN);
+    assert_eq!(payload.border_right.width, CssPixels::default());
+    assert_eq!(payload.border_bottom.width, CssPixels::default());
+    assert_eq!(payload.border_right_computed_width, CssPixels::from_integer(9));
+    assert_eq!(payload.border_bottom_computed_width, CssPixels::from_integer(11));
+    assert!(payload.has_noninitial_border_radii);
+    assert_eq!(payload.corner_top_left_shape, 2.0);
+    assert_eq!(payload.corner_bottom_right_shape, 1.0);
+    assert!(payload.border_top_left_radius.data() == Some(&witness));
+    let shared = native_retained_group(group, &entries, &EMPTY_INPUT,
+        GroupShares { parent: Some(view), ..shares }, build_border_group);
+    assert_eq!(shared.as_ptr(), owned.as_ptr());
+    drop(owned);
+    drop(entries);
+    assert!(!StyleValueArc::is_unique(&witness));
+    drop(shared);
+    assert!(StyleValueArc::is_unique(&witness));
+    println!("r9 actual border table builder: computed and used widths, radii and sharing ok");
 }
 
 pub(crate) fn verify_native_background_descriptor(values: [(u16, RetainedStyleValueData); 10]) {

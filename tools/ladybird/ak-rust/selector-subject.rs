@@ -979,6 +979,12 @@ pub(crate) fn run_cascade_fixture() {
             RetainedStyleValueData::from_arc(winner(id, &[(css, Author, 0)], property_id_from_name(name).unwrap()).unwrap())
         }));
         println!("r9 actual retained visual groups: border layout/paint equality and background ownership ok");
+        let border = "#main {border-left-color:#123456; border-left-style:dashed; border-left-width:7px; border-top-color:currentColor; border-top-style:solid; border-top-width:3px; border-right-color:#abcdef; border-right-style:none; border-right-width:9px; border-bottom-color:#fedcba; border-bottom-style:hidden; border-bottom-width:11px; border-top-left-radius:5px 6px; corner-top-left-shape:superellipse(2); corner-top-right-shape:superellipse(1); corner-bottom-left-shape:superellipse(1); corner-bottom-right-shape:superellipse(1)}";
+        let names: [&[u8]; 17] = [b"border-left-color", b"border-left-style", b"border-left-width", b"border-top-color", b"border-top-style", b"border-top-width", b"border-right-color", b"border-right-style", b"border-right-width", b"border-bottom-color", b"border-bottom-style", b"border-bottom-width", b"border-top-left-radius", b"corner-top-left-shape", b"corner-top-right-shape", b"corner-bottom-left-shape", b"corner-bottom-right-shape"];
+        crate::css::computed_values::verify_native_border_descriptor(names.into_iter().map(|name| {
+            let id = property_id_from_name(name).unwrap();
+            (id, RetainedStyleValueData::from_arc(winner("main", &[(border, Author, 0)], id).unwrap()))
+        }).collect());
         let background = "#main {background-color:#345678; background-image:none,none,none; background-attachment:scroll,fixed; background-blend-mode:normal,multiply; background-clip:content-box,padding-box; background-origin:padding-box; background-position-x:10px; background-position-y:20px; background-repeat:no-repeat; background-size:12px 24px}";
         let names: [&[u8]; 10] = [b"background-color", b"background-image", b"background-attachment", b"background-blend-mode", b"background-clip", b"background-origin", b"background-position-x", b"background-position-y", b"background-repeat", b"background-size"];
         crate::css::computed_values::verify_native_background_descriptor(names.map(|name| {
