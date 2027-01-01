@@ -1043,7 +1043,7 @@ pub(crate) fn run_cascade_fixture() {
         // from the previous fixture or its sibling.
         let document_parser = parse(&[concat!(
             "<!doctype html><style>",
-            "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #middle {width:60px; display:block} #leaf {width:inherit; color:inherit; display:block} #outside {width:initial; color:#aabbcc; display:block}",
+            "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #scene {background-color:#dce6ef; padding:2px} #middle {width:60px; display:block; background-color:#7495b3; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#24384a; padding:2px}",
             r#"</style><section id="scene"><article id="middle"><p id="leaf">inner</p></article><p id="outside">outer</p></section>"#,
         )]);
         let document_dom = &document_parser.dom;
@@ -1085,7 +1085,16 @@ pub(crate) fn run_cascade_fixture() {
             assert!(index < 32, "bounded document profile");
             let winners = properties
                 .into_iter()
-                .chain([b"color".as_slice(), b"width", b"display"])
+                .chain([
+                    b"color".as_slice(),
+                    b"width",
+                    b"display",
+                    b"background-color",
+                    b"padding-top",
+                    b"padding-right",
+                    b"padding-bottom",
+                    b"padding-left",
+                ])
                 .filter_map(|name| {
                     let id = property_id_from_name(name).unwrap();
                     let value =
@@ -1093,10 +1102,20 @@ pub(crate) fn run_cascade_fixture() {
                     Some((id, RetainedStyleValueData::from_arc(value)))
                 })
                 .collect();
+            let text = document_dom
+                .node(node)
+                .children
+                .iter()
+                .filter_map(|&child| match &document_dom.node(child).kind {
+                    Kind::Text(text) => Some((child, text.clone())),
+                    _ => None,
+                })
+                .collect();
             document.push(crate::css::computed_values::NativeDocumentElement {
                 node,
                 parent,
                 winners,
+                text,
             });
             pending.extend(
                 document_dom

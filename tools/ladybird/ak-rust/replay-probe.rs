@@ -1025,6 +1025,151 @@ pub(crate) fn paint_integrated_text_flow(boxes: &[IntegratedTextBox]) {
     println!("r9 actual integrated text flow: auto blocks, retained lines and glyph emission ok");
 }
 
+pub(crate) struct DocumentBox {
+    pub rect: IntRect,
+    pub background: u32,
+    pub foreground: u32,
+    pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+    pub text: Option<(
+        crate::layout::line_glyphs::GlyphData,
+        crate::layout::line_records::LineRecord,
+    )>,
+}
+
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
+    use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
+    use libweb_css_parser::css::css_pixels::CssPixelRect;
+    let mut builder = DisplayListBuilder::new();
+    let color = |argb: u32| {
+        let [a, r, g, b] = argb.to_be_bytes();
+        Color::from_rgba(r, g, b, a)
+    };
+    let fill = |rect, color| FillRect {
+        rect,
+        color,
+        compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+        background_color_animation_effect: EffectNodeIndex::NONE,
+    };
+    builder.append(
+        &fill(IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        &[],
+        ContextRef::default(),
+    );
+    let font = boxes
+        .iter()
+        .find_map(|b| b.text.as_ref().map(|(glyphs, _)| &glyphs.font))
+        .unwrap();
+    for b in boxes {
+        builder.append(
+            &fill(b.rect, color(b.background)),
+            &[],
+            ContextRef::default(),
+        );
+        let Some((glyphs, line)) = &b.text else {
+            continue;
+        };
+        assert_eq!(font.id(), glyphs.font.id());
+        let absolute = CssPixelRect::new(
+            b.content.x + line.rect.x,
+            b.content.y + line.rect.y,
+            line.rect.width,
+            line.rect.height,
+        );
+        let device = IntRect::new(
+            absolute.x.to_int(),
+            absolute.y.to_int(),
+            absolute.width.to_float().ceil() as i32,
+            absolute.height.to_float().ceil() as i32,
+        );
+        let bounds = FloatRect::from_array(libgfx_rust::text_layout::glyph_run_bounding_box(
+            font,
+            &glyphs.glyphs,
+            1.0,
+        ));
+        let emission = emission_of_glyphs(
+            bounds,
+            line.baseline,
+            line.writing_mode,
+            absolute,
+            device,
+            1.0,
+        );
+        assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let objects = payload.append_objects(
+            glyphs
+                .glyphs
+                .placed()
+                .filter(|g| g.glyph.should_paint())
+                .map(|g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                }),
+        );
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs: objects,
+                rect: device,
+                glyph_bounding_rect: emission.glyph_bounding_rect,
+                translation: emission.baseline_start,
+                scale: 1.0,
+                horizontal_scale: glyphs.horizontal_scale,
+                color: color(b.foreground),
+                orientation: emission.orientation,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exclusive full-stride surface and retained same-process font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut coverage = [0usize; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let base = if (4..64).contains(&x) && (4..28).contains(&y) {
+                [255; 4]
+            } else if (2..66).contains(&x) && (2..30).contains(&y) {
+                [116, 149, 179, 255]
+            } else if (2..82).contains(&x) && (30..58).contains(&y) {
+                [36, 56, 74, 255]
+            } else if x < 84 && y < 60 {
+                [220, 230, 239, 255]
+            } else {
+                [255; 4]
+            };
+            let actual = pixels[y * 131 + x].to_le_bytes();
+            if actual != base {
+                let (i, foreground) = if (4..53).contains(&x) && (8..26).contains(&y) {
+                    (0, [18, 52, 86, 255])
+                } else if (4..53).contains(&x) && (36..54).contains(&y) {
+                    (1, [170, 187, 204, 255])
+                } else {
+                    panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                };
+                assert!((0..4).all(|c| {
+                    (base[c].min(foreground[c])..=base[c].max(foreground[c])).contains(&actual[c])
+                }));
+                coverage[i] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(coverage.iter().all(|&n| n > 80));
+    emit_guest_png("css-document-tree", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!("r9 actual document tree: nested auto blocks, inherited text and native replay ok");
+}
+
 pub(crate) fn paint_wrapped_text_flow(
     border: IntRect,
     content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
