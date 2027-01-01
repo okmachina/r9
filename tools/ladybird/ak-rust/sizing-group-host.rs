@@ -4335,6 +4335,7 @@ pub(crate) struct NativeDocumentElement {
 fn verify_native_document_styles(
     document: &[NativeDocumentElement],
     inputs: &FfiFontGroupBuildInputs,
+    wrapped: bool,
 ) {
     use crate::layout::inherited_values::{ParentValue, resolve_computed_value};
     use libweb_css_parser::css::{
@@ -4362,8 +4363,22 @@ fn verify_native_document_styles(
             };
             computed.push((*property, value));
         }
+        let line_height = computed
+            .iter()
+            .find(|(id, _)| *id == p::LINE_HEIGHT)
+            .map(|(_, value)| value.clone())
+            .or_else(|| parent.map(|style| style.value(p::LINE_HEIGHT).clone()))
+            .expect("document line height");
+        let StyleValueData::Length { value, unit } = line_height.data() else {
+            panic!("restricted absolute line height");
+        };
+        assert_eq!(*unit, super::style_compute::px_length_unit());
+        let local_inputs = FfiFontGroupBuildInputs {
+            line_height_used_raw: CssPixels::nearest_value_for(*value).raw_value(),
+            ..*inputs
+        };
         // SAFETY: the caller owns the font/list for this entire subtree.
-        let style = unsafe { assemble_native_style(&computed, Some(inputs), parent, false) };
+        let style = unsafe { assemble_native_style(&computed, Some(&local_inputs), parent, false) };
         styles.push(style);
     }
     assert_eq!(styles.len(), 4);
@@ -4396,7 +4411,9 @@ fn verify_native_document_styles(
     assert!(styles.iter().all(|style| {
         let box_values = style.group(box_group).values::<BoxValues>();
         box_values.display.is_block_outside()
-            && box_values.display_before_box_type_transformation.is_block_outside()
+            && box_values
+                .display_before_box_type_transformation
+                .is_block_outside()
     }));
     let font_group = StyleGroupIndex::new(group_index::FONT);
     assert!(styles.iter().all(|style| {
@@ -4409,7 +4426,7 @@ fn verify_native_document_styles(
     }));
     // Parent values remain intact after assembling descendants. A retained
     // child owns its inherited values even after dropping all other styles.
-    verify_native_document_flow(document, &styles);
+    verify_native_document_flow(document, &styles, wrapped);
     let leaf = styles[2].clone();
     drop(styles);
     assert_eq!(leaf.current_color(), 0xff123456);
@@ -4428,17 +4445,16 @@ fn verify_native_document_styles(
 // Recursively place a bounded, horizontal normal-flow DOM tree. This
 // adapter uses actual retained style cells and native shaping/line records;
 // it admits no mixed inline/block children, floats, positioned boxes,
-// nonzero vertical margins, or text that needs wrapping.
-fn verify_native_document_flow(document: &[NativeDocumentElement], styles: &[StyleGroups]) {
+// nonzero vertical margins, or text outside the collapsed ASCII profile.
+fn verify_native_document_flow(
+    document: &[NativeDocumentElement],
+    styles: &[StyleGroups],
+    wrapped: bool,
+) {
     use crate::css::computed_value_views::ComputedValuesView;
-    use crate::layout::{
-        line_glyphs::{ItemGlyphRun, TextLayoutBounds},
-        line_records::LineRecord,
-        used_values::{BoxMetricCells, native_cells_before_sizing},
-    };
+    use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
     use crate::replay_probe::DocumentBox;
-    use libgfx_rust::text_layout::{ShapingLanguage, TextType, shape_text};
-    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels, FfiCssPixelPoint};
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     let px = CssPixels::nearest_value_for;
     fn layout(
         index: usize,
@@ -4512,53 +4528,20 @@ fn verify_native_document_flow(document: &[NativeDocumentElement], styles: &[Sty
             background: view.background_color(),
             foreground: view.current_color(),
             content,
-            text: None,
+            text: Vec::new(),
         });
         let mut height = px(0.0);
         if let [(text_node, text)] = document[index].text.as_slice() {
             assert!(children.is_empty() && *text_node != document[index].node);
-            assert!(
-                text.iter()
-                    .all(|&c| (u16::from(b'a')..=u16::from(b'z')).contains(&c))
+            let (lines, fragments) = native_text_layout(
+                style,
+                text,
+                document[index].node,
+                *text_node,
+                cells.content_inline_size(),
             );
-            let font = view.first_available_font();
-            let language = ShapingLanguage::default();
-            let shaped = shape_text(&font, text, TextType::Ltr, 0.0, 0.0, 0.0, language);
-            let width = shaped.width();
-            let inline = px(f64::from(width));
-            assert!(inline <= cells.content_inline_size());
-            let glyphs = ItemGlyphRun {
-                glyphs: std::borrow::Cow::Owned(shaped.into_glyphs()),
-                font: &font,
-                language,
-                text_type: TextType::Ltr as u8,
-                width,
-                is_upright: false,
-            }
-            .into_glyph_data();
-            let bounds = TextLayoutBounds::with_leading(
-                view.font_ascent(),
-                view.font_descent(),
-                view.line_height(),
-            );
-            let block = bounds.ascent + bounds.descent;
-            let line = LineRecord {
-                rect: CssPixelRect::new(px(0.0), px(0.0), inline, block).into(),
-                first_fragment: 0,
-                fragment_count: 1,
-                is_empty: false,
-                inline_length: inline,
-                horizontal_extent: inline,
-                block_length: block,
-                block_start: px(0.0),
-                block_end: block,
-                baseline: bounds.ascent,
-                direction: libweb_css_parser::css::css_enums::direction::LTR,
-                writing_mode: libweb_css_parser::css::css_enums::writing_mode::HORIZONTAL_TB,
-                ..Default::default()
-            };
-            height = line.physical_vertical_end();
-            boxes[slot].text = Some((glyphs, line));
+            height = lines.last().expect("nonempty leaf").physical_vertical_end();
+            boxes[slot].text = fragments;
         } else {
             assert!(document[index].text.is_empty() && !children.is_empty());
             for child in children {
@@ -4597,16 +4580,40 @@ fn verify_native_document_flow(document: &[NativeDocumentElement], styles: &[Sty
         &mut boxes,
     );
     assert_eq!(height, px(60.0));
-    assert_eq!(
-        boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
+    let expected = if wrapped {
+        [
+            libgfx_rust::IntRect::new(0, 0, 84, 60),
+            libgfx_rust::IntRect::new(2, 2, 64, 36),
+            libgfx_rust::IntRect::new(4, 4, 60, 32),
+            libgfx_rust::IntRect::new(2, 38, 80, 20),
+        ]
+    } else {
         [
             libgfx_rust::IntRect::new(0, 0, 84, 60),
             libgfx_rust::IntRect::new(2, 2, 64, 28),
             libgfx_rust::IntRect::new(4, 4, 60, 24),
             libgfx_rust::IntRect::new(2, 30, 80, 28),
         ]
-    );
-    crate::replay_probe::paint_document_flow(&boxes);
+    };
+    assert_eq!(boxes.iter().map(|b| b.rect).collect::<Vec<_>>(), expected);
+    assert_eq!(boxes[2].text.len(), if wrapped { 2 } else { 1 });
+    assert_eq!(boxes[3].text.len(), 1);
+    if wrapped {
+        assert_eq!(
+            boxes[2]
+                .text
+                .iter()
+                .map(|f| (
+                    f.start(),
+                    f.start() + f.length_in_code_units(),
+                    f.dom_end_offset_with_trailing_whitespace()
+                ))
+                .collect::<Vec<_>>(),
+            [(0, 5, 6), (6, 11, 11)]
+        );
+        assert_eq!(boxes[2].text[1].offset(), (px(0.0), px(16.0)));
+    }
+    crate::replay_probe::paint_document_flow(&boxes, wrapped);
     drop(boxes);
     libgfx_rust::text_layout::clear_shaping_cache();
 }
@@ -4618,6 +4625,7 @@ pub(crate) struct NativeFlowFixtures {
     pub wrap_node: usize,
     pub wrap_text_node: usize,
     pub document: Vec<NativeDocumentElement>,
+    pub wrapped_document: Vec<NativeDocumentElement>,
 }
 
 // A restricted ownership witness using a trusted pinned font in this process.
@@ -4776,7 +4784,8 @@ pub(crate) fn verify_native_font_group(
                     flow.wrap_node,
                     flow.wrap_text_node,
                 );
-                verify_native_document_styles(&flow.document, &inputs);
+                verify_native_document_styles(&flow.document, &inputs, false);
+                verify_native_document_styles(&flow.wrapped_document, &inputs, true);
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -5301,20 +5310,31 @@ fn verify_native_integrated_flow(
 // offsets map 1:1 to the DOM except the actual trimmed break space. Break
 // opportunities are the original ASCII chunker predicates; the nonempty
 // line fit test is the original AvailableSize::pixels_greater_than.
-fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, text_node: usize) {
+fn native_text_layout(
+    style: &StyleGroups,
+    text: &[u16],
+    node: usize,
+    text_node: usize,
+    inline_size: libweb_css_parser::css::css_pixels::CssPixels,
+) -> (
+    Vec<crate::layout::line_records::LineRecord>,
+    Vec<crate::layout::line_records::FragmentRecord>,
+) {
     use crate::css::computed_value_views::ComputedValuesView;
     use crate::layout::{
         ascii_breaks::{ascii_line_break_at, ascii_line_break_at_whitespace_or_text_edge},
         geometry::AvailableSize,
         line_glyphs::{ItemGlyphRun, TextLayoutBounds, TrailingWhitespace, inline_advance},
         line_records::{FragmentRecord, GlyphRunRecord, LineRecord},
-        used_values::{BoxMetricCells, native_cells_before_sizing},
     };
     use libcompositing_rust::node_slot_id::NodeSlotId;
     use libgfx_rust::text_layout::{ShapingLanguage, TextType, shape_text};
-    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels, FfiCssPixelPoint};
+    use libweb_css_parser::css::css_pixels::{CssPixelRect, CssPixels};
     let px = CssPixels::nearest_value_for;
-    assert!(text.iter().all(|&c| (0x20..=0x7e).contains(&c)));
+    assert!(!text.is_empty() && text.iter().all(|&c| (0x20..=0x7e).contains(&c)));
+    // This profile accepts already-collapsed ASCII text only.
+    assert!(text[0] != 32 && text[text.len() - 1] != 32);
+    assert!(!text.windows(2).any(|pair| pair == [32, 32]));
     let view = ComputedValuesView::of(style);
     use libweb_css_parser::css::{computed_values::StyleBitField as Field, css_enums::keyword};
     for (field, value) in [
@@ -5325,13 +5345,9 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
     }
 
-    assert!(view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none());
-    let mut cells = native_cells_before_sizing(view, Some(px(120.0)), Some(px(61.0)));
-    cells.resolve_box_model(&view, px(120.0));
-    assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
     let font = view.first_available_font();
     let language = ShapingLanguage::default();
-    let available = AvailableSize::definite(cells.content_inline_size());
+    let available = AvailableSize::definite(inline_size);
     let shape = |range: std::ops::Range<usize>| {
         shape_text(&font, &text[range], TextType::Ltr, 0.0, 0.0, 0.0, language)
     };
@@ -5342,7 +5358,7 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
                 .expect("printable ASCII line-break profile")
         })
         .collect();
-    assert_eq!(boundaries, [6, 11]);
+    assert_eq!(boundaries.last(), Some(&text.len()));
     // Greedy restricted normal-flow line adapter, independent of the full
     // arena: no floats, hyphenation, bidi, or break-inside-word support.
     let mut ranges = Vec::new();
@@ -5374,7 +5390,7 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         ranges.push((start, visible, end));
         start = end;
     }
-    assert_eq!(ranges, [(0, 5, 6), (6, 11, 11)]);
+
     let bounds =
         TextLayoutBounds::with_leading(view.font_ascent(), view.font_descent(), view.line_height());
     let block_length = bounds.ascent + bounds.descent;
@@ -5469,6 +5485,32 @@ fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, te
         lines.push(line);
         fragments.push(fragment);
     }
+    (lines, fragments)
+}
+
+fn verify_native_wrapped_flow(style: &StyleGroups, text: &[u16], node: usize, text_node: usize) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    let px = CssPixels::nearest_value_for;
+    let view = ComputedValuesView::of(style);
+    assert!(view.height().is_auto() && view.min_height().is_auto() && view.max_height().is_none());
+    let mut cells = native_cells_before_sizing(view, Some(px(120.0)), Some(px(61.0)));
+    cells.resolve_box_model(&view, px(120.0));
+    assert!(cells.has_definite_inline_size && !cells.has_definite_block_size);
+    let (lines, fragments) =
+        native_text_layout(style, text, node, text_node, cells.content_inline_size());
+    assert_eq!(
+        fragments
+            .iter()
+            .map(|f| (
+                f.start(),
+                f.start() + f.length_in_code_units(),
+                f.dom_end_offset_with_trailing_whitespace()
+            ))
+            .collect::<Vec<_>>(),
+        [(0, 5, 6), (6, 11, 11)]
+    );
     cells.set_content_block_size(lines.last().unwrap().physical_vertical_end());
     assert_eq!(cells.content_block_size(), px(48.0));
     let border = libgfx_rust::IntRect::new(

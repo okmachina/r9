@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 17] = [
+const GUEST_PNG_NAMES: [&str; 18] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1549,6 +1549,7 @@ const GUEST_PNG_NAMES: [&str; 17] = [
     "css-integrated-text-flow",
     "css-wrapped-text-flow",
     "css-document-tree",
+    "css-document-wrapped-tree",
     "css-layout-primitives",
 ];
 
@@ -2777,6 +2778,18 @@ impl SmokeStep {
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
+                    "r9 actual wrapped document tree: retained fragments, recursive auto height and native replay ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-document-wrapped-tree "))))
+        {
+            Some("wrapped document tree did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
                     "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
                 } else {
                     "r9 actual descriptor retained groups: unseeded rejected before parsing"
@@ -3825,7 +3838,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 17);
+        assert_eq!(required_guest_png_names(true).count(), 18);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-document-wrapped-tree"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-document-wrapped-tree"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-tree"));
         assert!(required_guest_png_names(true).any(|name| name == "css-document-tree"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-wrapped-text-flow"));

@@ -1030,13 +1030,10 @@ pub(crate) struct DocumentBox {
     pub background: u32,
     pub foreground: u32,
     pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
-    pub text: Option<(
-        crate::layout::line_glyphs::GlyphData,
-        crate::layout::line_records::LineRecord,
-    )>,
+    pub text: Vec<crate::layout::line_records::FragmentRecord>,
 }
 
-pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
     use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
     use libweb_css_parser::css::css_pixels::CssPixelRect;
     let mut builder = DisplayListBuilder::new();
@@ -1057,7 +1054,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
     );
     let font = boxes
         .iter()
-        .find_map(|b| b.text.as_ref().map(|(glyphs, _)| &glyphs.font))
+        .find_map(|b| b.text.first().map(|f| &f.glyph_run.as_ref().unwrap().font))
         .unwrap();
     for b in boxes {
         builder.append(
@@ -1065,77 +1062,68 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
             &[],
             ContextRef::default(),
         );
-        let Some((glyphs, line)) = &b.text else {
-            continue;
-        };
-        assert_eq!(font.id(), glyphs.font.id());
-        let absolute = CssPixelRect::new(
-            b.content.x + line.rect.x,
-            b.content.y + line.rect.y,
-            line.rect.width,
-            line.rect.height,
-        );
-        let device = IntRect::new(
-            absolute.x.to_int(),
-            absolute.y.to_int(),
-            absolute.width.to_float().ceil() as i32,
-            absolute.height.to_float().ceil() as i32,
-        );
-        let bounds = FloatRect::from_array(libgfx_rust::text_layout::glyph_run_bounding_box(
-            font,
-            &glyphs.glyphs,
-            1.0,
-        ));
-        let emission = emission_of_glyphs(
-            bounds,
-            line.baseline,
-            line.writing_mode,
-            absolute,
-            device,
-            1.0,
-        );
-        assert_eq!(emission.baseline_start.x, b.content.x.to_float());
-        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
-        let objects = payload.append_objects(
-            glyphs
-                .glyphs
-                .placed()
-                .filter(|g| g.glyph.should_paint())
-                .map(|g| DisplayListGlyph {
-                    position: FloatPoint { x: g.x, y: g.y },
-                    glyph_id: u32::from(g.glyph.glyph_id),
-                }),
-        );
-        builder.append(
-            &DrawGlyphRun {
-                stroke_width: 0.0,
-                font_id: FontResourceId(font.id().0),
-                glyphs: objects,
-                rect: device,
-                glyph_bounding_rect: emission.glyph_bounding_rect,
-                translation: emission.baseline_start,
-                scale: 1.0,
-                horizontal_scale: glyphs.horizontal_scale,
-                color: color(b.foreground),
-                orientation: emission.orientation,
-                font_smoothing: FontSmoothing::Auto,
-            },
-            payload.inline_data(),
-            ContextRef::default(),
-        );
+        for fragment in &b.text {
+            let run = fragment.glyph_run.as_ref().unwrap();
+            assert_eq!(run.font.id(), font.id());
+            let (x, y) = fragment.offset();
+            let (w, h) = fragment.size();
+            let absolute = CssPixelRect::new(b.content.x + x, b.content.y + y, w, h);
+            let device = IntRect::new(
+                absolute.x.to_int(),
+                absolute.y.to_int(),
+                absolute.width.to_float().ceil() as i32,
+                absolute.height.to_float().ceil() as i32,
+            );
+            let emission = emission_of_glyphs(
+                run.bounding_box,
+                fragment.baseline,
+                fragment.writing_mode,
+                absolute,
+                device,
+                1.0,
+            );
+            assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+            let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+            let objects =
+                payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
+                    |g| DisplayListGlyph {
+                        position: FloatPoint { x: g.x, y: g.y },
+                        glyph_id: u32::from(g.glyph.glyph_id),
+                    },
+                ));
+            builder.append(
+                &DrawGlyphRun {
+                    stroke_width: 0.0,
+                    font_id: FontResourceId(font.id().0),
+                    glyphs: objects,
+                    rect: device,
+                    glyph_bounding_rect: emission.glyph_bounding_rect,
+                    translation: emission.baseline_start,
+                    scale: 1.0,
+                    horizontal_scale: run.horizontal_scale,
+                    color: color(b.foreground),
+                    orientation: emission.orientation,
+                    font_smoothing: FontSmoothing::Auto,
+                },
+                payload.inline_data(),
+                ContextRef::default(),
+            );
+        }
     }
     let tape = builder.finish();
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
     assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
-    let mut coverage = [0usize; 2];
+    let mut coverage = [0usize; 3];
+    let middle_end = if wrapped { 38 } else { 30 };
+    let leaf_end = middle_end - 2;
     for y in 0..61 {
         for x in 0..127 {
-            let base = if (4..64).contains(&x) && (4..28).contains(&y) {
+            let base = if (4..64).contains(&x) && (4..leaf_end).contains(&y) {
                 [255; 4]
-            } else if (2..66).contains(&x) && (2..30).contains(&y) {
+            } else if (2..66).contains(&x) && (2..middle_end).contains(&y) {
                 [116, 149, 179, 255]
-            } else if (2..82).contains(&x) && (30..58).contains(&y) {
+            } else if (2..82).contains(&x) && (middle_end..58).contains(&y) {
                 [36, 56, 74, 255]
             } else if x < 84 && y < 60 {
                 [220, 230, 239, 255]
@@ -1144,7 +1132,17 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
             if actual != base {
-                let (i, foreground) = if (4..53).contains(&x) && (8..26).contains(&y) {
+                let (i, foreground) = if wrapped {
+                    if (4..54).contains(&x) && (4..20).contains(&y) {
+                        (0, [18, 52, 86, 255])
+                    } else if (4..54).contains(&x) && (20..36).contains(&y) {
+                        (1, [18, 52, 86, 255])
+                    } else if (4..54).contains(&x) && (40..56).contains(&y) {
+                        (2, [170, 187, 204, 255])
+                    } else {
+                        panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
+                    }
+                } else if (4..53).contains(&x) && (8..26).contains(&y) {
                     (0, [18, 52, 86, 255])
                 } else if (4..53).contains(&x) && (36..54).contains(&y) {
                     (1, [170, 187, 204, 255])
@@ -1163,11 +1161,29 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox]) {
                 .all(|&v| v == 0xdeadbeef)
         );
     }
-    assert!(coverage.iter().all(|&n| n > 80));
-    emit_guest_png("css-document-tree", &pixels, |x, y| {
-        pixels[y * 131 + x].to_le_bytes()
-    });
-    println!("r9 actual document tree: nested auto blocks, inherited text and native replay ok");
+    assert!(
+        coverage[..if wrapped { 3 } else { 2 }]
+            .iter()
+            .all(|&n| n > 80)
+    );
+    emit_guest_png(
+        if wrapped {
+            "css-document-wrapped-tree"
+        } else {
+            "css-document-tree"
+        },
+        &pixels,
+        |x, y| pixels[y * 131 + x].to_le_bytes(),
+    );
+    if wrapped {
+        println!(
+            "r9 actual wrapped document tree: retained fragments, recursive auto height and native replay ok"
+        );
+    } else {
+        println!(
+            "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
+        );
+    }
 }
 
 pub(crate) fn paint_wrapped_text_flow(
