@@ -563,13 +563,17 @@ pub(crate) fn paint_layout_fixture(actual: &[(IntRect, [u8; 4])]) {
             [255; 4]
         }
     };
-    paint_layout_rects(actual, expected);
+    paint_layout_rects("css-layout-primitives", actual, expected);
     println!(
         "r9 actual CSS layout primitives: replaced sizing and writing-mode geometry through replay and PNG ok"
     );
 }
 
-fn paint_layout_rects(actual: &[(IntRect, [u8; 4])], expected: impl Fn(usize, usize) -> [u8; 4]) {
+fn paint_layout_rects(
+    name: &str,
+    actual: &[(IntRect, [u8; 4])],
+    expected: impl Fn(usize, usize) -> [u8; 4],
+) {
     const W: usize = 127;
     const H: usize = 61;
     const STRIDE: usize = 131;
@@ -601,5 +605,56 @@ fn paint_layout_rects(actual: &[(IntRect, [u8; 4])], expected: impl Fn(usize, us
         assert!(row[W..].iter().all(|&pixel| pixel == PAD));
     }
 
-    emit_guest_png("css-layout-primitives", &pixels, expected);
+    emit_guest_png(name, &pixels, expected);
+}
+
+
+// The native guest's actual retained layout cells determine the border and
+// padding rectangles. The known solid two-sided fixture needs no full
+// paint tree or cross-process resource transport.
+pub(crate) fn paint_root_cells(
+    cells: &crate::layout::used_values::RootInputCells,
+    view: crate::css::computed_value_views::ComputedValuesView<'_>,
+) {
+    use crate::layout::used_values::BoxMetricCells;
+    let sides = cells.box_sides();
+    let border = sides.border_box_edges();
+    let x = cells.margins().left.to_int();
+    let y = cells.margins().top.to_int();
+    let w = cells.border_box_inline_size(false).to_int();
+    let h = cells.border_box_block_size(false).to_int();
+    let top = border.top.to_int();
+    let right = border.right.to_int();
+    let left = border.left.to_int();
+    let bottom = border.bottom.to_int();
+    assert_eq!((left, bottom), (0, 0));
+    let rgba = |color: u32| {
+        let [a, r, g, b] = color.to_be_bytes();
+        [r, g, b, a]
+    };
+    let rects = [
+        (IntRect::new(x, y, w, top), rgba(view.border_top_color())),
+        (
+            IntRect::new(x + w - right, y + top, right, h - top),
+            rgba(view.border_right_color()),
+        ),
+        (
+            IntRect::new(x, y + top, w - right, h - top),
+            rgba(view.background_color()),
+        ),
+    ];
+    // Expected pixel boundaries are independent of the returned geometry:
+    // margin 10,2; min-width wins at 84; L/R padding 4,6; R border 5;
+    // top border 1 and padding 5, bottom padding 3, content height 48.
+    let expected = |x, y| {
+        if ((10..109).contains(&x) && y == 2) || ((104..109).contains(&x) && (3..59).contains(&y)) {
+            [18, 52, 86, 255]
+        } else if (10..104).contains(&x) && (3..59).contains(&y) {
+            [171, 205, 239, 255]
+        } else {
+            [255; 4]
+        }
+    };
+    paint_layout_rects("css-retained-layout-cells", &rects, expected);
+    println!("r9 actual retained layout cells: min-max geometry, native replay and PNG ok");
 }

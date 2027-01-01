@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 11] = [
+const GUEST_PNG_NAMES: [&str; 12] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1543,6 +1543,7 @@ const GUEST_PNG_NAMES: [&str; 11] = [
     "fontsrv-zero-advance",
     "css-cascade-paint",
     "css-box-model-paint",
+    "css-retained-layout-cells",
     "css-layout-primitives",
 ];
 
@@ -2769,6 +2770,18 @@ impl SmokeStep {
         {
             Some("actual native full style assembly did not complete".to_string())
         } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
+                    "r9 actual retained layout cells: min-max geometry, native replay and PNG ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-retained-layout-cells "))))
+        {
+            Some("actual retained layout cells guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
                     "r9 actual computed style view: borrowed layout inputs and block alignment ok"
@@ -3736,7 +3749,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 11);
+        assert_eq!(required_guest_png_names(true).count(), 12);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-retained-layout-cells"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-retained-layout-cells"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-cascade-paint"));
         assert!(required_guest_png_names(true).any(|name| name == "css-cascade-paint"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-box-model-paint"));

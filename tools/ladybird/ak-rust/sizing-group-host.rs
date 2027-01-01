@@ -4567,7 +4567,7 @@ pub(crate) fn verify_native_font_group(
         assert_eq!(view.padding_top().to_px(px(200.0)), px(10.0));
         assert_eq!(view.padding_top().to_px(px(400.0)), px(20.0));
         assert_eq!(view.border_top_width(), px(1.0));
-        assert_eq!(view.border_right_width(), px(0.0));
+        assert_eq!(view.border_right_width(), px(5.0));
         assert_eq!(view.current_color(), 0xff123456);
         assert_eq!(view.border_top_color(), 0xff123456);
         assert_eq!(view.background_color(), 0xffabcdef);
@@ -4578,6 +4578,54 @@ pub(crate) fn verify_native_font_group(
         assert!(view.font_ascent() > 0.0 && view.font_zero_advance() > 0.0);
         assert_eq!(content_alignment_offset(view, px(40.0)), px(20.0));
         assert_eq!(content_alignment_offset(view, px(-40.0)), px(0.0));
+        use crate::layout::fragment_tree::SizeHeld;
+        use crate::layout::used_values::{BoxMetricCells, definite_cells_before_sizing};
+        let mut cells = definite_cells_before_sizing(view, Some(px(100.0)), Some(px(100.0)));
+        assert!(cells.has_definite_inline_size && cells.has_definite_block_size);
+        // Width 80px is clamped to max 70px, then min 84px wins.
+        assert_eq!(cells.content_inline_size(), px(84.0));
+        assert_eq!(cells.content_block_size(), px(48.0));
+        cells.resolve_box_model(&view, px(100.0));
+        assert_eq!(cells.margin_left(), px(10.0));
+        assert_eq!(cells.margin_top(), px(2.0));
+        assert_eq!(cells.padding_top(), px(5.0));
+        assert_eq!(cells.border_box_inline_size(false), px(99.0));
+        assert_eq!(cells.border_box_block_size(false), px(57.0));
+        assert_eq!(cells.margin_box_inline_size(false), px(109.0));
+        let sides = cells.box_sides();
+        assert_eq!(sides.content_size.width, px(84.0));
+        assert_eq!(sides.border_box_edges().right, px(5.0));
+        let vertical = cells.in_frame(
+            crate::layout::geometry::Frame::PHYSICAL,
+            crate::layout::geometry::Frame::of(
+                libweb_css_parser::css::css_enums::writing_mode::VERTICAL_RL,
+            ),
+        );
+        assert_eq!(vertical.content_inline_size(), px(48.0));
+        assert_eq!(vertical.content_block_size(), px(84.0));
+        let mut overwritten = cells;
+        overwritten.note_size_follows_layout_input(SizeHeld::INLINE.with(SizeHeld::BLOCK), true);
+        overwritten.set_content_inline_size(px(-5.0));
+        assert_eq!(overwritten.content_inline_size(), px(0.0));
+        assert_eq!(overwritten.sizes_following_layout_input(), SizeHeld::BLOCK);
+        crate::replay_probe::paint_root_cells(&cells, view);
+        // The same held groups with the real BoxSizing bit set read
+        // border-box sizes through the unchanged upstream adjustment.
+        use libweb_css_parser::css::computed_values::StyleBitField;
+        let border_box = full_style.clone().with_style_bits(
+            full_style
+                .style_bits()
+                .with(StyleBitField::BoxSizing, enums::box_sizing::BORDER_BOX),
+        );
+        let border_view = ComputedValuesView::of(&border_box);
+        assert_eq!(border_view.box_sizing(), enums::box_sizing::BORDER_BOX);
+        let mut border_cells =
+            definite_cells_before_sizing(border_view, Some(px(100.0)), Some(px(100.0)));
+        border_cells.resolve_box_model(&border_view, px(100.0));
+        assert_eq!(border_cells.content_inline_size(), px(69.0));
+        assert_eq!(border_cells.content_block_size(), px(39.0));
+        assert_eq!(border_cells.border_box_inline_size(false), px(84.0));
+        assert_eq!(border_cells.border_box_block_size(false), px(48.0));
         let copied = full_style.clone();
         assert!(view.shares_all_groups_with(ComputedValuesView::of(&copied)));
     }

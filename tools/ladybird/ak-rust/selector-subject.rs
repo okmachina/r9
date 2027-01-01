@@ -896,13 +896,20 @@ pub(crate) fn run_cascade_fixture() {
                 })
                 .collect()
         };
-        let layout_css = "#main {margin-left:10%; margin-right:auto; padding-top:5%; align-content:center; height:48px}";
-        let layout_properties: [&[u8]; 5] = [
+        let layout_css = "#main {margin-left:10%; margin-right:auto; padding-top:5%; align-content:center; height:48px; padding-left:4px; padding-right:6px; padding-bottom:3px; margin-top:2px; border-right-style:solid; min-width:84px; max-width:70px}";
+        let layout_properties: [&[u8]; 12] = [
             b"margin-left",
             b"margin-right",
             b"padding-top",
             b"align-content",
             b"height",
+            b"padding-left",
+            b"padding-right",
+            b"padding-bottom",
+            b"margin-top",
+            b"border-right-style",
+            b"min-width",
+            b"max-width",
         ];
         let all_css = [
             (nonfont_css, Author, 0),

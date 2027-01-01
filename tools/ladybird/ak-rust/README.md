@@ -1098,3 +1098,17 @@ existing narrow alignment boundary, proving center placement and safe
 overflow without re-decoding style. Full layout arena, formatting context
 driver and page painting remain outstanding. No new visual output;
 existing native guest screenshots remain required.
+
+The pinned RootInputCells, BoxMetricCells and BoxSides now form a native
+retained-layout witness. The definite-size branch of cells_before_sizing
+consumes the actual computed view and keeps original percentage resolution,
+box-sizing adjustment, max-then-min clamping, side resolution, frame
+conversion and size-held bookkeeping; auto preferred and stretch-fit sizing
+still require the full arena/formatting context and are not admitted here.
+A real cascaded 80px width with max 70px/min 84px yields 84px content, plus
+actual margin, padding and used border widths. The native replay tape paints
+these cells with the retained style's resolved colors and asserts every
+pixel, then encodes and decodes the real seeded css-retained-layout-cells
+capture. The original eight unseeded and eleven seeded captures remain;
+the CI PR Artifact publisher requires the new seeded-only one too.
+This is a definite-layout box fixture, not a complete formatted webpage.
