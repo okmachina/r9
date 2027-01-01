@@ -2277,6 +2277,16 @@ impl SmokeStep {
         {
             Some("native fontsrv actual font cascade guest proof did not complete".to_string())
         } else if self.std_smoke
+            && (!before(
+                "r9 actual fontsrv JetStream lifecycle: negotiation, partial walks, open modes, directory boundaries, fid limit, clunk and reset ok",
+                "r9 actual fontsrv: failed attach and mount drop delegated transport, child reaped ok",
+            ) || !before(
+                "r9 actual fontsrv: failed attach and mount drop delegated transport, child reaped ok",
+                "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
+            ))
+        {
+            Some("native fontsrv lifecycle or failed-mount cleanup did not complete".to_string())
+        } else if self.std_smoke
             && !before(
                 "r9 actual classic fontsrv: native separate JetStream 9P service/client, read-only glyph files, partial reads, metrics, pixels and teardown ok",
                 "stdgfx: exited",

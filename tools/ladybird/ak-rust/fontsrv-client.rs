@@ -16,6 +16,290 @@ impl Drop for Fd {
     }
 }
 
+// Deliberately exercise the genuine JetStream framing over the delegated
+// native 9P connection before mounting it. This is a protocol regression,
+// not an alternative font IPC interface.
+fn protocol_rpc(
+    fd: i32,
+    msg: jetstream_9p::core::Tmessage,
+) -> Option<jetstream_9p::core::Rmessage> {
+    use crate::fontsrv_classic_server::MAXRPC;
+    use jetstream_9p::core as p9;
+    use r9_native::{waitread, write};
+    let tag = if matches!(msg, p9::Tmessage::Version { .. }) {
+        p9::NOTAG
+    } else {
+        17 // serial requests; the tag is free after every complete reply
+    };
+    let mut buf = alloc::vec![0u8; MAXRPC];
+    let n = p9::encode_tframe(&p9::Tframe { tag, msg }, &mut buf).ok()?;
+    let mut sent = 0;
+    while sent < n {
+        let step = usize::try_from(write(fd, &buf[sent..n])).ok()?;
+        if step == 0 || step > n - sent {
+            return None;
+        }
+        sent += step;
+    }
+    let mask = 1u64.checked_shl(u32::try_from(fd).ok()?)?;
+    let read_exact = |mut output: &mut [u8]| {
+        while !output.is_empty() {
+            if waitread(mask, 10_000) != mask as i64 {
+                return None;
+            }
+            let n = usize::try_from(read(fd, output)).ok()?;
+            if n == 0 || n > output.len() {
+                return None;
+            }
+            output = &mut output[n..];
+        }
+        Some(())
+    };
+    read_exact(&mut buf[..4])?;
+    let size = u32::from_le_bytes(buf[..4].try_into().ok()?) as usize;
+    if !(7..=MAXRPC).contains(&size) {
+        return None;
+    }
+    read_exact(&mut buf[4..size])?;
+    let (reply, used) = p9::decode_rframe(&buf[..size]).ok()?;
+    (reply.tag == tag && used == size).then_some(reply.msg)
+}
+
+pub fn verify_protocol(fd: i32) -> Option<()> {
+    use jetstream_9p::core as p9;
+    use p9::{Rmessage as R, Tmessage as T};
+    let rpc = |msg| protocol_rpc(fd, msg);
+    let attach = |fid, afid, aname: &str| T::Attach {
+        fid,
+        afid,
+        uname: "font-test".into(),
+        aname: aname.into(),
+    };
+    let version = |msize, version: &str| T::Version {
+        msize,
+        version: version.into(),
+    };
+    let walk = |fid, newfid, names: &[&str]| T::Walk {
+        fid,
+        newfid,
+        wname: names.iter().map(|&s| s.into()).collect(),
+    };
+    let check = |ok: bool, label: &str| {
+        if !ok {
+            fprint(2, format_args!("fontsrv protocol: failed {label}\n"));
+        }
+        ok.then_some(())
+    };
+    let refused = |msg| matches!(rpc(msg), Some(R::Error { .. }));
+    check(refused(attach(1, u32::MAX, "")), "attach before version")?;
+    check(refused(version(128, "9P2000")), "too-small msize")?;
+    check(
+        matches!(rpc(version(u32::MAX, "9P2000")), Some(R::Version { msize, version }) if msize == crate::fontsrv_classic_server::MAXRPC as u32 && version == "9P2000"),
+        "clamp requested msize",
+    )?;
+    check(
+        matches!(rpc(version(1024, "9P9999")), Some(R::Version { msize: 1024, version }) if version == "unknown"),
+        "unknown version reply",
+    )?;
+    check(
+        refused(attach(1, u32::MAX, "")),
+        "unknown version cannot attach",
+    )?;
+    check(
+        matches!(rpc(version(1024, "9P2000.u")), Some(R::Version { msize: 1024, version }) if version == "9P2000"),
+        "base version negotiation",
+    )?;
+    check(refused(attach(u32::MAX, u32::MAX, "")), "reserved fid")?;
+    check(refused(attach(1, 2, "")), "authentication fid")?;
+    check(refused(attach(1, u32::MAX, "foreign")), "unknown export")?;
+    let R::Attach { qid: root } = rpc(attach(1, u32::MAX, ""))? else {
+        return None;
+    };
+    check(refused(attach(1, u32::MAX, "")), "duplicate attach")?;
+    check(
+        refused(T::Read {
+            fid: 1,
+            offset: 0,
+            count: 8,
+        }),
+        "unopened read",
+    )?;
+    check(
+        matches!(rpc(walk(1, 2, &[FACE, "12a", "missing"])), Some(R::Walk { qid }) if qid.len() == 2),
+        "partial walk",
+    )?;
+    check(
+        refused(T::Stat { fid: 2 }),
+        "partial walk leaves newfid unused",
+    )?;
+    check(
+        matches!(rpc(walk(1, 1, &[FACE, "missing"])), Some(R::Walk { qid }) if qid.len() == 1),
+        "partial in-place walk",
+    )?;
+    check(
+        matches!(rpc(T::Stat { fid: 1 }), Some(R::Stat { stat }) if stat.qid == root),
+        "partial walk preserves source",
+    )?;
+    check(
+        matches!(rpc(walk(1, 2, &[])), Some(R::Walk { qid }) if qid.is_empty()),
+        "zero-element clone",
+    )?;
+    check(refused(walk(1, 2, &[FACE])), "newfid collision")?;
+    for mode in [
+        p9::P9_OWRITE,
+        p9::P9_ORDWR,
+        p9::P9_OEXEC,
+        p9::P9_OTRUNC,
+        p9::P9_OCEXEC,
+        p9::P9_ORCLOSE,
+        p9::P9_OAPPEND,
+    ] {
+        check(refused(T::Open { fid: 2, mode }), "read-only wire mode")?;
+    }
+    check(
+        matches!(rpc(T::Open { fid: 2, mode: p9::P9_OREAD }), Some(R::Open { qid, iounit: 1000 }) if qid == root),
+        "open root",
+    )?;
+    check(refused(walk(2, 3, &[])), "opened fid cannot walk")?;
+    check(
+        refused(T::Open {
+            fid: 2,
+            mode: p9::P9_OREAD,
+        }),
+        "duplicate open",
+    )?;
+    check(
+        matches!(rpc(T::Read { fid: 2, offset: 0, count: 1 }), Some(R::Read { data }) if data.0.is_empty()),
+        "small directory read does not split stat",
+    )?;
+    let R::Read { data } = rpc(T::Read {
+        fid: 2,
+        offset: 0,
+        count: 1024,
+    })?
+    else {
+        return None;
+    };
+    let root_entries = entries(&data.0);
+    check(
+        root_entries.len() == 1
+            && root_entries[0].name == FACE.as_bytes()
+            && root_entries[0].is_dir,
+        "root directory entry",
+    )?;
+    check(
+        refused(T::Read {
+            fid: 2,
+            offset: 1,
+            count: 1024,
+        }),
+        "bad directory offset",
+    )?;
+    check(
+        matches!(rpc(T::Read { fid: 2, offset: data.0.len() as u64, count: 1024 }), Some(R::Read { data }) if data.0.is_empty()),
+        "directory EOF",
+    )?;
+    check(
+        matches!(rpc(T::Clunk { fid: 2 }), Some(R::Clunk)),
+        "clunk root clone",
+    )?;
+    check(refused(T::Clunk { fid: 2 }), "duplicate clunk")?;
+    check(
+        matches!(rpc(walk(1, 2, &[FACE, "12a", "..", ".."])), Some(R::Walk { qid }) if qid.len() == 4 && qid[3] == root),
+        "parent walks through size and face",
+    )?;
+    check(
+        matches!(rpc(T::Clunk { fid: 2 }), Some(R::Clunk)),
+        "clunk reused fid",
+    )?;
+    check(
+        matches!(rpc(walk(1, 2, &[FACE, "12a", "font"])), Some(R::Walk { qid }) if qid.len() == 3),
+        "walk descriptor",
+    )?;
+    check(
+        matches!(rpc(T::Stat { fid: 2 }), Some(R::Stat { stat }) if stat.name == "font" && stat.length == (24+30*RANGES.len()) as u64),
+        "descriptor stat length",
+    )?;
+    check(
+        matches!(
+            rpc(T::Open {
+                fid: 2,
+                mode: p9::P9_OREAD
+            }),
+            Some(R::Open { .. })
+        ),
+        "open descriptor",
+    )?;
+    check(
+        matches!(rpc(T::Read { fid: 2, offset: 0, count: 1024 }), Some(R::Read { data }) if data.0.len() == 24+30*RANGES.len()),
+        "descriptor full contents",
+    )?;
+    check(
+        matches!(rpc(walk(1, 3, &[FACE, "12a", "x000000.bit"])), Some(R::Walk { qid }) if qid.len() == 3),
+        "walk subfont",
+    )?;
+    // Original Plan9port dostat reports zero for generated subfont
+    // lengths, even though the open/read stream contains the real bytes.
+    check(
+        matches!(rpc(T::Stat { fid: 3 }), Some(R::Stat { stat }) if stat.name == "x000000.bit" && stat.length == 0),
+        "on-demand subfont stat",
+    )?;
+    check(
+        matches!(rpc(T::Clunk { fid: 3 }), Some(R::Clunk)),
+        "clunk subfont",
+    )?;
+    // Exhaust the actual session's capacity, release a slot, then reset
+    // with both open and unopened fids. Use the same IDs afterwards.
+    for fid in 3..=24 {
+        check(
+            matches!(rpc(walk(1, fid, &[])), Some(R::Walk { qid }) if qid.is_empty()),
+            "allocate bounded fid",
+        )?;
+    }
+    check(refused(walk(1, 25, &[])), "fid limit")?;
+    check(
+        matches!(rpc(T::Clunk { fid: 24 }), Some(R::Clunk)),
+        "free fid slot",
+    )?;
+    check(
+        matches!(rpc(walk(1, 25, &[])), Some(R::Walk { qid }) if qid.is_empty()),
+        "reuse released slot",
+    )?;
+    check(
+        matches!(rpc(version(1024, "9P9999")), Some(R::Version { version, .. }) if version == "unknown"),
+        "unknown reset",
+    )?;
+    check(refused(T::Stat { fid: 1 }), "unknown reset fails closed")?;
+    check(
+        matches!(rpc(version(1024, "9P2000")), Some(R::Version { version, .. }) if version == "9P2000"),
+        "renegotiate",
+    )?;
+    check(
+        refused(T::Stat { fid: 1 })
+            && refused(T::Read {
+                fid: 2,
+                offset: 0,
+                count: 1,
+            }),
+        "reset drops old fids",
+    )?;
+    check(
+        matches!(rpc(attach(1, u32::MAX, "")), Some(R::Attach { qid }) if qid == root),
+        "reuse fid after reset",
+    )?;
+    check(
+        matches!(rpc(T::Clunk { fid: 1 }), Some(R::Clunk)),
+        "final clunk",
+    )?;
+    fprint(
+        2,
+        format_args!(
+            "r9 actual fontsrv JetStream lifecycle: negotiation, partial walks, open modes, directory boundaries, fid limit, clunk and reset ok\n"
+        ),
+    );
+    Some(())
+}
+
 fn read_file(path: &str) -> Option<Vec<u8>> {
     let path = CString::new(path).ok()?;
     let fd = open(&path, OREAD);
