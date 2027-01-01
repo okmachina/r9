@@ -4296,6 +4296,7 @@ pub(crate) fn verify_native_font_group(
     full: Vec<(u16, RetainedStyleValueData)>,
     container: usize,
     siblings: [Vec<(u16, RetainedStyleValueData)>; 2],
+    texts: [Vec<u16>; 2],
 ) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use crate::css::table_group_builder::LonghandSource;
@@ -4426,6 +4427,7 @@ pub(crate) fn verify_native_font_group(
                     .each_ref()
                     .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
                 verify_native_sibling_flow(container, &children);
+                verify_native_text_lines(&children, &texts);
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -4733,6 +4735,80 @@ fn verify_native_sibling_flow(container: usize, children: &[StyleGroups; 2]) {
     assert_eq!(flow_position, px(38.0));
     assert_eq!(state.pending_margin_for_next_box(), px(8.0));
     crate::replay_probe::paint_sibling_flow(&rects);
+}
+
+// The original single-run shaping and line bounds operate on text from
+// the parsed DOM and the actual retained font. Independent lines only:
+// wrapping, bidi, fallback and the full fragment tree remain separate.
+fn verify_native_text_lines(children: &[StyleGroups; 2], texts: &[Vec<u16>; 2]) {
+    use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::line_glyphs::{ItemGlyphRun, TextLayoutBounds, inline_advance};
+    use libgfx_rust::text_layout::{
+        ShapingLanguage, TextType, glyph_run_ink_bounding_box, shape_text,
+    };
+    use libweb_css_parser::css::css_pixels::CssPixels;
+    let px = CssPixels::nearest_value_for;
+    use crate::gfx_process_state::{
+        ladybird_gfx_code_point_has_cursive_script_extension as cursive,
+        ladybird_gfx_code_point_is_default_ignorable as ignorable,
+    };
+    assert!(cursive(0x0640) && !cursive(u32::from('A')));
+    assert!(ignorable(0x200d) && !ignorable(u32::from('A')));
+    let mut y = px(2.0);
+    let mut runs = Vec::new();
+    for (index, (child, text)) in children.iter().zip(texts).enumerate() {
+        let view = ComputedValuesView::of(child);
+        let font = view.first_available_font();
+        let language = ShapingLanguage::default();
+        let expected = ["text", "other"][index];
+        assert!(text.iter().copied().eq(expected.encode_utf16()));
+        let shaped = shape_text(&font, text, TextType::Ltr, 0.0, 0.0, 0.0, language);
+        assert_eq!(shaped.glyphs().len(), expected.len());
+        for (offset, (glyph, ch)) in shaped.glyphs().placed().zip(expected.chars()).enumerate() {
+            assert_eq!(glyph.cluster_start as usize, offset);
+            assert_eq!(
+                u32::from(glyph.glyph.glyph_id),
+                font.glyph_id_for_code_point(u32::from(ch))
+            );
+            assert!(glyph.glyph.should_paint());
+            assert!((glyph.glyph.advance - 9.6).abs() < 0.03);
+        }
+        let width = shaped.width();
+        let glyphs = ItemGlyphRun {
+            glyphs: std::borrow::Cow::Owned(shaped.into_glyphs()),
+            font: &font,
+            language,
+            text_type: TextType::Ltr as u8,
+            width,
+            is_upright: false,
+        }
+        .into_glyph_data();
+        let bounds = TextLayoutBounds::with_leading(
+            view.font_ascent(),
+            view.font_descent(),
+            view.line_height(),
+        );
+        assert_eq!(bounds.ascent, px(17.5));
+        assert_eq!(bounds.descent, px(6.5));
+        let advance = inline_advance(px(0.0), px(0.0), px(f64::from(width)), px(0.0), px(0.0));
+        assert!((advance.to_double() - expected.len() as f64 * 9.6).abs() < 0.1);
+        let ink = glyph_run_ink_bounding_box(&glyphs.font, &glyphs.glyphs, 1.0);
+        assert!(ink[2] > 0.0 && ink[3] > 0.0);
+        let x = view.margin_left().to_px(px(120.0));
+        runs.push((
+            glyphs,
+            x.to_float(),
+            (y + bounds.ascent).to_float(),
+            view.current_color(),
+        ));
+        y += bounds.ascent + bounds.descent;
+    }
+    assert_eq!(y, px(50.0));
+    crate::replay_probe::paint_dom_text(&runs);
+    drop(runs);
+    // The shaping cache retains glyph buffers but must not keep a font
+    // alive after the last owning retained style.
+    libgfx_rust::text_layout::clear_shaping_cache();
 }
 
 fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {

@@ -970,12 +970,22 @@ pub(crate) fn run_cascade_fixture() {
                 })
                 .collect::<Vec<_>>()
         });
+        let texts = [first, second].map(|node| {
+            let [text_node] = dom.node(node).children.as_slice() else {
+                panic!("single text node fixture");
+            };
+            let Kind::Text(text) = &dom.node(*text_node).kind else {
+                panic!("expected parsed text");
+            };
+            text.clone()
+        });
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),
             full,
             container,
             siblings,
+            texts,
         );
     }
 

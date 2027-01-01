@@ -34,6 +34,7 @@ def expected_files():
     for module in FONT_MODULES:
         paths[str(FONT_ROOT / (module + ".rs"))] = ()
     paths["Libraries/LibGfx/RustProcessState.cpp"] = ()
+    paths["Libraries/LibGfx/TextLayout.cpp"] = ()
     paths["Libraries/LibGfx/RasterizerData.cpp"] = ()
     paths["Libraries/LibGfx/RasterizerData.h"] = ()
     for fixture in (

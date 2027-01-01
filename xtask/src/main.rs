@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 13] = [
+const GUEST_PNG_NAMES: [&str; 14] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1545,6 +1545,7 @@ const GUEST_PNG_NAMES: [&str; 13] = [
     "css-box-model-paint",
     "css-retained-layout-cells",
     "css-sibling-block-flow",
+    "css-dom-text-lines",
     "css-layout-primitives",
 ];
 
@@ -2773,6 +2774,18 @@ impl SmokeStep {
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
+                    "r9 actual DOM text lines: original shaping, line metrics and native glyph replay ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            ) || (!self.entropy_smoke
+                && lines.iter().any(|line| line.starts_with("r9 guest-png css-dom-text-lines "))))
+        {
+            Some("actual DOM text guest rendering did not complete or ran without entropy".to_string())
+        } else if self.std_smoke
+            && (!before(
+                if self.entropy_smoke {
                     "r9 actual sibling block flow: collapsed margins, native replay and PNG ok"
                 } else {
                     "r9 actual descriptor retained groups: unseeded rejected before parsing"
@@ -3762,7 +3775,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 13);
+        assert_eq!(required_guest_png_names(true).count(), 14);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-dom-text-lines"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-dom-text-lines"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-sibling-block-flow"));
         assert!(required_guest_png_names(true).any(|name| name == "css-sibling-block-flow"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-retained-layout-cells"));

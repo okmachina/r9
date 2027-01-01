@@ -10,7 +10,7 @@ use libcompositing_rust::{
         },
         commands::{
             Blend, ClipMode, ContextRef, DisplayListCommandType, DrawEllipse, EffectNodeIndex,
-            FillRect, InlineClipKind, ReplayClip, ReplayLayer,
+            FillRect, InlineClipKind, ReplayClip, ReplayLayer, DrawGlyphRun, DisplayListGlyph, FontResourceId, FontSmoothing,
         },
         raster_caches::RasterCaches,
         replay::{
@@ -24,9 +24,21 @@ use libcompositing_rust::{
 };
 use libgfx_rust::{
     AffineTransform, Color, CompositingAndBlendingOperator, FloatMatrix4x4, FloatRect,
-    FloatVector3, IntRect, IntSize, WindingRule, image_frame::ImageFrameHandle, path::Path,
+    FloatVector3, FloatPoint, GlyphRunOrientation, IntRect, IntSize, WindingRule, font::FontHandle, image_frame::ImageFrameHandle, path::Path,
 };
 unsafe extern "C" {
+    fn r9_font_draw_replay_run(
+        ctx: *mut c_void,
+        bytes: *const u8,
+        len: usize,
+        glyphs: *const DisplayListGlyph,
+        count: usize,
+        pixel_size: f32,
+        x: f32,
+        baseline: f32,
+        ascent: f32,
+        color: u32,
+    ) -> bool;
     fn r9_cpu_canvas_new(pixels: *mut u32, count: usize) -> *mut c_void;
     fn r9_cpu_canvas_drop(ctx: *mut c_void);
     fn r9_cpu_canvas_finish(ctx: *mut c_void) -> bool;
@@ -54,12 +66,13 @@ unsafe extern "C" {
         aa: bool,
     ) -> bool;
 }
-struct CpuPainter {
+struct CpuPainter<'a> {
+    font: Option<&'a FontHandle>,
     ctx: *mut c_void,
     failed: bool,
     depth: usize,
 }
-impl CpuPainter {
+impl CpuPainter<'_> {
     fn mark(&mut self, ok: bool) {
         self.failed |= !ok;
     }
@@ -67,12 +80,12 @@ impl CpuPainter {
         self.failed = true;
     }
 }
-impl Drop for CpuPainter {
+impl Drop for CpuPainter<'_> {
     fn drop(&mut self) {
         unsafe { r9_cpu_canvas_drop(self.ctx) }
     }
 }
-impl ReplayPainter for CpuPainter {
+impl ReplayPainter for CpuPainter<'_> {
     type Raster = ();
     type Image = ();
     fn set_matrix(&mut self, m: &FloatMatrix4x4) {
@@ -135,8 +148,49 @@ impl ReplayPainter for CpuPainter {
     fn clip_path_bytes(&mut self, _: &[u8], _: WindingRule, _: ClipMode) {
         self.reject();
     }
-    fn draw_glyph_run(&mut self, _: &GlyphRunDraw<'_>, _: &Paint<'_, ()>) {
-        self.reject();
+    fn draw_glyph_run(&mut self, draw: &GlyphRunDraw<'_>, paint: &Paint<'_, ()>) {
+        let Some(font) = self.font else {
+            self.reject();
+            return;
+        };
+        let PaintSource::Color(color) = paint.source else {
+            self.reject();
+            return;
+        };
+        if draw.font_id != FontResourceId(font.id().0)
+            || draw.scale != 1.0
+            || draw.horizontal_scale != 1.0
+            || draw.stroke_width != 0.0
+            || draw.lcd_antialiased
+            || paint.blend != Blend::NORMAL
+            || paint.opacity != 1.0
+            || paint.blur_sigma != 0.0
+            || !paint.filter_bytes.is_empty()
+            || paint.color_glyphs_as_silhouettes
+            || self.failed
+        {
+            self.reject();
+            return;
+        }
+        let bytes = font.typeface().facts().font_data.as_slice();
+        let glyphs = draw.glyphs.as_slice();
+        let argb = u32::from_be_bytes([color.alpha(), color.red(), color.green(), color.blue()]);
+        // SAFETY: synchronous call borrows the local retained face, glyph
+        // span validated on admission, and this exclusive live SkCanvas.
+        self.mark(unsafe {
+            r9_font_draw_replay_run(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+                glyphs.as_ptr(),
+                glyphs.len(),
+                font.facts().pixel_size,
+                draw.baseline_start.x,
+                draw.baseline_start.y,
+                font.facts().metrics.ascent,
+                argb,
+            )
+        });
     }
     fn bounds_of_glyph_run(&mut self, _: &GlyphRunDraw<'_>) -> FloatRect {
         self.reject();
@@ -219,6 +273,9 @@ fn bounded_rect(r: FloatRect) -> bool {
 // This is admission policy for the fixture's narrow palette of actual
 // replay operations, not a second tape interpreter. No raw client intake.
 fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
+    admit_tape(tape, None)
+}
+fn admit_tape(tape: &RecordedDisplayList, font: Option<FontResourceId>) -> bool {
     let Ok(runs) = validate_tape(&tape.bytes, tape.command_runs.as_slice().as_bytes()) else {
         return false;
     };
@@ -229,6 +286,28 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
     let mut commands = 0u32;
     for_each_command(&tape.bytes, |header, _, payload| {
         commands += 1;
+        if header.command_type == DisplayListCommandType::DrawGlyphRun {
+            let command = read_command::<DrawGlyphRun>(payload);
+            let id = command.font_id;
+            let span = command.glyphs;
+            let orientation = command.orientation;
+            if font != Some(id)
+                || header.inline_clip_count != 0
+                || inline_transform_of(header, payload).is_some()
+                || orientation != GlyphRunOrientation::Horizontal
+                || command.font_smoothing != FontSmoothing::Auto
+                || command.scale != 1.0
+                || command.horizontal_scale != 1.0
+                || command.stroke_width != 0.0
+                || span.size == 0
+                || span.size as usize > 64 * size_of::<DisplayListGlyph>()
+                || !bounded_rect(command.rect.to_float())
+                || !bounded_rect(command.glyph_bounding_rect.to_float())
+            {
+                accepted = false;
+            }
+            return;
+        }
         if header.command_type != DisplayListCommandType::FillRect || header.inline_clip_count > 4 {
             accepted = false;
             return;
@@ -259,14 +338,22 @@ fn admit_rect_tape(tape: &RecordedDisplayList) -> bool {
 }
 
 unsafe fn render_rect_tape(tape: &RecordedDisplayList, pixels: *mut u32, count: usize) -> bool {
-    if !admit_rect_tape(tape) {
+    unsafe { render_tape(tape, pixels, count, None) }
+}
+unsafe fn render_tape(
+    tape: &RecordedDisplayList,
+    pixels: *mut u32,
+    count: usize,
+    font: Option<&FontHandle>,
+) -> bool {
+    if !admit_tape(tape, font.map(|f| FontResourceId(f.id().0))) {
         return false;
     }
     let ctx = unsafe { r9_cpu_canvas_new(pixels, count) };
     if ctx.is_null() {
         return false;
     }
-    let mut painter = CpuPainter { ctx, failed: false, depth: 0 };
+    let mut painter = CpuPainter { ctx, failed: false, depth: 0, font };
     painter.mark(unsafe { r9_cpu_canvas_init(ctx) });
     let rect = IntRect::new(0, 0, 127, 61);
     let start = CanvasAtStart {
@@ -687,4 +774,88 @@ pub(crate) fn paint_sibling_flow(boxes: &[(i32, i32, i32, i32, u32, u32)]) {
     };
     paint_layout_rects("css-sibling-block-flow", &rectangles, expected);
     println!("r9 actual sibling block flow: collapsed margins, native replay and PNG ok");
+}
+
+// Restricted two independent retained text lines. The upstream recorder
+// packs real shaped glyphs into DrawGlyphRun; replay dispatches the tape
+// through the native SkCanvas adapter, not a parallel paint loop.
+pub(crate) fn paint_dom_text(runs: &[(crate::layout::line_glyphs::GlyphData, f32, f32, u32)]) {
+    use crate::layout::glyph_payload::CommandPayloadBuilder;
+    let mut builder = DisplayListBuilder::new();
+    builder.append(
+        &FillRect {
+            rect: IntRect::new(0, 0, 127, 61),
+            color: Color::from_rgb(255, 255, 255),
+            compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+            background_color_animation_effect: EffectNodeIndex::NONE,
+        },
+        &[],
+        ContextRef::default(),
+    );
+    let font = &runs[0].0.font;
+    for (run, x, y, color) in runs {
+        assert_eq!(run.font.id(), font.id());
+        let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
+        let glyphs =
+            payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
+                |g| DisplayListGlyph {
+                    position: FloatPoint { x: g.x, y: g.y },
+                    glyph_id: u32::from(g.glyph.glyph_id),
+                },
+            ));
+        let [a, r, g, b] = color.to_be_bytes();
+        let rect = IntRect::new(*x as i32, (*y - 18.0) as i32, run.width.ceil() as i32, 24);
+        builder.append(
+            &DrawGlyphRun {
+                stroke_width: 0.0,
+                font_id: FontResourceId(font.id().0),
+                glyphs,
+                rect,
+                glyph_bounding_rect: rect,
+                translation: FloatPoint { x: *x, y: *y },
+                scale: 1.0,
+                horizontal_scale: run.horizontal_scale,
+                color: Color::from_rgba(r, g, b, a),
+                orientation: GlyphRunOrientation::Horizontal,
+                font_smoothing: FontSmoothing::Auto,
+            },
+            payload.inline_data(),
+            ContextRef::default(),
+        );
+    }
+    let tape = builder.finish();
+    assert!(!admit_rect_tape(&tape));
+    assert!(!admit_tape(&tape, Some(FontResourceId(font.id().0 ^ 1))));
+    let mut pixels = vec![0xdeadbeef; 131 * 61];
+    // SAFETY: exact live exclusive pixel buffer and retained font.
+    assert!(unsafe { render_tape(&tape, pixels.as_mut_ptr(), pixels.len(), Some(font)) });
+    let mut coverage = [0usize; 2];
+    for y in 0..61 {
+        for x in 0..127 {
+            let pixel = pixels[y * 131 + x];
+            if pixel != 0xffffffff {
+                // Independent bounded coverage oracle for the two 16px
+                // monochrome lines, not merely a nonblank surface.
+                let line = if (6..46).contains(&x) && (5..24).contains(&y) {
+                    0
+                } else if (20..70).contains(&x) && (29..48).contains(&y) {
+                    1
+                } else {
+                    panic!("unexpected text pixel {x},{y} {pixel:x}");
+                };
+                assert_eq!(pixel.to_le_bytes()[3], 255);
+                coverage[line] += 1;
+            }
+        }
+        assert!(
+            pixels[y * 131 + 127..(y + 1) * 131]
+                .iter()
+                .all(|&v| v == 0xdeadbeef)
+        );
+    }
+    assert!(coverage.iter().all(|&n| n > 80));
+    emit_guest_png("css-dom-text-lines", &pixels, |x, y| {
+        pixels[y * 131 + x].to_le_bytes()
+    });
+    println!("r9 actual DOM text lines: original shaping, line metrics and native glyph replay ok");
 }

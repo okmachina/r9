@@ -1124,3 +1124,17 @@ inline formatting. The native Skia tape draws both computed border boxes
 and compares all pixels to independent geometry, with a new seeded-only
 css-sibling-block-flow PNG required by CI. Actual text layout, fragment
 tree, formatting-context driver and private compositor export remain open.
+
+The restricted native DOM text witness shapes actual text children of the
+two parsed siblings using each element's retained Fira font. Original
+ItemGlyphRun ownership, inline_advance and TextLayoutBounds with leading
+compute single-line metrics; original CommandPayloadBuilder packs
+DrawGlyphRun and the original replay dispatch paints actual pinned HarfBuzz
+outlines on the native SkCanvas. The local font ID must match the retained
+font, and an unbound/wrong ID is rejected. ICU4X compiled Unicode properties
+supply the original TextLayout.cpp script-extension/default-ignorable
+queries; the locale-free ASCII case-mapping ABI rejects unsupported inputs.
+This is a trusted horizontal, fixed-face, fill-only fixture, not general
+Unicode, line breaking, complete fragments or a page/compositor service.
+The new seeded css-dom-text-lines capture requires bounded nonblank ink
+in both lines and PNG round-trip validation; original captures remain.

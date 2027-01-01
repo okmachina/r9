@@ -83,3 +83,6 @@ extern "C" bool r9_cpu_canvas_finish(void* ctx) {
             if(native->pixels[y*stride+x]!=sentinel)return false;
     return true;
 }
+
+// Same-process, synchronous bridge for the trusted native outline fixture.
+extern "C" SkCanvas* r9_cpu_canvas_native(void* ctx) { return ctx ? canvas(ctx) : nullptr; }

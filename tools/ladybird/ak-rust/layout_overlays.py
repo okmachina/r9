@@ -16,6 +16,10 @@ import tempfile
 
 ROOT = Path("Libraries/LibWeb/Rust/src")
 DIGESTS = {
+    "layout/line_box_fragment.rs": "2ad3b98f1f549aad9bbdb5365bb676478e4182b38674407bfbbe957ef09d1edd",
+    "layout/line_box.rs": "144da2f47386f968546090d0b3e7c68634a2e021a4baf3276282c0120c5f2bb3",
+    "layout/line_builder.rs": "724481a9954c661e13bc92fe975ad191df228494ab2ef69a09556cbe0b369cce",
+    "painting/display_list/recorder.rs": "569408c57110773bd564f6167045939bef9332fbb01ce77f0a8d66895c3c558a",
     "layout/counters.rs": "ffdf6f08140ae700988a9779c7fa4f5b3ce02d21f25320f84b53ed746215490a",
     "layout/node_data.rs": "33a479029aee964aa21264e0a825508f92c623342f388b63a2a41dd18b8f613b",
     "layout/tree_builder.rs": "40ad0fb624943f9973f42b55d80f98e815e31e16e6a2c12a9f804beade945e44",
@@ -184,6 +188,15 @@ pub(crate) fn definite_cells_before_sizing(
     physical_offset = between("layout/fragment_tree.rs", "/// The physical offset of a content box of physical size", "/// A link the builder holds")
     physical_offset = physical_offset.replace("fn physical_offset(", "pub(crate) fn physical_offset(")
     fragment += physical_offset
+    # Actual upstream glyph ownership and one-line metrics; no fabricated
+    # LineBoxData/arena, fallback or wrapping.
+    line_glyphs = between("layout/line_box_fragment.rs", "pub(crate) const GLYPH_TEXT_TYPE_COMMON", "// The advance of a run's trailing whitespace")
+    line_glyphs += between("layout/line_box.rs", "// NB: Keep the addition order shared with intrinsic sizing", "#[derive(Default)]\npub(super) struct FragmentEdges")
+    line_glyphs += between("layout/line_builder.rs", "// https://drafts.csswg.org/css-inline-3/#inline-height", "    fn for_style(style: StyleValues") + "}\n"
+    line_glyphs += between("layout/line_builder.rs", "pub(crate) fn font_metric_in_whole_pixels(", "// https://drafts.csswg.org/css-inline-3/#text-box-edge")
+    line_glyphs = line_glyphs.replace("fn with_leading(", "pub(crate) fn with_leading(")
+    payload_builder = between("painting/display_list/recorder.rs", "pub struct CommandPayloadBuilder {", "#[derive(Clone, Debug, Default, PartialEq)]\npub struct ColorStops")
+    payload_builder = payload_builder.replace("super::builder::COMMAND_ALIGNMENT", "libcompositing_rust::display_list::builder::COMMAND_ALIGNMENT")
     abspos = "type AutoPx = Option<CssPixels>;\n\n" + between("layout/abspos_engine.rs", "fn resolve_margin_or_auto(", "impl AbsposEngine<'_> {\n    fn auto_margin_overflow")
     abspos = abspos.replace("fn resolve_margin_or_auto(", "pub(crate) fn resolve_margin_or_auto(")
     for method in ("has_both_insets", "stretch_fit_size", "unresolved", "solve"):
@@ -192,8 +205,10 @@ pub(crate) fn definite_cells_before_sizing(
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\n",
         "layout/inherited_values.rs": inherited,
+        "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
+        "layout/glyph_payload.rs": header + "use libcompositing_rust::display_list::{Immutable, IntoBytes, builder::{DisplayListBuilder, HEADER_SIZE}, commands::*};\n" + payload_builder,
         "layout/box_alignment.rs": alignment,
         "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
         "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
