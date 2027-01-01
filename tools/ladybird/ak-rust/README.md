@@ -1055,3 +1055,17 @@ normalization rules are not automatically computed yet. The font slot remains
 unbound and is deliberately not used for rendering. This is not the live style
 engine, a complete font cascade, or a rendered HTML page. The existing guest
 screenshots remain required; this scalar test adds no visual output.
+
+The original pinned inherited font group builder and its platform input
+structure now have a same-process native ownership test. The fixture reads
+absolute font size, line height, numeric weight/width and font/math keywords
+from actual parsed cascade winners and resolves the pinned Fira Code face
+locally using the real LibGfx/HarfBuzz Font and FrozenFontListRef. It supplies
+the actual measured ascent, descent, x-height, cap-height and zero advance
+and a retained local list to the original builder, publishes canonical
+longhands through GroupValuesWriter/put_into, and checks equal-parent
+sharing, changed line-height isolation, late access and final release.
+This is not font selection from the browser's private namespace: there is
+no new IPC, no cross-process pointer or fabricated font, and no font-backed
+page rendering. The private JetStream font resource bridge remains separate
+(#321/#299); all existing guest PNGs are still required.

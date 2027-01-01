@@ -4230,6 +4230,253 @@ pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleVal
     );
 }
 
+// A restricted ownership witness using a trusted pinned font in this process.
+// The future private 9P resource path is deliberately NOT implemented here.
+pub(crate) fn verify_native_font_group(
+    primary: Vec<(u16, RetainedStyleValueData)>,
+    alternate: Vec<(u16, RetainedStyleValueData)>,
+) {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::LonghandSource;
+    use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
+    use libgfx_rust::font_data::FontData;
+    use libweb_css_parser::css::{
+        css_enums as enums, property_metadata::property_id as p, style_compute::px_length_unit,
+    };
+    use std::sync::Arc;
+
+    let data = FontData::unpack(crate::font_unpack_probe::FIRA).expect("pinned Fira font");
+    let face = data.typeface(0, None).expect("native HarfBuzz face");
+    let weak_face = Arc::downgrade(&face);
+    let specified = |property| {
+        primary
+            .iter()
+            .find(|(id, _)| *id == property)
+            .unwrap()
+            .1
+            .data()
+    };
+    let StyleValueData::Length { value: size, unit } = specified(p::FONT_SIZE) else {
+        panic!("expected computed font size");
+    };
+    assert_eq!(*unit, px_length_unit());
+    let font = face.font_for(&FfiFontRequest::at_size((*size * 0.75) as f32));
+    assert_eq!(f64::from(font.facts().pixel_size), *size);
+    let StyleValueData::Number { value: weight } = specified(p::FONT_WEIGHT) else {
+        panic!("expected computed font weight");
+    };
+    assert_eq!(f64::from(font.facts().style.weight), *weight);
+    let StyleValueData::Percentage { value: width } = specified(p::FONT_WIDTH) else {
+        panic!("expected computed font width");
+    };
+    // This fixture uses the normal-width pinned face (OS/2 class 5).
+    assert_eq!((font.facts().style.width, *width), (5, 100.0));
+    let mut builder = FontCascadeListBuilder::default();
+    builder.add(font.clone(), &[]);
+    builder.set_last_resort_font(font.clone());
+    let list = builder.build();
+    assert_eq!(list.first_available_font().id(), font.id());
+    let weak_list = Arc::downgrade(&list);
+    let frozen = FrozenFontListRef::new(list);
+    let id = font.id();
+    let metrics = font.facts().metrics;
+    let group = group_index::FONT;
+    let defaults = DefaultGroups::default();
+    let shares = GroupShares {
+        parent: None,
+        default: defaults.groups().group(StyleGroupIndex::new(group)),
+    };
+
+    let (published, shared, changed) = with_default_seed(&defaults, |seed| {
+        let build = |entries: &[(u16, RetainedStyleValueData)], shares: GroupShares<'_>| {
+            let mut writer = GroupValuesWriter::seeded_for_child(
+                seed,
+                seed,
+                std::iter::empty(),
+                LonghandTableFlags::empty(),
+                0,
+            );
+            for (property, value) in entries {
+                if GroupValueLayout::get().holds_value(LonghandID::new(*property)) {
+                    writer.set(*property, value.clone());
+                }
+            }
+            let (values, ..) = writer.finish(&[seed]);
+            let source = LonghandSource::Values {
+                values: &values,
+                reads: Some(GroupValueLayout::get().reads_of(group)),
+            };
+            let input = |property| {
+                entries
+                    .iter()
+                    .find(|(id, _)| *id == property)
+                    .unwrap()
+                    .1
+                    .data()
+            };
+            let StyleValueData::Length {
+                value: line_height,
+                unit,
+            } = input(p::LINE_HEIGHT)
+            else {
+                panic!("expected computed line height");
+            };
+            assert_eq!(*unit, px_length_unit());
+            let code = |property, map: fn(u16) -> Option<u8>| {
+                let StyleValueData::Keyword { keyword } = input(property) else {
+                    panic!("expected computed keyword");
+                };
+                map(*keyword).unwrap()
+            };
+            let StyleValueData::Integer { value: math_depth } = input(p::MATH_DEPTH) else {
+                panic!("expected computed math depth");
+            };
+            let ideographic_advance = frozen.list().unwrap().ideographic_advance();
+            let inputs = FfiFontGroupBuildInputs {
+                font_size_raw: CssPixels::nearest_value_for(*size).raw_value(),
+                font_size: *size,
+                line_height_used_raw: CssPixels::nearest_value_for(*line_height).raw_value(),
+                font_variant_emoji: code(
+                    p::FONT_VARIANT_EMOJI,
+                    enums::keyword_to_font_variant_emoji,
+                ),
+                font_ascent: metrics.ascent,
+                font_descent: metrics.descent,
+                font_x_height: metrics.x_height,
+                font_cap_height: metrics.cap_height,
+                font_zero_advance: metrics.advance_of_ascii_zero,
+                font_ideographic_advance: ideographic_advance.unwrap_or_default(),
+                font_has_ideographic_advance: ideographic_advance.is_some(),
+                first_available_font: font.as_raw(),
+                font_cascade_list: frozen.as_raw(),
+                font_weight: *weight,
+                font_width: *width,
+                math_shift: code(p::MATH_SHIFT, enums::keyword_to_math_shift),
+                math_style: code(p::MATH_STYLE, enums::keyword_to_math_style),
+                math_depth: *math_depth,
+            };
+            // SAFETY: both raw pointers borrow real live local resources,
+            // and shares borrows matching live default and parent payloads.
+            let pointer = unsafe { build_font_group(&source, &inputs, shares) };
+            assert!(!pointer.is_null());
+            // SAFETY: the builder transfers one live font payload reference.
+            let held = unsafe { HeldGroup::adopt(group, pointer) };
+            let mut payloads = std::array::from_fn(|i| {
+                if i == group {
+                    held.as_ptr()
+                } else {
+                    defaults
+                        .groups()
+                        .group(StyleGroupIndex::new(i))
+                        .held()
+                        .into_retained()
+                }
+            });
+            let _ = held.into_retained();
+            // SAFETY: the array owns one live reference per group; only the
+            // font values are installed, and the seed is still live.
+            unsafe {
+                values.put_into(
+                    &mut payloads,
+                    ((1 << group_index::COUNT) - 1) & !(1 << group),
+                );
+            };
+            // SAFETY: transfer the owned references into the style.
+            let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) };
+            let view = assembled.group(StyleGroupIndex::new(group));
+            let payload = view.values::<FontValues>();
+            assert_eq!(payload.first_available_font().unwrap().id(), id);
+            assert_eq!(payload.frozen_font_list.as_raw(), frozen.as_raw());
+            assert_eq!(payload.font_size_for_lengths(), *size);
+            assert_eq!(
+                payload.line_height_used(),
+                CssPixels::nearest_value_for(*line_height)
+            );
+            assert_eq!(payload.font_weight, *weight);
+            assert_eq!(payload.font_width, *width);
+            assert_eq!(payload.math_depth, *math_depth);
+            assert_eq!(payload.font_variant_emoji, inputs.font_variant_emoji);
+            assert_eq!(payload.math_shift, inputs.math_shift);
+            assert_eq!(payload.math_style, inputs.math_style);
+            assert_eq!(payload.resolved_first_available_font, font.as_raw());
+            assert_eq!(payload.ideographic_advance(), ideographic_advance);
+            let measured = payload.first_available_font_metrics();
+            assert_eq!(measured.ascent, metrics.ascent);
+            assert_eq!(measured.descent, metrics.descent);
+            assert_eq!(measured.x_height, metrics.x_height);
+            assert_eq!(measured.cap_height, metrics.cap_height);
+            assert_eq!(measured.zero_advance, metrics.advance_of_ascii_zero);
+            assert!(measured.zero_advance > 0.0);
+            for (property, value) in entries {
+                if GroupValueLayout::get().holds_value(LonghandID::new(*property))
+                    && usize::from(
+                        GroupValueLayout::get()
+                            .place(LonghandID::new(*property))
+                            .group,
+                    ) == group
+                {
+                    assert!(
+                        assembled.value(*property) == value,
+                        "font longhand readback {property}"
+                    );
+                }
+            }
+            assembled
+        };
+        let main = build(&primary, shares);
+        let parent_ref = main.group(StyleGroupIndex::new(group));
+        let shared = build(
+            &primary,
+            GroupShares {
+                parent: Some(parent_ref),
+                ..shares
+            },
+        );
+        assert_eq!(
+            shared.group(StyleGroupIndex::new(group)).as_ptr(),
+            parent_ref.as_ptr()
+        );
+        let changed = build(
+            &alternate,
+            GroupShares {
+                parent: Some(parent_ref),
+                ..shares
+            },
+        );
+        assert_ne!(
+            changed.group(StyleGroupIndex::new(group)).as_ptr(),
+            parent_ref.as_ptr()
+        );
+        (main, shared, changed)
+    });
+    let clone = published.clone();
+    drop(published);
+    drop(shared);
+    drop(changed);
+    drop(frozen);
+    drop(font);
+    drop(face);
+    drop(data);
+    assert!(weak_list.upgrade().is_some());
+    assert!(weak_face.upgrade().is_some());
+    assert_eq!(
+        clone
+            .group(StyleGroupIndex::new(group))
+            .values::<FontValues>()
+            .first_available_font()
+            .unwrap()
+            .id(),
+        id
+    );
+    drop(clone);
+    assert!(weak_list.upgrade().is_none());
+    crate::gfx_process_state::release_recent_fonts();
+    assert!(weak_face.upgrade().is_none());
+    println!(
+        "r9 actual font table builder: measured local font, canonical values, sharing and release ok"
+    );
+}
+
 fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use libweb_css_parser::css::property_metadata::property_id as p;

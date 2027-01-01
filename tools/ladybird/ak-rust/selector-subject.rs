@@ -837,6 +837,39 @@ pub(crate) fn run_cascade_fixture() {
         }).collect());
     }
 
+    // Bind real, same-process font resources to the original font group.
+    // Neither a browser font service nor an interprocess pointer path.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "#main, #other {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #other {line-height:28px}";
+        let properties: [&[u8]; 9] = [
+            b"font-family",
+            b"font-size",
+            b"font-weight",
+            b"font-width",
+            b"line-height",
+            b"font-variant-emoji",
+            b"math-style",
+            b"math-shift",
+            b"math-depth",
+        ];
+        let entries = |element| {
+            properties
+                .into_iter()
+                .map(|name| {
+                    let id = property_id_from_name(name).unwrap();
+                    (
+                        id,
+                        RetainedStyleValueData::from_arc(
+                            winner(element, &[(css, Author, 0)], id).unwrap(),
+                        ),
+                    )
+                })
+                .collect()
+        };
+        crate::css::computed_values::verify_native_font_group(entries("main"), entries("other"));
+    }
+
     // Original typed BoxValues with the actual display/column-width cascade.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;

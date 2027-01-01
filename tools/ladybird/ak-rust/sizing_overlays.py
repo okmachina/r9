@@ -359,6 +359,9 @@ pub(crate) fn verify_native_custom_property_reads() {
     native_builders += between(builder, "fn build_surround_group(", "fn build_svg_reset_group(")
     native_builders += between(builder, "/// The resolved integer of an integer-or-calc slot", "/// Builds the box group's payload from the table slots.")
     native_builders += between(builder, "/// Builds the box group's payload from the table slots.", "/// Builds the inherited font group")
+    native_builders += between(builder, "/// Platform font resources and derived facts supplied", "/// Where a group build reads")
+    native_builders += between(builder, "/// Builds the inherited font group", "/// Builds the animation group")
+
     native_builders += between(builder, "fn border_radius_is_initial(", "/// Builds the background group")
     native_builders += between(builder, "/// Builds the border group from layout-facing side facts", "// --- SVG, list and content lowering")
     native_builders += between(builder, "/// Builds the misc layout group entirely from Rust-owned canonical values.", "/// Builds the misc interaction group entirely from Rust-owned canonical values.")
