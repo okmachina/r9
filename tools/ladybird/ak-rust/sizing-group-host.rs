@@ -3990,6 +3990,88 @@ pub(crate) fn verify_native_shared_style_sets() {
     );
 }
 
+// Initial native assembly of the non-font groups, using one canonical table.
+// The font group must remain explicitly unbound until real platform resources
+// can be supplied; the result is not eligible for rendering.
+pub(crate) fn verify_native_nonfont_assembly(entries: Vec<(u16, RetainedStyleValueData)>) {
+    use crate::css::computed_longhand_table::LonghandTableFlags;
+    use crate::css::table_group_builder::{LonghandSource, assembly_color_inputs_from_source};
+    use libweb_css_parser::css::{color_resolution::PREFERRED_COLOR_SCHEME_LIGHT,
+        property_metadata::{FIRST_LONGHAND_PROPERTY_ID, LAST_LONGHAND_PROPERTY_ID, property_id as p},
+        display::FfiDisplay, css_pixels::CssPixels, style_compute::FfiLengthResolutionContext};
+    let defaults = DefaultGroups::default();
+    with_default_seed(&defaults, |seed| {
+        let mut writer = GroupValuesWriter::seeded_for_child(seed, seed, std::iter::empty(), LonghandTableFlags::empty(), 0);
+        for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+            if !GroupValueLayout::get().holds_value(LonghandID::new(property)) {
+                continue;
+            }
+            if let Some((_, value)) = entries.iter().find(|(id, _)| *id == property) {
+                writer.set(property, value.clone());
+            } else {
+                let initial = super::style_compute::initial_value_handle(property);
+                if initial.optional_data().is_some() {
+                    writer.set(property, initial.clone());
+                }
+            }
+        }
+        writer.set_display_before_box_type_transformation(FfiDisplay::inline().encoded());
+        writer.set_effective_color_scheme(i16::from(PREFERRED_COLOR_SCHEME_LIGHT));
+        let (values, ..) = writer.finish(&[seed]);
+        let source = LonghandSource::Values { values: &values, reads: None };
+        let length = FfiLengthResolutionContext::default();
+        let (scheme, color) = assembly_color_inputs_from_source(&source, &length);
+        assert_eq!(color, 0xff123456);
+        let held: Vec<_> = (0..group_index::COUNT).map(|group| {
+            if group == group_index::FONT {
+                return defaults.groups().group(StyleGroupIndex::new(group)).held();
+            }
+            let shares = GroupShares { parent: None, default: defaults.groups().group(StyleGroupIndex::new(group)) };
+            let pointer = rebuild_group_from_source(&source, group, shares, color, scheme, Some(&length))
+                .unwrap_or_else(|| panic!("canonical native nonfont group {group} declined"));
+            // SAFETY: original dispatcher returned one live group reference.
+            let held = unsafe { HeldGroup::adopt(group, pointer) };
+            // Rebuild the same values through the upstream group's actual
+            // read mask, just as the full style engine verifies its keys.
+            let masked = LonghandSource::Values { values: &values, reads: Some(GroupValueLayout::get().reads_of(group)) };
+            let rebuilt = rebuild_group_from_source(&masked, group, shares, color, scheme, Some(&length))
+                .unwrap_or_else(|| panic!("masked native nonfont group {group} declined"));
+            // SAFETY: both group references are live and match their registered group.
+            let rebuilt = unsafe { HeldGroup::adopt(group, rebuilt) };
+            assert!(unsafe { style_group_payloads_equal(group, held.as_ptr(), rebuilt.as_ptr()) }, "group {group} masked rebuild differs");
+            held
+        }).collect();
+        let mut payloads = std::array::from_fn(|group| held[group].as_ptr());
+        // Transfer one retained reference per group, plus its real canonical trailing values.
+        for held in held { let _ = held.into_retained(); }
+        // SAFETY: each payload owns exactly one reference and the seeds remain live.
+        unsafe { values.put_into(&mut payloads, 1 << group_index::FONT) };
+        // SAFETY: all pointers retain one live group, transferred into the style.
+        let assembled = unsafe { StyleGroups::adopt(payloads, values.style_bits()) };
+        assert!(assembled.group(StyleGroupIndex::new(group_index::FONT)).values::<FontValues>().first_available_font().is_none());
+        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BOX)).values::<BoxValues>().column_width.to_px(CssPixels::from_integer(100)), CssPixels::from_integer(42));
+        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::SIZING)).values::<SizingValues>().width.to_px(CssPixels::from_integer(100)), CssPixels::from_integer(80));
+        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BACKGROUND)).values::<BackgroundValues>().background_color.resolve(color), 0xffabcdef);
+        assert_eq!(assembled.group(StyleGroupIndex::new(group_index::BORDER)).values::<BorderValues>().border_top.color.resolve(color), color);
+        assert!(assembled.value(p::COLOR).data() == values.value(p::COLOR).data());
+        for property in FIRST_LONGHAND_PROPERTY_ID..=LAST_LONGHAND_PROPERTY_ID {
+            let layout = GroupValueLayout::get();
+            let id = LonghandID::new(property);
+            if !layout.holds_value(id) || usize::from(layout.place(id).group) == group_index::FONT {
+                continue;
+            }
+            let expected = values.value(property);
+            assert!(expected.optional_data().is_some(), "uncomputed nonfont longhand {property}");
+            assert!(assembled.value(property) == expected, "nonfont longhand {property} readback");
+        }
+        let clone = assembled.clone();
+        assert!(assembled.holds_the_same_groups_as(&clone));
+        drop(assembled);
+        assert!(clone.value(p::WIDTH).data() == values.value(p::WIDTH).data());
+    });
+    println!("r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok");
+}
+
 fn verify_native_style_writer(values: [&RetainedStyleValueData; 6]) {
     use crate::css::computed_longhand_table::LonghandTableFlags;
     use libweb_css_parser::css::property_metadata::property_id as p;

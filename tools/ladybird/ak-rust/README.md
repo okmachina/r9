@@ -1032,3 +1032,19 @@ canonical computed inputs; raw initial corner-shape keywords are not. Missing
 other descriptor inputs use the original
 initial-value handles. This is native computed-value lowering, not page layout
 or newly rendered visual output.
+
+The native unified non-font assembly now drives one GroupValues table from
+actual selector/cascade winners for a single element and original initial
+handles for its other admitted longhands. The pinned non-font dispatcher
+builds the 21 payloads, using the original source color and scheme facts and
+display-before-transformation fact; the earlier restricted interaction gate
+still applies. The original GroupValues::put_into operation publishes the
+canonical trailing slots into retained StyleGroups. Each of those 21 payloads
+is independently rebuilt with its upstream read mask, and every stored
+non-font longhand is read back from the assembled style and compared.
+Dedicated normalization
+rules not yet wired through the whole style driver are supplied as explicit
+parsed canonical fixture inputs (including absolute border widths and
+superellipse values), not asserted as automatically computed. The font slot
+remains unbound and is deliberately not used for rendering. This is not yet
+the live style engine, a complete font cascade, or a rendered HTML page.

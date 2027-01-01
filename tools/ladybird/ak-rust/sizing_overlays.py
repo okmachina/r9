@@ -309,6 +309,9 @@ pub(crate) fn verify_native_custom_property_reads() {
     a = static_source.index("    fn animated_overlay(")
     static_source = static_source[:a] + """
     // Original Values-source facts (there is no animated overlay here).
+    pub(super) fn display_before_box_type_transformation(&self) -> u32 {
+        match self { Self::Values { values, .. } => values.facts().display_before_box_type_transformation() }
+    }
     pub(super) fn native_appearance_disabled(&self) -> bool {
         match self { Self::Values { values, .. } => values.facts().native_appearance_disabled() }
     }
@@ -360,6 +363,11 @@ pub(crate) fn verify_native_custom_property_reads() {
     native_builders += between(builder, "/// Builds the misc layout group entirely from Rust-owned canonical values.", "/// Builds the misc interaction group entirely from Rust-owned canonical values.")
     native_builders += between(builder, "/// Builds the complete inherited UI payload in Rust.", "/// Resolves a computed length-percentage against the element")
 
+    dispatch = between(builder, "/// Rebuilds one of the groups whose payload is a function", "/// Builds every applied group's payload")
+    dispatch = dispatch.replace("build_effects_group(values,", "build_native_effects_group(values,")
+    dispatch = dispatch.replace("build_svg_reset_group(values, &input, parent)", "build_svg_reset_group_payload(group_index::SVG_RESET, lower_svg_reset_values(values, &input), parent)")
+    dispatch = dispatch.replace("build_misc_interaction_group(values,", "build_static_misc_interaction_group(values,")
+    native_builders += dispatch
     native_builders = native_builders.replace("LonghandSource", "crate::css::table_group_builder::LonghandSource")
     # The SVG payload builders use the same pinned lowerers for fixture and
     # actual computed values; the text spacing helpers take the font-size input.
@@ -376,6 +384,7 @@ pub(crate) fn verify_native_custom_property_reads() {
         header + "use libweb_css_parser::css::{css_enums::keyword,property_metadata::property_id,style_value::StyleValueData};\npub(crate) use libweb_css_parser::css::table_group_builder::*;\n"
         + "use crate::css::computed_values::{GroupValues,GroupReads,GroupValueLayout,LonghandID};\nuse crate::css::style_value::RetainedStyleValueData;\nuse libweb_css_parser::css::color_resolution::{ColorResolutionInput,Rgba,to_color,accent_color,PREFERRED_COLOR_SCHEME_DARK};\n"
         + static_source + native_colors
+        + between(builder, "/// The element's own resolved color as the group builders consume it", "/// One group's payload for a record assembled")
         + between(builder, "/// The groups that hold plain `currentcolor`", "/// The computed color `data` is, as a group holds it")
     )
     return {

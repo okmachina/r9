@@ -825,6 +825,18 @@ pub(crate) fn run_cascade_fixture() {
         );
     }
 
+    // One computed table combines winners from a real element, rather than
+    // building independent payloads in the per-group parity fixtures.
+    {
+        use libweb_css_parser::css::style_value::RetainedStyleValueData;
+        let css = "#main {color:#123456; background-color:#abcdef; display:block; width:80px; column-width:42px; border-top-color:currentColor; border-top-style:solid; border-top-width:3px; border-right-width:3px; border-bottom-width:3px; border-left-width:3px; outline-width:3px; column-rule-width:3px; row-rule-width:3px; corner-top-left-shape:superellipse(1); corner-top-right-shape:superellipse(1); corner-bottom-left-shape:superellipse(1); corner-bottom-right-shape:superellipse(1)}";
+        let properties: [&[u8]; 18] = [b"color", b"background-color", b"display", b"width", b"column-width", b"border-top-color", b"border-top-style", b"border-top-width", b"border-right-width", b"border-bottom-width", b"border-left-width", b"outline-width", b"column-rule-width", b"row-rule-width", b"corner-top-left-shape", b"corner-top-right-shape", b"corner-bottom-left-shape", b"corner-bottom-right-shape"];
+        crate::css::computed_values::verify_native_nonfont_assembly(properties.into_iter().map(|name| {
+            let id = property_id_from_name(name).unwrap();
+            (id, RetainedStyleValueData::from_arc(winner("main", &[(css, Author, 0)], id).unwrap()))
+        }).collect());
+    }
+
     // Original typed BoxValues with the actual display/column-width cascade.
     {
         use libweb_css_parser::css::style_value::RetainedStyleValueData;

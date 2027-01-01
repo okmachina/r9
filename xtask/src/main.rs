@@ -2738,6 +2738,17 @@ impl SmokeStep {
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
+                    "r9 actual unified nonfont style assembly: original dispatch, table readback and sharing ok"
+                } else {
+                    "r9 actual descriptor retained groups: unseeded rejected before parsing"
+                },
+                "stdgfx: exited",
+            )
+        {
+            Some("actual unified native nonfont style assembly did not complete".to_string())
+        } else if self.std_smoke
+            && !before(
+                if self.entropy_smoke {
                     "r9 actual inherited computed values: parsed DOM ancestors, CSS-wide keywords and unresolved refusal ok"
                 } else {
                     "r9 actual inherited computed values: unseeded rejected before parsing"
