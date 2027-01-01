@@ -727,7 +727,7 @@ stage_layout(source, mixed / "src")
 # its complete tests remain independent.
 (mixed / "src/html_tree_probe.rs").write_bytes(
     (here / "html-tree-probe.rs").read_bytes()
-    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::{run_selector_fixture, run_cascade_fixture, run_inheritance_fixture};\n"
+    + b"\n#[path = \"selector_subject.rs\"]\nmod selector_subject;\npub(crate) use selector_subject::{run_selector_fixture, run_cascade_fixture, run_inheritance_fixture, run_fetched_document_fixture};\n"
 )
 (mixed / "src/selector_subject.rs").write_bytes((here / "selector-subject.rs").read_bytes())
 (mixed / "src/selector_entry.rs").write_bytes((here / "selector-entry.rs").read_bytes())

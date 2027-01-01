@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 18] = [
+const GUEST_PNG_NAMES: [&str; 19] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1550,6 +1550,7 @@ const GUEST_PNG_NAMES: [&str; 18] = [
     "css-wrapped-text-flow",
     "css-document-tree",
     "css-document-wrapped-tree",
+    "css-fetched-document",
     "css-layout-primitives",
 ];
 
@@ -1557,17 +1558,53 @@ fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> 
     GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || !name.starts_with("css-"))
 }
 
-/// Read only the named guest captures emitted by stdgfx before exit.
+/// Read named captures from boot-time stdgfx or the bounded shell render.
 /// These are actual PNG bytes from the previously decoded and asserted
 /// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
-    let end =
-        lines.iter().position(|line| line == "stdgfx: exited").ok_or("missing stdgfx exit")?;
+    let (start, end) = if name == "css-fetched-document" {
+        let start = lines
+            .iter()
+            .position(|line| line == "% stdgfx fetched")
+            .ok_or("missing fetched document command")?;
+        let end = lines
+            .iter()
+            .position(|line| {
+                line == "r9 fetched document: mounted tab HTML, native layout and replay ok"
+            })
+            .ok_or("missing fetched document success")?;
+        (start, end)
+    } else {
+        (
+            0,
+            lines
+                .iter()
+                .position(|line| line == "stdgfx: exited")
+                .ok_or("missing stdgfx exit")?,
+        )
+    };
     let prefix = format!("r9 guest-png {name} ");
-    let mut records = lines[..end].iter().filter_map(|line| line.strip_prefix(&prefix));
+    let mut records = lines
+        .get(start..end)
+        .ok_or("misordered guest capture")?
+        .iter()
+        .filter_map(|line| line.strip_prefix(&prefix));
     let encoded = records.next().ok_or("missing guest PNG capture")?;
-    let max_hex = if name == "fontsrv-client" { 32768 } else { 8192 };
-    if records.next().is_some() || encoded.len() > max_hex || encoded.len() % 2 != 0 {
+    let max_hex = if name == "fontsrv-client" {
+        32768
+    } else {
+        8192
+    };
+    if records.next().is_some()
+        || encoded.len() > max_hex
+        || encoded.len() % 2 != 0
+        || (name == "css-fetched-document"
+            && lines
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .count()
+                != 1)
+    {
         return Err("ambiguous or oversized guest PNG capture".into());
     }
     let bytes = encoded
@@ -1743,6 +1780,21 @@ impl SmokeStep {
                 [b"stdhttp network\r".as_slice(), b"cat /env/status\r".as_slice()],
             );
         }
+        if self.std_smoke {
+            let at = shell_input
+                .iter()
+                .position(|&line| line == b"unmount /proc\r")
+                .expect("tab mount command");
+            shell_input.splice(
+                at..at,
+                [
+                    b"echo http://fixture.r9.test/render > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                ],
+            );
+        }
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(bytes) => {
@@ -1829,7 +1881,7 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == "unmount")
                 .expect("boot directory listing");
-            bind_output.insert(at, "stdhttp");
+            bind_output.splice(at..at, ["stdgfx", "stdhttp"]);
             let at = bind_output.iter().position(|&line| line == "fixture").expect("boot listing");
             bind_output.insert(at + 1, "fontsrv");
         }
@@ -1859,7 +1911,7 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == "unmount")
                 .expect("mounted boot directory listing");
-            serve_output.insert(at, "stdhttp");
+            serve_output.splice(at..at, ["stdgfx", "stdhttp"]);
             let at = serve_output
                 .iter()
                 .position(|&line| line == "fixture")
@@ -1871,9 +1923,37 @@ impl SmokeStep {
                 .expect("DNS mount output");
             serve_output.splice(at + 1..at + 1, ["% stdhttp network", "r9 actual LibHTTP client: mounted DNS, native /net TCP, GET/HEAD/chunked/404 and malformed responses ok", "% cat /env/status"]);
         }
+        if self.std_smoke {
+            let at = serve_output
+                .iter()
+                .position(|&line| line == "% unmount /proc")
+                .expect("tab unmount output");
+            let mut fetched = vec![
+                "% echo http://fixture.r9.test/render > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native render fixture",
+                "% stdgfx fetched",
+            ];
+            if self.entropy_smoke {
+                fetched.extend([
+                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+                    "r9 fetched document: mounted tab HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched document: unseeded rejected before open");
+            }
+            fetched.push("% cat /env/status");
+            serve_output.splice(at..at, fetched);
+        }
         let serve_ok = env_at.is_some_and(|p| {
-            lines.len() >= p + serve_output.len()
-                && lines[p..p + serve_output.len()] == serve_output
+            lines[p..]
+                .iter()
+                .filter(|line| {
+                    !self.std_smoke || !line.starts_with("r9 guest-png css-fetched-document ")
+                })
+                .take(serve_output.len())
+                .map(String::as_str)
+                .eq(serve_output.iter().copied())
         });
         let qemu_exited = |status: &std::io::Result<process::ExitStatus>| match status {
             Ok(s) => format!("QEMU exited with {s}"),
@@ -3063,6 +3143,13 @@ impl SmokeStep {
         match failure {
             None => {
                 if self.std_smoke {
+                    if !self.entropy_smoke
+                        && lines
+                            .iter()
+                            .any(|line| line.starts_with("r9 guest-png css-fetched-document "))
+                    {
+                        return Err("unseeded fetched document unexpectedly rendered".into());
+                    }
                     let captures = required_guest_png_names(self.entropy_smoke)
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
@@ -3838,7 +3925,9 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 8);
-        assert_eq!(required_guest_png_names(true).count(), 18);
+        assert_eq!(required_guest_png_names(true).count(), 19);
+        assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-document"));
+        assert!(required_guest_png_names(true).any(|name| name == "css-fetched-document"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-wrapped-tree"));
         assert!(required_guest_png_names(true).any(|name| name == "css-document-wrapped-tree"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-document-tree"));
@@ -3894,6 +3983,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn fetched_png_requires_the_shell_command_and_success() {
+        let record = "r9 guest-png css-fetched-document 89504e470d0a1a0a0000000049454e44ae426082";
+        let start = "% stdgfx fetched";
+        let end = "r9 fetched document: mounted tab HTML, native layout and replay ok";
+        let capture = |lines: &[&str]| {
+            guest_png_capture(
+                &lines
+                    .iter()
+                    .map(|line| (*line).to_string())
+                    .collect::<Vec<_>>(),
+                "css-fetched-document",
+            )
+        };
+        assert!(capture(&["stdgfx: exited", start, record, end]).is_ok());
+        assert!(capture(&[record, start, end]).is_err());
+        assert!(capture(&[start, end, record]).is_err());
+        assert!(capture(&[start, record]).is_err());
+        assert!(capture(&[start, record, end, record]).is_err());
     }
 
     #[test]

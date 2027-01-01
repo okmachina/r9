@@ -4335,7 +4335,7 @@ pub(crate) struct NativeDocumentElement {
 fn verify_native_document_styles(
     document: &[NativeDocumentElement],
     inputs: &FfiFontGroupBuildInputs,
-    wrapped: bool,
+    scene: crate::replay_probe::DocumentScene,
 ) {
     use crate::layout::inherited_values::{ParentValue, resolve_computed_value};
     use libweb_css_parser::css::{
@@ -4426,7 +4426,7 @@ fn verify_native_document_styles(
     }));
     // Parent values remain intact after assembling descendants. A retained
     // child owns its inherited values even after dropping all other styles.
-    verify_native_document_flow(document, &styles, wrapped);
+    verify_native_document_flow(document, &styles, scene);
     let leaf = styles[2].clone();
     drop(styles);
     assert_eq!(leaf.current_color(), 0xff123456);
@@ -4449,8 +4449,9 @@ fn verify_native_document_styles(
 fn verify_native_document_flow(
     document: &[NativeDocumentElement],
     styles: &[StyleGroups],
-    wrapped: bool,
+    scene: crate::replay_probe::DocumentScene,
 ) {
+    let wrapped = scene.wrapped();
     use crate::css::computed_value_views::ComputedValuesView;
     use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
     use crate::replay_probe::DocumentBox;
@@ -4613,7 +4614,7 @@ fn verify_native_document_flow(
         );
         assert_eq!(boxes[2].text[1].offset(), (px(0.0), px(16.0)));
     }
-    crate::replay_probe::paint_document_flow(&boxes, wrapped);
+    crate::replay_probe::paint_document_flow(&boxes, scene);
     drop(boxes);
     libgfx_rust::text_layout::clear_shaping_cache();
 }
@@ -4626,6 +4627,111 @@ pub(crate) struct NativeFlowFixtures {
     pub wrap_text_node: usize,
     pub document: Vec<NativeDocumentElement>,
     pub wrapped_document: Vec<NativeDocumentElement>,
+}
+
+// Both the local and fetched fixtures bind the same real pinned face to
+// original font-group inputs. This is not the private 9P font bridge.
+fn native_fixture_font_inputs(
+    entries: &[(u16, RetainedStyleValueData)],
+    font: &libgfx_rust::font::FontHandle,
+    frozen: &libgfx_rust::font::FrozenFontListRef,
+) -> FfiFontGroupBuildInputs {
+    use libweb_css_parser::css::{
+        css_enums as enums, property_metadata::property_id as p, style_compute::px_length_unit,
+    };
+    let input = |property| {
+        entries
+            .iter()
+            .find(|(id, _)| *id == property)
+            .unwrap()
+            .1
+            .data()
+    };
+    let StyleValueData::Length { value: size, unit } = input(p::FONT_SIZE) else {
+        panic!("expected computed font size");
+    };
+    assert_eq!(*unit, px_length_unit());
+    assert_eq!(f64::from(font.facts().pixel_size), *size);
+    let StyleValueData::Number { value: weight } = input(p::FONT_WEIGHT) else {
+        panic!("expected computed font weight");
+    };
+    assert_eq!(f64::from(font.facts().style.weight), *weight);
+    let StyleValueData::Percentage { value: width } = input(p::FONT_WIDTH) else {
+        panic!("expected computed font width");
+    };
+    assert_eq!((font.facts().style.width, *width), (5, 100.0));
+    let metrics = font.facts().metrics;
+    let StyleValueData::Length {
+        value: line_height,
+        unit,
+    } = input(p::LINE_HEIGHT)
+    else {
+        panic!("expected computed line height");
+    };
+    assert_eq!(*unit, px_length_unit());
+    let code = |property, map: fn(u16) -> Option<u8>| {
+        let StyleValueData::Keyword { keyword } = input(property) else {
+            panic!("expected computed keyword");
+        };
+        map(*keyword).unwrap()
+    };
+    let StyleValueData::Integer { value: math_depth } = input(p::MATH_DEPTH) else {
+        panic!("expected computed math depth");
+    };
+    let ideographic_advance = frozen.list().unwrap().ideographic_advance();
+    FfiFontGroupBuildInputs {
+        font_size_raw: CssPixels::nearest_value_for(*size).raw_value(),
+        font_size: *size,
+        line_height_used_raw: CssPixels::nearest_value_for(*line_height).raw_value(),
+        font_variant_emoji: code(p::FONT_VARIANT_EMOJI, enums::keyword_to_font_variant_emoji),
+        font_ascent: metrics.ascent,
+        font_descent: metrics.descent,
+        font_x_height: metrics.x_height,
+        font_cap_height: metrics.cap_height,
+        font_zero_advance: metrics.advance_of_ascii_zero,
+        font_ideographic_advance: ideographic_advance.unwrap_or_default(),
+        font_has_ideographic_advance: ideographic_advance.is_some(),
+        first_available_font: font.as_raw(),
+        font_cascade_list: frozen.as_raw(),
+        font_weight: *weight,
+        font_width: *width,
+        math_shift: code(p::MATH_SHIFT, enums::keyword_to_math_shift),
+        math_style: code(p::MATH_STYLE, enums::keyword_to_math_style),
+        math_depth: *math_depth,
+    }
+}
+
+pub(crate) fn verify_fetched_document(document: &[NativeDocumentElement]) {
+    use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
+    use libgfx_rust::font_data::FontData;
+    use libweb_css_parser::css::{
+        property_metadata::property_id as p, style_compute::px_length_unit,
+    };
+    assert_eq!(document.len(), 4);
+    // Distinct server-authored text; never substitute the local literal.
+    let expected: Vec<u16> = "world hello".encode_utf16().collect();
+    assert_eq!(document[2].text[0].1, expected);
+    let expected: Vec<u16> = "hello".encode_utf16().collect();
+    assert_eq!(document[3].text[0].1, expected);
+    let entries = &document[0].winners;
+    let size = entries.iter().find(|(id, _)| *id == p::FONT_SIZE).unwrap();
+    let StyleValueData::Length { value: size, unit } = size.1.data() else {
+        panic!("expected computed font size");
+    };
+    assert_eq!(*unit, px_length_unit());
+    let data = FontData::unpack(crate::font_unpack_probe::FIRA).expect("pinned Fira font");
+    let face = data.typeface(0, None).expect("native HarfBuzz face");
+    let font = face.font_for(&FfiFontRequest::at_size((*size * 0.75) as f32));
+    let mut builder = FontCascadeListBuilder::default();
+    builder.add(font.clone(), &[]);
+    builder.set_last_resort_font(font.clone());
+    let frozen = FrozenFontListRef::new(builder.build());
+    let inputs = native_fixture_font_inputs(entries, &font, &frozen);
+    verify_native_document_styles(
+        document,
+        &inputs,
+        crate::replay_probe::DocumentScene::Fetched,
+    );
 }
 
 // A restricted ownership witness using a trusted pinned font in this process.
@@ -4709,55 +4815,8 @@ pub(crate) fn verify_native_font_group(
                 values: &values,
                 reads: Some(GroupValueLayout::get().reads_of(group)),
             };
-            let input = |property| {
-                entries
-                    .iter()
-                    .find(|(id, _)| *id == property)
-                    .unwrap()
-                    .1
-                    .data()
-            };
-            let StyleValueData::Length {
-                value: line_height,
-                unit,
-            } = input(p::LINE_HEIGHT)
-            else {
-                panic!("expected computed line height");
-            };
-            assert_eq!(*unit, px_length_unit());
-            let code = |property, map: fn(u16) -> Option<u8>| {
-                let StyleValueData::Keyword { keyword } = input(property) else {
-                    panic!("expected computed keyword");
-                };
-                map(*keyword).unwrap()
-            };
-            let StyleValueData::Integer { value: math_depth } = input(p::MATH_DEPTH) else {
-                panic!("expected computed math depth");
-            };
+            let inputs = native_fixture_font_inputs(entries, &font, &frozen);
             let ideographic_advance = frozen.list().unwrap().ideographic_advance();
-            let inputs = FfiFontGroupBuildInputs {
-                font_size_raw: CssPixels::nearest_value_for(*size).raw_value(),
-                font_size: *size,
-                line_height_used_raw: CssPixels::nearest_value_for(*line_height).raw_value(),
-                font_variant_emoji: code(
-                    p::FONT_VARIANT_EMOJI,
-                    enums::keyword_to_font_variant_emoji,
-                ),
-                font_ascent: metrics.ascent,
-                font_descent: metrics.descent,
-                font_x_height: metrics.x_height,
-                font_cap_height: metrics.cap_height,
-                font_zero_advance: metrics.advance_of_ascii_zero,
-                font_ideographic_advance: ideographic_advance.unwrap_or_default(),
-                font_has_ideographic_advance: ideographic_advance.is_some(),
-                first_available_font: font.as_raw(),
-                font_cascade_list: frozen.as_raw(),
-                font_weight: *weight,
-                font_width: *width,
-                math_shift: code(p::MATH_SHIFT, enums::keyword_to_math_shift),
-                math_style: code(p::MATH_STYLE, enums::keyword_to_math_style),
-                math_depth: *math_depth,
-            };
             let full_style = shares.parent.is_none().then(|| {
                 // SAFETY: the font and frozen list remain owned locally
                 // through the full table's original font builder.
@@ -4771,7 +4830,8 @@ pub(crate) fn verify_native_font_group(
                 verify_native_text_lines(&children, &texts);
                 // SAFETY: the same live local font resources remain retained
                 // through the native style builder.
-                let auto_children = flow.integrated
+                let auto_children = flow
+                    .integrated
                     .each_ref()
                     .map(|entry| unsafe { assemble_native_fixture(entry, Some(&inputs)) });
                 verify_native_integrated_flow(container, &auto_children, &texts);
@@ -4784,8 +4844,16 @@ pub(crate) fn verify_native_font_group(
                     flow.wrap_node,
                     flow.wrap_text_node,
                 );
-                verify_native_document_styles(&flow.document, &inputs, false);
-                verify_native_document_styles(&flow.wrapped_document, &inputs, true);
+                verify_native_document_styles(
+                    &flow.document,
+                    &inputs,
+                    crate::replay_probe::DocumentScene::Plain,
+                );
+                verify_native_document_styles(
+                    &flow.wrapped_document,
+                    &inputs,
+                    crate::replay_probe::DocumentScene::Wrapped,
+                );
                 full_style
             });
             // SAFETY: both raw pointers borrow real live local resources,
@@ -4822,12 +4890,12 @@ pub(crate) fn verify_native_font_group(
             assert_eq!(payload.frozen_font_list.as_raw(), frozen.as_raw());
             assert_eq!(payload.font_size_for_lengths(), *size);
             assert_eq!(
-                payload.line_height_used(),
-                CssPixels::nearest_value_for(*line_height)
+                payload.line_height_used().raw_value(),
+                inputs.line_height_used_raw
             );
             assert_eq!(payload.font_weight, *weight);
             assert_eq!(payload.font_width, *width);
-            assert_eq!(payload.math_depth, *math_depth);
+            assert_eq!(payload.math_depth, inputs.math_depth);
             assert_eq!(payload.font_variant_emoji, inputs.font_variant_emoji);
             assert_eq!(payload.math_shift, inputs.math_shift);
             assert_eq!(payload.math_style, inputs.math_style);

@@ -83,6 +83,15 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         {
             b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n".to_vec()
         }
+        "/render" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native render fixture</title><style>",
+                "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:16px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2}",
+                "#scene {background-color:#f4e4c8; padding:2px} #middle {width:60px; display:block; background-color:#89b5a0; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#3c5360; padding:2px}",
+                r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
+            ),
+        ),
         "/http-fixed" => b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec(),
         "/http-ambiguous" => {
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec()
@@ -701,6 +710,16 @@ mod tests {
             get("/redirect-query", None).contains("Location: //fixture.r9.test?from=redirect\r\n")
         );
         assert!(get("/nosuch", None).starts_with("HTTP/1.0 404"));
+    }
+
+    #[test]
+    fn render_route_serves_distinct_html_and_css() {
+        let response = get("/render", None);
+        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP head");
+        assert!(head.starts_with("HTTP/1.0 200 OK"));
+        assert!(head.contains("Content-Type: text/html"));
+        assert!(body.contains("background-color:#f4e4c8"));
+        assert!(body.contains(r#"id="leaf">world hello</p>"#));
     }
 
     #[test]

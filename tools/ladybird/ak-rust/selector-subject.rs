@@ -393,6 +393,118 @@ fn cascaded_winner(
     choose(&blocks, property).map(|(block, index)| values[block][index].clone())
 }
 
+fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocumentElement> {
+    use crate::css::cascaded_properties::CascadeOrigin::Author;
+    use libweb_css_parser::css::{
+        property_metadata::property_id_from_name, style_value::RetainedStyleValueData,
+    };
+    let properties: [&[u8]; 9] = [
+        b"font-family",
+        b"font-size",
+        b"font-weight",
+        b"font-width",
+        b"line-height",
+        b"font-variant-emoji",
+        b"math-style",
+        b"math-shift",
+        b"math-depth",
+    ];
+    let document_parser = parse(&[html]);
+    let document_dom = &document_parser.dom;
+    let style_node = document_dom
+        .nodes
+        .iter()
+        .enumerate()
+        .find_map(|(node, _)| {
+            let (name, _) = html_parts(document_dom, node)?;
+            name.iter()
+                .copied()
+                .eq("style".encode_utf16())
+                .then_some(node)
+        })
+        .expect("parsed embedded style");
+    let [stylesheet_text] = document_dom.node(style_node).children.as_slice() else {
+        panic!("single stylesheet text node");
+    };
+    let Kind::Text(stylesheet_text) = &document_dom.node(*stylesheet_text).kind else {
+        panic!("parsed stylesheet text");
+    };
+    let document_css = String::from_utf16(stylesheet_text).expect("stylesheet UTF-16");
+    assert!(document_css.is_ascii(), "restricted ASCII stylesheet");
+    let root = document_dom
+        .nodes
+        .iter()
+        .enumerate()
+        .find_map(|(node, _)| {
+            let (_, attrs) = html_parts(document_dom, node)?;
+            attrs
+                .iter()
+                .any(|a| unqualified(a, "id") && a.value.iter().copied().eq("scene".encode_utf16()))
+                .then_some(node)
+        })
+        .unwrap();
+    let mut document = Vec::new();
+    let mut pending = vec![(root, None)];
+    while let Some((node, parent)) = pending.pop() {
+        let index = document.len();
+        assert!(index < 32, "bounded document profile");
+        let winners = properties
+            .into_iter()
+            .chain([
+                b"color".as_slice(),
+                b"width",
+                b"display",
+                b"background-color",
+                b"padding-top",
+                b"padding-right",
+                b"padding-bottom",
+                b"padding-left",
+            ])
+            .filter_map(|name| {
+                let id = property_id_from_name(name).unwrap();
+                let value = cascaded_winner(
+                    document_dom,
+                    node,
+                    &[(document_css.as_str(), Author, 0)],
+                    id,
+                )?;
+                Some((id, RetainedStyleValueData::from_arc(value)))
+            })
+            .collect();
+        let text = document_dom
+            .node(node)
+            .children
+            .iter()
+            .filter_map(|&child| match &document_dom.node(child).kind {
+                Kind::Text(text) => Some((child, text.clone())),
+                _ => None,
+            })
+            .collect();
+        document.push(crate::css::computed_values::NativeDocumentElement {
+            node,
+            parent,
+            winners,
+            text,
+        });
+        pending.extend(
+            document_dom
+                .node(node)
+                .children
+                .iter()
+                .rev()
+                .filter(|&&child| html_parts(document_dom, child).is_some())
+                .map(|&child| (child, Some(index))),
+        );
+    }
+    document
+}
+
+// This is only the trusted CI route. It is not an untrusted WebContent API.
+pub(crate) fn run_fetched_document_fixture(html: &str) {
+    let document = parse_document(html);
+    crate::css::computed_values::verify_fetched_document(&document);
+}
+
 pub(crate) fn run_cascade_fixture() {
     use crate::css::cascaded_properties::CascadeOrigin::{self, *};
     use libweb_css_parser::css::{
@@ -1046,99 +1158,6 @@ pub(crate) fn run_cascade_fixture() {
             "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #scene {background-color:#dce6ef; padding:2px} #middle {width:60px; display:block; background-color:#7495b3; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#24384a; padding:2px}",
             r#"</style><section id="scene"><article id="middle"><p id="leaf">inner</p></article><p id="outside">outer</p></section>"#,
         );
-        let parse_document = |html: &str| {
-            let document_parser = parse(&[html]);
-            let document_dom = &document_parser.dom;
-            let style_node = document_dom
-                .nodes
-                .iter()
-                .enumerate()
-                .find_map(|(node, _)| {
-                    let (name, _) = html_parts(document_dom, node)?;
-                    name.iter()
-                        .copied()
-                        .eq("style".encode_utf16())
-                        .then_some(node)
-                })
-                .expect("parsed embedded style");
-            let [stylesheet_text] = document_dom.node(style_node).children.as_slice() else {
-                panic!("single stylesheet text node");
-            };
-            let Kind::Text(stylesheet_text) = &document_dom.node(*stylesheet_text).kind else {
-                panic!("parsed stylesheet text");
-            };
-            let document_css = String::from_utf16(stylesheet_text).expect("stylesheet UTF-16");
-            assert!(document_css.is_ascii(), "restricted ASCII stylesheet");
-            let root = document_dom
-                .nodes
-                .iter()
-                .enumerate()
-                .find_map(|(node, _)| {
-                    let (_, attrs) = html_parts(document_dom, node)?;
-                    attrs
-                        .iter()
-                        .any(|a| {
-                            unqualified(a, "id")
-                                && a.value.iter().copied().eq("scene".encode_utf16())
-                        })
-                        .then_some(node)
-                })
-                .unwrap();
-            let mut document = Vec::new();
-            let mut pending = vec![(root, None)];
-            while let Some((node, parent)) = pending.pop() {
-                let index = document.len();
-                assert!(index < 32, "bounded document profile");
-                let winners = properties
-                    .into_iter()
-                    .chain([
-                        b"color".as_slice(),
-                        b"width",
-                        b"display",
-                        b"background-color",
-                        b"padding-top",
-                        b"padding-right",
-                        b"padding-bottom",
-                        b"padding-left",
-                    ])
-                    .filter_map(|name| {
-                        let id = property_id_from_name(name).unwrap();
-                        let value = cascaded_winner(
-                            document_dom,
-                            node,
-                            &[(document_css.as_str(), Author, 0)],
-                            id,
-                        )?;
-                        Some((id, RetainedStyleValueData::from_arc(value)))
-                    })
-                    .collect();
-                let text = document_dom
-                    .node(node)
-                    .children
-                    .iter()
-                    .filter_map(|&child| match &document_dom.node(child).kind {
-                        Kind::Text(text) => Some((child, text.clone())),
-                        _ => None,
-                    })
-                    .collect();
-                document.push(crate::css::computed_values::NativeDocumentElement {
-                    node,
-                    parent,
-                    winners,
-                    text,
-                });
-                pending.extend(
-                    document_dom
-                        .node(node)
-                        .children
-                        .iter()
-                        .rev()
-                        .filter(|&&child| html_parts(document_dom, child).is_some())
-                        .map(|&child| (child, Some(index))),
-                );
-            }
-            document
-        };
         let document = parse_document(html);
         let wrapped_document_html = html
             .replace("line-height:24px", "line-height:16px")

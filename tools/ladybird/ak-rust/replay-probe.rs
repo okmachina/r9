@@ -1033,7 +1033,21 @@ pub(crate) struct DocumentBox {
     pub text: Vec<crate::layout::line_records::FragmentRecord>,
 }
 
-pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
+#[derive(Clone, Copy)]
+pub(crate) enum DocumentScene {
+    Plain,
+    Wrapped,
+    Fetched,
+}
+
+impl DocumentScene {
+    pub(crate) fn wrapped(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+}
+
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
+    let wrapped = scene.wrapped();
     use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
     use libweb_css_parser::css::css_pixels::CssPixelRect;
     let mut builder = DisplayListBuilder::new();
@@ -1117,13 +1131,25 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
     let mut coverage = [0usize; 3];
     let middle_end = if wrapped { 38 } else { 30 };
     let leaf_end = middle_end - 2;
+    let (root, middle, sibling) = match scene {
+        DocumentScene::Plain | DocumentScene::Wrapped => (
+            [220, 230, 239, 255],
+            [116, 149, 179, 255],
+            [36, 56, 74, 255],
+        ),
+        DocumentScene::Fetched => (
+            [244, 228, 200, 255],
+            [137, 181, 160, 255],
+            [60, 83, 96, 255],
+        ),
+    };
     for y in 0..61 {
         for x in 0..127 {
             let base = match (x, y) {
                 (4..=63, 4..) if y < leaf_end => [255; 4],
-                (2..=65, 2..) if y < middle_end => [116, 149, 179, 255],
-                (2..=81, ..=57) if y >= middle_end => [36, 56, 74, 255],
-                (..=83, ..=59) => [220, 230, 239, 255],
+                (2..=65, 2..) if y < middle_end => middle,
+                (2..=81, ..=57) if y >= middle_end => sibling,
+                (..=83, ..=59) => root,
                 _ => [255; 4],
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
@@ -1159,22 +1185,24 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], wrapped: bool) {
             .all(|&n| n > 80)
     );
     emit_guest_png(
-        if wrapped {
-            "css-document-wrapped-tree"
-        } else {
-            "css-document-tree"
+        match scene {
+            DocumentScene::Plain => "css-document-tree",
+            DocumentScene::Wrapped => "css-document-wrapped-tree",
+            DocumentScene::Fetched => "css-fetched-document",
         },
         &pixels,
         |x, y| pixels[y * 131 + x].to_le_bytes(),
     );
-    if wrapped {
-        println!(
+    match scene {
+        DocumentScene::Wrapped => println!(
             "r9 actual wrapped document tree: retained fragments, recursive auto height and native replay ok"
-        );
-    } else {
-        println!(
-            "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
-        );
+        ),
+        DocumentScene::Plain => {
+            println!(
+                "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
+            );
+        }
+        DocumentScene::Fetched => {}
     }
 }
 
