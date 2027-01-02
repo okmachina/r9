@@ -12,6 +12,8 @@ mod boot_probe;
 mod console;
 mod cpu;
 mod dat;
+#[cfg(any(test, feature = "input-smoke"))]
+mod i8042;
 mod node0;
 mod pio;
 mod proc;
@@ -58,6 +60,8 @@ pub extern "C" fn main(mach: &mut dat::Mach) {
     port::allocator::check_unlink();
     println!("quickfit misc unlink regression: ok");
     boot_memory::check_allocator();
+    #[cfg(all(feature = "input-smoke", not(test)))]
+    i8042::smoke();
     // SAFETY: this is the bootstrap CPU on the node0 tables, with IRQs masked.
     let probe_space = unsafe { boot_probe::install(mach) };
     println!("looping now");

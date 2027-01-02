@@ -59,6 +59,8 @@ jobs:
         run: cargo xtask clippy --arch riscv64 --verbose
       - name: Clippy x86-64
         run: cargo xtask clippy --arch x86-64 --verbose
+      - name: Clippy native x86-64 input witness
+        run: cargo xtask clippy --arch x86-64 --input-smoke --verbose
       - name: Check
         run: cargo xtask check --verbose
 
@@ -214,6 +216,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends qemu-system-x86
       - name: Boot smoke test
         run: cargo xtask smoke --arch x86-64 --verbose
+      - name: Build native i8042 input witness
+        run: cargo xtask dist --arch x86-64 --input-smoke --verbose
+      - name: Exercise actual i8042 keyboard events in QEMU
+        run: python3 -B tools/input/i8042-smoke.py --kernel target/x86_64-unknown-none-elf/debug/r9.elf32
 
   smoke-riscv64:
     runs-on: ubuntu-26.04
