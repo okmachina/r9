@@ -4554,8 +4554,33 @@ fn layout_document_box(
             border_color = Some(color);
         }
     }
-    assert!(view.min_height().is_auto() && view.max_height().is_none());
-    assert!(view.min_width().is_auto() && view.max_width().is_none());
+    // The pinned used-values branch clamps definite preferred sizes.
+    // Refuse auto/intrinsic sizing with nontrivial limits and unresolved
+    // percentage limits rather than silently treating them as absent.
+    for (preferred, minimum, maximum, basis) in [
+        (
+            view.width(),
+            view.min_width(),
+            view.max_width(),
+            Some(inline_basis),
+        ),
+        (
+            view.height(),
+            view.min_height(),
+            view.max_height(),
+            block_basis,
+        ),
+    ] {
+        if minimum.is_auto() && maximum.is_none() {
+            continue;
+        }
+        assert!(preferred.is_length_percentage());
+        assert!(!preferred.contains_percentage() || basis.is_some());
+        assert!(minimum.is_auto() || minimum.is_length_percentage());
+        assert!(maximum.is_none() || maximum.is_length_percentage());
+        assert!(!minimum.contains_percentage() || basis.is_some());
+        assert!(!maximum.contains_percentage() || basis.is_some());
+    }
     use libweb_css_parser::css::css_enums::box_sizing;
     assert!(matches!(
         view.box_sizing(),
@@ -4860,7 +4885,7 @@ pub(crate) fn verify_fetched_boxes(
             BoxesScene::Plain => 73.0,
             BoxesScene::Borders => 93.0,
             BoxesScene::Margins => 105.0,
-            BoxesScene::Sizing => 132.0,
+            BoxesScene::Sizing | BoxesScene::MinMax => 132.0,
         })
     );
     assert_eq!(
@@ -4899,6 +4924,14 @@ pub(crate) fn verify_fetched_boxes(
                 libgfx_rust::IntRect::new(6, 36, 106, 42),
                 libgfx_rust::IntRect::new(6, 78, 188, 30),
             ],
+            // Maximum first, minimum wins in a conflict; clamped root
+            // content size supplies the children's percentage bases.
+            BoxesScene::MinMax => vec![
+                libgfx_rust::IntRect::new(0, 0, 200, 132),
+                libgfx_rust::IntRect::new(6, 6, 94, 30),
+                libgfx_rust::IntRect::new(6, 36, 106, 42),
+                libgfx_rust::IntRect::new(6, 78, 90, 42),
+            ],
         }
     );
     if scene == BoxesScene::Borders {
@@ -4917,7 +4950,7 @@ pub(crate) fn verify_fetched_boxes(
             (px(12.0), px(37.0))
         );
     }
-    if scene == BoxesScene::Sizing {
+    if matches!(scene, BoxesScene::Sizing | BoxesScene::MinMax) {
         use crate::css::computed_value_views::ComputedValuesView;
         use libweb_css_parser::css::css_enums::box_sizing;
         assert_eq!(
