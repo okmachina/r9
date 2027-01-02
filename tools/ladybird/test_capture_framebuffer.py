@@ -10,7 +10,8 @@ def expected_fixture():
     edge = bytes(3 * WIDTH)
     black = bytes(3 * 4)
     half = WIDTH // 2 - 4
-    top = black + bytes((248, 0, 0)) * half + bytes((0, 252, 0)) * half + black
+    top = (black + bytes((248, 0, 0)) * 36 + bytes((128, 0, 0)) * 40
+           + bytes((64, 0, 0)) * 40 + bytes(3 * 40) + bytes((0, 252, 0)) * half + black)
     bottom = black + bytes((0, 0, 248)) * half + bytes((248, 252, 248)) * half + black
     return edge * 4 + top * (HEIGHT // 2 - 4) + bottom * (HEIGHT // 2 - 4) + edge * 4
 

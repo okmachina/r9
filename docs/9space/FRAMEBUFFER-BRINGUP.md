@@ -83,3 +83,27 @@ lossless conversion; these are not evidence. The actual QMP screenshot
 is required, and missing/corrupt scanout fails the native smoke job.
 No test or existing timeout is weakened. QMP is host emulator test
 control, not an r9 application IPC mechanism.
+
+## Completed RGBA8888 frame admission and RGB565 presentation
+
+The next device-only slice is hand-written r9 code (no upstream Plan 9
+C equivalent for the agreed v1 reader contract). The private sink accepts
+only a completed 320×240 frame with a strictly increasing nonzero
+generation, exact `RGBA8888` format, checked `width * 4` stride and exact
+byte extent. It checks all premultiplied pixel invariants before the first
+store. On malformed input the current generation and display are
+unchanged. This is full-frame only, no clipping, damage rectangles,
+window policy, or libmemdraw duplication. The surface reader and authority
+are still separate later work; this in-kernel fixture is not 9P conformance.
+
+Scanout is RGB565 over an opaque black matte. Premultiplied source RGB
+already represents the fragment's contribution over black; quantize it
+without multiplying alpha a second time. The actual QMP pixel oracle now
+includes opaque, half-alpha, quarter-alpha, and zero-alpha red bands,
+contrasting opaque green/blue/white, and a black border. The guest first
+presents a different complete generation and reads back its first pixel,
+then presents the fixture and rejects stale/zero generations, invalid
+stride/geometry/format, short extent and a malformed last pixel. The
+first pixel would visibly change if a malformed write started before
+validation; the guest reads it back and checks generation did not advance.
+QMP independently verifies every final scanout pixel.

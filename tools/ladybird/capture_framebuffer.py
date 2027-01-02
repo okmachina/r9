@@ -26,7 +26,7 @@ def rgb_at(x, y):
     if x < 4 or y < 4 or x >= WIDTH - 4 or y >= HEIGHT - 4:
         return (0, 0, 0)
     return (
-        (248, 0, 0) if x < WIDTH // 2 else (0, 252, 0)
+        ((248, 0, 0), (128, 0, 0), (64, 0, 0), (0, 0, 0))[x // 40] if x < WIDTH // 2 else (0, 252, 0)
     ) if y < HEIGHT // 2 else (
         (0, 0, 248) if x < WIDTH // 2 else (248, 252, 248)
     )

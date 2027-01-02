@@ -55,6 +55,75 @@ fn validate(
     Ok(Framebuffer { physical, pitch: pitch as usize })
 }
 
+/// Bounded, caller-owned completed frame. This is the kernel's device-side
+/// data type, not a new IPC or wire format. The scoped reader must obtain
+/// these fields and bytes from the frozen JetStream 9P projection.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    generation: u64,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: &'a str,
+    pixels: &'a [u8],
+}
+
+struct Scanout {
+    base: *mut u16,
+    stride: usize,
+    last_generation: u64,
+}
+
+impl Scanout {
+    /// Present a complete immutable v1 frame over an opaque black matte.
+    /// Physical RGB565 is a sink-specific format. Premultiplied RGB is
+    /// already the source-over-black result; do not multiply alpha twice.
+    fn present(&mut self, frame: Frame<'_>) -> Result<()> {
+        if frame.generation <= self.last_generation {
+            return Err("stale frame generation");
+        }
+        if (frame.width, frame.height) != (WIDTH, HEIGHT) || frame.format != "RGBA8888" {
+            return Err("unsupported frame geometry or format");
+        }
+        let stride = frame.width.checked_mul(4).ok_or("frame stride overflow")?;
+        let extent = stride.checked_mul(frame.height).ok_or("frame byte extent overflow")?;
+        if frame.stride != stride || usize::try_from(extent).ok() != Some(frame.pixels.len()) {
+            return Err("invalid frame stride or extent");
+        }
+        // Before ANY device write, validate even the last pixel. On error
+        // the previous generation and its physical contents stay intact.
+        if frame.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3])
+        {
+            return Err("invalid premultiplied frame pixel");
+        }
+        for (y, row) in frame.pixels.chunks_exact(stride as usize).enumerate() {
+            for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
+                let pixel = (u16::from(p[0] >> 3) << 11)
+                    | (u16::from(p[1] >> 2) << 5)
+                    | u16::from(p[2] >> 3);
+                // SAFETY: private constructor, validated mapped device extent,
+                // physical stride and full frame dimensions bound every store.
+                unsafe { self.base.add(y * self.stride + x).write_volatile(pixel) };
+            }
+        }
+        // SAFETY: ordered device stores reach the scanout before publication.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        self.last_generation = frame.generation;
+        Ok(())
+    }
+}
+
+fn frame(generation: u64, pixels: &[u8]) -> Frame<'_> {
+    Frame {
+        generation,
+        width: WIDTH,
+        height: HEIGHT,
+        stride: WIDTH * 4,
+        format: "RGBA8888",
+        pixels,
+    }
+}
+
 #[cfg(all(feature = "framebuffer-smoke", not(test)))]
 pub(crate) fn smoke(dt: &port::fdt::DeviceTree) -> Result<()> {
     verify_rejected_configurations();
@@ -70,29 +139,58 @@ pub(crate) fn smoke(dt: &port::fdt::DeviceTree) -> Result<()> {
         fb.physical,
         crate::vm::PageSize::Page4K,
     )?;
-    let base = range.start as *mut u16;
-    let stride = fb.pitch / 2;
-    for y in 0..HEIGHT as usize {
-        for x in 0..WIDTH as usize {
-            let pixel = if x < 4 || y < 4 || x >= WIDTH as usize - 4 || y >= HEIGHT as usize - 4 {
-                0
-            } else {
-                match (x < WIDTH as usize / 2, y < HEIGHT as usize / 2) {
-                    (true, true) => 0xf800,
-                    (false, true) => 0x07e0,
-                    (true, false) => 0x001f,
-                    (false, false) => 0xffff,
-                }
-            };
-            // SAFETY: validated device extent and pitch contain every
-            // visible pixel; the mapping is exclusive to this boot fixture.
-            unsafe { base.add(y * stride + x).write_volatile(pixel) };
-        }
+    let mut sink =
+        Scanout { base: range.start as *mut u16, stride: fb.pitch / 2, last_generation: 0 };
+    let len = (WIDTH * HEIGHT * 4) as usize;
+    let mut pixels = alloc::vec::Vec::new();
+    pixels.try_reserve_exact(len).map_err(|_| "could not allocate frame fixture")?;
+    pixels.resize(len, 0);
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.copy_from_slice(&[255, 0, 255, 255]);
     }
-    // SAFETY: finish ordered device stores before announcing real scanout.
-    // Ensure the writes reached the actual scanout backing before announcing
-    // to the QEMU test harness. The scanout remains live for the rest of boot.
-    unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+    sink.present(frame(1, &pixels))?;
+    // SAFETY: the first pixel is within the checked private device mapping.
+    assert_eq!(unsafe { sink.base.read_volatile() }, 0xf81f);
+    for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = i % WIDTH as usize;
+        let y = i / WIDTH as usize;
+        let rgba = if x < 4 || y < 4 || x >= WIDTH as usize - 4 || y >= HEIGHT as usize - 4 {
+            [0, 0, 0, 255]
+        } else if x < WIDTH as usize / 2 && y < HEIGHT as usize / 2 {
+            // Four alpha bands: opaque, half-red, quarter-red, transparent.
+            // Distinguishes premultiplied conversion from multiplying twice.
+            match x / 40 {
+                0 => [255, 0, 0, 255],
+                1 => [128, 0, 0, 128],
+                2 => [64, 0, 0, 64],
+                _ => [0, 0, 0, 0],
+            }
+        } else {
+            match (x < WIDTH as usize / 2, y < HEIGHT as usize / 2) {
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 255, 255],
+                (true, true) => unreachable!(),
+            }
+        };
+        p.copy_from_slice(&rgba);
+    }
+    sink.present(frame(2, &pixels))?;
+    // All invalid requests visibly would change pixel zero if any write
+    // happened before validation. The malformed pixel is the last one.
+    pixels[..4].copy_from_slice(&[255, 255, 255, 255]);
+    assert!(sink.present(frame(2, &pixels)).is_err());
+    assert!(sink.present(frame(0, &pixels)).is_err());
+    assert!(sink.present(Frame { stride: WIDTH * 4 + 4, ..frame(3, &pixels) }).is_err());
+    assert!(sink.present(Frame { width: u32::MAX, ..frame(3, &pixels) }).is_err());
+    assert!(sink.present(Frame { format: "BGRA8888", ..frame(3, &pixels) }).is_err());
+    assert!(sink.present(frame(3, &pixels[..len - 4])).is_err());
+    pixels[len - 4..].copy_from_slice(&[255, 0, 0, 0]);
+    assert_eq!(sink.present(frame(3, &pixels)), Err("invalid premultiplied frame pixel"));
+    assert_eq!(sink.last_generation, 2);
+    // SAFETY: the first pixel is within the checked private device mapping.
+    assert_eq!(unsafe { sink.base.read_volatile() }, 0);
+    port::println!("native framebuffer rejected stale and malformed completed frames: ok");
     port::println!(
         "native framebuffer scanout ready: {}x{} RGB565 pitch {}",
         WIDTH,
