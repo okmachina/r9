@@ -523,6 +523,8 @@ fn parse_document(html: &str, ua_body: bool, reftest_font: bool) -> ParsedDocume
                 b"width",
                 b"height",
                 b"box-sizing",
+                b"text-align",
+                b"text-align-last",
                 b"min-width",
                 b"max-width",
                 b"min-height",
@@ -607,12 +609,13 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
         canvas_background,
     } = parse_document(html, mode == 4 || reftest, reftest);
     match mode {
-        0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
+        0 | 1 | 3 | 16 => crate::css::computed_values::verify_fetched_document(
             &document,
             match mode {
                 0 => crate::replay_probe::DocumentScene::Fetched,
                 1 => crate::replay_probe::DocumentScene::FetchedMulti,
-                _ => crate::replay_probe::DocumentScene::FetchedFixed,
+                3 => crate::replay_probe::DocumentScene::FetchedFixed,
+                _ => crate::replay_probe::DocumentScene::FetchedAligned,
             },
         ),
         2 | 4 | 9..=12 | 15 => crate::css::computed_values::verify_fetched_boxes(

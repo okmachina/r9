@@ -211,6 +211,7 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
         "fetched-ua", "color-input", "color-ref", "hwb-input",
         "hwb-ref", "fetched-borders", "fetched-margins", "fetched-sizing",
         "fetched-minmax", "oklch-input", "oklch-ref", "fetched-auto-margins",
+        "fetched-aligned",
     };
     constexpr u32 fetched_mode_count = sizeof(fetched_modes) / sizeof(fetched_modes[0]);
     u32 mode = fetched_mode_count;
@@ -225,7 +226,11 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
     if (mode < fetched_mode_count) {
         auto result = r9_fetched_document_probe(mode);
         expect(result == 0 || result == 1, "native fetched document fixture");
-        if (mode == 15)
+        if (mode == 16)
+            puts(result == 1
+                ? "r9 fetched aligned document: mounted tab HTML, native wrapped line alignment and replay ok"
+                : "r9 fetched aligned document: unseeded rejected before open");
+        else if (mode == 15)
             puts(result == 1
                 ? "r9 fetched auto margins document: mounted tab HTML, native horizontal auto margins and replay ok"
                 : "r9 fetched auto margins document: unseeded rejected before open");

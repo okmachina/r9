@@ -83,7 +83,7 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         {
             b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n".to_vec()
         }
-        "/render" | "/render-multi" | "/render-fixed" => ok(
+        "/render" | "/render-multi" | "/render-fixed" | "/render-aligned" => ok(
             "",
             &concat!(
                 "<!doctype html><title>Native render fixture</title><style>",
@@ -91,7 +91,7 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 "#scene {background-color:#f4e4c8; padding:2px} #middle {width:60px; display:block; background-color:#89b5a0; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#3c5360; padding:2px}",
                 "{extra}",
                 r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
-            ).replace("{extra}", match path { "/render-multi" => "#middle {font-size:12px; line-height:12px}", "/render-fixed" => "#middle {font-size:12px; line-height:12px} #leaf {height:28px}", _ => "" }),
+            ).replace("{extra}", match path { "/render-multi" => "#middle {font-size:12px; line-height:12px}", "/render-fixed" => "#middle {font-size:12px; line-height:12px} #leaf {height:28px}", "/render-aligned" => "#middle {font-size:12px; line-height:12px; text-align:center} #leaf {text-align-last:right} #outside {text-align:end}", _ => "" }),
         ),
         // Unmodified upstream reftest bytes; verified again independently
         // against the pinned archive inside the native renderer.
@@ -850,6 +850,10 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let aligned = get("/render-aligned", None);
+        assert!(aligned.contains("text-align:center"));
+        assert!(aligned.contains("text-align-last:right"));
+        assert!(aligned.contains("text-align:end"));
         let auto_margins = get("/render-auto-margins", None);
         assert!(
             auto_margins.contains("width:94px; height:20px; margin-left:auto; margin-right:auto")

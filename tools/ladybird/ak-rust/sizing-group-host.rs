@@ -4826,10 +4826,25 @@ fn verify_native_document_flow(
                 .collect::<Vec<_>>(),
             [(0, 5, 6), (6, 11, 11)]
         );
-        assert_eq!(
-            boxes[2].text[1].offset(),
-            (px(0.0), px(if multi { 12.0 } else { 16.0 }))
-        );
+        if scene.aligned() {
+            // Independent arithmetic oracle: center the first of two
+            // lines, override the last line to right, and end-align the
+            // sibling. Actual HarfBuzz advances determine the free space.
+            let first = &boxes[2].text[0];
+            let last = &boxes[2].text[1];
+            let outside = &boxes[3].text[0];
+            assert_eq!(first.offset(), ((px(60.0) - first.size().0) / 2, px(0.0)));
+            assert_eq!(last.offset(), (px(60.0) - last.size().0, px(12.0)));
+            assert_eq!(outside.offset(), (px(76.0) - outside.size().0, px(0.0)));
+            assert!(first.offset().0 > px(0.0));
+            assert!(last.offset().0 > first.offset().0);
+            assert!(outside.offset().0 > px(0.0));
+        } else {
+            assert_eq!(
+                boxes[2].text[1].offset(),
+                (px(0.0), px(if multi { 12.0 } else { 16.0 }))
+            );
+        }
         if multi {
             let font = |i: usize| &boxes[i].text[0].glyph_run.as_ref().unwrap().font;
             assert_eq!(
@@ -6024,6 +6039,7 @@ fn native_text_layout(
     // actual parsed slots; no fake layout arena or process-local IPC IDs.
     let node = NodeSlotId::new(u32::try_from(node).unwrap(), 1);
     let text_node = NodeSlotId::new(u32::try_from(text_node).unwrap(), 1);
+    let line_count = ranges.len();
     for (i, (start, visible, end)) in ranges.into_iter().enumerate() {
         let shaped = shape(start..visible);
         let width = shaped.width();
@@ -6055,8 +6071,23 @@ fn native_text_layout(
         let block = block_length * i;
         let writing_mode = libweb_css_parser::css::css_enums::writing_mode::HORIZONTAL_TB;
         let direction = libweb_css_parser::css::css_enums::direction::LTR;
+        use crate::layout::text_alignment::{aligned_line_start, line_text_align};
+        use libweb_css_parser::css::css_enums::text_align;
+        let align = line_text_align(view, i + 1 == line_count);
+        assert!(
+            matches!(
+                align,
+                text_align::START
+                    | text_align::END
+                    | text_align::LEFT
+                    | text_align::RIGHT
+                    | text_align::CENTER
+            ),
+            "restricted no-justification text profile"
+        );
+        let inline_start = aligned_line_start(available, inline, px(0.0), direction, align);
         let line = LineRecord {
-            rect: CssPixelRect::new(px(0.0), block, inline, block_length).into(),
+            rect: CssPixelRect::new(inline_start, block, inline, block_length).into(),
             first_fragment: i as u32,
             fragment_count: 1,
             is_empty: false,
@@ -6075,7 +6106,7 @@ fn native_text_layout(
             style_source: node,
             start: start as u32,
             length_in_code_units: (visible - start) as u32,
-            inline_offset: px(0.0),
+            inline_offset: inline_start,
             block_offset: block,
             relpos_delta: Default::default(),
             inline_length: inline,
@@ -6104,7 +6135,7 @@ fn native_text_layout(
         assert_eq!(fragment.start(), start);
         assert_eq!(fragment.length_in_code_units(), visible - start);
         assert_eq!(fragment.dom_end_offset_with_trailing_whitespace(), end);
-        assert_eq!(fragment.offset(), (px(0.0), block));
+        assert_eq!(fragment.offset(), (inline_start, block));
         assert_eq!(fragment.physical_vertical_extent(), block_length);
         lines.push(line);
         fragments.push(fragment);
