@@ -4238,6 +4238,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publisher_lists_every_required_guest_capture() {
+        // The privileged publisher does not check out or execute PR code.
+        // Its explicit allowlist must match xtask's guest capture contract.
+        let workflow = include_str!("../../.github/workflows/xtask.yml");
+        let names = |prefix: &str| {
+            let mut lists = workflow.lines().filter_map(|line| {
+                line.trim()
+                    .strip_prefix(prefix)
+                    .and_then(|list| list.strip_suffix(')'))
+            });
+            let list = lists.next().expect("publisher capture allowlist");
+            assert!(lists.next().is_none(), "ambiguous publisher capture list");
+            list.split_whitespace().collect::<Vec<_>>()
+        };
+        let common = names("images=(");
+        let mut seeded = common.clone();
+        seeded.extend(names("images+=("));
+        for (mut actual, entropy) in [(common, false), (seeded, true)] {
+            actual.sort_unstable();
+            let mut expected: Vec<_> = required_guest_png_names(entropy).collect();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "exact publisher capture set");
+        }
+    }
+
+    #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
         assert_eq!(required_guest_png_names(true).count(), 39);
