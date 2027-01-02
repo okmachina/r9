@@ -207,6 +207,7 @@ fn main() {
                 clap::arg!(--arch <arch> "Target architecture")
                     .value_parser(clap::builder::EnumValueParser::<Arch>::new()),
                 clap::arg!(--gdb "Wait for gdb connection on start"),
+                clap::arg!(--"trace-interrupts" "Trace QEMU interrupts/exceptions (aarch64 only; high volume)"),
                 clap::arg!(--kvm "Run with KVM"),
                 clap::arg!(--config <name> "Configuration")
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
@@ -227,11 +228,12 @@ fn main() {
                     clap::arg!(--config <name> "Configuration")
                         .value_parser(clap::builder::NonEmptyStringValueParser::new())
                         .default_value("default"),
-                    clap::arg!(--verbose "Print commands"),
+                    clap::arg!(--verbose "Print commands and native smoke progress"),
+                    clap::arg!(--"trace-interrupts" "Trace QEMU interrupts/exceptions (aarch64 only; high volume)"),
                     clap::arg!(--"network-smoke" "Exercise real GENET Ethernet and UDP (requires QEMU 11.2 and semihosting)"),
                     clap::arg!(--"std-smoke" "Run the opt-in restricted Rust std guest (requires aarch64 and semihosting)"),
                     clap::arg!(--"entropy-smoke" "Use QEMU bootloader-provided secure entropy (requires std-smoke)").requires("std-smoke"),
-                    clap::arg!(--"std-smoke-both" "Build once, then run separate unseeded and secure entropy std guests")
+                    clap::arg!(--"std-smoke-both" "Build once; run unseeded and two independent seeded std guests")
                         .requires("std-smoke").conflicts_with("entropy-smoke"),
                     clap::arg!(
                         --semihosting "Build with QEMU semihosting, and take QEMU's exit status as the result.  The image this leaves in target/ is for QEMU only: on hardware, semihosting is an undefined instruction"
@@ -266,12 +268,13 @@ fn main() {
             let both = m.get_flag("std-smoke-both");
             let seeded = s3.entropy_smoke;
             s3.validate().and_then(|_| s1.run()).and_then(|_| s2.run()).and_then(|_| {
-                run_smoke_lanes(both, seeded, |entropy_smoke| {
+                run_smoke_lanes(both, seeded, |entropy_smoke, shard| {
                     let mut step = SmokeStep::new(m);
                     step.entropy_smoke = entropy_smoke;
+                    step.fetched_shard = shard;
                     if both {
                         println!(
-                            "Native std smoke lane: {}",
+                            "Native std smoke lane: {} ({shard:?})",
                             if entropy_smoke { "seeded" } else { "unseeded" }
                         );
                     }
@@ -637,6 +640,7 @@ struct QemuStep {
     dump_dtb: String,
     semihosting: bool,
     verbose: bool,
+    trace_interrupts: bool,
 }
 
 impl QemuStep {
@@ -654,7 +658,18 @@ impl QemuStep {
             .clone();
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, wait_for_gdb, kvm, dump_dtb, semihosting: false, verbose }
+        let trace_interrupts = matches.get_flag("trace-interrupts");
+        Self {
+            arch,
+            config,
+            profile,
+            wait_for_gdb,
+            kvm,
+            dump_dtb,
+            semihosting: false,
+            verbose,
+            trace_interrupts,
+        }
     }
 
     fn run(self) -> Result<()> {
@@ -674,6 +689,9 @@ impl QemuStep {
 
         if self.kvm && self.arch != Arch::X86_64 {
             return Err("KVM only supported under x86-64".into());
+        }
+        if self.trace_interrupts && self.arch != Arch::Aarch64 {
+            return Err("trace-interrupts requires aarch64".into());
         }
 
         let cmd = match self.arch {
@@ -701,11 +719,14 @@ impl QemuStep {
                     cmd.arg("-semihosting-config").arg("enable=on,target=native");
                 }
                 cmd.current_dir(workspace());
+                // Exception tracing is intentionally explicit: native std
+                // smoke emits millions of interrupt records, which can
+                // overwhelm CI logging while the guest deadline is running.
+                // Verbosity still reports commands and serial progress.
+                if self.trace_interrupts {
+                    cmd.args(["-d", "int"]);
+                }
                 if self.verbose {
-                    // Show exception level change events in stdout
-                    cmd.arg("-d");
-                    cmd.arg("int");
-
                     println!("Executing {cmd:?}");
                 }
                 cmd
@@ -1591,7 +1612,11 @@ const GUEST_PNG_NAMES: [&str; 55] = [
 ];
 
 fn required_guest_png_names(seeded: bool) -> impl Iterator<Item = &'static str> {
-    GUEST_PNG_NAMES.into_iter().filter(move |name| seeded || (!name.starts_with("css-") && !matches!(*name, "compositor-glyph-frame" | "compositor-multi-font-frame")))
+    GUEST_PNG_NAMES.into_iter().filter(move |name| {
+        seeded
+            || (!name.starts_with("css-")
+                && !matches!(*name, "compositor-glyph-frame" | "compositor-multi-font-frame"))
+    })
 }
 
 fn fetched_capture_name(name: &str) -> bool {
@@ -1635,12 +1660,7 @@ fn fetched_capture_name(name: &str) -> bool {
 }
 
 fn verify_color_reftest_captures(lines: &[String], profile: &str) -> Result<()> {
-    let names = [
-        "input-document",
-        "input-compositor",
-        "ref-document",
-        "ref-compositor",
-    ];
+    let names = ["input-document", "input-compositor", "ref-document", "ref-compositor"];
     let captures =
         names.map(|suffix| guest_png_capture(lines, &format!("css-fetched-{profile}-{suffix}")));
     let [input, detached_input, reference, detached_reference] = captures;
@@ -1758,13 +1778,7 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
             .ok_or("missing fetched document success")?;
         (start, end)
     } else {
-        (
-            0,
-            lines
-                .iter()
-                .position(|line| line == "stdgfx: exited")
-                .ok_or("missing stdgfx exit")?,
-        )
+        (0, lines.iter().position(|line| line == "stdgfx: exited").ok_or("missing stdgfx exit")?)
     };
     let prefix = format!("r9 guest-png {name} ");
     let mut records = lines
@@ -1773,20 +1787,12 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
         .iter()
         .filter_map(|line| line.strip_prefix(&prefix));
     let encoded = records.next().ok_or("missing guest PNG capture")?;
-    let max_hex = if name == "fontsrv-client" {
-        32768
-    } else {
-        8192
-    };
+    let max_hex = if name == "fontsrv-client" { 32768 } else { 8192 };
     if records.next().is_some()
         || encoded.len() > max_hex
         || encoded.len() % 2 != 0
         || (fetched_capture_name(name)
-            && lines
-                .iter()
-                .filter(|line| line.starts_with(&prefix))
-                .count()
-                != 1)
+            && lines.iter().filter(|line| line.starts_with(&prefix)).count() != 1)
     {
         return Err("ambiguous or oversized guest PNG capture".into());
     }
@@ -1809,22 +1815,411 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The image has already been built in this invocation. A dual-lane
-/// smoke runs two independent QEMU processes over that same immutable
-/// image; each retains its existing DTB, deadline, markers and captures.
+/// Every fetched case and its status check belongs to exactly one seeded
+/// shard; the entire non-fetched boot, shell and native checks repeat.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FetchedShard {
+    Full,
+    PagesAndColors,
+    Layout,
+}
+
+impl FetchedShard {
+    fn select<T: PartialEq>(self, all: &[T], first_layout_case: T, status: T) -> Result<&[T]> {
+        if self == Self::Full {
+            return Ok(all);
+        }
+        let mut starts = all.iter().enumerate().filter(|(_, x)| **x == first_layout_case);
+        let (split, _) = starts.next().ok_or("missing first layout case")?;
+        if starts.next().is_some() || split == 0 || all[split - 1] != status {
+            return Err("invalid fetched smoke shard boundary".into());
+        }
+        Ok(match self {
+            Self::Full => all,
+            Self::PagesAndColors => &all[..split],
+            Self::Layout => &all[split..],
+        })
+    }
+
+    fn captures(self, seeded: bool) -> impl Iterator<Item = &'static str> {
+        required_guest_png_names(seeded).filter(move |name| {
+            if !fetched_capture_name(name) || self == Self::Full {
+                return true;
+            }
+            let layout = [
+                "css-fetched-boxes-",
+                "css-fetched-borders-",
+                "css-fetched-margins-",
+                "css-fetched-sizing-",
+                "css-fetched-minmax-",
+                "css-fetched-auto-margins-",
+                "css-fetched-aligned-",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+            match self {
+                Self::Full => true,
+                Self::PagesAndColors => !layout,
+                Self::Layout => layout,
+            }
+        })
+    }
+}
+
+fn fetched_commands() -> Vec<&'static [u8]> {
+    vec![
+        b"echo http://fixture.r9.test/render > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-multi > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-multi\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-fixed > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-fixed\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-ua > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-ua\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url\r".as_slice(),
+        b"stdgfx color-input\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url\r"
+            .as_slice(),
+        b"stdgfx color-ref\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url\r".as_slice(),
+        b"stdgfx hwb-input\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url\r"
+            .as_slice(),
+        b"stdgfx hwb-ref\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url\r".as_slice(),
+        b"stdgfx oklch-input\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url\r"
+            .as_slice(),
+        b"stdgfx oklch-ref\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-boxes\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-borders > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-borders\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-margins > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-margins\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-sizing > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-sizing\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-minmax > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-minmax\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-auto-margins > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-auto-margins\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+        b"echo http://fixture.r9.test/render-aligned > /proc/tabs/1/url\r".as_slice(),
+        b"cat /proc/tabs/1/title\r".as_slice(),
+        b"stdgfx fetched-aligned\r".as_slice(),
+        b"cat /env/status\r".as_slice(),
+    ]
+}
+
+fn fetched_output(seeded: bool) -> Vec<&'static str> {
+    let mut fetched = vec![
+        "% echo http://fixture.r9.test/render > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native render fixture",
+        "% stdgfx fetched",
+    ];
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok",
+            "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+            "r9 fetched document: mounted tab HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-multi > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native render fixture",
+        "% stdgfx fetched-multi",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok",
+            "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+            "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched multi-font document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-fixed > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native render fixture",
+        "% stdgfx fetched-fixed",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched fixed compositor: definite text height and detached PNG pixels equal ok",
+            "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+            "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched fixed document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-ua > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native UA fixture",
+        "% stdgfx fetched-ua",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched UA compositor: default block display, margins and detached pixels equal ok",
+            "r9 fetched UA document: pinned default CSS, author override and native layout ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched UA document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url",
+        "% stdgfx color-input",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream color input: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream color input: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url",
+        "% stdgfx color-ref",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream color reference: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream color reference: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url",
+        "% stdgfx hwb-input",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream hwb input: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream hwb input: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url",
+        "% stdgfx hwb-ref",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream hwb reference: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url",
+        "% stdgfx oklch-input",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream oklch input: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream oklch input: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url",
+        "% stdgfx oklch-ref",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+            "r9 upstream oklch reference: original fetched HTML, native layout and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 upstream oklch reference: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native boxes fixture",
+        "% stdgfx fetched-boxes",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched boxes compositor: no font resources, actual variable extent and detached pixels equal ok",
+            "r9 fetched boxes document: mounted tab HTML, native variable viewport and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched boxes document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-borders > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native borders fixture",
+        "% stdgfx fetched-borders",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched borders compositor: native solid borders, auto widths and detached pixels equal ok",
+            "r9 fetched borders document: mounted tab HTML, native solid border geometry and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched borders document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-margins > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native margins fixture",
+        "% stdgfx fetched-margins",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched margins compositor: collapsed signed margins and detached pixels equal ok",
+            "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched margins document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-sizing > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native sizing fixture",
+        "% stdgfx fetched-sizing",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched sizing compositor: definite percentage bases and detached pixels equal ok",
+            "r9 fetched sizing document: mounted tab HTML, native border box percentages and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched sizing document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-minmax > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native minmax fixture",
+        "% stdgfx fetched-minmax",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched minmax compositor: native definite constraints and detached pixels equal ok",
+            "r9 fetched minmax document: mounted tab HTML, native definite constraints and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched minmax document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-auto-margins > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native auto margins fixture",
+        "% stdgfx fetched-auto-margins",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched auto margins compositor: normal-flow horizontal margins and detached pixels equal ok",
+            "r9 fetched auto margins document: mounted tab HTML, native horizontal auto margins and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched auto margins document: unseeded rejected before open");
+    }
+    fetched.extend([
+        "% cat /env/status",
+        "% echo http://fixture.r9.test/render-aligned > /proc/tabs/1/url",
+        "% cat /proc/tabs/1/title",
+        "Native render fixture",
+        "% stdgfx fetched-aligned",
+    ]);
+    if seeded {
+        fetched.extend([
+            "compositor fixture: peer closed",
+            "r9 fetched aligned compositor: native line alignment and detached PNG pixels equal ok",
+            "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
+            "r9 fetched aligned document: mounted tab HTML, native wrapped line alignment and replay ok",
+        ]);
+    } else {
+        fetched.push("r9 fetched aligned document: unseeded rejected before open");
+    }
+    fetched.push("% cat /env/status");
+    fetched
+}
+
+/// Build once; each independent guest retains its DTB, 120s deadline,
+/// full common smoke checks and assigned fetched fixtures.
 fn run_smoke_lanes(
     both: bool,
     seeded: bool,
-    mut smoke: impl FnMut(bool) -> Result<()>,
+    mut smoke: impl FnMut(bool, FetchedShard) -> Result<()>,
 ) -> Result<()> {
     if both {
         if seeded {
             return Err("std-smoke-both conflicts with entropy-smoke".into());
         }
-        smoke(false)?;
-        smoke(true)
+        smoke(false, FetchedShard::Full)?;
+        smoke(true, FetchedShard::PagesAndColors)?;
+        smoke(true, FetchedShard::Layout)
     } else {
-        smoke(seeded)
+        smoke(seeded, FetchedShard::Full)
     }
 }
 
@@ -1833,6 +2228,7 @@ struct SmokeStep {
     network_smoke: bool,
     std_smoke: bool,
     entropy_smoke: bool,
+    fetched_shard: FetchedShard,
 }
 
 impl SmokeStep {
@@ -1847,16 +2243,21 @@ impl SmokeStep {
             dump_dtb: String::new(),
             semihosting: semihosting(matches),
             verbose: verbose(matches),
+            trace_interrupts: matches.get_flag("trace-interrupts"),
         };
         Self {
             qemu,
             network_smoke: network_smoke(matches),
             std_smoke: std_smoke(matches),
             entropy_smoke: matches.get_flag("entropy-smoke"),
+            fetched_shard: FetchedShard::Full,
         }
     }
 
     fn validate(&self) -> Result<()> {
+        if self.qemu.trace_interrupts && self.qemu.arch != Arch::Aarch64 {
+            return Err("trace-interrupts requires aarch64".into());
+        }
         if self.std_smoke && (self.qemu.arch != Arch::Aarch64 || !self.qemu.semihosting) {
             return Err("std-smoke requires aarch64 and semihosting".into());
         }
@@ -1880,6 +2281,12 @@ impl SmokeStep {
         // Never upload a stale screenshot from an earlier local/CI run.
         if self.std_smoke {
             for name in GUEST_PNG_NAMES {
+                if self.fetched_shard == FetchedShard::Layout
+                    && (!fetched_capture_name(name)
+                        || !self.fetched_shard.captures(true).any(|n| n == name))
+                {
+                    continue;
+                }
                 match std::fs::remove_file(screenshot_dir.join(format!("{name}.png"))) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1968,73 +2375,13 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == b"unmount /proc\r")
                 .expect("tab mount command");
-            shell_input.splice(
-                at..at,
-                [
-                    b"echo http://fixture.r9.test/render > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-multi > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-multi\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-fixed > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-fixed\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-ua > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-ua\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx color-input\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx color-ref\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx hwb-input\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx hwb-ref\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx oklch-input\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url\r".as_slice(),
-                    b"stdgfx oklch-ref\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-boxes\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-borders > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-borders\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-margins > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-margins\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-sizing > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-sizing\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-minmax > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-minmax\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-auto-margins > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-auto-margins\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                    b"echo http://fixture.r9.test/render-aligned > /proc/tabs/1/url\r".as_slice(),
-                    b"cat /proc/tabs/1/title\r".as_slice(),
-                    b"stdgfx fetched-aligned\r".as_slice(),
-                    b"cat /env/status\r".as_slice(),
-                ],
-            );
+            let commands = fetched_commands();
+            let selected = self.fetched_shard.select(
+                &commands,
+                b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
+                b"cat /env/status\r".as_slice(),
+            )?;
+            shell_input.splice(at..at, selected.iter().copied());
         }
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -2069,6 +2416,13 @@ impl SmokeStep {
                     // QEMU may have exited, which is reported below.
                     let prompts = count_prompts(&lines, &partial);
                     if typed < shell_input.len() && prompts > typed {
+                        if self.std_smoke && self.qemu.verbose {
+                            eprintln!(
+                                "std smoke command at {:.3}s: {}",
+                                started.elapsed().as_secs_f64(),
+                                String::from_utf8_lossy(shell_input[typed]).trim_end()
+                            );
+                        }
                         let _ = stdin.write_all(shell_input[typed]).and_then(|_| stdin.flush());
                         typed += 1;
                     }
@@ -2169,271 +2523,13 @@ impl SmokeStep {
                 .iter()
                 .position(|&line| line == "% unmount /proc")
                 .expect("tab unmount output");
-            let mut fetched = vec![
-                "% echo http://fixture.r9.test/render > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native render fixture",
-                "% stdgfx fetched",
-            ];
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched compositor: mounted HTML tape, native font files and detached PNG pixels equal ok",
-                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
-                    "r9 fetched document: mounted tab HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-multi > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native render fixture",
-                "% stdgfx fetched-multi",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched multi-font compositor: inherited distinct sizes, native font files and detached PNG pixels equal ok",
-                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
-                    "r9 fetched multi-font document: mounted tab HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched multi-font document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-fixed > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native render fixture",
-                "% stdgfx fetched-fixed",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched fixed compositor: definite text height and detached PNG pixels equal ok",
-                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
-                    "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched fixed document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-ua > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native UA fixture",
-                "% stdgfx fetched-ua",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched UA compositor: default block display, margins and detached pixels equal ok",
-                    "r9 fetched UA document: pinned default CSS, author override and native layout ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched UA document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url",
-                "% stdgfx color-input",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream color input: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream color input: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url",
-                "% stdgfx color-ref",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream color reference: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream color reference: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url",
-                "% stdgfx hwb-input",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream hwb input: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream hwb input: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url",
-                "% stdgfx hwb-ref",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream hwb reference: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url",
-                "% stdgfx oklch-input",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream oklch input: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream oklch input: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url",
-                "% stdgfx oklch-ref",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
-                    "r9 upstream oklch reference: original fetched HTML, native layout and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 upstream oklch reference: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
+            let fetched = fetched_output(self.entropy_smoke);
+            let selected = self.fetched_shard.select(
+                &fetched,
                 "% echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native boxes fixture",
-                "% stdgfx fetched-boxes",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched boxes compositor: no font resources, actual variable extent and detached pixels equal ok",
-                    "r9 fetched boxes document: mounted tab HTML, native variable viewport and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched boxes document: unseeded rejected before open");
-            }
-            fetched.extend([
                 "% cat /env/status",
-                "% echo http://fixture.r9.test/render-borders > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native borders fixture",
-                "% stdgfx fetched-borders",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched borders compositor: native solid borders, auto widths and detached pixels equal ok",
-                    "r9 fetched borders document: mounted tab HTML, native solid border geometry and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched borders document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-margins > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native margins fixture",
-                "% stdgfx fetched-margins",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched margins compositor: collapsed signed margins and detached pixels equal ok",
-                    "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched margins document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-sizing > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native sizing fixture",
-                "% stdgfx fetched-sizing",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched sizing compositor: definite percentage bases and detached pixels equal ok",
-                    "r9 fetched sizing document: mounted tab HTML, native border box percentages and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched sizing document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-minmax > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native minmax fixture",
-                "% stdgfx fetched-minmax",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched minmax compositor: native definite constraints and detached pixels equal ok",
-                    "r9 fetched minmax document: mounted tab HTML, native definite constraints and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched minmax document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-auto-margins > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native auto margins fixture",
-                "% stdgfx fetched-auto-margins",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched auto margins compositor: normal-flow horizontal margins and detached pixels equal ok",
-                    "r9 fetched auto margins document: mounted tab HTML, native horizontal auto margins and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched auto margins document: unseeded rejected before open");
-            }
-            fetched.extend([
-                "% cat /env/status",
-                "% echo http://fixture.r9.test/render-aligned > /proc/tabs/1/url",
-                "% cat /proc/tabs/1/title",
-                "Native render fixture",
-                "% stdgfx fetched-aligned",
-            ]);
-            if self.entropy_smoke {
-                fetched.extend([
-                    "compositor fixture: peer closed",
-                    "r9 fetched aligned compositor: native line alignment and detached PNG pixels equal ok",
-                    "r9 actual document style tree: preorder, inherited winners, reset and retained font ok",
-                    "r9 fetched aligned document: mounted tab HTML, native wrapped line alignment and replay ok",
-                ]);
-            } else {
-                fetched.push("r9 fetched aligned document: unseeded rejected before open");
-            }
-            fetched.push("% cat /env/status");
-            serve_output.splice(at..at, fetched);
+            )?;
+            serve_output.splice(at..at, selected.iter().copied());
         }
         let serve_ok = env_at.is_some_and(|p| {
             lines[p..]
@@ -2992,7 +3088,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained surround style group guest smoke did not complete".to_string())
+            Some(
+                "actual native retained surround style group guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3025,7 +3124,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained alignment style group guest smoke did not complete".to_string())
+            Some(
+                "actual native retained alignment style group guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3036,7 +3138,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained visual style groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained visual style groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3047,7 +3152,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained inherited style groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained inherited style groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3058,7 +3166,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained content and anchor groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained content and anchor groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3069,7 +3180,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained text-reset and mask groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained text-reset and mask groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3080,7 +3194,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained misc-layout style group guest smoke did not complete".to_string())
+            Some(
+                "actual native retained misc-layout style group guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3102,7 +3219,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained inherited SVG and text groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained inherited SVG and text groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3113,7 +3233,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained effects and animation groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained effects and animation groups guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3168,7 +3291,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native complete computed longhand layout guest smoke did not complete".to_string())
+            Some(
+                "actual native complete computed longhand layout guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3201,7 +3327,9 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native computed group value facts guest smoke did not complete".to_string())
+            Some(
+                "actual native computed group value facts guest smoke did not complete".to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3234,7 +3362,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native computed typed-value writer guest smoke did not complete".to_string())
+            Some(
+                "actual native computed typed-value writer guest smoke did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3256,7 +3387,9 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native retained descriptor groups guest smoke did not complete".to_string())
+            Some(
+                "actual native retained descriptor groups guest smoke did not complete".to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3280,7 +3413,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native list, anchor and animation descriptor builders did not complete".to_string())
+            Some(
+                "actual native list, anchor and animation descriptor builders did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3302,7 +3438,10 @@ impl SmokeStep {
                 "stdgfx: exited",
             )
         {
-            Some("actual native text/SVG reset and static interaction builders did not complete".to_string())
+            Some(
+                "actual native text/SVG reset and static interaction builders did not complete"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && !before(
                 if self.entropy_smoke {
@@ -3411,7 +3550,9 @@ impl SmokeStep {
                 },
                 "stdgfx: exited",
             ) || (!self.entropy_smoke
-                && lines.iter().any(|line| line.starts_with("r9 guest-png css-document-wrapped-tree "))))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("r9 guest-png css-document-wrapped-tree "))))
         {
             Some("wrapped document tree did not complete or ran without entropy".to_string())
         } else if self.std_smoke
@@ -3446,7 +3587,9 @@ impl SmokeStep {
                 },
                 "stdgfx: exited",
             ) || (!self.entropy_smoke
-                && lines.iter().any(|line| line.starts_with("r9 guest-png css-wrapped-text-flow "))))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("r9 guest-png css-wrapped-text-flow "))))
         {
             Some("actual wrapped text flow did not complete or ran without entropy".to_string())
         } else if self.std_smoke
@@ -3458,7 +3601,9 @@ impl SmokeStep {
                 },
                 "stdgfx: exited",
             ) || (!self.entropy_smoke
-                && lines.iter().any(|line| line.starts_with("r9 guest-png css-integrated-text-flow "))))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("r9 guest-png css-integrated-text-flow "))))
         {
             Some("actual integrated text flow did not complete or ran without entropy".to_string())
         } else if self.std_smoke
@@ -3472,7 +3617,10 @@ impl SmokeStep {
             ) || (!self.entropy_smoke
                 && lines.iter().any(|line| line.starts_with("r9 guest-png css-dom-text-lines "))))
         {
-            Some("actual DOM text guest rendering did not complete or ran without entropy".to_string())
+            Some(
+                "actual DOM text guest rendering did not complete or ran without entropy"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
@@ -3482,9 +3630,14 @@ impl SmokeStep {
                 },
                 "stdgfx: exited",
             ) || (!self.entropy_smoke
-                && lines.iter().any(|line| line.starts_with("r9 guest-png css-sibling-block-flow "))))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("r9 guest-png css-sibling-block-flow "))))
         {
-            Some("actual sibling block flow guest rendering did not complete or ran without entropy".to_string())
+            Some(
+                "actual sibling block flow guest rendering did not complete or ran without entropy"
+                    .to_string(),
+            )
         } else if self.std_smoke
             && (!before(
                 if self.entropy_smoke {
@@ -3494,7 +3647,9 @@ impl SmokeStep {
                 },
                 "stdgfx: exited",
             ) || (!self.entropy_smoke
-                && lines.iter().any(|line| line.starts_with("r9 guest-png css-retained-layout-cells "))))
+                && lines
+                    .iter()
+                    .any(|line| line.starts_with("r9 guest-png css-retained-layout-cells "))))
         {
             Some("actual retained layout cells guest rendering did not complete or ran without entropy".to_string())
         } else if self.std_smoke
@@ -3694,20 +3849,43 @@ impl SmokeStep {
                     {
                         return Err("unseeded fetched document unexpectedly rendered".into());
                     }
-                    let captures = required_guest_png_names(self.entropy_smoke)
+                    let captures = self
+                        .fetched_shard
+                        .captures(self.entropy_smoke)
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
-                    if self.entropy_smoke {
+                    if self.entropy_smoke && self.fetched_shard != FetchedShard::Layout {
                         verify_color_reftest_captures(&lines, "color")?;
                         verify_color_reftest_captures(&lines, "hwb")?;
                         verify_color_reftest_captures(&lines, "oklch")?;
                     }
                     std::fs::create_dir_all(&screenshot_dir)?;
-                    for (name, bytes) in required_guest_png_names(self.entropy_smoke).zip(captures)
+                    for (name, bytes) in
+                        self.fetched_shard.captures(self.entropy_smoke).zip(captures)
                     {
                         let path = screenshot_dir.join(format!("{name}.png"));
-                        std::fs::write(&path, bytes)?;
+                        if self.fetched_shard == FetchedShard::Layout && !fetched_capture_name(name)
+                        {
+                            if std::fs::read(&path)? != bytes {
+                                return Err(format!(
+                                    "common seeded PNG differs between shards: {name}"
+                                )
+                                .into());
+                            }
+                        } else {
+                            std::fs::write(&path, bytes)?;
+                        }
                         println!("guest PNG artifact: {}", path.display());
+                    }
+                    if self.fetched_shard == FetchedShard::Layout {
+                        for name in required_guest_png_names(true) {
+                            if !screenshot_dir.join(format!("{name}.png")).is_file() {
+                                return Err(format!(
+                                    "missing seeded PNG after both shards: {name}"
+                                )
+                                .into());
+                            }
+                        }
                     }
                 }
                 if self.network_smoke {
@@ -4472,33 +4650,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aarch64_verbose_smoke_trace_is_explicit() {
+        let mut qemu = QemuStep {
+            arch: Arch::Aarch64,
+            config: Configuration::load(
+                workspace().join("aarch64/lib/config_default.toml").display().to_string(),
+            ),
+            profile: Profile::Debug,
+            wait_for_gdb: false,
+            kvm: false,
+            dump_dtb: String::new(),
+            semihosting: true,
+            verbose: true,
+            trace_interrupts: false,
+        };
+        let baseline = qemu.command(false).unwrap();
+        let args =
+            baseline.get_args().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(!args.windows(2).any(|w| w == ["-d", "int"]));
+        assert!(args.iter().any(|arg| arg == "enable=on,target=native"));
+        qemu.trace_interrupts = true;
+        let traced = qemu.command(false).unwrap();
+        let traced_args =
+            traced.get_args().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(&traced_args[..args.len()], &args);
+        assert_eq!(&traced_args[args.len()..], ["-d", "int"]);
+        qemu.arch = Arch::X86_64;
+        assert!(qemu.command(true).is_err());
+    }
+
+    #[test]
     fn publisher_lists_every_required_guest_capture() {
         // The privileged publisher does not check out or execute PR code.
         // Its explicit allowlist must match xtask's guest capture contract.
         let workflow = include_str!("../../.github/workflows/xtask.yml");
         let names = |declaration: &str| {
             let mut lines = workflow.lines().map(str::trim);
-            assert!(
-                lines.by_ref().any(|line| line == declaration),
-                "missing capture allowlist"
-            );
+            assert!(lines.by_ref().any(|line| line == declaration), "missing capture allowlist");
             let mut list = Vec::new();
             loop {
                 let line = lines.next().expect("unterminated capture allowlist");
                 if line == ")" {
                     break;
                 }
-                assert_eq!(
-                    line.split_whitespace().count(),
-                    1,
-                    "one capture name per line"
-                );
+                assert_eq!(line.split_whitespace().count(), 1, "one capture name per line");
                 list.push(line);
             }
-            assert!(
-                !lines.any(|line| line == declaration),
-                "ambiguous publisher capture list"
-            );
+            assert!(!lines.any(|line| line == declaration), "ambiguous publisher capture list");
             list
         };
         assert_eq!(names("framebuffer_images=("), ["framebuffer-rgb565-qmp"]);
@@ -4792,10 +4990,7 @@ mod tests {
             let record = format!("r9 guest-png {name} 89504e470d0a1a0a0000000049454e44ae426082");
             let capture = |lines: &[&str]| {
                 guest_png_capture(
-                    &lines
-                        .iter()
-                        .map(|line| (*line).to_string())
-                        .collect::<Vec<_>>(),
+                    &lines.iter().map(|line| (*line).to_string()).collect::<Vec<_>>(),
                     name,
                 )
             };
@@ -4811,29 +5006,71 @@ mod tests {
     #[test]
     fn dual_std_smoke_runs_both_lanes_in_order_and_stops_on_failure() {
         let mut lanes = Vec::new();
-        run_smoke_lanes(true, false, |seeded| {
-            lanes.push(seeded);
+        run_smoke_lanes(true, false, |seeded, shard| {
+            lanes.push((seeded, shard));
             Ok(())
         })
         .unwrap();
-        assert_eq!(lanes, [false, true]);
+        assert_eq!(
+            lanes,
+            [
+                (false, FetchedShard::Full),
+                (true, FetchedShard::PagesAndColors),
+                (true, FetchedShard::Layout)
+            ]
+        );
         lanes.clear();
-        run_smoke_lanes(false, true, |seeded| {
-            lanes.push(seeded);
+        run_smoke_lanes(false, true, |seeded, shard| {
+            lanes.push((seeded, shard));
             Ok(())
         })
         .unwrap();
-        assert_eq!(lanes, [true]);
+        assert_eq!(lanes, [(true, FetchedShard::Full)]);
         lanes.clear();
         assert!(
-            run_smoke_lanes(true, false, |seeded| {
-                lanes.push(seeded);
+            run_smoke_lanes(true, false, |seeded, shard| {
+                lanes.push((seeded, shard));
                 Err("unseeded lane failed".into())
             })
             .is_err()
         );
-        assert_eq!(lanes, [false]);
-        assert!(run_smoke_lanes(true, true, |_| panic!("conflicting modes ran")).is_err());
+        assert_eq!(lanes, [(false, FetchedShard::Full)]);
+        assert!(run_smoke_lanes(true, true, |_, _| panic!("conflicting modes ran")).is_err());
+    }
+
+    #[test]
+    fn seeded_shards_partition_all_original_fetched_commands_outputs_and_pngs() {
+        let commands = fetched_commands();
+        let first = FetchedShard::PagesAndColors;
+        let last = FetchedShard::Layout;
+        let split = b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice();
+        let status = b"cat /env/status\r".as_slice();
+        let a = first.select(&commands, split, status).unwrap();
+        let b = last.select(&commands, split, status).unwrap();
+        assert_eq!([a, b].concat(), commands);
+        assert_eq!(a.iter().filter(|c| c.starts_with(b"stdgfx ")).count(), 10);
+        assert_eq!(b.iter().filter(|c| c.starts_with(b"stdgfx ")).count(), 7);
+        for seeded in [false, true] {
+            let expected = fetched_output(seeded);
+            let split = "% echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url";
+            let status = "% cat /env/status";
+            let a = first.select(&expected, split, status).unwrap();
+            let b = last.select(&expected, split, status).unwrap();
+            assert_eq!([a, b].concat(), expected);
+        }
+        let a: std::collections::BTreeSet<_> = first.captures(true).collect();
+        let b: std::collections::BTreeSet<_> = last.captures(true).collect();
+        assert_eq!(
+            a.union(&b).copied().collect::<std::collections::BTreeSet<_>>(),
+            required_guest_png_names(true).collect()
+        );
+        assert_eq!(
+            a.intersection(&b).copied().collect::<std::collections::BTreeSet<_>>(),
+            required_guest_png_names(true).filter(|n| !fetched_capture_name(n)).collect()
+        );
+        assert_eq!(a.iter().filter(|n| fetched_capture_name(n)).count(), 20);
+        assert_eq!(b.iter().filter(|n| fetched_capture_name(n)).count(), 14);
+        assert_eq!(a.union(&b).count(), 55);
     }
 
     #[test]
