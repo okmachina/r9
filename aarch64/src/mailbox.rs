@@ -342,3 +342,99 @@ pub fn get_board_serial() -> u64 {
     let res: [u32; 2] = request(0, &tags);
     ((res[0] as u64) << 32) | res[1] as u64
 }
+
+// The initial native display fixture adapts the pinned Plan 9 vcore.c
+// legacy framebuffer channel. It shares the existing serialized DMA buffer
+// and device mapping rather than introducing a new mailbox implementation.
+#[cfg(all(feature = "framebuffer-smoke", not(test)))]
+impl Mailbox {
+    fn transfer_words<const N: usize>(
+        &self,
+        words: &mut [u32; N],
+        framebuffer: bool,
+    ) -> Result<()> {
+        let size = N.checked_mul(size_of::<u32>()).ok_or("mailbox size overflow")?;
+        if size > self.req_buf_virtrange.size() || size > self.req_buf_physrange.size() {
+            return Err("mailbox request too large");
+        }
+        let pa = u32::try_from(self.req_buf_physrange.start.addr())
+            .map_err(|_| "mailbox address too large")?;
+        if pa & 15 != 0 || pa >= 0x4000_0000 {
+            return Err("mailbox address outside low aligned DMA RAM");
+        }
+        let ptr = self.req_buf_virtrange.start as *mut u32;
+        // SAFETY: MAILBOX's lock excludes other callers; N words are
+        // entirely inside its mapped, uncached DMA page.
+        for (i, word) in words.iter().enumerate() {
+            unsafe { ptr.add(i).write_volatile(*word) };
+        }
+        // The translated legacy fbinit uses DMAADDR and channel 1.
+        // Property queries use the already-proven physical address/channel 8.
+        let (request, expected) = if framebuffer {
+            (pa | 0x4000_0000 | 1, 1)
+        } else {
+            (pa | ChannelId::ArmToVc as u32, pa | ChannelId::ArmToVc as u32)
+        };
+        // SAFETY: complete device-memory writes before notifying VideoCore.
+        unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        spin_while(|| (read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_FULL) != 0)?;
+        write_reg(&self.mbox_virtrange, MBOX_WRITE, request);
+        // Bound total polling (including unrelated responses).
+        for _ in 0..MBOX_MAX_SPINS {
+            if read_reg(&self.mbox_virtrange, MBOX_STATUS) & MBOX_EMPTY == 0
+                && read_reg(&self.mbox_virtrange, MBOX_READ) == expected
+            {
+                // SAFETY: the reply arrived; complete device accesses before
+                // reading the firmware-updated words in the same DMA page.
+                unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+                for (i, word) in words.iter_mut().enumerate() {
+                    *word = unsafe { ptr.add(i).read_volatile() };
+                }
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        Err("framebuffer mailbox response timed out")
+    }
+
+    fn read_display_property<const N: usize>(
+        &self,
+        words: &mut [u32; N],
+        tag: u32,
+        response_len: u32,
+    ) -> Result<()> {
+        self.transfer_words(words, false)?;
+        if words[0] != (N * size_of::<u32>()) as u32
+            || words[1] != 0x8000_0000
+            || words[2] != tag
+            || words[3] != response_len
+            || words[4] != 0x8000_0000 | response_len
+        {
+            return Err("invalid display property response");
+        }
+        Ok(())
+    }
+}
+
+/// Allocate the boot fixture's framebuffer with the real firmware. Returns
+/// the legacy Fbinfo response, VideoCore's reserved extent, and pixel order.
+#[cfg(all(feature = "framebuffer-smoke", not(test)))]
+pub(crate) fn allocate_framebuffer(width: u32, height: u32) -> Result<([u32; 10], PhysRange, u32)> {
+    let node = LockNode::new();
+    let mut guard = MAILBOX.lock(&node);
+    let mb = guard.as_mut().ok_or("mailbox not initialised")?;
+    let mut vc = [32, 0, 0x0001_0006, 8, 0, 0, 0, 0];
+    mb.read_display_property(&mut vc, 0x0001_0006, 8)?;
+    let vc_base = u64::from(vc[5]);
+    let vc_end = vc_base.checked_add(u64::from(vc[6])).ok_or("VC memory overflow")?;
+    if vc[6] == 0 {
+        return Err("empty VideoCore reserved memory");
+    }
+    // Plan 9 Fbinfo: physical/virtual extent equal, zero offsets, 16 bpp
+    // (screen.c default RGB16); pitch/base/screensize returned by firmware.
+    let mut fb = [width, height, width, height, 0, 16, 0, 0, 0, 0];
+    mb.transfer_words(&mut fb, true)?;
+    let mut order = [28, 0, 0x0004_0006, 4, 0, 0, 0];
+    mb.read_display_property(&mut order, 0x0004_0006, 4)?;
+    Ok((fb, PhysRange::with_end(vc_base, vc_end), order[5]))
+}

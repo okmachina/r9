@@ -22,4 +22,7 @@ semihosting = []
 network-smoke = ["semihosting"]
 
 # Opt-in restricted Rust std guest probe; not a hardware/runtime feature.
-std-smoke = ["semihosting"]
+std-smoke = ["semihosting", "framebuffer-smoke"]
+
+# Opt-in real framebuffer scanout fixture, kept separate from normal boot.
+framebuffer-smoke = ["semihosting"]

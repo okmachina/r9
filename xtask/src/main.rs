@@ -2473,6 +2473,11 @@ impl SmokeStep {
                 "real GENET UDP/TCP/DNS/HTTP peer exchange did not pass ({})",
                 fixture.as_ref().map_or_else(|| "no peer".to_string(), |p| p.status())
             ))
+        } else if self.std_smoke
+            && (!has("native framebuffer rejected malformed geometry and RAM overlap: ok")
+                || !has("native framebuffer scanout ready: 320x240 RGB565 pitch 640"))
+        {
+            Some("the native framebuffer scanout fixture did not pass".to_string())
         } else if !has("quickfit misc unlink regression: ok") {
             Some("the guest QuickFit misc list regression did not pass".to_string())
         } else if !has("user thread pointer context: ok") {
@@ -4495,6 +4500,7 @@ mod tests {
             );
             list
         };
+        assert_eq!(names("framebuffer_images=("), ["framebuffer-rgb565-qmp"]);
         let common = names("common_images=(");
         let mut seeded = common.clone();
         seeded.extend(names("seeded_images=("));
