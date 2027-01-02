@@ -93,6 +93,17 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
             ).replace("{extra}", match path { "/render-multi" => "#middle {font-size:12px; line-height:12px}", "/render-fixed" => "#middle {font-size:12px; line-height:12px} #leaf {height:28px}", _ => "" }),
         ),
+        "/render-ua" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native UA fixture</title><style>",
+                "body {margin-left:12px}",
+                "#a {width:100px; height:20px; background-color:#008040}",
+                "#b {width:auto; height:25px; background-color:transparent}",
+                "#c {width:160px; height:20px; background-color:rgb(255 30 40)}",
+                r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
+            ),
+        ),
         "/render-boxes" => ok(
             "",
             concat!(
@@ -741,6 +752,9 @@ mod tests {
         let fixed = get("/render-fixed", None);
         assert!(fixed.contains("#leaf {height:28px}"));
         assert_eq!(fixed.replace(" #leaf {height:28px}", ""), multi);
+        let ua = get("/render-ua", None);
+        assert!(ua.contains("body {margin-left:12px}"));
+        assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
         let boxes = get("/render-boxes", None);
         assert!(boxes.contains("width:auto; height:25px; background-color:transparent"));
         assert!(boxes.contains(r#"<div id="c"></div>"#));

@@ -513,3 +513,17 @@ local replay checks the additional white area and relocated sibling
 pixels; the separately spawned 9P compositor returns the same full
 frame and independently decoded PNG. Definite-height text currently
 requires all lines to fit, rather than claiming overflow support.
+
+The next trusted body/div fixture uses three entire unmodified rules from
+the pinned upstream LibWeb CSS Default.css, whose bytes are verified
+against the pinned source archive. The body margin and grouped block
+display declarations enter the native selector/cascade at UserAgent
+origin, not as author rules. The fetched page omits display and default
+margin declarations; an author margin-left of 12px overrides just that
+side of the 8px UA margin. The root's auto content width becomes 187px
+in a 207px viewport; its children preserve actual computed heights,
+including the auto-width child. The independently checked native
+frame and detached 9P PNG must match. This is a restricted textless
+transparent-body profile: no full default stylesheet, document canvas
+background propagation, collapsing descendant margins or general
+WebContent admission is claimed.

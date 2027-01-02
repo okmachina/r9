@@ -1542,7 +1542,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     }
 }
 
-pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox]) {
+pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {
     let size = SurfaceSize {
         width: 207,
         height: 85,
@@ -1575,11 +1575,21 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox]) {
     let tape = builder.finish();
     let reference =
         render_rect_frame(&tape, size.width, size.height).expect("actual native CSS box replay");
-    let expected = |x, y| match (x, y) {
-        (4..=103, 4..=23) => [0, 128, 64, 255],
-        (4..=163, 49..=68) => [255, 30, 40, 255],
-        (_, 0..=72) => [224, 232, 240, 255],
-        _ => [255; 4],
+    let expected = |x, y| {
+        if ua_body {
+            match (x, y) {
+                (12..=111, 8..=27) => [0, 128, 64, 255],
+                (12..=171, 53..=72) => [255, 30, 40, 255],
+                _ => [255; 4],
+            }
+        } else {
+            match (x, y) {
+                (4..=103, 4..=23) => [0, 128, 64, 255],
+                (4..=163, 49..=68) => [255, 30, 40, 255],
+                (_, 0..=72) => [224, 232, 240, 255],
+                _ => [255; 4],
+            }
+        }
     };
     for (i, p) in reference.iter().enumerate() {
         assert_eq!(
@@ -1588,12 +1598,25 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox]) {
             "actual definite block pixels"
         );
     }
-    emit_guest_png_sized("css-fetched-boxes-document", &reference, size, expected);
+    emit_guest_png_sized(
+        if ua_body {
+            "css-fetched-ua-document"
+        } else {
+            "css-fetched-boxes-document"
+        },
+        &reference,
+        size,
+        expected,
+    );
     crate::compositor_probe::render_fetched_compositor(
         &tape,
         &[],
         &reference,
-        crate::compositor_probe::FetchedFrame::Boxes,
+        if ua_body {
+            crate::compositor_probe::FetchedFrame::Ua
+        } else {
+            crate::compositor_probe::FetchedFrame::Boxes
+        },
     )
     .expect("actual variable sized no-font detached frame");
 }

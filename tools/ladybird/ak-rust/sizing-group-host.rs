@@ -4477,7 +4477,7 @@ fn verify_native_document_styles(
 // Recursively place a bounded, horizontal normal-flow DOM tree. This
 // adapter uses actual retained style cells and native shaping/line records;
 // it admits no mixed inline/block children, floats, positioned boxes,
-// nonzero vertical margins, or text outside the collapsed ASCII profile.
+// nonzero descendant margins, or text outside the collapsed ASCII profile.
 fn layout_native_document(
     index: usize,
     document: &[NativeDocumentElement],
@@ -4518,24 +4518,36 @@ fn layout_native_document(
     assert!(view.min_width().is_auto() && view.max_width().is_none());
     let mut cells = native_cells_before_sizing(view, Some(basis), None);
     cells.resolve_box_model(&view, basis);
-    assert_eq!(
-        (
-            cells.margin_top(),
-            cells.margin_bottom(),
-            cells.margin_left(),
-            cells.margin_right()
-        ),
-        (px(0.0), px(0.0), px(0.0), px(0.0))
-    );
+    // Only the document root may have nonzero definite nonnegative margins.
+    // Child/collapsing margins remain outside this bounded flow profile.
+    let margins = [
+        cells.margin_left(),
+        cells.margin_right(),
+        cells.margin_top(),
+        cells.margin_bottom(),
+    ];
+    assert!(margins.iter().all(|&m| m >= px(0.0)));
+    if index != 0 {
+        assert_eq!(margins, [px(0.0); 4]);
+    }
+    assert!(!view.margin_left().is_auto() && !view.margin_right().is_auto());
     // Original block_formatting_context.rs CSS 2.2 10.3.3
-    // underflow rule, specialized to LTR, zero definite margins and
+    // underflow rule, specialized to LTR, definite margins and
     // no floats or min/max overrides.
     if view.width().is_auto() {
         assert!(!cells.has_definite_inline_size);
-        let underflow = basis - cells.border_box_left(false) - cells.border_box_right(false);
+        let underflow = basis
+            - cells.margin_left()
+            - cells.margin_right()
+            - cells.border_box_left(false)
+            - cells.border_box_right(false);
         cells.set_content_inline_size(underflow.max(CssPixels::default()));
     }
     assert!(cells.has_definite_inline_size);
+    let origin = FfiCssPixelPoint {
+        x: origin.x + cells.margin_left(),
+        y: origin.y + cells.margin_top(),
+    };
     let content = FfiCssPixelPoint {
         x: origin.x + cells.border_box_left(false),
         y: origin.y + cells.border_box_top(false),
@@ -4607,7 +4619,7 @@ fn layout_native_document(
         cells.border_box_inline_size(false).to_int(),
         cells.border_box_block_size(false).to_int(),
     );
-    cells.border_box_block_size(false)
+    cells.margin_top() + cells.border_box_block_size(false) + cells.margin_bottom()
 }
 
 fn verify_native_document_flow(
@@ -4708,7 +4720,7 @@ fn verify_native_document_flow(
 // uses the same native retained computed groups and recursive layout as
 // the fetched text path, with an explicit viewport rather than fixture
 // dimensions embedded in the adapter.
-pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement]) {
+pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: bool) {
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     assert_eq!(
         document.iter().map(|e| e.parent).collect::<Vec<_>>(),
@@ -4742,17 +4754,26 @@ pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement]) {
         px(207.0),
         &mut boxes,
     );
-    assert_eq!(height, px(73.0));
+    assert_eq!(height, px(if ua_body { 81.0 } else { 73.0 }));
     assert_eq!(
         boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
-        [
-            libgfx_rust::IntRect::new(0, 0, 207, 73),
-            libgfx_rust::IntRect::new(4, 4, 100, 20),
-            libgfx_rust::IntRect::new(4, 24, 199, 25),
-            libgfx_rust::IntRect::new(4, 49, 160, 20),
-        ]
+        if ua_body {
+            [
+                libgfx_rust::IntRect::new(12, 8, 187, 65),
+                libgfx_rust::IntRect::new(12, 8, 100, 20),
+                libgfx_rust::IntRect::new(12, 28, 187, 25),
+                libgfx_rust::IntRect::new(12, 53, 160, 20),
+            ]
+        } else {
+            [
+                libgfx_rust::IntRect::new(0, 0, 207, 73),
+                libgfx_rust::IntRect::new(4, 4, 100, 20),
+                libgfx_rust::IntRect::new(4, 24, 199, 25),
+                libgfx_rust::IntRect::new(4, 49, 160, 20),
+            ]
+        }
     );
-    crate::replay_probe::paint_fetched_boxes(&boxes);
+    crate::replay_probe::paint_fetched_boxes(&boxes, ua_body);
 }
 
 pub(crate) struct NativeFlowFixtures {
