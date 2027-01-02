@@ -961,7 +961,7 @@ impl Draw {
                         return Err(EREADOUTSIDE);
                     }
                     let bpl = bytesperline(r, rec.mem.depth()).ok_or("bad readimage call")?;
-                    let total = (bpl as i64 * i64::from(r.dy())).try_into().unwrap_or(0usize);
+                    let total = (bpl as i64 * r.dy()).try_into().unwrap_or(0usize);
                     let mut data = alloc::vec![0u8; total];
                     let used = rec.mem.unload(r, &mut data).map_err(|_| "bad readimage call")?;
                     data.truncate(used);
