@@ -574,3 +574,19 @@ or translucent borders are claimed. Fixed independent geometry and
 per-pixel assertions cover all padding, sides, transparent interior and
 canvas, with separate native 9P compositor output matching exactly. No
 font resource is needed in this textless case.
+
+The `/render-margins` trusted fixture lays out four actual fetched
+definite nonempty sibling boxes inside a padding-bounded parent. The
+original Ladybird `BlockMarginState` closed top-group transition
+consumes the pending bottom margin and the next top margin; the final
+pending margin remains inside the parent. The 207×117 pixel scene
+checks positive margins (maximum, not sum), mixed positive/negative
+(addition), two negative margins (most negative), horizontal margins
+reducing the auto-width box, and the later sibling painting over the
+overlapped earlier box. The shared recursive driver only admits nonzero
+vertical sibling margins when the parent has both block-edge barriers
+and the affected child is a definite nonempty leaf; parent-child and
+through-empty-box collapsing, floats and clearance remain excluded.
+The same computed tape is replayed by the separately spawned native
+JetStream 9P compositor and independently compared against the fixed
+geometry and pixel oracle.

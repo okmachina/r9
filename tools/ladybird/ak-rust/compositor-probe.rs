@@ -2693,6 +2693,7 @@ pub(crate) enum FetchedFrame {
     Fixed,
     Boxes,
     Borders,
+    Margins,
     Ua,
     ColorInput,
     ColorRef,
@@ -2711,6 +2712,7 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::Multi => (127, 61, 2, "css-fetched-multi-compositor"),
         FetchedFrame::Boxes => (207, 85, 0, "css-fetched-boxes-compositor"),
         FetchedFrame::Borders => (207, 105, 0, "css-fetched-borders-compositor"),
+        FetchedFrame::Margins => (207, 117, 0, "css-fetched-margins-compositor"),
         FetchedFrame::Ua => (207, 85, 0, "css-fetched-ua-compositor"),
         FetchedFrame::ColorInput => (240, 110, 1, "css-fetched-color-input-compositor"),
         FetchedFrame::ColorRef => (240, 110, 1, "css-fetched-color-ref-compositor"),
@@ -2865,6 +2867,10 @@ pub(crate) fn render_fetched_compositor(
     } else if matches!(frame, FetchedFrame::Ua) {
         println!(
             "r9 fetched UA compositor: default block display, margins and detached pixels equal ok"
+        );
+    } else if matches!(frame, FetchedFrame::Margins) {
+        println!(
+            "r9 fetched margins compositor: collapsed signed margins and detached pixels equal ok"
         );
     } else if matches!(frame, FetchedFrame::Borders) {
         println!(
