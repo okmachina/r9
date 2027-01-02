@@ -2475,6 +2475,7 @@ impl SmokeStep {
             ))
         } else if self.std_smoke
             && (!has("native framebuffer rejected malformed geometry and RAM overlap: ok")
+                || !has("native framebuffer rejected stale and malformed completed frames: ok")
                 || !has("native framebuffer scanout ready: 320x240 RGB565 pitch 640"))
         {
             Some("the native framebuffer scanout fixture did not pass".to_string())
