@@ -1285,6 +1285,8 @@ pub(crate) struct DocumentBox {
     pub rect: IntRect,
     pub background: u32,
     pub foreground: u32,
+    pub border_widths: [i32; 4],
+    pub border_color: Option<u32>,
     pub content: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
     pub text: Vec<crate::layout::line_records::FragmentRecord>,
 }
@@ -1316,6 +1318,46 @@ impl DocumentScene {
     }
 }
 
+// Replay the computed document border box. Opaque uniform square
+// sides allow disjoint strips (the corners require no color join).
+fn append_document_background(builder: &mut DisplayListBuilder, b: &DocumentBox) {
+    let mut fill = |rect, argb: u32| {
+        let [a, r, g, blue] = argb.to_be_bytes();
+        builder.append(
+            &FillRect {
+                rect,
+                color: Color::from_rgba(r, g, blue, a),
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                background_color_animation_effect: EffectNodeIndex::NONE,
+            },
+            &[],
+            ContextRef::default(),
+        );
+    };
+    fill(b.rect, b.background);
+    if let Some(color) = b.border_color {
+        let [top, right, bottom, left] = b.border_widths;
+        let IntRect {
+            x,
+            y,
+            width,
+            height,
+        } = b.rect;
+        let inner_height = height - top - bottom;
+        assert!(inner_height >= 0 && width >= left + right);
+        for rect in [
+            IntRect::new(x, y, width, top),
+            IntRect::new(x, y + height - bottom, width, bottom),
+            IntRect::new(x, y + top, left, inner_height),
+            IntRect::new(x + width - right, y + top, right, inner_height),
+        ] {
+            if rect.width > 0 && rect.height > 0 {
+                fill(rect, color);
+            }
+        }
+    }
+}
+
 fn record_document_flow(
     boxes: &[DocumentBox],
     width: i32,
@@ -1343,11 +1385,7 @@ fn record_document_flow(
     );
     let mut fonts: Vec<(FontResourceId, &FontHandle)> = Vec::new();
     for b in boxes {
-        builder.append(
-            &fill(b.rect, color(b.background)),
-            &[],
-            ContextRef::default(),
-        );
+        append_document_background(&mut builder, b);
         for fragment in &b.text {
             let run = fragment.glyph_run.as_ref().unwrap();
             let font_id =
@@ -1636,10 +1674,21 @@ pub(crate) fn paint_fetched_color_reftest(
         .expect("native separate reftest compositor");
 }
 
-pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoxesScene {
+    Plain,
+    Ua,
+    Borders,
+}
+
+pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
     let size = SurfaceSize {
         width: 207,
-        height: 85,
+        height: if scene == BoxesScene::Borders {
+            105
+        } else {
+            85
+        },
         stride: 207,
     };
     let mut builder = DisplayListBuilder::new();
@@ -1659,31 +1708,33 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {
     );
     for b in boxes {
         assert!(b.text.is_empty());
-        let [a, r, g, blue] = b.background.to_be_bytes();
-        builder.append(
-            &fill(b.rect, Color::from_rgba(r, g, blue, a)),
-            &[],
-            ContextRef::default(),
-        );
+        append_document_background(&mut builder, b);
     }
     let tape = builder.finish();
     let reference =
         render_rect_frame(&tape, size.width, size.height).expect("actual native CSS box replay");
-    let expected = |x, y| {
-        if ua_body {
-            match (x, y) {
-                (12..=111, 8..=27) => [0, 128, 64, 255],
-                (12..=171, 53..=72) => [255, 30, 40, 255],
-                _ => [255; 4],
-            }
-        } else {
-            match (x, y) {
-                (4..=103, 4..=23) => [0, 128, 64, 255],
-                (4..=163, 49..=68) => [255, 30, 40, 255],
-                (_, 0..=72) => [224, 232, 240, 255],
-                _ => [255; 4],
-            }
-        }
+    let expected = |x, y| match scene {
+        BoxesScene::Ua => match (x, y) {
+            (12..=111, 8..=27) => [0, 128, 64, 255],
+            (12..=171, 53..=72) => [255, 30, 40, 255],
+            _ => [255; 4],
+        },
+        BoxesScene::Plain => match (x, y) {
+            (4..=103, 4..=23) => [0, 128, 64, 255],
+            (4..=163, 49..=68) => [255, 30, 40, 255],
+            (_, 0..=72) => [224, 232, 240, 255],
+            _ => [255; 4],
+        },
+        BoxesScene::Borders => match (x, y) {
+            (13..=116, 7..=30) => [0, 128, 64, 255],
+            (9..=118, 6..=33) => [144, 32, 32, 255],
+            (11..=197, 36..=62) => [224, 232, 240, 255],
+            (9..=199, 34..=64) => [29, 78, 216, 255],
+            (9..=168, 65..=84) => [255, 30, 40, 255],
+            (5..=203, 2..=88) => [224, 232, 240, 255],
+            (_, 0..=92) => [38, 50, 56, 255],
+            _ => [255; 4],
+        },
     };
     for (i, p) in reference.iter().enumerate() {
         assert_eq!(
@@ -1693,10 +1744,10 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {
         );
     }
     emit_guest_png_sized(
-        if ua_body {
-            "css-fetched-ua-document"
-        } else {
-            "css-fetched-boxes-document"
+        match scene {
+            BoxesScene::Ua => "css-fetched-ua-document",
+            BoxesScene::Plain => "css-fetched-boxes-document",
+            BoxesScene::Borders => "css-fetched-borders-document",
         },
         &reference,
         size,
@@ -1706,10 +1757,10 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {
         &tape,
         &[],
         &reference,
-        if ua_body {
-            crate::compositor_probe::FetchedFrame::Ua
-        } else {
-            crate::compositor_probe::FetchedFrame::Boxes
+        match scene {
+            BoxesScene::Ua => crate::compositor_probe::FetchedFrame::Ua,
+            BoxesScene::Plain => crate::compositor_probe::FetchedFrame::Boxes,
+            BoxesScene::Borders => crate::compositor_probe::FetchedFrame::Borders,
         },
     )
     .expect("actual variable sized no-font detached frame");

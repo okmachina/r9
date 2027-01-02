@@ -110,6 +110,17 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
             ),
         ),
+        "/render-borders" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native borders fixture</title><style>",
+                "#scene {display:block; width:auto; color:#000000; background-color:#e0e8f0; padding:4px; border-width:2px 3px 4px 5px; border-style:solid; border-color:#263238}",
+                "#a {display:block; width:100px; height:20px; padding:2px; color:#902020; background-color:#008040; border-width:1px 2px 3px 4px; border-style:solid; border-color:currentColor}",
+                "#b {display:block; width:auto; height:25px; padding:1px; background-color:transparent; border:2px solid #1d4ed8}",
+                "#c {display:block; width:160px; height:20px; background-color:rgb(255 30 40)}",
+                r#"</style><section id="scene"><div id="a"></div><div id="b"></div><div id="c"></div></section>"#,
+            ),
+        ),
         "/render-boxes" => ok(
             "",
             concat!(
@@ -782,6 +793,10 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let borders = get("/render-borders", None);
+        assert!(borders.contains("border-width:2px 3px 4px 5px"));
+        assert!(borders.contains("border-color:currentColor"));
+        assert!(borders.contains("width:auto; height:25px; padding:1px; background-color:transparent; border:2px solid #1d4ed8"));
         let boxes = get("/render-boxes", None);
         assert!(boxes.contains("width:auto; height:25px; background-color:transparent"));
         assert!(boxes.contains(r#"<div id="c"></div>"#));

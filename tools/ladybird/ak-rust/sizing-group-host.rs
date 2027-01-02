@@ -4505,15 +4505,36 @@ fn layout_native_document(
     ] {
         assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
     }
-    assert_eq!(
-        (
-            view.border_top_width(),
-            view.border_right_width(),
-            view.border_bottom_width(),
-            view.border_left_width()
-        ),
-        (px(0.0), px(0.0), px(0.0), px(0.0))
-    );
+    // Restricted square solid borders with one opaque color. Use the
+    // actual computed side facts and used widths; no diagonal joins or
+    // patterned/translucent borders are admitted yet.
+    use libweb_css_parser::css::css_enums::line_style;
+    let border = style
+        .group(StyleGroupIndex::new(group_index::BORDER))
+        .values::<BorderValues>();
+    let mut border_widths = [0; 4];
+    let mut border_color = None;
+    for (index, (side, width)) in [
+        (&border.border_top, view.border_top_width()),
+        (&border.border_right, view.border_right_width()),
+        (&border.border_bottom, view.border_bottom_width()),
+        (&border.border_left, view.border_left_width()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(width >= px(0.0) && width == px(f64::from(width.to_int())));
+        border_widths[index] = width.to_int();
+        if width != px(0.0) {
+            assert_eq!(side.line_style, line_style::SOLID);
+            let color = side.color.resolve(view.current_color());
+            assert_eq!(color >> 24, 255, "opaque solid square border");
+            if let Some(previous) = border_color {
+                assert_eq!(color, previous, "uniform painted border color");
+            }
+            border_color = Some(color);
+        }
+    }
     assert!(view.min_height().is_auto() && view.max_height().is_none());
     assert!(view.min_width().is_auto() && view.max_width().is_none());
     let mut cells = native_cells_before_sizing(view, Some(basis), None);
@@ -4562,6 +4583,8 @@ fn layout_native_document(
         rect: libgfx_rust::IntRect::new(origin.x.to_int(), origin.y.to_int(), 0, 0),
         background: view.background_color(),
         foreground: view.current_color(),
+        border_widths,
+        border_color,
         content,
         text: Vec::new(),
     });
@@ -4720,7 +4743,10 @@ fn verify_native_document_flow(
 // uses the same native retained computed groups and recursive layout as
 // the fetched text path, with an explicit viewport rather than fixture
 // dimensions embedded in the adapter.
-pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: bool) {
+pub(crate) fn verify_fetched_boxes(
+    document: &[NativeDocumentElement],
+    scene: crate::replay_probe::BoxesScene,
+) {
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     assert_eq!(
         document.iter().map(|e| e.parent).collect::<Vec<_>>(),
@@ -4754,26 +4780,55 @@ pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: 
         px(207.0),
         &mut boxes,
     );
-    assert_eq!(height, px(if ua_body { 81.0 } else { 73.0 }));
+    use crate::replay_probe::BoxesScene;
+    assert_eq!(
+        height,
+        px(match scene {
+            BoxesScene::Ua => 81.0,
+            BoxesScene::Plain => 73.0,
+            BoxesScene::Borders => 93.0,
+        })
+    );
     assert_eq!(
         boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
-        if ua_body {
-            [
+        match scene {
+            BoxesScene::Ua => [
                 libgfx_rust::IntRect::new(12, 8, 187, 65),
                 libgfx_rust::IntRect::new(12, 8, 100, 20),
                 libgfx_rust::IntRect::new(12, 28, 187, 25),
                 libgfx_rust::IntRect::new(12, 53, 160, 20),
-            ]
-        } else {
-            [
+            ],
+            BoxesScene::Plain => [
                 libgfx_rust::IntRect::new(0, 0, 207, 73),
                 libgfx_rust::IntRect::new(4, 4, 100, 20),
                 libgfx_rust::IntRect::new(4, 24, 199, 25),
                 libgfx_rust::IntRect::new(4, 49, 160, 20),
-            ]
+            ],
+            BoxesScene::Borders => [
+                libgfx_rust::IntRect::new(0, 0, 207, 93),
+                libgfx_rust::IntRect::new(9, 6, 110, 28),
+                libgfx_rust::IntRect::new(9, 34, 191, 31),
+                libgfx_rust::IntRect::new(9, 65, 160, 20),
+            ],
         }
     );
-    crate::replay_probe::paint_fetched_boxes(&boxes, ua_body);
+    if scene == BoxesScene::Borders {
+        assert_eq!(boxes[0].border_widths, [2, 3, 4, 5]);
+        assert_eq!(boxes[1].border_widths, [1, 2, 3, 4]);
+        assert_eq!(boxes[2].border_widths, [2; 4]);
+        assert_eq!(boxes[3].border_widths, [0; 4]);
+        assert_eq!(boxes[1].border_color, Some(0xff902020)); // currentColor
+        assert_eq!(boxes[2].background >> 24, 0);
+        assert_eq!(
+            (boxes[1].content.x, boxes[1].content.y),
+            (px(15.0), px(9.0))
+        );
+        assert_eq!(
+            (boxes[2].content.x, boxes[2].content.y),
+            (px(12.0), px(37.0))
+        );
+    }
+    crate::replay_probe::paint_fetched_boxes(&boxes, scene);
 }
 
 // The original color-rgb reference pair uses the same deterministic,

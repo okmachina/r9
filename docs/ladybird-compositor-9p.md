@@ -559,3 +559,18 @@ reference and both detached 9P PNGs must match all pixels and bytes;
 the fixed pixel oracle also checks the eight expected rendered rows
 and the glyph ink. The original HTML files are independently pinned
 and fetched, with no author stylesheet rewrite.
+
+The `/render-borders` trusted fixture extends the same actual fetched
+document layout to square, opaque, solid borders of a uniform color per
+box. The native cascade expands border shorthand/longhands and the actual
+computed border side payload resolves currentColor. Used border widths
+participate in the original box metric cells, including auto inline
+underflow, padding/content offsets and vertical sibling placement.
+The 207×105 scene covers asymmetric root and child edges, a transparent
+auto-width child surrounded by blue borders, and a following sibling.
+A shared background/border recorder emits the actual computed rectangle
+and disjoint opaque edge strips; no border-color joins, radius, patterned
+or translucent borders are claimed. Fixed independent geometry and
+per-pixel assertions cover all padding, sides, transparent interior and
+canvas, with separate native 9P compositor output matching exactly. No
+font resource is needed in this textless case.
