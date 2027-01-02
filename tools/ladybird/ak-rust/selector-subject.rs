@@ -532,6 +532,18 @@ fn parse_document(html: &str, ua_body: bool, reftest_font: bool) -> ParsedDocume
                 b"margin-right",
                 b"margin-bottom",
                 b"margin-left",
+                b"border-top-width",
+                b"border-right-width",
+                b"border-bottom-width",
+                b"border-left-width",
+                b"border-top-style",
+                b"border-right-style",
+                b"border-bottom-style",
+                b"border-left-style",
+                b"border-top-color",
+                b"border-right-color",
+                b"border-bottom-color",
+                b"border-left-color",
             ])
             .filter_map(|name| {
                 let id = property_id_from_name(name).unwrap();
@@ -588,7 +600,7 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
     let ParsedDocument {
         elements: document,
         canvas_background,
-    } = parse_document(html, mode >= 4, reftest);
+    } = parse_document(html, (4..=8).contains(&mode), reftest);
     match mode {
         0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
             &document,
@@ -598,7 +610,14 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
                 _ => crate::replay_probe::DocumentScene::FetchedFixed,
             },
         ),
-        2 | 4 => crate::css::computed_values::verify_fetched_boxes(&document, mode == 4),
+        2 | 4 | 9 => crate::css::computed_values::verify_fetched_boxes(
+            &document,
+            match mode {
+                2 => crate::replay_probe::BoxesScene::Plain,
+                4 => crate::replay_probe::BoxesScene::Ua,
+                _ => crate::replay_probe::BoxesScene::Borders,
+            },
+        ),
         5..=8 => {
             use crate::replay_probe::ColorReftest;
             let (source, profile, reference) = match mode {
