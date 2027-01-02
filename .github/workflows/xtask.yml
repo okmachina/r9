@@ -10,6 +10,13 @@ env:
   CARGO_TERM_COLOR: always
   DEBIAN_FRONTEND: noninteractive
 
+# Cancel superseded pull-request runs: restacks push new heads often,
+# and a full 13-job run for a head nobody will merge is pure waste.
+# Pushes to main always run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Every apt install step is bounded (timeout-minutes + Acquire timeouts/
   # retries, --no-install-recommends): a slow mirror must fail fast and
@@ -21,6 +28,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: LibJS probe categoriser fixture
         run: sh tools/ladybird/libjs-probe.sh --self-test
       - name: LibWeb probe categoriser fixture
@@ -48,6 +65,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install clang for cxxhello
         timeout-minutes: 5
         run: |
@@ -69,6 +96,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Build
         run: cargo xtask build --arch x86-64 --verbose
 
@@ -79,6 +116,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install clang for cxxhello
         timeout-minutes: 5
         run: |
@@ -94,6 +141,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Build
         run: cargo xtask build --arch riscv64 --verbose
 
@@ -106,6 +163,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       # The headless raspi4b smoke does not need the optional desktop,
       # audio and GUI packages. A slow apt mirror must not block CI
       # indefinitely (see #244); still fail visibly on installation error.
@@ -117,6 +184,12 @@ jobs:
       - name: Smoke test
         run: cargo xtask smoke --arch aarch64 --semihosting --verbose
 
+  # x86-64 runs build, clippy and this boot smoke, but has no std or
+  # network lanes: xtask enforces --std-smoke/--network-smoke as
+  # aarch64+semihosting only, the restricted std guest port and every
+  # Ladybird probe are wired to raspi4b, and the x86-64 kernel boots
+  # and idles with no semihosting-style exit. A full x86-64 std lane
+  # is a kernel/std port, not CI wiring; see #478.
   smoke-x86_64:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -124,6 +197,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install QEMU
         timeout-minutes: 5
         run: |
@@ -139,6 +222,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install QEMU and OpenSBI
         timeout-minutes: 5
         run: |
@@ -156,6 +249,16 @@ jobs:
       - uses: actions/checkout@v6
         with:
           submodules: true
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install clang for cxxhello
         timeout-minutes: 5
         run: |
@@ -208,6 +311,16 @@ jobs:
           submodules: true
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install QEMU and clang
         timeout-minutes: 5
         run: |
@@ -227,6 +340,16 @@ jobs:
           submodules: true
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Cache cargo registry and git dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-deps-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-deps-${{ runner.os }}-
       - name: Install QEMU and clang
         timeout-minutes: 5
         run: |
