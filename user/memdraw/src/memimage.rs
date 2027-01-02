@@ -506,7 +506,14 @@ impl Memimage {
     /// falls inside the owned buffer. Only meaningful for points
     /// inside `r`, for which it always succeeds by construction.
     fn byte_index(&self, p: Point) -> Option<usize> {
-        usize::try_from(self.byte_offset(p)).ok().filter(|&ix| ix <= self.data.len())
+        let ix = usize::try_from(self.byte_offset(p)).ok()?;
+        // The complete pixel must fall inside the buffer, not
+        // just its first byte: the pixel readers and writer
+        // touch depth/8 bytes from the index (one byte at
+        // sub-byte depths), so an index at or near the end
+        // whose pixel straddles the end is out of bounds.
+        let pixel_bytes = ((self.depth.get() / 8) as usize).max(1);
+        ix.checked_add(pixel_bytes).filter(|&end| end <= self.data.len()).map(|_| ix)
     }
 
     /// Validate a `load`/`unload` sub-rectangle and compute its
@@ -1049,6 +1056,21 @@ mod tests {
         // case: it cannot be constructed. The checked boundary
         // conversions reject it instead (see chan::tests).
         assert_eq!(ChannelDescriptor::try_from(0), Err(InvalidChannelDescriptor));
+    }
+
+    #[test]
+    fn pixel_bits_outside_buffer_reads_zero() {
+        // Review witness on PR #502: for a 1x1 RGBA32 image the
+        // point one row down computes a byte offset exactly at
+        // data.len(); the complete-pixel check must reject it
+        // (and the point one column right, whose pixel straddles
+        // the end of the final word) instead of indexing storage.
+        let i = Memimage::alloc(rect(0, 0, 1, 1), RGBA32).unwrap();
+        assert_eq!(i.pixel_bits(pt(0, 1)), 0);
+        assert_eq!(i.pixel_bits(pt(0, -1)), 0);
+        let mut i = i;
+        i.write_pixel(pt(0, 1), 0xFFFF_FFFF);
+        assert!(i.data().iter().all(|&b| b == 0));
     }
 
     #[test]

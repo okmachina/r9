@@ -396,12 +396,24 @@ fn drawclip(
 
     /* move source rectangle so sr->min is in src->r */
     if src.replicated() {
-        let dx = crate::geom::drawreplxy(src.r().min.x, src.r().max.x, sr.min.x) - sr.min.x;
-        let dy = crate::geom::drawreplxy(src.r().min.y, src.r().max.y, sr.min.y) - sr.min.y;
-        sr.min.x += dx;
-        sr.min.y += dy;
-        sr.max.x += dx;
-        sr.max.y += dy;
+        // Widened before translating: near the i32 limits the
+        // tiling delta itself does not fit in i32 (a source at
+        // i32::MAX and an sr near i32::MIN differ by ~2^32), so
+        // compute the delta in i64 from the tiled min, which
+        // drawreplxy returns exact and in range. The far edge
+        // narrows with the same wrap as the rest of drawclip:
+        // a tiled window may legitimately extend past the
+        // limit, and every consumer works from sr.min plus a
+        // count, re-tiling per pixel — sr.dx() truncated back
+        // to i32 below recovers the true width.
+        let tx = crate::geom::drawreplxy(src.r().min.x, src.r().max.x, sr.min.x);
+        let ty = crate::geom::drawreplxy(src.r().min.y, src.r().max.y, sr.min.y);
+        let dx = i64::from(tx) - i64::from(sr.min.x);
+        let dy = i64::from(ty) - i64::from(sr.min.y);
+        sr.max.x = (i64::from(sr.max.x) + dx) as i32;
+        sr.max.y = (i64::from(sr.max.y) + dy) as i32;
+        sr.min.x = tx;
+        sr.min.y = ty;
     }
     *p0 = sr.min;
 
@@ -715,6 +727,43 @@ mod tests {
         // it inside and the reader wraps per pixel.
         memimagedraw(&mut dst, rect(0, 0, 3, 2), &src, pt(5, -3), None, DrawOp::S).unwrap();
         assert!(dst.data().as_chunks::<4>().0.iter().all(|px| px == &[0xFF, 0, 0, 0xFF]));
+    }
+
+    #[test]
+    fn draw_replicated_source_at_i32_limit_tiles() {
+        // Review witness on PR #502: a replicated source near
+        // the i32 coordinate limit, drawn from a source point
+        // near the opposite limit. The tiling delta is ~2^32
+        // and does not fit in i32; widening before translating
+        // keeps the draw exact instead of overflowing.
+        let mut src = img(rect(i32::MAX - 3, 0, i32::MAX, 1), GREY8);
+        src.load(rect(i32::MAX - 3, 0, i32::MAX, 1), &[10, 20, 30]).unwrap();
+        src.set_replicated(true);
+        src.set_clipr(rect(i32::MIN + 1, -1, i32::MAX, 2));
+        // An explicit opaque replicated mask with a plane-wide
+        // clipr: with no mask, drawclip clips the mask rectangle
+        // (which starts at p0) against memopaque's bounded
+        // clipr and the draw is empty before tiling, exactly as
+        // upstream would clip it.
+        let mut mask = img(rect(0, 0, 1, 1), GREY8);
+        mask.fill_color(0xFFFF_FFFF).unwrap();
+        mask.set_replicated(true);
+        mask.set_clipr(rect(i32::MIN + 1, -1, i32::MAX, 2));
+        let mut dst = img(rect(0, 0, 3, 1), GREY8);
+        memimagedraw(
+            &mut dst,
+            rect(0, 0, 3, 1),
+            &src,
+            pt(i32::MIN + 1, 0),
+            Some((&mask, pt(0, 0))),
+            DrawOp::S,
+        )
+        .unwrap();
+        let mut out = [0u8; 3];
+        dst.unload(rect(0, 0, 3, 1), &mut out).unwrap();
+        // The source point tiles to i32::MAX-2, so the window
+        // reads 20, 30 and wraps to 10.
+        assert_eq!(out, [20, 30, 10]);
     }
 
     #[test]
