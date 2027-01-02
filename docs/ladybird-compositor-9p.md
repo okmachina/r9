@@ -618,3 +618,13 @@ pixel oracle cover the resulting sibling positions and painted edges;
 direct and detached PNGs must match. Auto/intrinsic preferred sizing
 with nontrivial limits and unresolved percentage bounds remain outside
 this restricted profile.
+
+The third original pair, `color-oklch.html` and `color-oklch-ref.html`,
+exercises native OKLCH conversion to sRGB, percentage chroma, lightness
+clamping and missing/partial alpha. Both unmodified source documents are
+fetched separately and checked against the pinned original files.
+Their seven rows of actual shaped digits over authored backgrounds are
+rendered on 240×170 surfaces and require byte-identical PNGs across
+both documents and their separate JetStream 9P compositor captures.
+The seeded lane now crosses the 50-attachment publisher boundary;
+each batch must be validated and all captures retained.

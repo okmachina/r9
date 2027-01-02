@@ -359,8 +359,9 @@ jobs:
           - Guest DNS/TCP-fetched HTML read from a mounted tab file, native layout and replay,
             with independently pixel-compared detached compositor PNGs; includes inherited
             12px/16px fonts, definite 28px wrapped-text height and pinned UA block/body margins.
-          - Original pinned upstream color-rgb and color-hwb reference pairs, independently
-            fetched, rendered and compared byte-for-byte, including authored canvas and HWB alpha.
+          - Original pinned upstream color-rgb, color-hwb and color-oklch reference pairs,
+            independently fetched, rendered and compared byte-for-byte, including authored
+            canvas, color-space conversion and partial/missing alpha.
           - Textless boxes (207×85), asymmetric solid borders (207×105) and signed sibling
             margin collapse with overlapping paint (207×117).
           - Definite parent content area, percentage-sized descendants and border-box vs
@@ -415,6 +416,10 @@ jobs:
             css-fetched-hwb-input-compositor
             css-fetched-hwb-ref-document
             css-fetched-hwb-ref-compositor
+            css-fetched-oklch-input-document
+            css-fetched-oklch-input-compositor
+            css-fetched-oklch-ref-document
+            css-fetched-oklch-ref-compositor
             css-fetched-borders-document
             css-fetched-borders-compositor
             css-fetched-margins-document

@@ -99,6 +99,8 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         "/ref/expected/color-rgb-ref.html" => ok("", include_str!("ladybird-reftest/color-rgb-ref.html")),
         "/ref/input/color-hwb.html" => ok("", include_str!("ladybird-reftest/color-hwb.html")),
         "/ref/expected/color-hwb-ref.html" => ok("", include_str!("ladybird-reftest/color-hwb-ref.html")),
+        "/ref/input/color-oklch.html" => ok("", include_str!("ladybird-reftest/color-oklch.html")),
+        "/ref/expected/color-oklch-ref.html" => ok("", include_str!("ladybird-reftest/color-oklch-ref.html")),
         "/render-ua" => ok(
             "",
             concat!(
@@ -819,6 +821,14 @@ mod tests {
             (
                 "/ref/expected/color-hwb-ref.html",
                 include_str!("ladybird-reftest/color-hwb-ref.html"),
+            ),
+            (
+                "/ref/input/color-oklch.html",
+                include_str!("ladybird-reftest/color-oklch.html"),
+            ),
+            (
+                "/ref/expected/color-oklch-ref.html",
+                include_str!("ladybird-reftest/color-oklch-ref.html"),
             ),
         ] {
             let response = get(path, None);

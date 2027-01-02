@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 47] = [
+const GUEST_PNG_NAMES: [&str; 51] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1565,6 +1565,10 @@ const GUEST_PNG_NAMES: [&str; 47] = [
     "css-fetched-hwb-input-compositor",
     "css-fetched-hwb-ref-document",
     "css-fetched-hwb-ref-compositor",
+    "css-fetched-oklch-input-document",
+    "css-fetched-oklch-input-compositor",
+    "css-fetched-oklch-ref-document",
+    "css-fetched-oklch-ref-compositor",
     "css-fetched-ua-document",
     "css-fetched-ua-compositor",
     "css-fetched-fixed-document",
@@ -1601,6 +1605,10 @@ fn fetched_capture_name(name: &str) -> bool {
             | "css-fetched-hwb-input-compositor"
             | "css-fetched-hwb-ref-document"
             | "css-fetched-hwb-ref-compositor"
+            | "css-fetched-oklch-input-document"
+            | "css-fetched-oklch-input-compositor"
+            | "css-fetched-oklch-ref-document"
+            | "css-fetched-oklch-ref-compositor"
             | "css-fetched-ua-document"
             | "css-fetched-ua-compositor"
             | "css-fetched-fixed-document"
@@ -1665,6 +1673,16 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
             (
                 "% stdgfx hwb-ref",
                 "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-oklch-input-") {
+            (
+                "% stdgfx oklch-input",
+                "r9 upstream oklch input: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-oklch-ref-") {
+            (
+                "% stdgfx oklch-ref",
+                "r9 upstream oklch reference: original fetched HTML, native layout and replay ok",
             )
         } else if name.starts_with("css-fetched-ua-") {
             (
@@ -1963,6 +1981,12 @@ impl SmokeStep {
                     b"echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url\r".as_slice(),
                     b"stdgfx hwb-ref\r".as_slice(),
                     b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx oklch-input\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx oklch-ref\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
                     b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched-boxes\r".as_slice(),
@@ -2240,6 +2264,34 @@ impl SmokeStep {
                 ]);
             } else {
                 fetched.push("r9 upstream hwb reference: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/input/color-oklch.html > /proc/tabs/1/url",
+                "% stdgfx oklch-input",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream oklch input: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream oklch input: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/expected/color-oklch-ref.html > /proc/tabs/1/url",
+                "% stdgfx oklch-ref",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream oklch reference: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream oklch reference: unseeded rejected before open");
             }
             fetched.extend([
                 "% cat /env/status",
@@ -3583,6 +3635,7 @@ impl SmokeStep {
                     if self.entropy_smoke {
                         verify_color_reftest_captures(&lines, "color")?;
                         verify_color_reftest_captures(&lines, "hwb")?;
+                        verify_color_reftest_captures(&lines, "oklch")?;
                     }
                     std::fs::create_dir_all(&screenshot_dir)?;
                     for (name, bytes) in required_guest_png_names(self.entropy_smoke).zip(captures)
@@ -4397,7 +4450,7 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 47);
+        assert_eq!(required_guest_png_names(true).count(), 51);
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
@@ -4413,6 +4466,10 @@ mod tests {
             "css-fetched-hwb-input-compositor",
             "css-fetched-hwb-ref-document",
             "css-fetched-hwb-ref-compositor",
+            "css-fetched-oklch-input-document",
+            "css-fetched-oklch-input-compositor",
+            "css-fetched-oklch-ref-document",
+            "css-fetched-oklch-ref-compositor",
             "css-fetched-ua-document",
             "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
@@ -4496,7 +4553,7 @@ mod tests {
     fn reftest_requires_all_four_independent_matching_captures() {
         let a = "89504e470d0a1a0a0000000049454e44ae426082";
         let b = "89504e470d0a1a0a0100000049454e44ae426082";
-        for profile in ["color", "hwb"] {
+        for profile in ["color", "hwb", "oklch"] {
             let mut lines = vec![
                 format!("% stdgfx {profile}-input"),
                 format!("r9 guest-png css-fetched-{profile}-input-document {a}"),
@@ -4536,6 +4593,10 @@ mod tests {
             "css-fetched-hwb-input-compositor",
             "css-fetched-hwb-ref-document",
             "css-fetched-hwb-ref-compositor",
+            "css-fetched-oklch-input-document",
+            "css-fetched-oklch-input-compositor",
+            "css-fetched-oklch-ref-document",
+            "css-fetched-oklch-ref-compositor",
             "css-fetched-ua-document",
             "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
@@ -4574,6 +4635,18 @@ mod tests {
                     "% stdgfx hwb-ref",
                     "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
                     "% stdgfx hwb-input",
+                )
+            } else if name.starts_with("css-fetched-oklch-input-") {
+                (
+                    "% stdgfx oklch-input",
+                    "r9 upstream oklch input: original fetched HTML, native layout and replay ok",
+                    "% stdgfx oklch-ref",
+                )
+            } else if name.starts_with("css-fetched-oklch-ref-") {
+                (
+                    "% stdgfx oklch-ref",
+                    "r9 upstream oklch reference: original fetched HTML, native layout and replay ok",
+                    "% stdgfx oklch-input",
                 )
             } else if name.starts_with("css-fetched-ua-") {
                 (
