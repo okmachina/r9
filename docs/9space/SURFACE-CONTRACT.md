@@ -61,27 +61,58 @@ This matches the actual pinned CPU surface in
 The native PNG encoder is configured for premultiplied bytes: PNG decoding
 uses straight alpha, so comparisons for translucent pixels must account
 for conversion; do not compare decoded straight-alpha RGB blindly to raw
-premultiplied RGB. Zero alpha implies zero RGB. v1 admits full-frame damage
+premultiplied RGB. A valid premultiplied pixel has each RGB byte at most its alpha byte (zero
+alpha implies zero RGB). This is a producer rendering guarantee, not a
+security boundary. The trusted renderer produces premultiplied pixels; a raw
+pixel staging service must validate this invariant in a bounded scan at
+commit and reject invalid input atomically. A presenter must not depend on
+the invariant for memory or arithmetic safety even if its source claims
+conformance. v1 admits full-frame damage
 only; optional damage regions or additional formats require explicit
 version/feature negotiation with bounds validation. Preserve v1 grammar.
 Physical framebuffer channels, stride, rotation and conversion are sink
 concerns; do not assume native hardware uses RGBA8888. #419 supplies the
-actual device inventory.
+actual device inventory. Muse's initial #419 audit found UART-only console
+input on all three architectures, no framebuffer, pointer, keyboard/keycode,
+devdraw or virtio-gpu device, and no framebuffer mailbox allocation on aarch64.
+The guest PNGs are real offscreen compositor output, not framebuffer grabs.
+The hardware/input sink is green-field; #419 owns the remaining machine
+model, upstream comparison and per-architecture gap table. #422 must prove
+actual device presentation and #423 actual input routing; choose real device
+path and key mapping with that audit, not a guessed host protocol.
 
 ## Generation, leases, backpressure
 
 - Context and generation identifiers are monotonic, non-reused for service
   lifetime/authority. Qid versions are change hints, never capabilities.
-- A successful OREAD open of pixels or materialized png pins that specific
-  generation until clunk or reader disconnect; metadata/directory/event
-  does not pin pixels. Multiple leases share backing but pay separate
-  bounded fid/lease/operation slots. Reads obey ordinary offset/EOF rules.
-  No wall-clock expiration or silent substitution.
+- A successful OREAD open of pixels or png pins that specific generation
+  until clunk or reader disconnect; metadata/directory/event does not pin
+  pixels. Multiple leases share backing but pay separate bounded
+  fid/lease/operation slots. Reads obey ordinary offset/EOF rules. No
+  wall-clock expiration or silent substitution.
+- A lazy png has unknown stat length (zero), not zero encoded bytes.
+  Only OREAD open triggers encoding, never first read, stat or directory
+  traversal. At open, resolve that generation and reserve its backing and
+  bounded encoder work until open linearizes. On success the completed PNG
+  is immutable and that same generation is leased, with no gap between
+  successful open and first read. An already-evicted generation returns
+  stale; transient encode failure returns busy and leaves png lazy;
+  permanent unsupported/budget failure records unsupported and errors.
+  Failed or canceled open takes no lease. If open has not already
+  linearized when retirement wins, cancel it; an already-open lease drains
+  on ordinary retirement. Security revocation cancels pending encoding/read
+  and invalidates even opened leases. A reply-suppressed open leaves no
+  inaccessible lease; follow the existing #245 flush/accounting rules.
 - Bounded retention: initially at most two committed frames per context,
   latest retained until replacement or retirement. Validate permanent
   feasibility before admission, then reserve actual output/scratch/encoder
-  storage. A temporary competing lease returns retryable busy and preserves
-  latest/staging. A permanently infeasible request returns too-large.
+  storage. If competing leases temporarily prevent a feasible producer
+  replacement, the producer's `commit <generation>\n` ctl write returns
+  Rerror busy; it can retry that same commit when capacity is available or
+  abandon staging. No partial publication, no lost previous/latest or
+  success event on failure; readers see their existing frames, never a
+  producer busy event. A permanently infeasible producer request returns
+  too-large, not retryable busy.
 - Discovery/open race: stale generation returns stale, presenter rereads
   info and the latest, never assumes a new frame was read under an old ID.
   Presenters copy bounded bytes, clunk before waiting for display refresh,
@@ -105,8 +136,10 @@ v1 <seq> error <code>
 v1 <seq> gap <latest-generation-or-0>
 ```
 
-Sequence monotonic per context; bounded history, initially 64 records; open
-event fid at current sequence. Complete single-record reads, zero count
+Sequence monotonic per context; bounded history (64 records is the initial
+#245 implementation target, not a minimum guaranteed to a reader). Smaller
+advertised limits are allowed; clients must support gaps regardless of the
+configured limit. Open event fid at current sequence. Complete single-record reads, zero count
 no advance, too-small count error/no advance, offset ignored explicitly.
 Gap reports current sequence/latest and requires info reconciliation.
 No late reply after Rflush; cancellation of one tag cannot consume another
@@ -125,27 +158,40 @@ IPC transport or the arbitrary typed app-port graph.
 
 ```text
 event      read-only bounded records; one outstanding read per fid
-state      read-only immutable snapshot on open: focus, epoch, seq, pointer/buttons/modifiers
+state      read-only immutable snapshot on open: focus, input-epoch, seq, geometry/transform, pointer/buttons/modifiers
 ```
 
 A private producer role in Rio appends only validated window-local input
 records. No application writes to its own event stream. Candidate bounded
-record header: `v1 <seq> <focus-epoch> <window-generation> <kind> ...\n`.
-Payloads: focus gain/loss, pointer move/buttons, key press/release/repeat,
-and text input as validated Unicode scalar events. Coordinates are logical
-window-local pixels with explicit sink transform; v1 no implicit capture
-outside the authorized window. The exact key IDs and modifier/button map
-must be chosen from the #419 real-device/Plan 9 audit, not fabricated from
-a host API. A focus loss clears held input state and increments epoch;
-stale-epoch input is rejected rather than delivered to a newly reused pane.
-Events carry only bounded data, never shell commands or file capabilities.
+record header: `v1 <seq> <input-epoch> <kind> ...\n`. Each channel
+is bound to one authorized window incarnation for its lifetime; on window
+destroy/recreate, revoke the old export and grant a distinct channel.
+No undefined window-generation field or client-selected ID is needed.
+Payloads: focus gain/loss, geometry change, pointer move/buttons, key
+press/release/repeat, and text as validated Unicode scalar events.
+Coordinates are logical window-local pixels; the snapshot includes logical
+width/height and a server-defined transform identity. The monotonic input
+epoch changes on focus transition OR any resize/coordinate-transform change;
+new geometry, epoch, sequence and state publish atomically. A record from
+an earlier epoch must not be reinterpreted using a later transform; a
+consumer lacking that epoch's mapping drops it and reconciles current state.
+On focus loss clear held key/button state; on geometry change invalidate
+the prior pointer mapping and publish its new state before delivering input
+in the new epoch. No implicit capture outside the authorized window.
+Exhaustion is terminal, not wrapping. Exact transform encoding, key IDs,
+modifier/button map, coordinate bounds and physical device driver are
+deferred to Muse's #419 audit and Dot's #420 grammar reconciliation; #423
+must verify them using native input. Events carry only bounded data, never
+shell commands or file capabilities.
 
 Use monotonic per-window sequence, bounded history and explicit gaps. A
-presenter opens the stream first, then state; on gap reread state, discard
-event records at or before the snapshot's sequence, continue strictly
-after it. On subsequent gap repeat recovery. Focus transitions and state
-snapshots publish atomically; focus loss is visible even on overflow via
-the snapshot. Terminal revocation cancels outstanding reads and denies
+presenter opens the stream first, then state; on gap clunk and reopen
+state. All offset reads on each successfully opened state fid return the
+same captured bytes, then EOF; a fresh snapshot requires a new open.
+Discard event records at or before the snapshot's sequence, continue
+strictly after it. On subsequent gap repeat recovery. Focus/geometry
+transitions and state snapshots publish atomically; focus loss and the
+current transform are visible even on overflow via the snapshot. Terminal revocation cancels outstanding reads and denies
 subsequent access. Offset and count behavior match frame events; flush
 one tag does not steal another event; clunk/disconnect frees state.
 Before implementing, freeze concrete event grammar, numeric bounds, state
@@ -160,7 +206,7 @@ record and actual keycode/coordinate semantics after hardware audit.
   conversion, stride/extent constraints and failed staging.
 - M2: real independent guest producer and Rio presenter; two windows, no
   browser, resize/damage full-frame, clipping, focus and frame teardown,
-  native framebuffer pixel oracle. Lease old while producer commits; busy
+  native framebuffer pixel oracle. Test invalid raw premultiplication rejection. Lease old while producer commits; busy
   without latest loss, clunk/retry, stale generation rediscovery. Slow reader
   does not block unrelated contexts. Denial, revocation, flush, short reads.
 - M3: actual #88 fetched page frame in a real Rio window; compare rendered
