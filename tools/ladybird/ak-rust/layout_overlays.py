@@ -265,6 +265,13 @@ pub(crate) fn resolve_native_auto_inline_margins(
     physical_offset = between("layout/fragment_tree.rs", "/// The physical offset of a content box of physical size", "/// A link the builder holds")
     physical_offset = physical_offset.replace("fn physical_offset(", "pub(crate) fn physical_offset(")
     fragment += physical_offset
+    # Original alignment/last-line decisions; read the retained computed
+    # style rather than constructing an unavailable layout arena StyleValues.
+    text_alignment = between("layout/line_builder.rs", "pub(super) fn text_alignment_offset(",
+                             "/// Whether any line of a block with this style may be justified")
+    text_alignment = text_alignment.replace("pub(super) fn text_alignment_offset(", "fn text_alignment_offset(")
+    text_alignment = text_alignment.replace("pub(super) fn aligned_line_start(", "pub(crate) fn aligned_line_start(")
+    text_alignment = text_alignment.replace("style: StyleValues, uses_last_line_alignment", "style: ComputedValuesView<'_>, uses_last_line_alignment")
     # Actual upstream glyph ownership and one-line metrics; no fabricated
     # LineBoxData/arena, fallback or wrapping.
     line_glyphs = between("layout/line_box_fragment.rs", "pub(crate) const GLYPH_TEXT_TYPE_COMMON", "// The advance of a run's trailing whitespace")
@@ -306,7 +313,7 @@ pub(crate) fn resolve_native_auto_inline_margins(
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod block_inline;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod block_inline;\npub(crate) mod text_alignment;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
         "layout/inherited_values.rs": inherited,
         "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
         "layout/line_records.rs": header + "use super::*;\nuse libcompositing_rust::node_slot_id::NodeSlotId;\n" + line_records,
@@ -316,6 +323,7 @@ pub(crate) fn resolve_native_auto_inline_margins(
         "layout/box_alignment.rs": alignment,
         "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
         "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
+        "layout/text_alignment.rs": header + "use super::*;\nuse super::geometry::AvailableSize;\nuse crate::css::computed_value_views::ComputedValuesView;\nuse libweb_css_parser::css::css_enums::{text_align, text_align_last};\n" + text_alignment,
         "layout/block_inline.rs": header + "use super::*;\nuse super::used_values::RootInputCells;\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_inline,
         "layout/axis_equation.rs": header + "use super::*;\nuse crate::css::computed_value_types::ComputedLengthPercentageOrAuto;\n" + abspos,
         "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
@@ -386,7 +394,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/block_inline.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/block_inline.rs", "layout/text_alignment.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:

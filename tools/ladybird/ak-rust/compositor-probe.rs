@@ -2691,6 +2691,7 @@ pub(crate) enum FetchedFrame {
     Text,
     Multi,
     Fixed,
+    Aligned,
     Boxes,
     Borders,
     Margins,
@@ -2729,8 +2730,12 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::OklchInput => (240, 170, 1, "css-fetched-oklch-input-compositor"),
         FetchedFrame::OklchRef => (240, 170, 1, "css-fetched-oklch-ref-compositor"),
         FetchedFrame::Fixed => (127, 61, 2, "css-fetched-fixed-compositor"),
+        FetchedFrame::Aligned => (127, 61, 2, "css-fetched-aligned-compositor"),
     };
-    let multi = matches!(frame, FetchedFrame::Multi | FetchedFrame::Fixed);
+    let multi = matches!(
+        frame,
+        FetchedFrame::Multi | FetchedFrame::Fixed | FetchedFrame::Aligned
+    );
     let before = read_file("/proc/tabs/1/html")?;
     if before.is_empty()
         || before.len() > 4096
@@ -2903,6 +2908,10 @@ pub(crate) fn render_fetched_compositor(
     } else if matches!(frame, FetchedFrame::Boxes) {
         println!(
             "r9 fetched boxes compositor: no font resources, actual variable extent and detached pixels equal ok"
+        );
+    } else if matches!(frame, FetchedFrame::Aligned) {
+        println!(
+            "r9 fetched aligned compositor: native line alignment and detached PNG pixels equal ok"
         );
     } else if matches!(frame, FetchedFrame::Fixed) {
         println!(

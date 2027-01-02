@@ -1298,6 +1298,7 @@ pub(crate) enum DocumentScene {
     Fetched,
     FetchedMulti,
     FetchedFixed,
+    FetchedAligned,
 }
 
 impl DocumentScene {
@@ -1305,15 +1306,21 @@ impl DocumentScene {
         !matches!(self, Self::Plain)
     }
     pub(crate) fn multi(self) -> bool {
-        matches!(self, Self::FetchedMulti | Self::FetchedFixed)
+        matches!(
+            self,
+            Self::FetchedMulti | Self::FetchedFixed | Self::FetchedAligned
+        )
     }
     pub(crate) fn fixed(self) -> bool {
         matches!(self, Self::FetchedFixed)
     }
+    pub(crate) fn aligned(self) -> bool {
+        matches!(self, Self::FetchedAligned)
+    }
     fn fetched(self) -> bool {
         matches!(
             self,
-            Self::Fetched | Self::FetchedMulti | Self::FetchedFixed
+            Self::Fetched | Self::FetchedMulti | Self::FetchedFixed | Self::FetchedAligned
         )
     }
 }
@@ -1418,7 +1425,7 @@ fn record_document_flow(
                 device,
                 1.0,
             );
-            assert_eq!(emission.baseline_start.x, b.content.x.to_float());
+            assert_eq!(emission.baseline_start.x, (b.content.x + x).to_float());
             let mut payload = CommandPayloadBuilder::new::<DrawGlyphRun>(&builder);
             let objects =
                 payload.append_objects(run.glyphs.placed().filter(|g| g.glyph.should_paint()).map(
@@ -1486,7 +1493,10 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             [116, 149, 179, 255],
             [36, 56, 74, 255],
         ),
-        DocumentScene::Fetched | DocumentScene::FetchedMulti | DocumentScene::FetchedFixed => (
+        DocumentScene::Fetched
+        | DocumentScene::FetchedMulti
+        | DocumentScene::FetchedFixed
+        | DocumentScene::FetchedAligned => (
             [244, 228, 200, 255],
             [137, 181, 160, 255],
             [60, 83, 96, 255],
@@ -1503,25 +1513,39 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             };
             let actual = pixels[y * 131 + x].to_le_bytes();
             if actual != base {
-                let (i, foreground) = match (scene.multi(), wrapped, x, y) {
-                    (true, true, 4..=45, 4..=15) => (0, [18, 52, 86, 255]),
-                    (true, true, 4..=45, 16..=27) => (1, [18, 52, 86, 255]),
-                    (true, true, 4..=53, y) if (middle_end + 2..middle_end + 18).contains(&y) => {
-                        (2, [170, 187, 204, 255])
+                let (i, foreground) = if scene.aligned() {
+                    // Independent bounds, not a rerender or reuse of the
+                    // computed alignment: centered/right/end glyphs may
+                    // only ink these separated horizontal regions.
+                    match (x, y) {
+                        (14..=55, 4..=15) => (0, [18, 52, 86, 255]),
+                        (26..=63, 16..=27) => (1, [18, 52, 86, 255]),
+                        (30..=81, 32..=47) => (2, [170, 187, 204, 255]),
+                        _ => panic!("unexpected aligned glyph pixel {x},{y} {actual:?}"),
                     }
-                    (true, _, _, _) => {
-                        panic!("unexpected multi-font glyph pixel {x},{y} {actual:?}")
-                    }
-                    (false, true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
-                    (false, true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
-                    (false, true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
-                    (false, false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
-                    (false, false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
-                    (false, true, _, _) => {
-                        panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
-                    }
-                    (false, false, _, _) => {
-                        panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                } else {
+                    match (scene.multi(), wrapped, x, y) {
+                        (true, true, 4..=45, 4..=15) => (0, [18, 52, 86, 255]),
+                        (true, true, 4..=45, 16..=27) => (1, [18, 52, 86, 255]),
+                        (true, true, 4..=53, y)
+                            if (middle_end + 2..middle_end + 18).contains(&y) =>
+                        {
+                            (2, [170, 187, 204, 255])
+                        }
+                        (true, _, _, _) => {
+                            panic!("unexpected multi-font glyph pixel {x},{y} {actual:?}")
+                        }
+                        (false, true, 4..=53, 4..=19) => (0, [18, 52, 86, 255]),
+                        (false, true, 4..=53, 20..=35) => (1, [18, 52, 86, 255]),
+                        (false, true, 4..=53, 40..=55) => (2, [170, 187, 204, 255]),
+                        (false, false, 4..=52, 8..=25) => (0, [18, 52, 86, 255]),
+                        (false, false, 4..=52, 36..=53) => (1, [170, 187, 204, 255]),
+                        (false, true, _, _) => {
+                            panic!("unexpected wrapped document glyph pixel {x},{y} {actual:?}");
+                        }
+                        (false, false, _, _) => {
+                            panic!("unexpected document glyph pixel {x},{y} {actual:?}");
+                        }
                     }
                 };
                 assert!((0..4).all(|c| {
@@ -1551,6 +1575,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             DocumentScene::Fetched => "css-fetched-document",
             DocumentScene::FetchedMulti => "css-fetched-multi-document",
             DocumentScene::FetchedFixed => "css-fetched-fixed-document",
+            DocumentScene::FetchedAligned => "css-fetched-aligned-document",
         },
         &pixels,
         |x, y| pixels[y * 131 + x].to_le_bytes(),
@@ -1564,7 +1589,10 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 "r9 actual document tree: nested auto blocks, inherited text and native replay ok"
             );
         }
-        DocumentScene::Fetched | DocumentScene::FetchedMulti | DocumentScene::FetchedFixed => {
+        DocumentScene::Fetched
+        | DocumentScene::FetchedMulti
+        | DocumentScene::FetchedFixed
+        | DocumentScene::FetchedAligned => {
             // Retain the actual computed layout tape and its font. The
             // separate service receives these bytes, not a client screenshot.
             let packed: Vec<u32> = pixels
@@ -1579,6 +1607,8 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                 &packed,
                 if scene.fixed() {
                     crate::compositor_probe::FetchedFrame::Fixed
+                } else if scene.aligned() {
+                    crate::compositor_probe::FetchedFrame::Aligned
                 } else if scene.multi() {
                     crate::compositor_probe::FetchedFrame::Multi
                 } else {

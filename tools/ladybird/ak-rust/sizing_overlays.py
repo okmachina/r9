@@ -252,6 +252,8 @@ def select(source):
         + between(view_file, "    #[inline]\n    fn border_facts(", "    #[inline]\n    pub(crate) fn content_visibility(")
         + between(view_file, "    #[inline]\n    fn bit(", "    #[inline]\n    pub(crate) fn position(")
         + between(view_file, "    #[inline]\n    pub(crate) fn box_sizing(", "    #[inline]\n    pub(crate) fn overflow_x(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn text_align(", "    #[inline]\n    pub(crate) fn white_space_collapse(")
+        + between(view_file, "    #[inline]\n    pub(crate) fn text_align_last(", "    #[inline]\n    pub(crate) fn hyphens(")
         + between(view_file, "    #[inline]\n    pub(crate) fn border(", "    #[inline]\n    pub(crate) fn inherited_list(")
         + between(view_file, "    #[inline]\n    pub(crate) fn inherited_text(", "    #[inline]\n    pub(crate) fn effects(")
         + between(view_file, "    #[inline]\n    pub(crate) fn background(", "    #[inline]\n    pub(crate) fn misc_interaction(")

@@ -639,3 +639,14 @@ margin with an explicit opposite side, auto width with both margins
 auto, and overconstraint that treats the auto margin as zero. Native
 geometry, independent pixel regions and direct/detached 207×144 PNG
 equality cover all five siblings.
+
+The `/render-aligned` trusted fetched document keeps actual wrapped
+HarfBuzz text and inherited font sizes, and uses pinned
+`line_builder.rs` alignment and last-line decisions with the retained
+computed style. Its first line inherits centered text, the second
+takes the explicit right-aligned last-line override, and the sibling
+aligns to its LTR end. The independent geometry oracle checks offsets
+against real glyph advances and content widths, and the pixel oracle
+checks separated ink regions. Both native 127×61 PNG captures must
+match. Justification, bidi text and forced break alignment remain
+outside this restricted profile.
