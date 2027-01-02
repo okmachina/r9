@@ -4054,6 +4054,18 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            // libmemdraw's channel descriptors, scanline sizing and
+            // image addressing are host oracle tests (#421); the
+            // crate must be named explicitly here or `cargo xtask
+            // test` — and therefore PR CI — never runs them.
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "r9-memdraw".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
         }
 
         for cmd_args in all_cmd_args {
@@ -4315,7 +4327,7 @@ fn workspace() -> PathBuf {
 
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
-const USER_LIBS: [&str; 2] = ["r9-libc", "r9-cabi"];
+const USER_LIBS: [&str; 3] = ["r9-libc", "r9-cabi", "r9-memdraw"];
 const USER_PROGRAMS: [&str; 18] = [
     "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "fixture",
     "ladybird", "ls", "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",
