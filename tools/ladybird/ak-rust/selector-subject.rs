@@ -522,6 +522,7 @@ fn parse_document(html: &str, ua_body: bool, reftest_font: bool) -> ParsedDocume
                 b"color".as_slice(),
                 b"width",
                 b"height",
+                b"box-sizing",
                 b"display",
                 b"background-color",
                 b"padding-top",
@@ -610,13 +611,14 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
                 _ => crate::replay_probe::DocumentScene::FetchedFixed,
             },
         ),
-        2 | 4 | 9 | 10 => crate::css::computed_values::verify_fetched_boxes(
+        2 | 4 | 9 | 10 | 11 => crate::css::computed_values::verify_fetched_boxes(
             &document,
             match mode {
                 2 => crate::replay_probe::BoxesScene::Plain,
                 4 => crate::replay_probe::BoxesScene::Ua,
                 9 => crate::replay_probe::BoxesScene::Borders,
-                _ => crate::replay_probe::BoxesScene::Margins,
+                10 => crate::replay_probe::BoxesScene::Margins,
+                _ => crate::replay_probe::BoxesScene::Sizing,
             },
         ),
         5..=8 => {

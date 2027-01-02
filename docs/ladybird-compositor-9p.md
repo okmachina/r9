@@ -590,3 +590,19 @@ through-empty-box collapsing, floats and clearance remain excluded.
 The same computed tape is replayed by the separately spawned native
 JetStream 9P compositor and independently compared against the fixed
 geometry and pixel oracle.
+
+The `/render-sizing` trusted fixture exercises actual cascaded
+`box-sizing` and percentage preferred sizes using the pinned
+`cells_before_sizing` definite-length/percentage branch, including its
+original border-and-padding adjustment. A definite 200×132 border box
+supplies its 188×120 content area as the inline and block percentage
+bases. The children have 50%/25%, 50%/25%, and 100%/25% preferred sizes;
+the content-box child adds its own edges whereas the border-box
+children include them. The normal-flow driver retains the parent's
+specified height and rejects overflowing child flow. An auto-height
+parent does not supply a definite block percentage basis. Fixed
+geometry and a separate per-pixel oracle check the 207×144 native PNG,
+including the unused parent height and outside canvas, and compare it
+to the independently returned JetStream 9P compositor PNG. Indefinite
+percentage height, min/max overrides and overflow painting remain
+outside the bounded trusted profile.

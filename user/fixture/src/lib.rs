@@ -110,6 +110,17 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
             ),
         ),
+        "/render-sizing" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native sizing fixture</title><style>",
+                "#scene {display:block; box-sizing:border-box; width:200px; height:132px; background-color:#e0e8f0; padding:4px; border:2px solid #263238}",
+                "#a {display:block; box-sizing:border-box; width:50%; height:25%; padding:4px; border:2px solid #902020; background-color:#008040}",
+                "#b {display:block; box-sizing:content-box; width:50%; height:25%; padding:4px; border:2px solid #1d4ed8; background-color:#f4e4c8}",
+                "#c {display:block; box-sizing:border-box; width:100%; height:25%; padding:1px; border:1px solid #263238; background-color:rgb(255 30 40)}",
+                r#"</style><section id="scene"><div id="a"></div><div id="b"></div><div id="c"></div></section>"#,
+            ),
+        ),
         "/render-margins" => ok(
             "",
             concat!(
@@ -805,6 +816,10 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let sizing = get("/render-sizing", None);
+        assert!(sizing.contains("box-sizing:border-box; width:200px; height:132px"));
+        assert!(sizing.contains("box-sizing:content-box; width:50%; height:25%"));
+        assert!(sizing.contains("box-sizing:border-box; width:100%; height:25%"));
         let margins = get("/render-margins", None);
         assert!(margins.contains("margin:12px 7px 9px 20px"));
         assert!(margins.contains("margin:-4px 0 -6px 4px"));

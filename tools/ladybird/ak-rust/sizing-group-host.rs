@@ -4486,7 +4486,7 @@ fn layout_native_document(
     basis: libweb_css_parser::css::css_pixels::CssPixels,
     boxes: &mut Vec<crate::replay_probe::DocumentBox>,
 ) -> libweb_css_parser::css::css_pixels::CssPixels {
-    layout_document_box(index, document, styles, origin, basis, boxes, None)
+    layout_document_box(index, document, styles, origin, (basis, None), boxes, None)
 }
 
 fn layout_document_box(
@@ -4494,7 +4494,10 @@ fn layout_document_box(
     document: &[NativeDocumentElement],
     styles: &[StyleGroups],
     origin: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
-    basis: libweb_css_parser::css::css_pixels::CssPixels,
+    basis: (
+        libweb_css_parser::css::css_pixels::CssPixels,
+        Option<libweb_css_parser::css::css_pixels::CssPixels>,
+    ),
     boxes: &mut Vec<crate::replay_probe::DocumentBox>,
     mut parent_flow: Option<(
         &mut crate::layout::collapsed_margins::BlockMarginState,
@@ -4506,6 +4509,7 @@ fn layout_document_box(
     use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
     use crate::replay_probe::DocumentBox;
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    let (inline_basis, block_basis) = basis;
     let px = CssPixels::nearest_value_for;
     let style = &styles[index];
     let view = ComputedValuesView::of(style);
@@ -4516,7 +4520,6 @@ fn layout_document_box(
         (Field::Position, keyword::STATIC),
         (Field::Float, keyword::NONE),
         (Field::Clear, keyword::NONE),
-        (Field::BoxSizing, keyword::CONTENT_BOX),
         (Field::Visibility, keyword::VISIBLE),
     ] {
         assert_eq!(style.style_bits().get(field), field.code_of(value).unwrap());
@@ -4553,8 +4556,13 @@ fn layout_document_box(
     }
     assert!(view.min_height().is_auto() && view.max_height().is_none());
     assert!(view.min_width().is_auto() && view.max_width().is_none());
-    let mut cells = native_cells_before_sizing(view, Some(basis), None);
-    cells.resolve_box_model(&view, basis);
+    use libweb_css_parser::css::css_enums::box_sizing;
+    assert!(matches!(
+        view.box_sizing(),
+        box_sizing::CONTENT_BOX | box_sizing::BORDER_BOX
+    ));
+    let mut cells = native_cells_before_sizing(view, Some(inline_basis), block_basis);
+    cells.resolve_box_model(&view, inline_basis);
     // Horizontal margins do not collapse. For vertical nonzero margins
     // on descendants, admit only definite nonempty leaf boxes, inside
     // a parent with block-start and block-end border/padding barriers.
@@ -4583,7 +4591,7 @@ fn layout_document_box(
     // no floats or min/max overrides.
     if view.width().is_auto() {
         assert!(!cells.has_definite_inline_size);
-        let underflow = basis
+        let underflow = inline_basis
             - cells.margin_left()
             - cells.margin_right()
             - cells.border_box_left(false)
@@ -4638,11 +4646,18 @@ fn layout_document_box(
             text_height
         };
         boxes[slot].text = fragments;
-    } else if cells.has_definite_block_size {
-        assert!(children.is_empty() && document[index].text.is_empty());
+    } else if children.is_empty() {
+        assert!(cells.has_definite_block_size && document[index].text.is_empty());
         height = cells.content_block_size();
     } else {
-        assert!(view.height().is_auto() && document[index].text.is_empty() && !children.is_empty());
+        assert!(document[index].text.is_empty());
+        // Only an explicitly definite parent content size supplies the
+        // block percentage basis. An auto-height parent must not give its
+        // children an invented percentage basis or use its eventual height.
+        let child_block_basis = cells
+            .has_definite_block_size
+            .then_some(cells.content_block_size());
+        assert!(child_block_basis.is_some() || view.height().is_auto());
         // The original closed top-group branch of BlockMarginState
         // handles adjacent siblings (including mixtures of positive
         // and negative margins). The final pending margin stays inside
@@ -4659,13 +4674,20 @@ fn layout_document_box(
                     x: content.x,
                     y: content.y + height,
                 },
-                cells.content_inline_size(),
+                (cells.content_inline_size(), child_block_basis),
                 boxes,
                 Some((&mut state, edges)),
             );
         }
         height += state.pending_margin_for_next_box();
         assert!(height >= px(0.0));
+        if let Some(definite_height) = child_block_basis {
+            assert!(
+                height <= definite_height,
+                "children overflow definite block"
+            );
+            height = definite_height;
+        }
     }
     if !cells.has_definite_block_size {
         cells.set_content_block_size(height);
@@ -4838,6 +4860,7 @@ pub(crate) fn verify_fetched_boxes(
             BoxesScene::Plain => 73.0,
             BoxesScene::Borders => 93.0,
             BoxesScene::Margins => 105.0,
+            BoxesScene::Sizing => 132.0,
         })
     );
     assert_eq!(
@@ -4868,6 +4891,14 @@ pub(crate) fn verify_fetched_boxes(
                 libgfx_rust::IntRect::new(8, 64, 160, 20),
                 libgfx_rust::IntRect::new(4, 78, 120, 18),
             ],
+            // Parent's definite 200x132 border box has a 188x120
+            // content box. Descendant percentages resolve against that.
+            BoxesScene::Sizing => vec![
+                libgfx_rust::IntRect::new(0, 0, 200, 132),
+                libgfx_rust::IntRect::new(6, 6, 94, 30),
+                libgfx_rust::IntRect::new(6, 36, 106, 42),
+                libgfx_rust::IntRect::new(6, 78, 188, 30),
+            ],
         }
     );
     if scene == BoxesScene::Borders {
@@ -4884,6 +4915,29 @@ pub(crate) fn verify_fetched_boxes(
         assert_eq!(
             (boxes[2].content.x, boxes[2].content.y),
             (px(12.0), px(37.0))
+        );
+    }
+    if scene == BoxesScene::Sizing {
+        use crate::css::computed_value_views::ComputedValuesView;
+        use libweb_css_parser::css::css_enums::box_sizing;
+        assert_eq!(
+            styles
+                .iter()
+                .map(|s| ComputedValuesView::of(s).box_sizing())
+                .collect::<Vec<_>>(),
+            [
+                box_sizing::BORDER_BOX,
+                box_sizing::BORDER_BOX,
+                box_sizing::CONTENT_BOX,
+                box_sizing::BORDER_BOX
+            ]
+        );
+        assert_eq!(
+            boxes
+                .iter()
+                .map(|b| (b.content.x.to_int(), b.content.y.to_int()))
+                .collect::<Vec<_>>(),
+            [(6, 6), (12, 12), (12, 42), (8, 80)]
         );
     }
     crate::replay_probe::paint_fetched_boxes(&boxes, scene);
