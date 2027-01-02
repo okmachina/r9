@@ -4300,19 +4300,34 @@ mod tests {
         // The privileged publisher does not check out or execute PR code.
         // Its explicit allowlist must match xtask's guest capture contract.
         let workflow = include_str!("../../.github/workflows/xtask.yml");
-        let names = |prefix: &str| {
-            let mut lists = workflow.lines().filter_map(|line| {
-                line.trim()
-                    .strip_prefix(prefix)
-                    .and_then(|list| list.strip_suffix(')'))
-            });
-            let list = lists.next().expect("publisher capture allowlist");
-            assert!(lists.next().is_none(), "ambiguous publisher capture list");
-            list.split_whitespace().collect::<Vec<_>>()
+        let names = |declaration: &str| {
+            let mut lines = workflow.lines().map(str::trim);
+            assert!(
+                lines.by_ref().any(|line| line == declaration),
+                "missing capture allowlist"
+            );
+            let mut list = Vec::new();
+            loop {
+                let line = lines.next().expect("unterminated capture allowlist");
+                if line == ")" {
+                    break;
+                }
+                assert_eq!(
+                    line.split_whitespace().count(),
+                    1,
+                    "one capture name per line"
+                );
+                list.push(line);
+            }
+            assert!(
+                !lines.any(|line| line == declaration),
+                "ambiguous publisher capture list"
+            );
+            list
         };
-        let common = names("images=(");
+        let common = names("common_images=(");
         let mut seeded = common.clone();
-        seeded.extend(names("images+=("));
+        seeded.extend(names("seeded_images=("));
         for (mut actual, entropy) in [(common, false), (seeded, true)] {
             actual.sort_unstable();
             let mut expected: Vec<_> = required_guest_png_names(entropy).collect();
