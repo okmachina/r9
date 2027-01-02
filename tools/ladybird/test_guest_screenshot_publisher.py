@@ -14,16 +14,19 @@ WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/xtask.yml"
 PR_URL = "https://github.com/example/r9/pull/1"
 PR_HEAD = "a" * 40
 
-# Model the pinned extension's actual attachment limit. Record each report and
-# attachment instead of uploading anything. These dummy files are not evidence.
+# Model the service's artifact-name grammar and the pinned attachment limit.
+# Record each report and attachment instead of uploading. Dummy files are not evidence.
 PUBLISHER = """#!/usr/bin/env python3
 import json
 from pathlib import Path
+import re
 import sys
 
 args = sys.argv[1:]
 assert args[:2] == ["publish", "https://github.com/example/r9/pull/1"]
 name = args[args.index("--name") + 1]
+# The workflow names are ASCII; this is the ASCII subset of the API regex.
+assert re.fullmatch(r"[A-Za-z0-9](?:[ ._-]*[A-Za-z0-9])*", name), "invalid artifact name"
 head = args[args.index("--commit") + 1]
 report = Path(args[args.index("--body-file") + 1]).read_text()
 files = [args[i + 1] for i, arg in enumerate(args) if arg == "--attach"]

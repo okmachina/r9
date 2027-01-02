@@ -449,7 +449,8 @@ jobs:
           done
 
           # gh-pr-artifact v0.5.1 accepts at most 50 attachments per command.
-          # Keep each lane separate and split larger lanes into named parts.
+          # The API restricts names to letters, digits, spaces, dots, underscores
+          # and hyphens. Keep each lane separate and split larger lanes into parts.
           max_attachments=50
           for lane in aarch64-unseeded aarch64-seeded; do
             select_images
@@ -466,7 +467,7 @@ jobs:
                 printf '![%s %s](./%s)\n\n' "$lane" "$image" "$file" >> "$report"
                 attachments+=(--attach "./$file")
               done
-              "$publisher" publish "$PR_URL" --name "Native guest screenshots ($lane, part $part)" \
+              "$publisher" publish "$PR_URL" --name "Native guest screenshots - $lane part $part" \
                 --commit "$PR_HEAD" --body-file "$report" "${attachments[@]}"
             done
           done
