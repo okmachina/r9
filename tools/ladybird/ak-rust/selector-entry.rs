@@ -34,7 +34,7 @@ extern "C" fn r9_cascade_match_probe() -> i32 {
 // Read the actual navigated tab's raw HTML from its mounted 9P file.
 // The boot shell creates this trusted test-only mount and navigation.
 #[unsafe(no_mangle)]
-extern "C" fn r9_fetched_document_probe(multi: bool) -> i32 {
+extern "C" fn r9_fetched_document_probe(mode: u32) -> i32 {
     let mut entropy = [0u8; 16];
     if !r9_native::secure_random(&mut entropy) {
         return 0;
@@ -54,6 +54,6 @@ extern "C" fn r9_fetched_document_probe(multi: bool) -> i32 {
     }
     assert_eq!(r9_native::close(fd), 0);
     let html = std::str::from_utf8(&html).expect("UTF-8 fixture page");
-    crate::html_tree_probe::run_fetched_document_fixture(html, multi);
+    crate::html_tree_probe::run_fetched_document_fixture(html, mode);
     1
 }

@@ -493,3 +493,23 @@ framing, outside the 64-command admission profile) with two unleased frames
 retained; both original pixels, directory and Qid versions, event sequence,
 latest pointer and active stage must survive the failed commit. A subsequent
 valid replacement alone may evict the oldest frame.
+
+A third trusted fetched scene is textless: the parsed root has an auto
+width and 4px padding; three child blocks have actual absolute heights,
+one auto width and a transparent background. The shared normal-flow
+adapter consumes retained native sizing cells and an explicit 207×85
+viewport. No font resources are realized or sent for this tape. The
+separate native compositor commits and exports the actual variable-size
+frame, independently decoded and compared to all local pixel regions.
+This does not add arbitrary document admission or default UA styling.
+
+The fourth trusted scene repeats the two-size fetched page with a
+specified 28px content height on its wrapped text leaf. The native
+retained size cells preserve the definite height rather than substituting
+the 24px used line extent; the following sibling moves by 4px, and the
+root's auto height increases from 52px to 56px. The unchanged text
+fragments retain their original actual font and glyph positions. The
+local replay checks the additional white area and relocated sibling
+pixels; the separately spawned 9P compositor returns the same full
+frame and independently decoded PNG. Definite-height text currently
+requires all lines to fit, rather than claiming overflow support.
