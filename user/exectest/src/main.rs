@@ -31,6 +31,7 @@ use libc::{
 use sys::{EXEC, RFORK};
 
 mod clock_sleep;
+mod draw;
 mod namespace;
 mod pipe;
 
@@ -566,6 +567,7 @@ pub extern "C" fn main(argc: usize, argv: *const *const u8) {
     rfmem_smoke();
     clock_sleep::smoke();
     pipe::smoke();
+    draw::smoke();
     namespace::smoke();
     exec(c"/bin/echo", &[c"echo", c"exec", c"ok"]);
     exits("exectest: exec of echo");
