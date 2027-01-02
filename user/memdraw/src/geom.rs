@@ -120,6 +120,28 @@ pub fn rectclip(rp: &mut Rectangle, b: Rectangle) -> bool {
     true
 }
 
+/// `drawreplxy(min, max, x)` from `sys/src/libdraw/drawrepl.c`:
+/// the representative of `x` in `[min, max)` under tiling with
+/// period `max - min`. Upstream computes `(x - min) % (max -
+/// min)` in an `int`, adding the period when the C remainder is
+/// negative; here the arithmetic is widened and the remainder is
+/// Euclidean, which is the same result without the overflow.
+/// A non-positive period cannot tile; upstream divides by zero,
+/// here the result is `min`.
+pub fn drawreplxy(min: i32, max: i32, x: i32) -> i32 {
+    let span = i64::from(max) - i64::from(min);
+    if span <= 0 {
+        return min;
+    }
+    (i64::from(min) + (i64::from(x) - i64::from(min)).rem_euclid(span)) as i32
+}
+
+/// `drawrepl(r, p)` from drawrepl.c: move `p` into `r` by
+/// tiling on both axes.
+pub fn drawrepl(r: Rectangle, p: Point) -> Point {
+    pt(drawreplxy(r.min.x, r.max.x, p.x), drawreplxy(r.min.y, r.max.y, p.y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +198,20 @@ mod tests {
         assert!(!rectclip(&mut r, rect(0, 0, 4, 4)));
         assert_eq!(r, rect(1, 0, 1, 1));
         assert!(!rect_x_rect(rect(1, 0, 1, 1), rect(0, 0, 4, 4)));
+    }
+
+    #[test]
+    fn repl_wraps_into_range() {
+        assert_eq!(drawreplxy(0, 4, 0), 0);
+        assert_eq!(drawreplxy(0, 4, 5), 1);
+        assert_eq!(drawreplxy(0, 4, -1), 3);
+        assert_eq!(drawreplxy(2, 6, 2), 2);
+        assert_eq!(drawreplxy(2, 6, 1), 5);
+        assert_eq!(drawreplxy(2, 6, 10), 2);
+        assert_eq!(drawrepl(rect(2, 3, 6, 7), pt(7, -1)), pt(3, 3));
+        // A degenerate period cannot tile; it yields min rather
+        // than dividing by zero as upstream would.
+        assert_eq!(drawreplxy(4, 4, 9), 4);
     }
 
     #[test]
