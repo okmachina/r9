@@ -2696,6 +2696,7 @@ pub(crate) enum FetchedFrame {
     Margins,
     Sizing,
     MinMax,
+    AutoMargins,
     Ua,
     ColorInput,
     ColorRef,
@@ -2719,6 +2720,7 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::Margins => (207, 117, 0, "css-fetched-margins-compositor"),
         FetchedFrame::Sizing => (207, 144, 0, "css-fetched-sizing-compositor"),
         FetchedFrame::MinMax => (207, 144, 0, "css-fetched-minmax-compositor"),
+        FetchedFrame::AutoMargins => (207, 144, 0, "css-fetched-auto-margins-compositor"),
         FetchedFrame::Ua => (207, 85, 0, "css-fetched-ua-compositor"),
         FetchedFrame::ColorInput => (240, 110, 1, "css-fetched-color-input-compositor"),
         FetchedFrame::ColorRef => (240, 110, 1, "css-fetched-color-ref-compositor"),
@@ -2877,6 +2879,10 @@ pub(crate) fn render_fetched_compositor(
     } else if matches!(frame, FetchedFrame::Ua) {
         println!(
             "r9 fetched UA compositor: default block display, margins and detached pixels equal ok"
+        );
+    } else if matches!(frame, FetchedFrame::AutoMargins) {
+        println!(
+            "r9 fetched auto margins compositor: normal-flow horizontal margins and detached pixels equal ok"
         );
     } else if matches!(frame, FetchedFrame::MinMax) {
         println!(

@@ -366,7 +366,8 @@ jobs:
             margin collapse with overlapping paint (207×117).
           - Definite parent content area, percentage-sized descendants and border-box vs
             content-box sizing (207×144); definite min/max constraints with conflicting bounds
-            and clamped percentage bases (207×144).
+            and clamped percentage bases (207×144); horizontal auto margins and
+            overconstraint in normal LTR flow (207×144).
 
           This is a restricted trusted rendering profile, not general web content or secure
           browser authority. The unseeded lane must decline CSS paint and detached glyph realization.
@@ -428,6 +429,8 @@ jobs:
             css-fetched-sizing-compositor
             css-fetched-minmax-document
             css-fetched-minmax-compositor
+            css-fetched-auto-margins-document
+            css-fetched-auto-margins-compositor
           )
           select_images() {
             images=("${common_images[@]}")

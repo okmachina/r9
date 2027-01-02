@@ -1697,6 +1697,7 @@ pub(crate) enum BoxesScene {
     Margins,
     Sizing,
     MinMax,
+    AutoMargins,
 }
 
 pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
@@ -1705,7 +1706,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
         height: match scene {
             BoxesScene::Borders => 105,
             BoxesScene::Margins => 117,
-            BoxesScene::Sizing | BoxesScene::MinMax => 144,
+            BoxesScene::Sizing | BoxesScene::MinMax | BoxesScene::AutoMargins => 144,
             _ => 85,
         },
         stride: 207,
@@ -1752,6 +1753,16 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             (24..=195, 39..=58) => [29, 78, 216, 255],
             (10..=109, 7..=26) => [0, 128, 64, 255],
             (_, 0..=104) => [224, 232, 240, 255],
+            _ => [255; 4],
+        },
+        BoxesScene::AutoMargins => match (x, y) {
+            (53..=146, 6..=25) => [0, 128, 64, 255],
+            (104..=183, 26..=47) => [29, 78, 216, 255],
+            (16..=95, 48..=71) => [255, 30, 40, 255],
+            (6..=193, 72..=93) => [252, 186, 3, 255],
+            (6..=105, 94..=113) => [144, 32, 32, 255],
+            (2..=197, 2..=129) => [224, 232, 240, 255],
+            (0..=199, 0..=131) => [38, 50, 56, 255],
             _ => [255; 4],
         },
         BoxesScene::MinMax => match (x, y) {
@@ -1802,6 +1813,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             BoxesScene::Margins => "css-fetched-margins-document",
             BoxesScene::Sizing => "css-fetched-sizing-document",
             BoxesScene::MinMax => "css-fetched-minmax-document",
+            BoxesScene::AutoMargins => "css-fetched-auto-margins-document",
         },
         &reference,
         size,
@@ -1818,6 +1830,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             BoxesScene::Margins => crate::compositor_probe::FetchedFrame::Margins,
             BoxesScene::Sizing => crate::compositor_probe::FetchedFrame::Sizing,
             BoxesScene::MinMax => crate::compositor_probe::FetchedFrame::MinMax,
+            BoxesScene::AutoMargins => crate::compositor_probe::FetchedFrame::AutoMargins,
         },
     )
     .expect("actual variable sized no-font detached frame");

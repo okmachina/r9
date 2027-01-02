@@ -628,3 +628,14 @@ rendered on 240×170 surfaces and require byte-identical PNGs across
 both documents and their separate JetStream 9P compositor captures.
 The seeded lane now crosses the 50-attachment publisher boundary;
 each batch must be validated and all captures retained.
+
+The `/render-auto-margins` trusted fixture uses the pinned normal-flow
+block inline sizing closure, retaining the CSS 2.2 10.3.3 total,
+underflow, overconstraint and automatic margin rules. The port extracts
+only the LTR normal-block branch for a definite containing inline size;
+floats, tables, orthogonal flows and other unavailable modes are not
+fabricated. A 188px content area tests both auto margins, either auto
+margin with an explicit opposite side, auto width with both margins
+auto, and overconstraint that treats the auto margin as zero. Native
+geometry, independent pixel regions and direct/detached 207×144 PNG
+equality cover all five siblings.
