@@ -1680,6 +1680,7 @@ pub(crate) enum BoxesScene {
     Ua,
     Borders,
     Margins,
+    Sizing,
 }
 
 pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
@@ -1688,6 +1689,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
         height: match scene {
             BoxesScene::Borders => 105,
             BoxesScene::Margins => 117,
+            BoxesScene::Sizing => 144,
             _ => 85,
         },
         stride: 207,
@@ -1736,6 +1738,17 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             (_, 0..=104) => [224, 232, 240, 255],
             _ => [255; 4],
         },
+        BoxesScene::Sizing => match (x, y) {
+            (8..=97, 8..=33) => [0, 128, 64, 255],
+            (6..=99, 6..=35) => [144, 32, 32, 255],
+            (8..=109, 38..=75) => [244, 228, 200, 255],
+            (6..=111, 36..=77) => [29, 78, 216, 255],
+            (7..=192, 79..=106) => [255, 30, 40, 255],
+            (6..=193, 78..=107) => [38, 50, 56, 255],
+            (2..=197, 2..=129) => [224, 232, 240, 255],
+            (0..=199, 0..=131) => [38, 50, 56, 255],
+            _ => [255; 4],
+        },
         BoxesScene::Borders => match (x, y) {
             (13..=116, 7..=30) => [0, 128, 64, 255],
             (9..=118, 6..=33) => [144, 32, 32, 255],
@@ -1760,6 +1773,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             BoxesScene::Plain => "css-fetched-boxes-document",
             BoxesScene::Borders => "css-fetched-borders-document",
             BoxesScene::Margins => "css-fetched-margins-document",
+            BoxesScene::Sizing => "css-fetched-sizing-document",
         },
         &reference,
         size,
@@ -1774,6 +1788,7 @@ pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], scene: BoxesScene) {
             BoxesScene::Plain => crate::compositor_probe::FetchedFrame::Boxes,
             BoxesScene::Borders => crate::compositor_probe::FetchedFrame::Borders,
             BoxesScene::Margins => crate::compositor_probe::FetchedFrame::Margins,
+            BoxesScene::Sizing => crate::compositor_probe::FetchedFrame::Sizing,
         },
     )
     .expect("actual variable sized no-font detached frame");

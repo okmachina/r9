@@ -363,6 +363,8 @@ jobs:
             fetched, rendered and compared byte-for-byte, including authored canvas and HWB alpha.
           - Textless boxes (207×85), asymmetric solid borders (207×105) and signed sibling
             margin collapse with overlapping paint (207×117).
+          - Definite parent content area, percentage-sized descendants and border-box vs
+            content-box sizing (207×144).
 
           This is a restricted trusted rendering profile, not general web content or secure
           browser authority. The unseeded lane must decline CSS paint and detached glyph realization.
@@ -416,6 +418,8 @@ jobs:
             css-fetched-borders-compositor
             css-fetched-margins-document
             css-fetched-margins-compositor
+            css-fetched-sizing-document
+            css-fetched-sizing-compositor
           )
           select_images() {
             images=("${common_images[@]}")

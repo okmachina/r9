@@ -205,11 +205,15 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
     if (argc == 3 && strcmp(argv[1], "compositor-fixture") == 0)
         return r9_compositor_child(argv[2]);
-    if (argc == 2 && (strcmp(argv[1], "fetched") == 0 || strcmp(argv[1], "fetched-multi") == 0 || strcmp(argv[1], "fetched-boxes") == 0 || strcmp(argv[1], "fetched-fixed") == 0 || strcmp(argv[1], "fetched-ua") == 0 || strcmp(argv[1], "color-input") == 0 || strcmp(argv[1], "color-ref") == 0 || strcmp(argv[1], "hwb-input") == 0 || strcmp(argv[1], "hwb-ref") == 0 || strcmp(argv[1], "fetched-borders") == 0 || strcmp(argv[1], "fetched-margins") == 0)) {
-        u32 mode = strcmp(argv[1], "fetched-margins") == 0 ? 10 : strcmp(argv[1], "fetched-borders") == 0 ? 9 : strcmp(argv[1], "hwb-ref") == 0 ? 8 : strcmp(argv[1], "hwb-input") == 0 ? 7 : strcmp(argv[1], "color-ref") == 0 ? 6 : (strcmp(argv[1], "color-input") == 0 ? 5 : (strcmp(argv[1], "fetched-ua") == 0 ? 4 : (strcmp(argv[1], "fetched-fixed") == 0 ? 3 : (strcmp(argv[1], "fetched-boxes") == 0 ? 2 : (strcmp(argv[1], "fetched-multi") == 0 ? 1 : 0)))));
+    if (argc == 2 && (strcmp(argv[1], "fetched") == 0 || strcmp(argv[1], "fetched-multi") == 0 || strcmp(argv[1], "fetched-boxes") == 0 || strcmp(argv[1], "fetched-fixed") == 0 || strcmp(argv[1], "fetched-ua") == 0 || strcmp(argv[1], "color-input") == 0 || strcmp(argv[1], "color-ref") == 0 || strcmp(argv[1], "hwb-input") == 0 || strcmp(argv[1], "hwb-ref") == 0 || strcmp(argv[1], "fetched-borders") == 0 || strcmp(argv[1], "fetched-margins") == 0 || strcmp(argv[1], "fetched-sizing") == 0)) {
+        u32 mode = strcmp(argv[1], "fetched-sizing") == 0 ? 11 : strcmp(argv[1], "fetched-margins") == 0 ? 10 : strcmp(argv[1], "fetched-borders") == 0 ? 9 : strcmp(argv[1], "hwb-ref") == 0 ? 8 : strcmp(argv[1], "hwb-input") == 0 ? 7 : strcmp(argv[1], "color-ref") == 0 ? 6 : (strcmp(argv[1], "color-input") == 0 ? 5 : (strcmp(argv[1], "fetched-ua") == 0 ? 4 : (strcmp(argv[1], "fetched-fixed") == 0 ? 3 : (strcmp(argv[1], "fetched-boxes") == 0 ? 2 : (strcmp(argv[1], "fetched-multi") == 0 ? 1 : 0)))));
         auto result = r9_fetched_document_probe(mode);
         expect(result == 0 || result == 1, "native fetched document fixture");
-        if (mode == 10)
+        if (mode == 11)
+            puts(result == 1
+                ? "r9 fetched sizing document: mounted tab HTML, native border box percentages and replay ok"
+                : "r9 fetched sizing document: unseeded rejected before open");
+        else if (mode == 10)
             puts(result == 1
                 ? "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok"
                 : "r9 fetched margins document: unseeded rejected before open");
