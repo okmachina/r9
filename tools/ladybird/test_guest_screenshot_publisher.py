@@ -62,6 +62,7 @@ class PublisherTest(unittest.TestCase):
         self.script = script_from_workflow()
         self.common = names(self.script, "common_images")
         self.seeded = names(self.script, "seeded_images")
+        self.framebuffer = names(self.script, "framebuffer_images")
         publisher = self.root / "publisher"
         publisher.write_text(PUBLISHER)
         publisher.chmod(0o700)
@@ -79,6 +80,7 @@ class PublisherTest(unittest.TestCase):
         for lane, images in (
             ("aarch64-unseeded", self.common),
             ("aarch64-seeded", self.common + self.seeded),
+            ("aarch64-framebuffer", self.framebuffer),
         ):
             folder = self.root / "screenshots" / lane
             folder.mkdir(parents=True)
@@ -114,7 +116,7 @@ class PublisherTest(unittest.TestCase):
         result, calls = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         expected_counts = []
-        for count in (len(self.common), len(self.common + self.seeded)):
+        for count in (len(self.common), len(self.common + self.seeded), len(self.framebuffer)):
             expected_counts.extend([50] * (count // 50))
             if count % 50:
                 expected_counts.append(count % 50)
@@ -144,6 +146,13 @@ class PublisherTest(unittest.TestCase):
         # The error is in the second lane: even the valid first lane must
         # not be published until the entire archive has been checked.
         (self.root / "screenshots/aarch64-seeded" / f"{self.seeded[-1]}.png").unlink()
+        result, calls = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, [])
+
+    def test_missing_scanout_publishes_nothing(self):
+        self.prepare()
+        (self.root / "screenshots/aarch64-framebuffer" / f"{self.framebuffer[0]}.png").unlink()
         result, calls = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, [])

@@ -86,6 +86,8 @@ jobs:
         run: cargo xtask test --verbose
       - name: Test screenshot publication limits
         run: python3 -B tools/ladybird/test_guest_screenshot_publisher.py
+      - name: Test framebuffer capture validation
+        run: python3 -B tools/ladybird/test_capture_framebuffer.py
       - name: Test the smoke runner
         run: cargo test --locked -p xtask
 
@@ -364,8 +366,18 @@ jobs:
           set -euo pipefail
           mkdir -p target
           cargo xtask smoke --arch aarch64 --semihosting --std-smoke --std-smoke-both --verbose 2>&1 | tee target/r9-native-smoke.log
+      - name: Capture actual QEMU framebuffer scanout
+        id: scanout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B tools/ladybird/capture_framebuffer.py \
+            --kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz \
+            --dtb aarch64/lib/bcm2711-rpi-4-b.dtb \
+            --output target/r9-screenshots/aarch64-framebuffer/framebuffer-rgb565-qmp.png \
+            2>&1 | tee target/r9-framebuffer-capture.log
       - name: Collect exact native smoke failure evidence
-        if: failure() && steps.native-smoke.outcome == 'failure'
+        if: failure() && (steps.native-smoke.outcome == 'failure' || steps.scanout.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail
@@ -380,7 +392,7 @@ jobs:
           # Explicit build outputs only. No environment dump, entropy data
           # or guest memory; the seed is generated inside QEMU, not on disk.
           # Some outputs may be missing if the build failed before boot.
-          for path in target/r9-native-smoke.log \
+          for path in target/r9-native-smoke.log target/r9-framebuffer-capture.log \
             target/aarch64-unknown-none-elf/debug/aarch64 \
             target/r9-std-probe/stdprobe target/r9-std-probe/stdmixed \
             target/r9-std-probe/stdak target/r9-std-probe/stdcodec \
@@ -395,7 +407,7 @@ jobs:
           (cd "$dir" && sha256sum -- * > ../r9-native-smoke-failure.sha256)
           mv target/r9-native-smoke-failure.sha256 "$dir/SHA256SUMS"
       - name: Upload native smoke failure evidence
-        if: failure() && steps.native-smoke.outcome == 'failure'
+        if: failure() && (steps.native-smoke.outcome == 'failure' || steps.scanout.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: r9-std-aarch64-failure-evidence
@@ -462,7 +474,9 @@ jobs:
           intro=guest-screenshots-intro.md
           printf '# Native r9 guest capture\n\nCommit: `%s`\n\n' "$PR_HEAD" > "$intro"
           cat >> "$intro" <<'REPORT'
-          These are actual guest-rendered PNGs, independently validated by native std smoke.
+          These are actual guest-rendered PNGs, independently validated by native std smoke, and
+          a separate actual QEMU scanout capture of the live mailbox-allocated framebuffer.
+          The scanout is verified pixel-by-pixel after QMP screendump, not generated on the host.
 
           ### Graphics and transport
 
@@ -472,6 +486,9 @@ jobs:
           - Seeded-only detached glyph frames, including two sizes with actual 9P font resources.
           - Native HarfBuzz/Skia glyph raster (96×44), mounted fontsrv subfont (272×22)
             and zero-advance marks (40×22).
+
+          - Actual BCM2711 legacy mailbox framebuffer scanout (320×240 RGB565): four color
+            quadrants with black border, RGB expansion validated by the host capture oracle.
 
           ### CSS and layout (seeded only)
 
@@ -558,7 +575,15 @@ jobs:
             css-fetched-aligned-document
             css-fetched-aligned-compositor
           )
+          framebuffer_images=(
+            framebuffer-rgb565-qmp
+          )
           select_images() {
+            if [[ "$lane" == aarch64-framebuffer ]]; then
+              images=("${framebuffer_images[@]}")
+              label="Live aarch64 RGB565 framebuffer scanout (QMP capture)"
+              return
+            fi
             images=("${common_images[@]}")
             if [[ "$lane" == aarch64-seeded ]]; then
               images+=("${seeded_images[@]}")
@@ -570,7 +595,7 @@ jobs:
 
           # Validate the entire archive before publishing any part.
           shopt -s nullglob
-          for lane in aarch64-unseeded aarch64-seeded; do
+          for lane in aarch64-unseeded aarch64-seeded aarch64-framebuffer; do
             select_images
             if [[ "$lane" == aarch64-unseeded ]]; then
               for image in "${seeded_images[@]}"; do
@@ -593,7 +618,7 @@ jobs:
           # The API restricts names to letters, digits, spaces, dots, underscores
           # and hyphens. Keep each lane separate and split larger lanes into parts.
           max_attachments=50
-          for lane in aarch64-unseeded aarch64-seeded; do
+          for lane in aarch64-unseeded aarch64-seeded aarch64-framebuffer; do
             select_images
             for ((offset=0; offset<${#images[@]}; offset+=max_attachments)); do
               part=$((offset / max_attachments + 1))

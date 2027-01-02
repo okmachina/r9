@@ -13,6 +13,8 @@ mod boottest;
 mod clock;
 mod console;
 mod deviceutil;
+#[cfg(all(feature = "framebuffer-smoke", not(test)))]
+mod framebuffer;
 #[cfg(all(feature = "network-smoke", not(test)))]
 mod genet;
 mod gic;
@@ -246,6 +248,8 @@ pub extern "C" fn main9(dtb_pa: usize, seed: &mut [u8; 32]) {
 
     gic::init(&dt);
     console::start();
+    #[cfg(all(feature = "framebuffer-smoke", not(test)))]
+    framebuffer::smoke(&dt).expect("native framebuffer smoke");
 
     vmdebug::print_recursive_tables(RootPageTableType::Kernel);
 
