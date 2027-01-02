@@ -53,7 +53,9 @@ use memdraw::{ChannelDescriptor, Memimage, bytesperline, chantostr};
 
 use crate::chan::{Chan, OREAD, QTDIR, QTFILE, Qid, openmode};
 use crate::dev::{self, Dev};
-use crate::error::{EBADARG, EBADUSEFD, EINUSE, EISDIR, ENONEXIST, ENOTDIR, ENOTSUP, EPERM};
+use crate::error::{
+    EBADARG, EBADUSEFD, EINUSE, EISDIR, ENONEXIST, ENOTDIR, ENOTSUP, EPERM, ETOOBIG,
+};
 use crate::fcall::Stat;
 use crate::mcslock::{Lock, LockNode};
 use sys::DMDIR;
@@ -75,8 +77,8 @@ pub const ENODRAWSCREEN: &str = "unknown id for draw screen";
 /// the end of its write fails the whole write.
 pub const ESHORTDRAW: &str = "short draw message";
 /// Draw read too short, as Plan 9's Eshortread: a ctl read into a
-/// buffer under the record's 144 bytes, or a data read under the
-/// staged readimage bytes.
+/// buffer under the record's 144 bytes, or a data read at an offset
+/// past the staged readimage bytes.
 pub const ESHORTREAD: &str = "draw read too short";
 /// Image id in use, as Plan 9's Eimageexists.
 pub const EIMAGEEXISTS: &str = "image id in use";
@@ -108,36 +110,109 @@ pub const EBADDRAW: &str = "bad draw command";
 /// slices, refused rather than dropped.
 pub const EDRAWOP: &str = "draw op not yet ported";
 
-/// The qid file types, as devdraw.c's enum: the low four bits of the
-/// qid path, the rest the client's slot plus one, as upstream's
-/// QSHIFT packing has it — the namespace shape is the contract, and
-/// r9's channels carry no other client state, so the packing is how
-/// a channel names its client, as devproc's pid packing does.
-const QTOPDIR: u64 = 0;
-const QNEW: u64 = 1;
-const QWINNAME: u64 = 2;
-const Q3RD: u64 = 3;
-const Q2ND: u64 = 4;
-const QCOLORMAP: u64 = 5;
-const QCTL: u64 = 6;
-const QDATA: u64 = 7;
-const QREFRESH: u64 = 8;
+/// Aggregate admission caps for the device's shared state. The
+/// per-image bound lives in libmemdraw; these bound what one device
+/// (and so every client together) can hold at once, so a client
+/// cannot grow the kernel's draw state without limit. Refusals are
+/// errors at the cap, never truncation.
+pub const MAX_CLIENTS: usize = 64;
+/// The most images one client may hold at once.
+pub const MAX_IMAGES_PER_CLIENT: usize = 256;
+/// The most entries the global image name table may hold.
+pub const MAX_NAMES: usize = 256;
+/// The most bytes one 'r' op may stage for a data read.
+pub const MAX_READDATA: usize = 1 << 20;
+/// The largest data write the device takes as one indivisible unit,
+/// declared through `Dev::write_unit`: a draw protocol write is a
+/// sequence of whole ops, so the syscall layer must not split one
+/// across its 256-byte chunk — a 'y' op alone can carry a whole
+/// image row. A longer write is refused whole (Etoobig), as a
+/// datagram file's is.
+pub const MAX_DRAW_WRITE: usize = 64 * 1024;
+
+/// The files of the draw device, as devdraw.c's enum: the finite
+/// set a qid path's low four bits name. The raw discriminant is the
+/// wire/qid encoding only, kept at the pack/unpack boundary (#485):
+/// internally a file is always this typed value, decoded with the
+/// checked conversion below.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawFile {
+    TopDir,
+    New,
+    WinName,
+    Third,
+    Second,
+    Colormap,
+    Ctl,
+    Data,
+    Refresh,
+}
+
+impl DrawFile {
+    /// The qid low-bits encoding of this file, as devdraw.c's enum
+    /// orders them.
+    const fn encode(self) -> u64 {
+        match self {
+            DrawFile::TopDir => 0,
+            DrawFile::New => 1,
+            DrawFile::WinName => 2,
+            DrawFile::Third => 3,
+            DrawFile::Second => 4,
+            DrawFile::Colormap => 5,
+            DrawFile::Ctl => 6,
+            DrawFile::Data => 7,
+            DrawFile::Refresh => 8,
+        }
+    }
+
+    /// Whether this file belongs to one client (its four files), as
+    /// drawclose's early return divides them from the rest.
+    const fn is_client_file(self) -> bool {
+        matches!(self, DrawFile::Colormap | DrawFile::Ctl | DrawFile::Data | DrawFile::Refresh)
+    }
+}
+
+impl TryFrom<u64> for DrawFile {
+    type Error = &'static str;
+
+    fn try_from(v: u64) -> Result<DrawFile, &'static str> {
+        Ok(match v {
+            0 => DrawFile::TopDir,
+            1 => DrawFile::New,
+            2 => DrawFile::WinName,
+            3 => DrawFile::Third,
+            4 => DrawFile::Second,
+            5 => DrawFile::Colormap,
+            6 => DrawFile::Ctl,
+            7 => DrawFile::Data,
+            8 => DrawFile::Refresh,
+            _ => return Err(ENONEXIST),
+        })
+    }
+}
+
 const QSHIFT: u32 = 4;
 
-/// The file a qid path names: its low four bits.
-fn file_of(path: u64) -> u64 {
-    path & 0xF
+/// The file a qid path names: its low four bits, decoded. Qids in
+/// channels are device-made, so the encoding is always one of the
+/// nine; the checked conversion is the boundary.
+fn file_of(path: u64) -> DrawFile {
+    DrawFile::try_from(path & 0xF).expect("a device-made qid path")
 }
 
-/// The client slot a qid path names, zero for no client: the path's
-/// CLIENTPATH, its slot plus one.
-fn slot_of(path: u64) -> u64 {
-    (path & 0x07FF_FFF0) >> QSHIFT
+/// The client id a qid path names, zero for no client: the path's
+/// CLIENTPATH above QSHIFT. Client ids are never reused (see
+/// `Draw::new_client`), so a channel walked to a client that has
+/// since died names an id no living client has, and resolving it
+/// fails instead of rebinding to a replacement client that happens
+/// to reuse the dead client's slot.
+fn id_of(path: u64) -> i32 {
+    (path >> QSHIFT) as i32
 }
 
-/// The qid path of `file` in the client at slot index `slot`.
-fn client_path(slot: usize, file: u64) -> u64 {
-    (((slot + 1) as u64) << QSHIFT) | file
+/// The qid path of `file` in the client with id `clientid`.
+fn client_path(clientid: i32, file: DrawFile) -> u64 {
+    ((clientid as u64) << QSHIFT) | file.encode()
 }
 
 /// A Porter-Duff compositing operator, as draw.h's Drawop: the
@@ -220,14 +295,11 @@ enum NameSrc {
 }
 
 /// One entry of the global image name table, as upstream's DName:
-/// the name, the client that named it (none for the screen's own
-/// name), the shared record, the version the name was minted at, and
-/// the image it names. Names the naming client owns die with it, and
-/// a name dies when its image is freed, as drawclose and
-/// drawfreedimage have it.
+/// the name, the shared record, the version the name was minted
+/// at, and the image it names (its source). A name dies with its record's last reference
+/// (see `Draw::drop_rec`), as drawfreedimage's decref has it.
 struct DName {
     name: Vec<u8>,
-    owner: Option<usize>,
     rec: usize,
     vers: i32,
     src: NameSrc,
@@ -296,8 +368,14 @@ impl Draw {
     }
 
     /// A new client in the first free slot, as drawnewclient: slots
-    /// are reused, client ids never are. Returns the slot index.
-    fn new_client(&mut self) -> usize {
+    /// are reused, client ids never are — the never-reused id is
+    /// what a qid path packs, so a stale channel can never rebind
+    /// to a slot's next occupant. Returns the slot index, or the
+    /// aggregate client cap's refusal.
+    fn new_client(&mut self) -> Result<usize, &'static str> {
+        if self.clients.iter().filter(|c| c.is_some()).count() >= MAX_CLIENTS {
+            return Err("too many draw clients");
+        }
         let slot = match self.clients.iter().position(|c| c.is_none()) {
             Some(slot) => slot,
             None => {
@@ -315,7 +393,7 @@ impl Draw {
             images: Vec::new(),
             readdata: None,
         });
-        slot
+        Ok(slot)
     }
 
     /// The slot index of the living client with id `clientid`, as a
@@ -340,7 +418,11 @@ impl Draw {
     }
 
     /// Drop one reference to a record, freeing it at zero, as
-    /// drawfreedimage's decref of the Memimage.
+    /// drawfreedimage's decref of the Memimage. A name minted on
+    /// the record dies only here, with the record's last reference:
+    /// while another client's DImage derived by 'n' still holds the
+    /// record, the name — and so that derivation — stays valid, as
+    /// upstream's refcounted Memimage keeps it.
     fn drop_rec(&mut self, rec: usize) {
         let dead = match self.recs.get_mut(rec) {
             Some(Some(r)) => {
@@ -351,6 +433,7 @@ impl Draw {
         };
         if dead {
             self.recs[rec] = None;
+            self.names.retain(|n| n.rec != rec);
         }
     }
 
@@ -393,30 +476,28 @@ impl Draw {
     /// Name the client's image, as drawaddname: the name must be
     /// free, and it is minted at a fresh version. The image itself
     /// is not marked, as upstream's is not.
-    fn add_name(
-        &mut self,
-        owner: usize,
-        src: NameSrc,
-        rec: usize,
-        name: &[u8],
-    ) -> Result<(), &'static str> {
+    fn add_name(&mut self, src: NameSrc, rec: usize, name: &[u8]) -> Result<(), &'static str> {
         if self.lookup_name(name).is_some() {
             return Err(ENAMEUSED);
         }
+        if self.names.len() >= MAX_NAMES {
+            return Err("too many draw image names");
+        }
         self.vers += 1;
         let vers = self.vers;
-        self.names.push(DName { name: name.to_vec(), owner: Some(owner), rec, vers, src });
+        self.names.push(DName { name: name.to_vec(), rec, vers, src });
         Ok(())
     }
 
     /// Uninstall the client's image `id`, as drawuninstall: the
-    /// image goes, names minted on it go with it, as they do when
-    /// drawfreedimage frees the image they name, and the shared
-    /// record loses the reference.
+    /// image goes and the shared record loses the reference. Names
+    /// minted on the image are the record's, not this handle's:
+    /// they die in drop_rec only when the record's last reference
+    /// drops, so a name survives while another client's derivation
+    /// by 'n' still references the record.
     fn uninstall(&mut self, slot: usize, id: i32) -> Result<(), &'static str> {
         let i = self.lookup(slot, id).ok_or(ENODRAWIMAGE)?;
         let d = self.clients[slot].as_mut().expect("a looked-up client").images.remove(i);
-        self.names.retain(|n| n.src != NameSrc::Client(slot, id));
         self.drop_rec(d.rec);
         Ok(())
     }
@@ -445,9 +526,9 @@ impl Draw {
     }
 
     /// Tear a client down, as drawclose does when its reference
-    /// count reaches zero: its names go, then its images.
+    /// count reaches zero: its images go, and with each image's
+    /// record its names, when the record's last reference drops.
     fn teardown(&mut self, slot: usize) {
-        self.names.retain(|n| n.owner != Some(slot));
         while let Some(cl) = self.clients.get(slot).and_then(|c| c.as_ref()) {
             let Some(d) = cl.images.first() else { break };
             let id = d.id;
@@ -471,7 +552,7 @@ impl Draw {
         let name = format!("noborder.screen.{}", self.screennameid).into_bytes();
         self.vers += 1;
         let vers = self.vers;
-        self.names.push(DName { name: name.clone(), owner: None, rec, vers, src: NameSrc::Screen });
+        self.names.push(DName { name: name.clone(), rec, vers, src: NameSrc::Screen });
         self.screen = Some(Screen { rec, name, vers });
     }
 
@@ -538,15 +619,15 @@ pub fn set_screen(image: Memimage) {
 /// the other devices' modes carry theirs.
 struct ClientFile {
     name: &'static str,
-    file: u64,
+    file: DrawFile,
     mode: u32,
 }
 
 const CLIENT_FILES: &[ClientFile] = &[
-    ClientFile { name: "colormap", file: QCOLORMAP, mode: 0o660 },
-    ClientFile { name: "ctl", file: QCTL, mode: 0o660 },
-    ClientFile { name: "data", file: QDATA, mode: 0o660 },
-    ClientFile { name: "refresh", file: QREFRESH, mode: 0o440 },
+    ClientFile { name: "colormap", file: DrawFile::Colormap, mode: 0o660 },
+    ClientFile { name: "ctl", file: DrawFile::Ctl, mode: 0o660 },
+    ClientFile { name: "data", file: DrawFile::Data, mode: 0o660 },
+    ClientFile { name: "refresh", file: DrawFile::Refresh, mode: 0o440 },
 ];
 
 /// The mode of a directory of the device, as drawgen gives it: the
@@ -555,7 +636,7 @@ const CLIENT_FILES: &[ClientFile] = &[
 /// files' is.
 fn dir_mode(path: u64) -> u32 {
     match file_of(path) {
-        QTOPDIR => 0o550,
+        DrawFile::TopDir => 0o550,
         _ => 0o555,
     }
 }
@@ -564,19 +645,16 @@ fn dir_mode(path: u64) -> u32 {
 /// fills it: its name, its qid, and its mode with the directory bit.
 fn stat_for(state: &Draw, qid: Qid) -> (char, Stat) {
     let (name, mode): (String, u32) = match file_of(qid.path) {
-        QTOPDIR => ("#i".to_string(), DMDIR | 0o550),
-        Q2ND => ("draw".to_string(), DMDIR | 0o555),
-        QWINNAME => ("winname".to_string(), 0o444),
-        QNEW => ("new".to_string(), 0o666),
-        Q3RD => {
-            let slot = slot_of(qid.path);
-            let name = if slot > 0 {
-                match state.clients.get((slot - 1) as usize).and_then(|c| c.as_ref()) {
-                    Some(cl) => cl.clientid.to_string(),
-                    None => "??".to_string(),
+        DrawFile::TopDir => ("#i".to_string(), DMDIR | 0o550),
+        DrawFile::Second => ("draw".to_string(), DMDIR | 0o555),
+        DrawFile::WinName => ("winname".to_string(), 0o444),
+        DrawFile::New => ("new".to_string(), 0o666),
+        DrawFile::Third => {
+            let name = match state.slot_of_id(id_of(qid.path)) {
+                Some(slot) => {
+                    state.clients[slot].as_ref().expect("a living client").clientid.to_string()
                 }
-            } else {
-                "??".to_string()
+                None => "??".to_string(),
             };
             (name, DMDIR | 0o555)
         }
@@ -611,22 +689,20 @@ fn read_dir(state: &Draw, c: &Chan, buf: &mut [u8], offset: u64) -> crate::Resul
         bytes.extend_from_slice(&stat.encode('i'));
     };
     match file_of(c.qid().path) {
-        QTOPDIR => {
-            push(Qid { path: Q2ND, kind: QTDIR });
-            push(Qid { path: QWINNAME, kind: QTFILE });
+        DrawFile::TopDir => {
+            push(Qid { path: DrawFile::Second.encode(), kind: QTDIR });
+            push(Qid { path: DrawFile::WinName.encode(), kind: QTFILE });
         }
-        Q2ND => {
-            push(Qid { path: QNEW, kind: QTFILE });
-            for (slot, cl) in state.clients.iter().enumerate() {
-                if cl.is_some() {
-                    push(Qid { path: client_path(slot, Q3RD), kind: QTDIR });
-                }
+        DrawFile::Second => {
+            push(Qid { path: DrawFile::New.encode(), kind: QTFILE });
+            for cl in state.clients.iter().flatten() {
+                push(Qid { path: client_path(cl.clientid, DrawFile::Third), kind: QTDIR });
             }
         }
-        Q3RD => {
-            let slot = (slot_of(c.qid().path) - 1) as usize;
+        DrawFile::Third => {
+            let clientid = id_of(c.qid().path);
             for cf in CLIENT_FILES {
-                push(Qid { path: client_path(slot, cf.file), kind: QTFILE });
+                push(Qid { path: client_path(clientid, cf.file), kind: QTFILE });
             }
         }
         _ => return Err(ENOTDIR),
@@ -830,6 +906,11 @@ impl Draw {
                         // lookup precedes its refresh switch.
                         return Err(ENODRAWSCREEN);
                     }
+                    if self.clients[slot].as_ref().ok_or(ENOCLIENT)?.images.len()
+                        >= MAX_IMAGES_PER_CLIENT
+                    {
+                        return Err("too many draw images");
+                    }
                     let desc = ChannelDescriptor::try_from(chan).map_err(|_| EDRAWMEM)?;
                     let mem = Memimage::alloc(r, desc).map_err(|_| EDRAWMEM)?;
                     if !repl {
@@ -871,6 +952,11 @@ impl Draw {
                     let id = plong(a, 1);
                     if self.lookup(slot, id).is_some() {
                         return Err(EIMAGEEXISTS);
+                    }
+                    if self.clients[slot].as_ref().ok_or(ENOCLIENT)?.images.len()
+                        >= MAX_IMAGES_PER_CLIENT
+                    {
+                        return Err("too many draw images");
                     }
                     let ni = self.lookup_name(&a[6..6 + j]).ok_or(ENONAME)?;
                     let (rec, vers) = (self.names[ni].rec, self.names[ni].vers);
@@ -914,7 +1000,7 @@ impl Draw {
                         return Err(ENAMED);
                     }
                     if in_flag != 0 {
-                        self.add_name(slot, NameSrc::Client(slot, id), rec, name)?;
+                        self.add_name(NameSrc::Client(slot, id), rec, name)?;
                     } else {
                         let ni = self.lookup_name(name).ok_or(ENONAME)?;
                         if self.names[ni].src != NameSrc::Client(slot, id) {
@@ -957,11 +1043,19 @@ impl Draw {
                     let rec = self.clients[slot].as_ref().ok_or(ENOCLIENT)?.images[i].rec;
                     let r = prect(a, 5);
                     let rec = self.recs[rec].as_ref().expect("the image's record");
-                    if !rect_in_rect(r, rec.mem.r()) {
+                    // A non-well-formed rectangle is refused before
+                    // any containment test or arithmetic: raw
+                    // containment admits inverted ranges, whose
+                    // extents and row ends are meaningless (#495
+                    // documents the caller-side guard).
+                    if r.is_inverted() || !rect_in_rect(r, rec.mem.r()) {
                         return Err(EREADOUTSIDE);
                     }
                     let bpl = bytesperline(r, rec.mem.depth()).ok_or("bad readimage call")?;
                     let total = (bpl as i64 * r.dy()).try_into().unwrap_or(0usize);
+                    if total > MAX_READDATA {
+                        return Err(ETOOBIG);
+                    }
                     let mut data = alloc::vec![0u8; total];
                     let used = rec.mem.unload(r, &mut data).map_err(|_| "bad readimage call")?;
                     data.truncate(used);
@@ -984,7 +1078,11 @@ impl Draw {
                         let rec = self.recs[rec_idx].as_ref().expect("the image's record");
                         (rec.mem.depth(), rec.mem.r())
                     };
-                    if !rect_in_rect(r, mem_r) {
+                    // As 'r': an inverted rectangle is refused
+                    // before containment or row arithmetic — its
+                    // `min.y + rows` end can overflow i32 and its
+                    // inverted ranges pass raw containment.
+                    if r.is_inverted() || !rect_in_rect(r, mem_r) {
                         return Err(EWRITEOUTSIDE);
                     }
                     let bpl = bytesperline(r, depth).ok_or("bad writeimage call")? as usize;
@@ -992,10 +1090,12 @@ impl Draw {
                     if rows == 0 && r.dy() > 0 {
                         return Err("bad writeimage call");
                     }
-                    let sub = Rectangle::new(
-                        r.min,
-                        memdraw::geom::Point::new(r.max.x, r.min.y + rows as i32),
-                    );
+                    // The sub-rectangle's end, widened to i64 and
+                    // clamped to the rectangle's own end: rows is
+                    // at most dy, so this is r.min.y + rows without
+                    // the i32 overflow the raw sum invites.
+                    let end_y = (r.min.y as i64 + rows as i64).min(r.max.y as i64) as i32;
+                    let sub = Rectangle::new(r.min, memdraw::geom::Point::new(r.max.x, end_y));
                     let rec = self.recs[rec_idx].as_mut().expect("the image's record");
                     rec.mem.load(sub, &data[..rows * bpl]).map_err(|_| "bad writeimage call")?;
                     pos += m + rows * bpl;
@@ -1034,7 +1134,20 @@ impl Dev for DrawDev {
     }
 
     fn attach(&self, _spec: &str) -> crate::Result<Arc<Chan>> {
-        Ok(Chan::new(&DRAW, Qid { path: QTOPDIR, kind: QTDIR }))
+        Ok(Chan::new(&DRAW, Qid { path: DrawFile::TopDir.encode(), kind: QTDIR }))
+    }
+
+    /// The data file's writes are draw protocol messages: whole
+    /// ops, indivisible up to the device's bound (see
+    /// [`MAX_DRAW_WRITE`]), so the syscall layer delivers a guest
+    /// write in one device call instead of splitting it at its
+    /// 256-byte chunk mid-op.
+    fn write_unit(&self, c: &Arc<Chan>) -> Option<usize> {
+        if c.qid().kind != QTDIR && file_of(c.qid().path) == DrawFile::Data {
+            Some(MAX_DRAW_WRITE)
+        } else {
+            None
+        }
     }
 
     fn walk(&self, c: &Arc<Chan>, elems: &[&str]) -> crate::Result<Arc<Chan>> {
@@ -1046,11 +1159,13 @@ impl Dev for DrawDev {
             // parent is itself.
             if *elem == ".." {
                 let parent = match file_of(path) {
-                    QTOPDIR => Qid { path: QTOPDIR, kind: QTDIR },
-                    Q2ND | QWINNAME => Qid { path: QTOPDIR, kind: QTDIR },
-                    QNEW => Qid { path: Q2ND, kind: QTDIR },
-                    Q3RD => Qid { path: Q2ND, kind: QTDIR },
-                    _ => Qid { path: client_path((slot_of(path) - 1) as usize, Q3RD), kind: QTDIR },
+                    DrawFile::TopDir => Qid { path: DrawFile::TopDir.encode(), kind: QTDIR },
+                    DrawFile::Second | DrawFile::WinName => {
+                        Qid { path: DrawFile::TopDir.encode(), kind: QTDIR }
+                    }
+                    DrawFile::New => Qid { path: DrawFile::Second.encode(), kind: QTDIR },
+                    DrawFile::Third => Qid { path: DrawFile::Second.encode(), kind: QTDIR },
+                    _ => Qid { path: client_path(id_of(path), DrawFile::Third), kind: QTDIR },
                 };
                 c = Chan::new(&DRAW, parent);
                 continue;
@@ -1059,23 +1174,23 @@ impl Dev for DrawDev {
                 return Err(ENOTDIR);
             }
             let next = match file_of(path) {
-                QTOPDIR => match *elem {
-                    "draw" => Qid { path: Q2ND, kind: QTDIR },
-                    "winname" => Qid { path: QWINNAME, kind: QTFILE },
+                DrawFile::TopDir => match *elem {
+                    "draw" => Qid { path: DrawFile::Second.encode(), kind: QTDIR },
+                    "winname" => Qid { path: DrawFile::WinName.encode(), kind: QTFILE },
                     _ => return Err(ENONEXIST),
                 },
-                Q2ND => match *elem {
-                    "new" => Qid { path: QNEW, kind: QTFILE },
+                DrawFile::Second => match *elem {
+                    "new" => Qid { path: DrawFile::New.encode(), kind: QTFILE },
                     name => {
                         let clientid: i32 = name.parse().map_err(|_| ENONEXIST)?;
                         let node = LockNode::new();
-                        let slot = STATE.ilock(&node).slot_of_id(clientid).ok_or(ENONEXIST)?;
-                        Qid { path: client_path(slot, Q3RD), kind: QTDIR }
+                        STATE.ilock(&node).slot_of_id(clientid).ok_or(ENONEXIST)?;
+                        Qid { path: client_path(clientid, DrawFile::Third), kind: QTDIR }
                     }
                 },
-                Q3RD => {
+                DrawFile::Third => {
                     let cf = CLIENT_FILES.iter().find(|cf| cf.name == *elem).ok_or(ENONEXIST)?;
-                    Qid { path: client_path((slot_of(path) - 1) as usize, cf.file), kind: QTFILE }
+                    Qid { path: client_path(id_of(path), cf.file), kind: QTFILE }
                 }
                 _ => return Err(ENOTDIR),
             };
@@ -1098,10 +1213,10 @@ impl Dev for DrawDev {
             return Ok(Chan::opened(&DRAW, *c.qid(), openmode(omode)?, 0));
         }
         let mode = match f {
-            QWINNAME => 0o444,
-            QNEW => 0o666,
-            QCOLORMAP | QCTL | QDATA => 0o660,
-            QREFRESH => 0o440,
+            DrawFile::WinName => 0o444,
+            DrawFile::New => 0o666,
+            DrawFile::Colormap | DrawFile::Ctl | DrawFile::Data => 0o660,
+            DrawFile::Refresh => 0o440,
             _ => return Err(ENONEXIST),
         };
         if !dev::perm_ok(mode, omode) {
@@ -1109,8 +1224,8 @@ impl Dev for DrawDev {
         }
         let mode_bits = openmode(omode)?;
         match f {
-            QWINNAME => Ok(Chan::opened(&DRAW, *c.qid(), mode_bits, 0)),
-            QNEW => {
+            DrawFile::WinName => Ok(Chan::opened(&DRAW, *c.qid(), mode_bits, 0)),
+            DrawFile::New => {
                 // Opening new makes the client, and the channel
                 // becomes its ctl channel, as drawopen rewrites the
                 // qid: busy with the ctl, holding the first of the
@@ -1118,30 +1233,33 @@ impl Dev for DrawDev {
                 // holding image 0 if a screen is registered.
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
-                let slot = s.new_client();
+                let slot = s.new_client()?;
+                let clientid = s.client(slot).expect("the client just made").clientid;
                 s.install_screen(slot);
                 let cl = s.client(slot).expect("the client just made");
                 cl.busy = true;
                 cl.refs = 1;
                 Ok(Chan::opened(
                     &DRAW,
-                    Qid { path: client_path(slot, QCTL), kind: QTFILE },
+                    Qid { path: client_path(clientid, DrawFile::Ctl), kind: QTFILE },
                     mode_bits,
                     0,
                 ))
             }
-            QCTL | QCOLORMAP | QDATA | QREFRESH => {
-                let slot = slot_of(path);
-                if slot == 0 {
+            DrawFile::Colormap | DrawFile::Ctl | DrawFile::Data | DrawFile::Refresh => {
+                // The qid packs the never-reused client id, resolved
+                // here: a channel walked to a client that has died
+                // finds no living client with its id and fails, even
+                // if a replacement client now sits in the dead
+                // client's slot.
+                let clientid = id_of(path);
+                if clientid == 0 {
                     return Err(ENOCLIENT);
                 }
-                let slot = (slot - 1) as usize;
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
-                if s.clients.get(slot).and_then(|c| c.as_ref()).is_none() {
-                    return Err(ENOCLIENT);
-                }
-                if f == QCTL {
+                let slot = s.slot_of_id(clientid).ok_or(ENOCLIENT)?;
+                if f == DrawFile::Ctl {
                     if s.client(slot).expect("checked above").busy {
                         return Err(EINUSE);
                     }
@@ -1166,7 +1284,7 @@ impl Dev for DrawDev {
             return read_dir(&s, c, buf, offset);
         }
         match file_of(path) {
-            QWINNAME => {
+            DrawFile::WinName => {
                 let node = LockNode::new();
                 let s = STATE.ilock(&node);
                 let name: &[u8] = match &s.screen {
@@ -1175,51 +1293,61 @@ impl Dev for DrawDev {
                 };
                 Ok(dev::readstr(offset, buf, name))
             }
-            QCTL => {
+            DrawFile::Ctl => {
                 if buf.len() < CTL_LEN {
                     return Err(ESHORTREAD);
                 }
-                let slot = slot_of(path);
-                if slot == 0 {
+                let clientid = id_of(path);
+                if clientid == 0 {
                     return Err(ENOCLIENT);
                 }
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
-                let record = s.ctl_record((slot - 1) as usize)?;
+                let slot = s.slot_of_id(clientid).ok_or(ENOCLIENT)?;
+                let record = s.ctl_record(slot)?;
                 buf[..CTL_LEN].copy_from_slice(&record);
                 Ok(CTL_LEN as u64)
             }
-            QCOLORMAP => {
+            DrawFile::Colormap => {
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
                 let text = s.colormap_text();
                 Ok(dev::readstr(offset, buf, &text))
             }
-            QDATA => {
-                let slot = slot_of(path);
-                if slot == 0 {
+            DrawFile::Data => {
+                let clientid = id_of(path);
+                if clientid == 0 {
                     return Err(ENOCLIENT);
                 }
-                let slot = (slot - 1) as usize;
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
+                let slot = s.slot_of_id(clientid).ok_or(ENOCLIENT)?;
                 let cl = s.client(slot).ok_or(ENOCLIENT)?;
-                let data = cl.readdata.take().ok_or("no draw data")?;
-                if buf.len() < data.len() {
-                    // Upstream fails the read and keeps the data:
-                    // put it back.
-                    let cl = s.client(slot).expect("the client just read");
-                    cl.readdata = Some(data);
+                // The staged readimage drains by offset, in
+                // whatever chunks the reader asks for (the syscall
+                // layer's reads are IOUNIT at most, and a staged
+                // record may be larger): each read returns the
+                // slice at its offset, and the record is cleared
+                // only once a read reaches its end. This replaces
+                // stage 1's take-all-or-Eshortread behaviour, under
+                // which a record over IOUNIT could never drain.
+                let data = cl.readdata.as_ref().ok_or("no draw data")?;
+                let start = usize::try_from(offset).map_err(|_| ESHORTREAD)?;
+                if start > data.len() {
                     return Err(ESHORTREAD);
                 }
-                buf[..data.len()].copy_from_slice(&data);
-                Ok(data.len() as u64)
+                let n = buf.len().min(data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                if start + n == data.len() {
+                    s.client(slot).expect("the client just read").readdata = None;
+                }
+                Ok(n as u64)
             }
             // Refresh records arrive with the memlayer slice, whose
             // layer callbacks produce them; the file stands in the
             // namespace, and a read refuses rather than blocking on
             // a producer that does not exist yet.
-            QREFRESH => Err(ENOTSUP),
+            DrawFile::Refresh => Err(ENOTSUP),
             _ => Err(ENOTSUP),
         }
     }
@@ -1230,33 +1358,38 @@ impl Dev for DrawDev {
             return Err(EISDIR);
         }
         match file_of(path) {
-            QCTL => {
+            DrawFile::Ctl => {
                 if buf.len() != 4 {
                     return Err("unknown draw control request");
                 }
-                let slot = slot_of(path);
-                if slot == 0 {
+                let clientid = id_of(path);
+                if clientid == 0 {
                     return Err(ENOCLIENT);
                 }
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
-                let cl = s.client((slot - 1) as usize).ok_or(ENOCLIENT)?;
+                let slot = s.slot_of_id(clientid).ok_or(ENOCLIENT)?;
+                let cl = s.client(slot).ok_or(ENOCLIENT)?;
                 cl.infoid = plong(buf, 0);
                 Ok(4)
             }
-            QCOLORMAP => {
+            DrawFile::Colormap => {
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
                 s.colormap_write(buf)
             }
-            QDATA => {
-                let slot = slot_of(path);
-                if slot == 0 {
+            DrawFile::Data => {
+                if buf.len() > MAX_DRAW_WRITE {
+                    return Err(ETOOBIG);
+                }
+                let clientid = id_of(path);
+                if clientid == 0 {
                     return Err(ENOCLIENT);
                 }
                 let node = LockNode::new();
                 let mut s = STATE.ilock(&node);
-                s.drawmesg((slot - 1) as usize, buf)?;
+                let slot = s.slot_of_id(clientid).ok_or(ENOCLIENT)?;
+                s.drawmesg(slot, buf)?;
                 Ok(buf.len() as u64)
             }
             _ => Err(EBADUSEFD),
@@ -1268,22 +1401,25 @@ impl Dev for DrawDev {
             return;
         }
         let f = file_of(c.qid().path);
-        // Qtopdir, Qnew, Qwinname, Q3rd and Q2nd have no client, as
-        // drawclose's early return has it: only a client's four
+        // The top, new, winname and the directories have no client,
+        // as drawclose's early return has it: only a client's four
         // files carry the reference.
-        if f < QCOLORMAP {
+        if !f.is_client_file() {
             return;
         }
-        let slot = slot_of(c.qid().path);
-        if slot == 0 {
+        let clientid = id_of(c.qid().path);
+        if clientid == 0 {
             return;
         }
-        let slot = (slot - 1) as usize;
         let node = LockNode::new();
         let mut s = STATE.ilock(&node);
+        // A stale channel's id resolves to no living client: its
+        // close touches nothing, least of all a replacement client
+        // in the dead client's slot.
+        let Some(slot) = s.slot_of_id(clientid) else { return };
         let dead = match s.client(slot) {
             Some(cl) => {
-                if f == QCTL {
+                if f == DrawFile::Ctl {
                     cl.busy = false;
                 }
                 cl.refs = cl.refs.saturating_sub(1);
@@ -1349,7 +1485,7 @@ mod tests {
     /// A state with one client in slot 0.
     fn state_with_client() -> (Draw, usize) {
         let mut s = Draw::new();
-        let slot = s.new_client();
+        let slot = s.new_client().expect("under the client cap");
         (s, slot)
     }
 
@@ -1467,7 +1603,7 @@ mod tests {
     #[test]
     fn naming_deriving_and_staleness_follow_upstream() {
         let (mut s, a) = state_with_client();
-        let b = s.new_client();
+        let b = s.new_client().expect("under the client cap");
         let r = rect(0, 0, 2, 2);
         s.drawmesg(a, &alloc_msg(5, GREY8, false, r, r)).expect("alloc");
         // Name it from A: 'N' id 5, in, "img".
@@ -1514,12 +1650,18 @@ mod tests {
         un2.push(3);
         un2.extend_from_slice(b"img");
         assert_eq!(s.drawmesg(a, &un2), Err(EWRONGNAME));
-        // A frees the image: the name dies with it, and B's
-        // derivation goes stale.
+        // A frees its own handle: the name survives, because B's
+        // derivation by 'n' still references the shared record —
+        // the name is the record's, and dies only with its last
+        // reference (see the name-preservation test below).
         s.drawmesg(a, &[b'f', 5, 0, 0, 0]).expect("free");
-        assert_eq!(s.lookup_name(b"img"), None, "the name died with its image");
+        assert!(s.lookup_name(b"img").is_some(), "the name outlives A's handle");
         s.client(b).unwrap().infoid = 7;
-        assert_eq!(s.ctl_record(b), Err(EOLDNAME), "the derivation is stale");
+        assert!(s.ctl_record(b).is_ok(), "B's derivation is still good");
+        // B frees its derivation: the last reference drops, the
+        // record goes, and the name dies with it.
+        s.drawmesg(b, &[b'f', 7, 0, 0, 0]).expect("free derivation");
+        assert_eq!(s.lookup_name(b"img"), None, "the name died with the last reference");
         // And the name is free to mint again.
         s.drawmesg(a, &alloc_msg(9, GREY8, false, r, r)).expect("alloc 9");
         let mut n3 = vec![b'N'];
@@ -1540,7 +1682,7 @@ mod tests {
         s.set_screen(img);
         assert_eq!(s.names.len(), 1);
         assert_eq!(s.names[0].name, b"noborder.screen.1");
-        let b = s.new_client();
+        let b = s.new_client().expect("under the client cap");
         s.install_screen(b);
         let record = s.ctl_record(b).expect("screen ctl");
         let text = core::str::from_utf8(&record).unwrap();
@@ -1615,6 +1757,139 @@ mod tests {
     }
 
     #[test]
+    fn draw_file_encodings_round_trip_and_reject_invalid() {
+        let all = [
+            DrawFile::TopDir,
+            DrawFile::New,
+            DrawFile::WinName,
+            DrawFile::Third,
+            DrawFile::Second,
+            DrawFile::Colormap,
+            DrawFile::Ctl,
+            DrawFile::Data,
+            DrawFile::Refresh,
+        ];
+        for (v, want) in all.iter().enumerate() {
+            assert_eq!(want.encode(), v as u64, "the upstream enum order");
+            assert_eq!(DrawFile::try_from(v as u64), Ok(*want), "decode {v}");
+            assert_eq!(file_of(client_path(3, *want)), *want, "qid round trip {v}");
+        }
+        for v in 9..=15u64 {
+            assert_eq!(DrawFile::try_from(v), Err(ENONEXIST), "reserved encoding {v}");
+        }
+        // The qid packs the client id, not the slot: two clients in
+        // the same slot across time have different paths.
+        assert_eq!(id_of(client_path(7, DrawFile::Data)), 7);
+        assert_ne!(client_path(1, DrawFile::Data), client_path(2, DrawFile::Data));
+    }
+
+    #[test]
+    fn writeimage_and_readimage_reject_inverted_and_extreme_rects() {
+        let (mut s, slot) = state_with_client();
+        let r = rect(0, 0, 4, 4);
+        s.drawmesg(slot, &alloc_msg(2, RGBA32, false, r, r)).expect("alloc");
+        let y = |rr: Rectangle| {
+            let mut m = vec![b'y'];
+            long(&mut m, 2);
+            rectb(&mut m, rr);
+            m.extend_from_slice(&[0u8; 4]);
+            m
+        };
+        // The witness rectangle: (0, i32::MAX)-(1, 0) — inverted on
+        // both axes, and r.min.y + rows overflows i32 if computed.
+        assert_eq!(s.drawmesg(slot, &y(rect(0, i32::MAX, 1, 0))), Err(EWRITEOUTSIDE));
+        // Inverted on x alone.
+        assert_eq!(s.drawmesg(slot, &y(rect(2, 0, 1, 2))), Err(EWRITEOUTSIDE));
+        // Well-formed but at the i32 extremes and outside the image.
+        assert_eq!(
+            s.drawmesg(slot, &y(rect(i32::MIN, i32::MIN, i32::MAX, i32::MAX))),
+            Err(EWRITEOUTSIDE)
+        );
+        // 'r' rejects the same shapes before staging anything.
+        let rd = |rr: Rectangle| {
+            let mut m = vec![b'r'];
+            long(&mut m, 2);
+            rectb(&mut m, rr);
+            m
+        };
+        assert_eq!(s.drawmesg(slot, &rd(rect(0, i32::MAX, 1, 0))), Err(EREADOUTSIDE));
+        assert_eq!(s.drawmesg(slot, &rd(rect(0, 3, 4, 1))), Err(EREADOUTSIDE));
+        assert!(s.client(slot).unwrap().readdata.is_none(), "nothing staged");
+        // And a valid write still lands afterwards.
+        let mut ok = vec![b'y'];
+        long(&mut ok, 2);
+        rectb(&mut ok, r);
+        ok.extend_from_slice(&[7u8; 64]);
+        s.drawmesg(slot, &ok).expect("a valid writeimage after the refusals");
+    }
+
+    #[test]
+    fn name_survives_until_the_last_derivation_drops() {
+        let (mut s, a) = state_with_client();
+        let b = s.new_client().expect("under the client cap");
+        let r = rect(0, 0, 2, 2);
+        s.drawmesg(a, &alloc_msg(5, GREY8, false, r, r)).expect("alloc");
+        let mut n = vec![b'N'];
+        long(&mut n, 5);
+        n.push(1);
+        n.push(3);
+        n.extend_from_slice(b"img");
+        s.drawmesg(a, &n).expect("name");
+        let mut at = vec![b'n'];
+        long(&mut at, 7);
+        at.push(3);
+        at.extend_from_slice(b"img");
+        s.drawmesg(b, &at).expect("attach by name");
+        // A frees its own handle: B's derivation still works — a
+        // readimage through the checked lookup is not Eoldname.
+        s.drawmesg(a, &[b'f', 5, 0, 0, 0]).expect("A frees its handle");
+        let mut rd = vec![b'r'];
+        long(&mut rd, 7);
+        rectb(&mut rd, r);
+        s.drawmesg(b, &rd).expect("B's derivation still reads: no Eoldname");
+        // B frees its derivation: the last reference drops and the
+        // name is removed.
+        s.drawmesg(b, &[b'f', 7, 0, 0, 0]).expect("B frees its derivation");
+        assert_eq!(s.lookup_name(b"img"), None, "the name went with the last reference");
+    }
+
+    #[test]
+    fn aggregate_caps_refuse_at_the_boundary() {
+        // Clients.
+        let mut s = Draw::new();
+        for _ in 0..MAX_CLIENTS {
+            s.new_client().expect("under the client cap");
+        }
+        assert_eq!(s.new_client(), Err("too many draw clients"));
+        // Names.
+        let (mut s, slot) = state_with_client();
+        let rec = s.install_rec(ImageRec {
+            mem: Memimage::alloc(rect(0, 0, 1, 1), ChannelDescriptor::GREY8).expect("image"),
+            repl: false,
+            clipr: rect(0, 0, 1, 1),
+            refs: 1,
+        });
+        for i in 0..MAX_NAMES {
+            let name = format!("n{i}");
+            s.add_name(NameSrc::Client(slot, 1), rec, name.as_bytes()).expect("under the cap");
+        }
+        assert_eq!(
+            s.add_name(NameSrc::Client(slot, 1), rec, b"one too many"),
+            Err("too many draw image names")
+        );
+        // Images per client.
+        let (mut s, slot) = state_with_client();
+        let r = rect(0, 0, 1, 1);
+        for id in 1..=(MAX_IMAGES_PER_CLIENT as i32) {
+            s.drawmesg(slot, &alloc_msg(id, GREY8, false, r, r)).expect("under the image cap");
+        }
+        assert_eq!(
+            s.drawmesg(slot, &alloc_msg(MAX_IMAGES_PER_CLIENT as i32 + 1, GREY8, false, r, r)),
+            Err("too many draw images")
+        );
+    }
+
+    #[test]
     fn device_namespace_and_lifecycle() {
         let root = crate::dev::root();
         let pgrp = Pgrp::new();
@@ -1639,7 +1914,7 @@ mod tests {
 
         // Opening new makes client 1 and lands on its ctl.
         let ctl = open("#i/draw/new", ORDWR).expect("new client");
-        assert_eq!(ctl.qid().path, client_path(0, QCTL));
+        assert_eq!(ctl.qid().path, client_path(1, DrawFile::Ctl));
         // A second ctl open is Einuse while the first is held.
         assert_eq!(
             open("#i/draw/1/ctl", ORDWR).err(),
@@ -1662,6 +1937,35 @@ mod tests {
         assert_eq!(refresh.dev().read(&refresh, &mut record, 0), Err(ENOTSUP));
         DRAW.close(&refresh);
         drop(refresh);
+        // The data file declares its indivisible write unit; the
+        // ctl file does not.
+        assert_eq!(DRAW.write_unit(&data), Some(MAX_DRAW_WRITE));
+        assert_eq!(DRAW.write_unit(&ctl), None);
+        // A staged readimage larger than IOUNIT (8192) drains in
+        // offset chunks instead of demanding one whole buffer:
+        // 64x48 RGBA32 stages 12288 bytes.
+        let big = rect(0, 0, 64, 48);
+        let msg = alloc_msg(9, RGBA32, false, big, big);
+        assert_eq!(data.dev().write(&data, &msg, 0), Ok(51));
+        let mut rd = vec![b'r'];
+        long(&mut rd, 9);
+        rectb(&mut rd, big);
+        assert_eq!(data.dev().write(&data, &rd, 0), Ok(rd.len() as u64));
+        let mut chunk = alloc::vec![0u8; 8192];
+        assert_eq!(data.dev().read(&data, &mut chunk, 0), Ok(8192), "the first chunk");
+        let mut rest = alloc::vec![0u8; 8192];
+        assert_eq!(data.dev().read(&data, &mut rest, 8192), Ok(4096), "the draining chunk");
+        assert_eq!(
+            data.dev().read(&data, &mut rest, 0),
+            Err("no draw data"),
+            "a fully drained record is cleared"
+        );
+        // Walk (without opening) to client 1's data file: this
+        // channel must not rebind to the replacement client created
+        // after client 1 is torn down below.
+        let root_chan = DRAW.attach("").expect("attach");
+        let stale = DRAW.walk(&root_chan, &["draw", "1", "data"]).expect("walk to data");
+        assert_eq!(stale.qid().path, client_path(1, DrawFile::Data));
         // Closing data and ctl tears the client down: its directory
         // is gone from the listing and from walks.
         DRAW.close(&data);
@@ -1673,5 +1977,17 @@ mod tests {
             Some(Error::Name("#i/draw/1".into(), ENONEXIST)),
             "the client is gone: its directory no longer walks"
         );
+        // A replacement client takes the freed slot but a new id,
+        // and opening the stale walked channel fails against it
+        // instead of rebinding.
+        let ctl2 = open("#i/draw/new", ORDWR).expect("replacement client");
+        assert_eq!(ctl2.qid().path, client_path(2, DrawFile::Ctl), "a fresh, never-reused id");
+        assert_eq!(
+            DRAW.open(&stale, ORDWR).err(),
+            Some(ENOCLIENT),
+            "the stale channel does not rebind"
+        );
+        drop(stale);
+        drop(ctl2);
     }
 }
