@@ -83,6 +83,8 @@ def expected_files():
     paths["Libraries/LibWeb/CSS/Default.css"] = ()
     paths["Tests/LibWeb/Ref/input/color-rgb.html"] = ()
     paths["Tests/LibWeb/Ref/expected/color-rgb-ref.html"] = ()
+    paths["Tests/LibWeb/Ref/input/color-hwb.html"] = ()
+    paths["Tests/LibWeb/Ref/expected/color-hwb-ref.html"] = ()
     paths["LICENSE"] = ()
     paths["Libraries/LibGfx/Color.cpp"] = ()
     paths["Libraries/LibWebCommon/Rust/src/mime_sniff/mod.rs"] = ()

@@ -2695,6 +2695,8 @@ pub(crate) enum FetchedFrame {
     Ua,
     ColorInput,
     ColorRef,
+    HwbInput,
+    HwbRef,
 }
 
 pub(crate) fn render_fetched_compositor(
@@ -2710,6 +2712,8 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::Ua => (207, 85, 0, "css-fetched-ua-compositor"),
         FetchedFrame::ColorInput => (240, 110, 1, "css-fetched-color-input-compositor"),
         FetchedFrame::ColorRef => (240, 110, 1, "css-fetched-color-ref-compositor"),
+        FetchedFrame::HwbInput => (240, 190, 1, "css-fetched-hwb-input-compositor"),
+        FetchedFrame::HwbRef => (240, 190, 1, "css-fetched-hwb-ref-compositor"),
         FetchedFrame::Fixed => (127, 61, 2, "css-fetched-fixed-compositor"),
     };
     let multi = matches!(frame, FetchedFrame::Multi | FetchedFrame::Fixed);
@@ -2846,7 +2850,13 @@ pub(crate) fn render_fetched_compositor(
         write!(&mut hex, "{byte:02x}").unwrap();
     }
     println!("r9 guest-png {name} {hex}");
-    if matches!(frame, FetchedFrame::ColorInput | FetchedFrame::ColorRef) {
+    if matches!(
+        frame,
+        FetchedFrame::ColorInput
+            | FetchedFrame::ColorRef
+            | FetchedFrame::HwbInput
+            | FetchedFrame::HwbRef
+    ) {
         println!(
             "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok"
         );
