@@ -106,6 +106,35 @@ a reviewed change like any other. Glue, shims and generated
 headers stay in r9; provenance/gaps in
 `tools/ladybird/provenance/`.
 
+## Typed Rust interfaces (mandatory review guideline)
+
+Use Rust's type system to make invalid states unrepresentable. When a
+value denotes one of a finite set of semantic alternatives (for example,
+a draw channel kind, protocol operation, device mode or state), use a
+Rust `enum` and exhaustive matching in the domain model and its APIs.
+Do not port C's integer constants, numeric discriminants, magic numbers
+or unchecked casts as the internal representation of those choices.
+This is a review requirement for new or changed code, including ports:
+request changes when a finite meaning is left as an unchecked integer.
+Use typed flags for independent bit combinations and validated newtypes
+where a distinct constrained numeric value, rather than an enum, is the
+right abstraction. Ordinary counts, dimensions and arithmetic remain
+numeric; do not invent an enum merely because a field is an integer.
+
+**Preserve the wire and ABI, not the C representation.** Keep the exact
+upstream discriminants, packed bit layout, byte order and width at the
+9P, draw, file-format, FFI or hardware boundary. Decode untrusted raw
+values with checked conversions (for example, `TryFrom`), rejecting
+unknown, out-of-range or reserved encodings unless the specified
+compatibility contract explicitly supports them. Encode typed values
+back to the required numeric representation; never silently truncate,
+mask away invalid input or transmute an unvalidated discriminant. Keep
+raw integers at the boundary, not throughout the implementation.
+Exercise every supported encoding, invalid/reserved values and
+round-trip compatibility in regression tests running in PR CI. If raw
+representation is genuinely necessary beyond the boundary, document
+why and explicitly constrain and validate it in review.
+
 ## CI and tests
 
 - Add or update regression tests in the same PR as a behaviour change.
