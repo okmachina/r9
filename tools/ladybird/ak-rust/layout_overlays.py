@@ -45,6 +45,30 @@ DIGESTS = {
     "painting/host/paint.rs": "31e58519059f5161098b062ad343c90a56e5336f0b6b1320a0458c2dc229e6de",
 }
 
+def between_inline_normal_flow(source):
+    """Drop only unreachable branches for definite LTR ordinary block flow."""
+    def replace_exact(old, new):
+        nonlocal source
+        if source.count(old) != 1:
+            raise ValueError("unexpected pinned block inline sizing range")
+        source = source.replace(old, new)
+
+    # The fixture calls only for block-outside/flow-inside elements with
+    # an explicit containing inline size, never tables, floats or legends.
+    start = source.index("            // NB: The table box of an inline-level table")
+    end = source.index("                // 10.3.3 Block-level", start)
+    source = source[:start] + source[end:]
+    replace_exact("                    debug_assert!(matches!(available_space.inline_size, AvailableSize::Definite(_)));\n", "")
+    start = source.index("                    // NB: A width that cannot shrink past zero")
+    end = source.index("                } else if !*margin_left_is_auto && !*margin_right_is_auto {", start)
+    source = source[:start] + source[end:]
+    start = source.index("                    if containing_block_direction == direction::RTL")
+    end = source.index("                } else if !*margin_left_is_auto && *margin_right_is_auto {", start)
+    source = source[:start] + "                    *margin_right += underflow;\n" + source[end:]
+    replace_exact("            }\n            inline_size\n        };", "            inline_size\n        };")
+    return source
+
+
 def select(source):
     originals = {}
     for name, digest in DIGESTS.items():
@@ -179,6 +203,44 @@ pub(crate) fn native_cells_before_sizing(
     # so adapt only the argument, not overflow/offset behavior.
     block_offset = between("layout/block_formatting_context.rs", "pub(crate) fn content_alignment_offset(", "impl<'pass> formatting_context::FormattingContextAlgorithm")
     block_offset = block_offset.replace("block_container_content_alignment(style)", "block_container_content_alignment(style.alignment())")
+    # Real CSS 2.2 10.3.3 closure, specialized to a definite containing
+    # width, LTR, normal block flow, no floats/tables/legends or orthogonal
+    # sizing. Retain the upstream total, overconstraint and auto-margin
+    # resolution logic; adapt only the facts unavailable in the fixture.
+    zero = between("layout/block_formatting_context.rs",
+                   "        // An auto margin that is not honoured",
+                   "        let remaining_inline_size =")
+    inline = between("layout/block_formatting_context.rs",
+                     "        let compute = |input: Option<CssPixels>,",
+                     "        let input_inline_size = if sized_as_replaced")
+    inline = between_inline_normal_flow(inline)
+    block_inline = """
+pub(crate) fn resolve_native_auto_inline_margins(
+    cells: &mut RootInputCells,
+    style: ComputedValuesView<'_>,
+    available_inline_size: CssPixels,
+) {
+    let remaining_inline_size = available_inline_size;
+    let computed_margin_left = style.margin_left();
+    let computed_margin_right = style.margin_right();
+    let border_left_width = cells.border_left;
+    let border_right_width = cells.border_right;
+    let padding_left = cells.padding_left;
+    let padding_right = cells.padding_right;
+""" + zero + inline + """
+    let input = cells.has_definite_inline_size.then_some(cells.content_inline_size);
+    let mut margin_left = cells.margin_left;
+    let mut margin_right = cells.margin_right;
+    let mut margin_left_is_auto = computed_margin_left.is_auto();
+    let mut margin_right_is_auto = computed_margin_right.is_auto();
+    let size = compute(input, &mut margin_left, &mut margin_right,
+                       &mut margin_left_is_auto, &mut margin_right_is_auto);
+    assert!(!margin_left_is_auto && !margin_right_is_auto);
+    cells.margin_left = margin_left;
+    cells.margin_right = margin_right;
+    cells.set_content_inline_size(size.expect("definite normal-flow width"));
+}
+"""
     margins = between("layout/block_formatting_context.rs", "/// Margins that collapse together", "/// The margins that collapse into the block-start margin")
     for method in ("with_margin", "with_margin_of_box", "collapsed_with", "collapsed_margin", "collapsed_margin_without_quirky_margins"):
         old = f"    fn {method}("
@@ -244,7 +306,7 @@ pub(crate) fn native_cells_before_sizing(
             raise ValueError(f"unexpected pinned abspos method {method}")
         abspos = abspos.replace(old, f"    pub(crate) fn {method}(")
     return {Path(name): text.encode() for name, text in {
-        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
+        "layout/mod.rs": "pub(crate) use libweb_css_parser::css::css_pixels::*;\npub(crate) use libweb_css_parser::css::css_enums::{direction, writing_mode};\npub(crate) mod geometry;\npub(crate) mod replaced_sizing;\npub(crate) mod used_values;\npub(crate) mod fragment_tree;\npub(crate) mod style_values;\npub(crate) mod node_data;\npub(crate) mod node_facts;\npub(crate) mod tree_builder;\npub(crate) mod tree_plan;\npub(crate) mod inherited_values;\npub(crate) mod counters;\npub(crate) mod box_alignment;\npub(crate) mod block_offset;\npub(crate) mod collapsed_margins;\npub(crate) mod block_inline;\npub(crate) mod axis_equation;\npub(crate) mod line_glyphs;\npub(crate) mod glyph_payload;\npub(crate) mod line_records;\npub(crate) mod glyph_emission;\npub(crate) mod ascii_breaks;\n",
         "layout/inherited_values.rs": inherited,
         "layout/line_glyphs.rs": header + "use super::*;\n" + line_glyphs,
         "layout/line_records.rs": header + "use super::*;\nuse libcompositing_rust::node_slot_id::NodeSlotId;\n" + line_records,
@@ -254,6 +316,7 @@ pub(crate) fn native_cells_before_sizing(
         "layout/box_alignment.rs": alignment,
         "layout/block_offset.rs": header + "use super::{CssPixels, box_alignment};\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_offset,
         "layout/collapsed_margins.rs": header + "use super::*;\n" + margins,
+        "layout/block_inline.rs": header + "use super::*;\nuse super::used_values::RootInputCells;\nuse crate::css::computed_value_views::ComputedValuesView;\n" + block_inline,
         "layout/axis_equation.rs": header + "use super::*;\nuse crate::css::computed_value_types::ComputedLengthPercentageOrAuto;\n" + abspos,
         "layout/counters.rs": header + between("layout/counters.rs", "pub(crate) const LIST_ITEM_COUNTER_NAME:", "pub(super) fn list_item_counter_name"),
         "layout/style_values.rs": """// Anchor-positioning is not available in this restricted native profile.
@@ -323,7 +386,7 @@ def self_test(source):
         else:
             raise RuntimeError("modified generated column accepted")
         stage(root, out)
-        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
+        for relative in ("layout/ascii_breaks.rs", "layout/line_records.rs", "layout/glyph_emission.rs", "layout/fragment_tree.rs", "layout/used_values.rs", "layout/block_offset.rs", "layout/block_inline.rs", "layout/fork_vec.rs", "layout/shape_writes.rs", "layout/node_data.rs", "layout/node_facts.rs", "layout/tree_builder.rs", "layout/tree_plan.rs", "layout/inherited_values.rs"):
             generated = out / relative
             generated.write_bytes(generated.read_bytes() + b"\n")
             try:

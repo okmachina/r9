@@ -112,6 +112,19 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
             ),
         ),
+        "/render-auto-margins" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native auto margins fixture</title><style>",
+                "#scene {display:block; box-sizing:border-box; width:200px; height:132px; background-color:#e0e8f0; padding:4px; border:2px solid #263238}",
+                "#a {display:block; width:94px; height:20px; margin-left:auto; margin-right:auto; background-color:#008040}",
+                "#b {display:block; width:80px; height:22px; margin-left:auto; margin-right:10px; background-color:#1d4ed8}",
+                "#c {display:block; width:80px; height:24px; margin-left:10px; margin-right:auto; background-color:rgb(255 30 40)}",
+                "#d {display:block; width:auto; height:22px; margin-left:auto; margin-right:auto; background-color:#fcba03}",
+                "#e {display:block; width:100px; height:20px; margin-left:auto; margin-right:100px; background-color:#902020}",
+                r#"</style><section id="scene"><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div><div id="e"></div></section>"#,
+            ),
+        ),
         "/render-minmax" => ok(
             "",
             concat!(
@@ -837,6 +850,14 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let auto_margins = get("/render-auto-margins", None);
+        assert!(
+            auto_margins.contains("width:94px; height:20px; margin-left:auto; margin-right:auto")
+        );
+        assert!(auto_margins.contains("margin-left:auto; margin-right:100px"));
+        assert!(
+            auto_margins.contains("width:auto; height:22px; margin-left:auto; margin-right:auto")
+        );
         let minmax = get("/render-minmax", None);
         assert!(minmax.contains("width:207px; max-width:200px; height:120px; min-height:132px"));
         assert!(

@@ -4593,7 +4593,18 @@ fn layout_document_box(
     // a parent with block-start and block-end border/padding barriers.
     // No parent/child or through-empty-box collapsing in this profile.
     assert!(cells.margin_left() >= px(0.0) && cells.margin_right() >= px(0.0));
-    assert!(!view.margin_left().is_auto() && !view.margin_right().is_auto());
+    if view.margin_left().is_auto() || view.margin_right().is_auto() {
+        let display = style
+            .group(StyleGroupIndex::new(group_index::BOX))
+            .values::<BoxValues>()
+            .display;
+        assert!(display.is_block_outside() && display.is_flow_inside());
+        crate::layout::block_inline::resolve_native_auto_inline_margins(
+            &mut cells,
+            view,
+            inline_basis,
+        );
+    }
     let before = if let Some((state, edges)) = parent_flow.as_mut() {
         assert!(!state.has_open_top_margin_group());
         state.add_margin_of_box(cells.margin_top(), false);
@@ -4614,8 +4625,7 @@ fn layout_document_box(
     // Original block_formatting_context.rs CSS 2.2 10.3.3
     // underflow rule, specialized to LTR, definite margins and
     // no floats or min/max overrides.
-    if view.width().is_auto() {
-        assert!(!cells.has_definite_inline_size);
+    if view.width().is_auto() && !cells.has_definite_inline_size {
         let underflow = inline_basis
             - cells.margin_left()
             - cells.margin_right()
@@ -4846,7 +4856,11 @@ pub(crate) fn verify_fetched_boxes(
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     assert_eq!(
         document.len(),
-        if scene == BoxesScene::Margins { 5 } else { 4 }
+        match scene {
+            BoxesScene::Margins => 5,
+            BoxesScene::AutoMargins => 6,
+            _ => 4,
+        }
     );
     assert_eq!(document[0].parent, None);
     assert!(document[1..].iter().all(|e| e.parent == Some(0)));
@@ -4885,7 +4899,7 @@ pub(crate) fn verify_fetched_boxes(
             BoxesScene::Plain => 73.0,
             BoxesScene::Borders => 93.0,
             BoxesScene::Margins => 105.0,
-            BoxesScene::Sizing | BoxesScene::MinMax => 132.0,
+            BoxesScene::Sizing | BoxesScene::MinMax | BoxesScene::AutoMargins => 132.0,
         })
     );
     assert_eq!(
@@ -4931,6 +4945,14 @@ pub(crate) fn verify_fetched_boxes(
                 libgfx_rust::IntRect::new(6, 6, 94, 30),
                 libgfx_rust::IntRect::new(6, 36, 106, 42),
                 libgfx_rust::IntRect::new(6, 78, 90, 42),
+            ],
+            BoxesScene::AutoMargins => vec![
+                libgfx_rust::IntRect::new(0, 0, 200, 132),
+                libgfx_rust::IntRect::new(53, 6, 94, 20),
+                libgfx_rust::IntRect::new(104, 26, 80, 22),
+                libgfx_rust::IntRect::new(16, 48, 80, 24),
+                libgfx_rust::IntRect::new(6, 72, 188, 22),
+                libgfx_rust::IntRect::new(6, 94, 100, 20),
             ],
         }
     );
