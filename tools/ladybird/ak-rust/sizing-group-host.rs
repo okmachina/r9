@@ -4477,7 +4477,7 @@ fn verify_native_document_styles(
 // Recursively place a bounded, horizontal normal-flow DOM tree. This
 // adapter uses actual retained style cells and native shaping/line records;
 // it admits no mixed inline/block children, floats, positioned boxes,
-// nonzero vertical margins, or text outside the collapsed ASCII profile.
+// nonzero descendant margins, or text outside the collapsed ASCII profile.
 fn layout_native_document(
     index: usize,
     document: &[NativeDocumentElement],
@@ -4518,24 +4518,36 @@ fn layout_native_document(
     assert!(view.min_width().is_auto() && view.max_width().is_none());
     let mut cells = native_cells_before_sizing(view, Some(basis), None);
     cells.resolve_box_model(&view, basis);
-    assert_eq!(
-        (
-            cells.margin_top(),
-            cells.margin_bottom(),
-            cells.margin_left(),
-            cells.margin_right()
-        ),
-        (px(0.0), px(0.0), px(0.0), px(0.0))
-    );
+    // Only the document root may have nonzero definite nonnegative margins.
+    // Child/collapsing margins remain outside this bounded flow profile.
+    let margins = [
+        cells.margin_left(),
+        cells.margin_right(),
+        cells.margin_top(),
+        cells.margin_bottom(),
+    ];
+    assert!(margins.iter().all(|&m| m >= px(0.0)));
+    if index != 0 {
+        assert_eq!(margins, [px(0.0); 4]);
+    }
+    assert!(!view.margin_left().is_auto() && !view.margin_right().is_auto());
     // Original block_formatting_context.rs CSS 2.2 10.3.3
-    // underflow rule, specialized to LTR, zero definite margins and
+    // underflow rule, specialized to LTR, definite margins and
     // no floats or min/max overrides.
     if view.width().is_auto() {
         assert!(!cells.has_definite_inline_size);
-        let underflow = basis - cells.border_box_left(false) - cells.border_box_right(false);
+        let underflow = basis
+            - cells.margin_left()
+            - cells.margin_right()
+            - cells.border_box_left(false)
+            - cells.border_box_right(false);
         cells.set_content_inline_size(underflow.max(CssPixels::default()));
     }
     assert!(cells.has_definite_inline_size);
+    let origin = FfiCssPixelPoint {
+        x: origin.x + cells.margin_left(),
+        y: origin.y + cells.margin_top(),
+    };
     let content = FfiCssPixelPoint {
         x: origin.x + cells.border_box_left(false),
         y: origin.y + cells.border_box_top(false),
@@ -4607,7 +4619,7 @@ fn layout_native_document(
         cells.border_box_inline_size(false).to_int(),
         cells.border_box_block_size(false).to_int(),
     );
-    cells.border_box_block_size(false)
+    cells.margin_top() + cells.border_box_block_size(false) + cells.margin_bottom()
 }
 
 fn verify_native_document_flow(
@@ -4708,7 +4720,7 @@ fn verify_native_document_flow(
 // uses the same native retained computed groups and recursive layout as
 // the fetched text path, with an explicit viewport rather than fixture
 // dimensions embedded in the adapter.
-pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement]) {
+pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: bool) {
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     assert_eq!(
         document.iter().map(|e| e.parent).collect::<Vec<_>>(),
@@ -4742,17 +4754,106 @@ pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement]) {
         px(207.0),
         &mut boxes,
     );
-    assert_eq!(height, px(73.0));
+    assert_eq!(height, px(if ua_body { 81.0 } else { 73.0 }));
+    assert_eq!(
+        boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
+        if ua_body {
+            [
+                libgfx_rust::IntRect::new(12, 8, 187, 65),
+                libgfx_rust::IntRect::new(12, 8, 100, 20),
+                libgfx_rust::IntRect::new(12, 28, 187, 25),
+                libgfx_rust::IntRect::new(12, 53, 160, 20),
+            ]
+        } else {
+            [
+                libgfx_rust::IntRect::new(0, 0, 207, 73),
+                libgfx_rust::IntRect::new(4, 4, 100, 20),
+                libgfx_rust::IntRect::new(4, 24, 199, 25),
+                libgfx_rust::IntRect::new(4, 49, 160, 20),
+            ]
+        }
+    );
+    crate::replay_probe::paint_fetched_boxes(&boxes, ua_body);
+}
+
+// The original color-rgb reference pair uses the same deterministic,
+// explicitly admitted test font environment for both independent runs.
+pub(crate) fn verify_fetched_color_reftest(document: &[NativeDocumentElement], reference: bool) {
+    use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
+    use libgfx_rust::font_data::FontData;
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    assert_eq!(
+        document.iter().map(|e| e.parent).collect::<Vec<_>>(),
+        [None, Some(0), Some(0), Some(0), Some(0)]
+    );
+    assert!(document[0].text.is_empty());
+    for (index, entry) in document[1..].iter().enumerate() {
+        assert_eq!(entry.text.len(), 1);
+        assert_eq!(entry.text[0].1, [u16::from(b'1') + index as u16]);
+    }
+    let data = FontData::unpack(crate::font_unpack_probe::FIRA).expect("pinned test face");
+    let face = data.typeface(0, None).expect("native HarfBuzz face");
+    let font = face.font_for(&FfiFontRequest::at_size(12.0));
+    let mut builder = FontCascadeListBuilder::default();
+    builder.add(font.clone(), &[]);
+    builder.set_last_resort_font(font.clone());
+    let frozen = FrozenFontListRef::new(builder.build());
+    let inputs = native_fixture_font_inputs(&document[0].winners, &font, &frozen);
+    let mut styles = Vec::new();
+    for entry in document {
+        let parent = entry.parent.map(|index| &styles[index]);
+        // SAFETY: the actual face and frozen cascade remain alive throughout
+        // layout, paint and detached resource descriptor construction.
+        let style = unsafe { assemble_native_style(&entry.winners, Some(&inputs), parent, false) };
+        assert!(
+            style
+                .group(StyleGroupIndex::new(group_index::BOX))
+                .values::<BoxValues>()
+                .display
+                .is_block_outside()
+        );
+        styles.push(style);
+    }
+    let px = CssPixels::nearest_value_for;
+    let mut boxes = Vec::new();
+    let outer = layout_native_document(
+        0,
+        document,
+        &styles,
+        FfiCssPixelPoint {
+            x: px(0.0),
+            y: px(0.0),
+        },
+        px(240.0),
+        &mut boxes,
+    );
+    assert_eq!(outer, px(96.0));
     assert_eq!(
         boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
         [
-            libgfx_rust::IntRect::new(0, 0, 207, 73),
-            libgfx_rust::IntRect::new(4, 4, 100, 20),
-            libgfx_rust::IntRect::new(4, 24, 199, 25),
-            libgfx_rust::IntRect::new(4, 49, 160, 20),
+            libgfx_rust::IntRect::new(8, 8, 224, 80),
+            libgfx_rust::IntRect::new(8, 8, 200, 20),
+            libgfx_rust::IntRect::new(8, 28, 200, 20),
+            libgfx_rust::IntRect::new(8, 48, 200, 20),
+            libgfx_rust::IntRect::new(8, 68, 200, 20),
         ]
     );
-    crate::replay_probe::paint_fetched_boxes(&boxes);
+    for b in &boxes[1..] {
+        assert_eq!(b.text.len(), 1);
+        assert_eq!(b.text[0].glyph_run.as_ref().unwrap().font.id(), font.id());
+    }
+    assert_eq!(boxes[1].background, 0xffff1e28);
+    assert_eq!(boxes[3].background, 0xff00ff99);
+    for b in [&boxes[2], &boxes[4]] {
+        if reference {
+            assert_eq!(b.background, 0xffffffff);
+        } else {
+            assert_eq!(b.background >> 24, 0, "none alpha is transparent");
+        }
+    }
+    crate::replay_probe::paint_fetched_color_reftest(&boxes, reference);
+    drop(boxes);
+    libgfx_rust::text_layout::clear_shaping_cache();
 }
 
 pub(crate) struct NativeFlowFixtures {

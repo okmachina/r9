@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 29] = [
+const GUEST_PNG_NAMES: [&str; 35] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1557,6 +1557,12 @@ const GUEST_PNG_NAMES: [&str; 29] = [
     "css-fetched-compositor",
     "css-fetched-multi-document",
     "css-fetched-multi-compositor",
+    "css-fetched-color-input-document",
+    "css-fetched-color-input-compositor",
+    "css-fetched-color-ref-document",
+    "css-fetched-color-ref-compositor",
+    "css-fetched-ua-document",
+    "css-fetched-ua-compositor",
     "css-fetched-fixed-document",
     "css-fetched-fixed-compositor",
     "css-fetched-boxes-document",
@@ -1575,6 +1581,12 @@ fn fetched_capture_name(name: &str) -> bool {
             | "css-fetched-compositor"
             | "css-fetched-multi-document"
             | "css-fetched-multi-compositor"
+            | "css-fetched-color-input-document"
+            | "css-fetched-color-input-compositor"
+            | "css-fetched-color-ref-document"
+            | "css-fetched-color-ref-compositor"
+            | "css-fetched-ua-document"
+            | "css-fetched-ua-compositor"
             | "css-fetched-fixed-document"
             | "css-fetched-fixed-compositor"
             | "css-fetched-boxes-document"
@@ -1582,11 +1594,33 @@ fn fetched_capture_name(name: &str) -> bool {
     )
 }
 
+fn verify_color_reftest_captures(lines: &[String]) -> Result<()> {
+    let names = [
+        "css-fetched-color-input-document",
+        "css-fetched-color-input-compositor",
+        "css-fetched-color-ref-document",
+        "css-fetched-color-ref-compositor",
+    ];
+    let captures = names.map(|name| guest_png_capture(lines, name));
+    let [input, detached_input, reference, detached_reference] = captures;
+    let input = input?;
+    if input != detached_input? || input != reference? || input != detached_reference? {
+        return Err("native upstream color-rgb reftest images differ".into());
+    }
+    Ok(())
+}
+
 fn fetched_capture_record(line: &str) -> bool {
     line.starts_with("r9 guest-png css-fetched-document ")
         || line.starts_with("r9 guest-png css-fetched-compositor ")
         || line.starts_with("r9 guest-png css-fetched-multi-document ")
         || line.starts_with("r9 guest-png css-fetched-multi-compositor ")
+        || line.starts_with("r9 guest-png css-fetched-color-input-document ")
+        || line.starts_with("r9 guest-png css-fetched-color-input-compositor ")
+        || line.starts_with("r9 guest-png css-fetched-color-ref-document ")
+        || line.starts_with("r9 guest-png css-fetched-color-ref-compositor ")
+        || line.starts_with("r9 guest-png css-fetched-ua-document ")
+        || line.starts_with("r9 guest-png css-fetched-ua-compositor ")
         || line.starts_with("r9 guest-png css-fetched-fixed-document ")
         || line.starts_with("r9 guest-png css-fetched-fixed-compositor ")
         || line.starts_with("r9 guest-png css-fetched-boxes-document ")
@@ -1598,7 +1632,22 @@ fn fetched_capture_record(line: &str) -> bool {
 /// native Bitmap and Skia raster fixtures, not host-created screenshots.
 fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
     let (start, end) = if fetched_capture_name(name) {
-        let (command, success) = if name.starts_with("css-fetched-fixed-") {
+        let (command, success) = if name.starts_with("css-fetched-color-input-") {
+            (
+                "% stdgfx color-input",
+                "r9 upstream color input: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-color-ref-") {
+            (
+                "% stdgfx color-ref",
+                "r9 upstream color reference: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-ua-") {
+            (
+                "% stdgfx fetched-ua",
+                "r9 fetched UA document: pinned default CSS, author override and native layout ok",
+            )
+        } else if name.starts_with("css-fetched-fixed-") {
             (
                 "% stdgfx fetched-fixed",
                 "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",
@@ -1854,6 +1903,16 @@ impl SmokeStep {
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched-fixed\r".as_slice(),
                     b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/render-ua > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched-ua\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx color-input\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx color-ref\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
                     b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched-boxes\r".as_slice(),
@@ -2043,6 +2102,50 @@ impl SmokeStep {
                 ]);
             } else {
                 fetched.push("r9 fetched fixed document: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/render-ua > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native UA fixture",
+                "% stdgfx fetched-ua",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched UA compositor: default block display, margins and detached pixels equal ok",
+                    "r9 fetched UA document: pinned default CSS, author override and native layout ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched UA document: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/input/color-rgb.html > /proc/tabs/1/url",
+                "% stdgfx color-input",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream color input: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream color input: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url",
+                "% stdgfx color-ref",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream color reference: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream color reference: unseeded rejected before open");
             }
             fetched.extend([
                 "% cat /env/status",
@@ -3319,6 +3422,9 @@ impl SmokeStep {
                     let captures = required_guest_png_names(self.entropy_smoke)
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
+                    if self.entropy_smoke {
+                        verify_color_reftest_captures(&lines)?;
+                    }
                     std::fs::create_dir_all(&screenshot_dir)?;
                     for (name, bytes) in required_guest_png_names(self.entropy_smoke).zip(captures)
                     {
@@ -4091,7 +4197,7 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 29);
+        assert_eq!(required_guest_png_names(true).count(), 35);
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
@@ -4099,6 +4205,12 @@ mod tests {
         for name in [
             "css-fetched-multi-document",
             "css-fetched-multi-compositor",
+            "css-fetched-color-input-document",
+            "css-fetched-color-input-compositor",
+            "css-fetched-color-ref-document",
+            "css-fetched-color-ref-compositor",
+            "css-fetched-ua-document",
+            "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
             "css-fetched-fixed-compositor",
             "css-fetched-boxes-document",
@@ -4169,18 +4281,67 @@ mod tests {
     }
 
     #[test]
+    fn reftest_requires_all_four_independent_matching_captures() {
+        let a = "89504e470d0a1a0a0000000049454e44ae426082";
+        let b = "89504e470d0a1a0a0100000049454e44ae426082";
+        let mut lines = vec![
+            "% stdgfx color-input".to_string(),
+            format!("r9 guest-png css-fetched-color-input-document {a}"),
+            format!("r9 guest-png css-fetched-color-input-compositor {a}"),
+            "r9 upstream color input: original fetched HTML, native layout and replay ok"
+                .to_string(),
+            "% stdgfx color-ref".to_string(),
+            format!("r9 guest-png css-fetched-color-ref-document {a}"),
+            format!("r9 guest-png css-fetched-color-ref-compositor {a}"),
+            "r9 upstream color reference: original fetched HTML, native layout and replay ok"
+                .to_string(),
+        ];
+        assert!(verify_color_reftest_captures(&lines).is_ok());
+        let previous = lines[6].clone();
+        lines[6] = format!("r9 guest-png css-fetched-color-ref-compositor {b}");
+        assert!(verify_color_reftest_captures(&lines).is_err());
+        lines[6] = previous;
+        lines.remove(5);
+        assert!(verify_color_reftest_captures(&lines).is_err());
+    }
+
+    #[test]
     fn fetched_png_requires_the_shell_command_and_success() {
         for name in [
             "css-fetched-document",
             "css-fetched-compositor",
             "css-fetched-multi-document",
             "css-fetched-multi-compositor",
+            "css-fetched-color-input-document",
+            "css-fetched-color-input-compositor",
+            "css-fetched-color-ref-document",
+            "css-fetched-color-ref-compositor",
+            "css-fetched-ua-document",
+            "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
             "css-fetched-fixed-compositor",
             "css-fetched-boxes-document",
             "css-fetched-boxes-compositor",
         ] {
-            let (start, end, wrong) = if name.starts_with("css-fetched-fixed-") {
+            let (start, end, wrong) = if name.starts_with("css-fetched-color-input-") {
+                (
+                    "% stdgfx color-input",
+                    "r9 upstream color input: original fetched HTML, native layout and replay ok",
+                    "% stdgfx color-ref",
+                )
+            } else if name.starts_with("css-fetched-color-ref-") {
+                (
+                    "% stdgfx color-ref",
+                    "r9 upstream color reference: original fetched HTML, native layout and replay ok",
+                    "% stdgfx color-input",
+                )
+            } else if name.starts_with("css-fetched-ua-") {
+                (
+                    "% stdgfx fetched-ua",
+                    "r9 fetched UA document: pinned default CSS, author override and native layout ok",
+                    "% stdgfx fetched-boxes",
+                )
+            } else if name.starts_with("css-fetched-fixed-") {
                 (
                     "% stdgfx fetched-fixed",
                     "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",

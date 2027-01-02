@@ -80,6 +80,10 @@ def expected_files():
         "PseudoElements.json", "TransformFunctions.json", "Units.json",
     ):
         paths["Libraries/LibWeb/CSS/" + name] = ()
+    paths["Libraries/LibWeb/CSS/Default.css"] = ()
+    paths["Tests/LibWeb/Ref/input/color-rgb.html"] = ()
+    paths["Tests/LibWeb/Ref/expected/color-rgb-ref.html"] = ()
+    paths["LICENSE"] = ()
     paths["Libraries/LibGfx/Color.cpp"] = ()
     paths["Libraries/LibWebCommon/Rust/src/mime_sniff/mod.rs"] = ()
     paths["Libraries/LibURL/Rust/src/url/blob_url_entry.rs"] = ()

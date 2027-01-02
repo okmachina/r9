@@ -393,8 +393,33 @@ fn cascaded_winner(
     choose(&blocks, property).map(|(block, index)| values[block][index].clone())
 }
 
-fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocumentElement> {
-    use crate::css::cascaded_properties::CascadeOrigin::Author;
+// Fetch the exact three complete original rules relevant to block display
+// and body margin in the trusted body/div profile. The rest of Default.css
+// (including nested, namespace and unsupported selectors) is not admitted.
+fn default_block_rules() -> String {
+    let source = include_str!("../../Libraries/LibWeb/CSS/Default.css");
+    let mut css = String::new();
+    for start in [
+        "\nbody {",
+        "\nhtml, body {",
+        "\naddress, blockquote, center, dialog, div, figure, figcaption, footer, form,",
+    ] {
+        let mut matches = source.match_indices(start);
+        let (begin, _) = matches.next().expect("pinned UA rule");
+        assert!(matches.next().is_none(), "ambiguous pinned UA rule");
+        let rule = &source[begin..];
+        let end = rule.find('}').expect("complete pinned UA rule");
+        css.push_str(&rule[..=end]);
+    }
+    css
+}
+
+fn parse_document(
+    html: &str,
+    ua_body: bool,
+    reftest_font: bool,
+) -> Vec<crate::css::computed_values::NativeDocumentElement> {
+    use crate::css::cascaded_properties::CascadeOrigin::{Author, UserAgent};
     use libweb_css_parser::css::{
         property_metadata::property_id_from_name, style_value::RetainedStyleValueData,
     };
@@ -436,18 +461,42 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
         .iter()
         .enumerate()
         .find_map(|(node, _)| {
-            let (_, attrs) = html_parts(document_dom, node)?;
-            attrs
-                .iter()
-                .any(|a| unqualified(a, "id") && a.value.iter().copied().eq("scene".encode_utf16()))
-                .then_some(node)
+            let (name, attrs) = html_parts(document_dom, node)?;
+            let is_root = if ua_body {
+                name.iter().copied().eq("body".encode_utf16())
+            } else {
+                attrs.iter().any(|a| {
+                    unqualified(a, "id") && a.value.iter().copied().eq("scene".encode_utf16())
+                })
+            };
+            is_root.then_some(node)
         })
         .unwrap();
+    let defaults = ua_body.then(default_block_rules);
+    let mut sources = Vec::new();
+    if let Some(defaults) = &defaults {
+        sources.push((defaults.as_str(), UserAgent, 0));
+    }
+    if reftest_font {
+        // Explicit deterministic test environment, not a modification
+        // of either upstream page or an implementation of general UA fonts.
+        sources.push(("body {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:16px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:0}", UserAgent, 0));
+    }
+    sources.push((document_css.as_str(), Author, 0));
     let mut document = Vec::new();
     let mut pending = vec![(root, None)];
     while let Some((node, parent)) = pending.pop() {
         let index = document.len();
         assert!(index < 32, "bounded document profile");
+        if ua_body {
+            let (name, _) = html_parts(document_dom, node).expect("restricted HTML element");
+            assert!(
+                name.iter()
+                    .copied()
+                    .eq(if parent.is_none() { "body" } else { "div" }.encode_utf16()),
+                "unsupported UA element"
+            );
+        }
         let winners = properties
             .into_iter()
             .chain([
@@ -460,19 +509,18 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
                 b"padding-right",
                 b"padding-bottom",
                 b"padding-left",
+                b"margin-top",
+                b"margin-right",
+                b"margin-bottom",
+                b"margin-left",
             ])
             .filter_map(|name| {
                 let id = property_id_from_name(name).unwrap();
-                let value = cascaded_winner(
-                    document_dom,
-                    node,
-                    &[(document_css.as_str(), Author, 0)],
-                    id,
-                )?;
+                let value = cascaded_winner(document_dom, node, &sources, id)?;
                 Some((id, RetainedStyleValueData::from_arc(value)))
             })
             .collect();
-        let text = document_dom
+        let mut text: Vec<_> = document_dom
             .node(node)
             .children
             .iter()
@@ -481,6 +529,18 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
                 _ => None,
             })
             .collect();
+        if reftest_font && parent.is_none() {
+            // Body contains whitespace between block children; the DOM
+            // retains these actual nodes but no anonymous box is generated
+            // for a whitespace-only collapsed inter-block run in this profile.
+            assert!(!text.is_empty());
+            assert!(
+                text.iter().all(|(_, units)| !units.is_empty()
+                    && units.iter().all(|c| matches!(*c, 9 | 10 | 12 | 13 | 32))),
+                "non-whitespace body text outside profile"
+            );
+            text.clear();
+        }
         document.push(crate::css::computed_values::NativeDocumentElement {
             node,
             parent,
@@ -502,7 +562,8 @@ fn parse_document(html: &str) -> Vec<crate::css::computed_values::NativeDocument
 
 // This is only the trusted CI route. It is not an untrusted WebContent API.
 pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
-    let document = parse_document(html);
+    let reftest = matches!(mode, 5 | 6);
+    let document = parse_document(html, mode >= 4, reftest);
     match mode {
         0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
             &document,
@@ -512,7 +573,16 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
                 _ => crate::replay_probe::DocumentScene::FetchedFixed,
             },
         ),
-        2 => crate::css::computed_values::verify_fetched_boxes(&document),
+        2 | 4 => crate::css::computed_values::verify_fetched_boxes(&document, mode == 4),
+        5 | 6 => {
+            let source = if mode == 5 {
+                include_str!("../../Tests/LibWeb/Ref/input/color-rgb.html")
+            } else {
+                include_str!("../../Tests/LibWeb/Ref/expected/color-rgb-ref.html")
+            };
+            assert_eq!(html, source, "actual fetched upstream reftest bytes differ");
+            crate::css::computed_values::verify_fetched_color_reftest(&document, mode == 6);
+        }
         _ => panic!("unsupported trusted document fixture"),
     }
 }
@@ -1170,11 +1240,11 @@ pub(crate) fn run_cascade_fixture() {
             "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #scene {background-color:#dce6ef; padding:2px} #middle {width:60px; display:block; background-color:#7495b3; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#24384a; padding:2px}",
             r#"</style><section id="scene"><article id="middle"><p id="leaf">inner</p></article><p id="outside">outer</p></section>"#,
         );
-        let document = parse_document(html);
+        let document = parse_document(html, false, false);
         let wrapped_document_html = html
             .replace("line-height:24px", "line-height:16px")
             .replace(">inner<", ">hello world<");
-        let wrapped_document = parse_document(&wrapped_document_html);
+        let wrapped_document = parse_document(&wrapped_document_html, false, false);
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),

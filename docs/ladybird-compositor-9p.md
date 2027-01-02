@@ -513,3 +513,35 @@ local replay checks the additional white area and relocated sibling
 pixels; the separately spawned 9P compositor returns the same full
 frame and independently decoded PNG. Definite-height text currently
 requires all lines to fit, rather than claiming overflow support.
+
+The next trusted body/div fixture uses three entire unmodified rules from
+the pinned upstream LibWeb CSS Default.css, whose bytes are verified
+against the pinned source archive. The body margin and grouped block
+display declarations enter the native selector/cascade at UserAgent
+origin, not as author rules. The fetched page omits display and default
+margin declarations; an author margin-left of 12px overrides just that
+side of the 8px UA margin. The root's auto content width becomes 187px
+in a 207px viewport; its children preserve actual computed heights,
+including the auto-width child. The independently checked native
+frame and detached 9P PNG must match. This is a restricted textless
+transparent-body profile: no full default stylesheet, document canvas
+background propagation, collapsing descendant margins or general
+WebContent admission is claimed.
+
+The original Ladybird `color-rgb.html` and `color-rgb-ref.html` are
+served verbatim by the guest HTTP fixture under their original relative
+paths. Native rendering compares the mounted HTML bytes against the
+original pinned archive sources before accepting the trusted reftest.
+Both pages use the same explicitly deterministic test font environment
+(Fira Code at 16px with 16px line height), not an author CSS rewrite or
+claim of general UA serif-font resolution. The original default block
+display/body margins apply; whitespace-only inter-block body text
+remains in the DOM but generates no box. Each actual 200×20 div
+contains its own shaped digit and has the authored computed background.
+The 240×110 native Skia raster checks the expected opaque red/green
+and transparent/white regions plus all four black glyphs. The two
+independent native pages and their separate 9P compositor returns
+must have matching actual PNG bytes, enforced in xtask before upload.
+Missing or differing captures are rejected; no host-side render or
+substituted reference image. This is one upstream reference pair in
+a bounded trusted rendering profile, not a general test runner.
