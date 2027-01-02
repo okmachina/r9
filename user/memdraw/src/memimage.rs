@@ -204,6 +204,12 @@ pub enum Error {
     /// The rectangle is not contained in the image, or the caller's
     /// buffer is too small; upstream returns -1.
     OutOfBounds,
+    /// The image's channel descriptor contains a colour-map
+    /// component, whose conversion needs the colour map
+    /// (`cmap.c`), which is a later slice. Upstream always has a
+    /// map installed; here the operation fails closed instead of
+    /// inventing one.
+    UnsupportedChannel,
     /// The geometry is well-formed but its storage would exceed
     /// [`MAX_IMAGE_BYTES`], overflow the addressing arithmetic, or
     /// the allocation itself failed. Upstream would return `nil`
@@ -267,7 +273,11 @@ pub fn bytesperline(r: Rectangle, d: Depth) -> Option<i32> {
 /// invariant that `depth`, `width`, `zero` and the channel tables
 /// describe exactly the owned `data` buffer is maintained by
 /// construction, and read access is through the accessors below.
-#[derive(Debug)]
+/// The two exceptions are `clipr` and the `Frepl` flag, which
+/// upstream mutates directly on the struct (the draw protocol's
+/// `c` and repl operations); they are not layout, and they have
+/// the checked setters below.
+#[derive(Clone, Debug)]
 pub struct Memimage {
     /// Rectangle in the data area, local coordinates.
     r: Rectangle,
@@ -636,6 +646,234 @@ impl Memimage {
         }
         Ok(ndata)
     }
+
+    /// Set the clipping region. Upstream assigns `clipr`
+    /// directly (the draw protocol's `c` operation); it is not
+    /// part of the storage layout, so re-describing it cannot
+    /// desynchronise the buffer. No containment is imposed:
+    /// upstream does not impose any, and the clipping code
+    /// treats a clipr that does not overlap the image as
+    /// "draws nothing".
+    pub fn set_clipr(&mut self, clipr: Rectangle) {
+        self.clipr = clipr;
+    }
+
+    /// Set or clear the `Frepl` flag: the image tiles
+    /// (replicates) across the plane. Upstream sets the flag
+    /// directly on the struct (as `memimageinit` does for the
+    /// constant images); replication is a property of how the
+    /// image is read, not of its storage layout.
+    pub fn set_replicated(&mut self, replicated: bool) {
+        if replicated {
+            self.flags |= ImageFlags::REPL;
+        } else {
+            self.flags &= !ImageFlags::REPL;
+        }
+    }
+
+    /// Whether the image replicates (`Frepl`).
+    pub fn replicated(&self) -> bool {
+        self.flags.contains(ImageFlags::REPL)
+    }
+
+    /// The raw pixel value at point `p` — the pixel's own bits,
+    /// in the image's channel packing, *without* the replication
+    /// to 32 bits that [`Memimage::pixel_bits`] performs. `p`
+    /// must be inside `r`; a point outside the owned buffer
+    /// reads as zero rather than reading out of bounds (upstream
+    /// dereferences the computed address unconditionally).
+    pub(crate) fn read_pixel(&self, p: Point) -> u32 {
+        let Some(ix) = self.byte_index(p) else {
+            return 0;
+        };
+        let depth = self.depth.get();
+        if depth < 8 {
+            let npack = 8 / depth;
+            let off = p.x.rem_euclid(npack as i32) as u32;
+            let shift = depth * (npack - 1 - off);
+            u32::from(self.data[ix] >> shift) & ((1 << depth) - 1)
+        } else {
+            let mut v = 0u32;
+            for k in 0..(depth / 8) as usize {
+                v |= u32::from(self.data[ix + k]) << (8 * k);
+            }
+            v
+        }
+    }
+
+    /// Store the raw pixel value `val` at point `p`, preserving
+    /// the neighbouring pixels packed into the same byte at
+    /// sub-byte depths. `val` is masked to the image depth, as
+    /// upstream's writers mask to the channel widths they store.
+    /// `p` must be inside `r`; a point outside the owned buffer
+    /// is not written.
+    pub(crate) fn write_pixel(&mut self, p: Point, val: u32) {
+        let Some(ix) = self.byte_index(p) else {
+            return;
+        };
+        let depth = self.depth.get();
+        if depth < 8 {
+            let npack = 8 / depth;
+            let off = p.x.rem_euclid(npack as i32) as u32;
+            let shift = depth * (npack - 1 - off);
+            let mask = (((1 << depth) - 1) << shift) as u8;
+            self.data[ix] = (self.data[ix] & !mask) | (((val << shift) as u8) & mask);
+        } else {
+            let val = val & ((1u64 << depth) - 1) as u32;
+            for k in 0..(depth / 8) as usize {
+                self.data[ix + k] = (val >> (8 * k)) as u8;
+            }
+        }
+    }
+
+    /// `pixelbits(i, pt)` from draw.c: the pixel at `pt`, with
+    /// its value replicated (bit-doubled) until it fills 32
+    /// bits. This is the form the draw code compares against
+    /// `~0` and feeds to [`Memimage::img_to_rgba`] for simple
+    /// (1x1 replicated) sources and masks: replication preserves
+    /// each channel's own bits in the low end of the word, so
+    /// the conversion reads the same value either way.
+    pub fn pixel_bits(&self, p: Point) -> u32 {
+        let mut val = self.read_pixel(p);
+        let mut bpp = self.depth.get();
+        while bpp < 32 {
+            val |= val << bpp;
+            bpp *= 2;
+        }
+        val
+    }
+
+    /// `imgtorgba(img, val)` from draw.c: expand a raw pixel
+    /// value to a 32-bit RGBA word (red in the top byte, alpha
+    /// in the low byte). Each channel's bits are replicated up
+    /// to 8 bits and the top 8 taken, exactly as upstream's
+    /// `replbit` expansion. A channel the descriptor does not
+    /// name keeps upstream's initial value: 0xFF for alpha,
+    /// 0xAA ("garbage", in upstream's comment) for a colour
+    /// channel — no descriptor in the named set leaves a colour
+    /// channel unnamed except through an explicit `Ignore`
+    /// component, whose bits are skipped. Returns `None` if the
+    /// descriptor has a colour-map component: conversion needs
+    /// the map, which is deferred with `cmap.c`.
+    pub fn img_to_rgba(&self, val: u32) -> Option<u32> {
+        let desc = self.chan;
+        let (mut r, mut g, mut b, mut a) = (0xAAu32, 0xAAu32, 0xAAu32, 0xFFu32);
+        let mut val = val;
+        // Upstream walks the packed descriptor from its low
+        // byte — the last-named component — taking the pixel's
+        // low bits first.
+        for index in (0..desc.len()).rev() {
+            let part = desc.component(index).expect("component within len");
+            let nb = part.nbits();
+            let ov = val & ((1 << nb) - 1);
+            val >>= nb;
+            let mut v = ov;
+            let mut n = nb;
+            while n < 8 {
+                v |= v << n;
+                n *= 2;
+            }
+            v >>= n - 8;
+            match part.kind() {
+                ChannelKind::Red => r = v,
+                ChannelKind::Green => g = v,
+                ChannelKind::Blue => b = v,
+                ChannelKind::Alpha => a = v,
+                ChannelKind::Grey => {
+                    r = v;
+                    g = v;
+                    b = v;
+                }
+                ChannelKind::Map => return None,
+                ChannelKind::Ignore => {}
+            }
+        }
+        Some((r << 24) | (g << 16) | (b << 8) | a)
+    }
+
+    /// `rgbatoimg(img, rgba)` from draw.c: pack a 32-bit RGBA
+    /// word down to a raw pixel value for this image, truncating
+    /// each 8-bit channel to the component's width (the top bits
+    /// are kept). A grey component takes the `RGB2K` luma of the
+    /// colour, as upstream. Returns `None` for a colour-map
+    /// component, as in [`Memimage::img_to_rgba`].
+    pub fn rgba_to_img(&self, rgba: u32) -> Option<u32> {
+        let desc = self.chan;
+        let (r, g, b, a) = (rgba >> 24, (rgba >> 16) & 0xFF, (rgba >> 8) & 0xFF, rgba & 0xFF);
+        let mut v = 0u32;
+        let mut d = 0u32;
+        for index in (0..desc.len()).rev() {
+            let part = desc.component(index).expect("component within len");
+            let nb = part.nbits();
+            let m = match part.kind() {
+                ChannelKind::Red => r >> (8 - nb),
+                ChannelKind::Green => g >> (8 - nb),
+                ChannelKind::Blue => b >> (8 - nb),
+                ChannelKind::Alpha => a >> (8 - nb),
+                ChannelKind::Grey => rgb2k(r, g, b) >> (8 - nb),
+                ChannelKind::Map => return None,
+                ChannelKind::Ignore => 0,
+            };
+            v |= m << d;
+            d += nb;
+        }
+        Some(v)
+    }
+
+    /// `memfillcolor(i, val)` from draw.c: fill the image's
+    /// whole data area with the colour `val`, a 32-bit RGBA word
+    /// converted to the image's own format by
+    /// [`Memimage::rgba_to_img`] and replicated across each
+    /// 32-bit word. `val == DNofill` is a silent no-op, as
+    /// upstream. The depth-24 path writes three bytes per pixel
+    /// per row (upstream's `memset24`), leaving scanline padding
+    /// untouched; every other depth fills whole words from the
+    /// start of the data area, which is exactly the buffer this
+    /// type owns. Fails only where the conversion does
+    /// (colour-map images, deferred with `cmap.c`).
+    pub fn fill_color(&mut self, val: u32) -> Result<(), Error> {
+        if val == NOFILL {
+            return Ok(());
+        }
+        let bits = self.rgba_to_img(val).ok_or(Error::UnsupportedChannel)?;
+        let depth = self.depth.get();
+        if depth == 24 {
+            let dx = usize::try_from(self.r.dx()).map_err(|_| Error::TooBig)?;
+            for y in self.r.min.y..self.r.max.y {
+                let mut ix =
+                    self.byte_index(crate::geom::pt(self.r.min.x, y)).ok_or(Error::OutOfBounds)?;
+                for _ in 0..dx {
+                    self.data[ix] = bits as u8;
+                    self.data[ix + 1] = (bits >> 8) as u8;
+                    self.data[ix + 2] = (bits >> 16) as u8;
+                    ix += 3;
+                }
+            }
+            return Ok(());
+        }
+        let mut bits = bits;
+        let mut d = depth;
+        while d < 32 {
+            bits = (bits << d) | bits;
+            d *= 2;
+        }
+        for chunk in self.data.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&bits.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// `DNofill` (draw.h: `DNotacolor`): the "not a colour" value;
+/// `memfillcolor` with it is a no-op.
+pub const NOFILL: u32 = 0xFFFF_FF00;
+
+/// `RGB2K(r, g, b)` from draw.c: the luma approximation the draw
+/// code uses to convert a colour to a grey value. The
+/// coefficients sum to 2^19 + 2, so `RGB2K(v, v, v) == v` for
+/// every byte value — a grey passed through it is unchanged.
+pub(crate) fn rgb2k(r: u32, g: u32, b: u32) -> u32 {
+    (156_763 * r + 307_758 * g + 59_769 * b) >> 19
 }
 
 #[cfg(test)]

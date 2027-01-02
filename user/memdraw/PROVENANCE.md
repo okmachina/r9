@@ -1,4 +1,4 @@
-# Provenance — r9-memdraw (libmemdraw core slice, #421)
+# Provenance — r9-memdraw (libmemdraw core + rasteriser slices, #421)
 
 Upstream: `plan9foundation/plan9`, commit
 `ed1a9c21e3297d7497a48053d33683375c75fbb4` (the pin the #419 audit
@@ -20,9 +20,34 @@ anonymous member in a struct they define.
 | `sys/src/libdraw/chan.c` | `b1a16c8da4a98b62b9038b19f18d946df62afa356eaf65b57ece4ff7d1c4b066` | `src/chan.rs` |
 | `sys/src/libdraw/bytesperline.c` | `3148a06a36d36c507f3d87961503ee8dc96e45099a980f587596a635fe894d8a` | `src/memimage.rs` sizing |
 | `sys/src/libdraw/rectclip.c` | `62761a26b92291abbf13f7cedb12cdc29f167e0b891ce981732a0fa54b6f6ed1` | `src/geom.rs` |
+| `sys/src/libdraw/drawrepl.c` | `d52cee37eb90b8ec745eb791b978d8aedfccacf00152f5a26197704a3dd826ce` | `src/geom.rs` `drawreplxy`/`drawrepl` |
 | `sys/src/libmemdraw/alloc.c` | `23646d3a773a1813673f281143bf1702f2a18b92b7cb4ed4afdd140b2c0cb578` | `src/memimage.rs` alloc/addressing |
 | `sys/src/libmemdraw/load.c` | `93ca7799bd0cbc7d2c7fa150911fc4f522579fc0a20d7deb6288665d90a576bd` | `Memimage::load` |
 | `sys/src/libmemdraw/unload.c` | `37aae81aa16c83fb3c219ff95bbbc11dfaeb2fb80a8a0beafee779ecf3f26fb7` | `Memimage::unload` |
+| `sys/src/libmemdraw/draw.c` | `a98f9c392b6c8a58724465a30db2b4a3678decae78e9bada0c6844f6de520038` | `src/draw.rs`; `memfillcolor`, `pixelbits`, `imgtorgba`/`rgbatoimg` in `src/memimage.rs` |
+
+Rasteriser slice (draw.c) assessment, per C2RUST.md: c2rust
+0.22.1 transpiled `drawrepl.c` cleanly from the real headers,
+and its two functions were cleaned up into `src/geom.rs`. On
+`draw.c` itself the translator panics
+(`assertion failed: arg_tys.len() == exprs.len()` in
+c2rust-transpile 0.22.1), reproducibly, with and without the
+file's debug `print` calls; no output was produced to clean
+up. The ported functions were therefore hand-translated from
+the pinned source, function by function, with their arithmetic
+preserved verbatim (the `MUL` rounding, the `alphacalc*`
+factor tables, `RGB2K`, the bit-replication expansion) and
+oracle-tested in the crate. The parts of draw.c not ported are
+its machinery, not its semantics: the reader/writer/calc
+function-pointer dispatch over a global draw buffer, the
+`hwdraw` hook (always false in libmemdraw), and the
+specialised sub-drawers (`memoptdraw`, `chardraw`, the
+`boolcalc`/`boolcopy` fast paths), which are optimisations
+whose results the general per-pixel path reproduces — the
+argument is made in `src/draw.rs`'s module comment. Lines,
+polygons, ellipses and text (`line.c`, `ellipse.c`, `poly.c`,
+`string.c`) and memlayer remain later slices, as do the
+compressed-image readers (`cload.c`/`cread.c`).
 
 Rectangle predicates (`rectinrect`, `rectXrect`, `ptinrect`) are
 the standard definitions from `sys/src/libdraw/arith.c`/draw.h.
@@ -83,9 +108,29 @@ the standard definitions from `sys/src/libdraw/arith.c`/draw.h.
   than relying on a `debug_assert`. Every supported encoding,
   the invalid/reserved encodings and the round-trips are
   exercised by the crate tests that CI runs.
+- **Rasteriser divergences (draw.c slice).** The operator is a
+  typed `DrawOp` enum whose variants are exactly upstream's
+  twelve `Drawop` values (the #485 rule; checked `TryFrom` at
+  the boundary). `Memimage` gains checked `clipr`/replication
+  setters — the two fields upstream mutates directly — without
+  touching the fixed storage layout. The combiners' two-term
+  sums wrap in `u8` exactly as the C assignment to `uchar`
+  wraps. `drawclip`'s coordinate shuffling keeps upstream's
+  wrapping `int` arithmetic (its results are immediately
+  clipped against real rectangles; the clip decisions
+  themselves go through the exact `rectclip`), unlike the
+  core's widened sizing. Self-draws go through
+  `Memimage::draw_self`, which snapshots the image — the
+  guarantee upstream's scanline buffering gives, since safe
+  Rust cannot alias `&`/`&mut` on one image. Colour-map
+  conversion remains deferred with `cmap.c`: `imgtorgba`/
+  `rgbatoimg` return `None` and fill/draw return
+  `Error::UnsupportedChannel` for a descriptor with a Map
+  component, instead of inventing a map.
 - Translate-vs-vendor: this is Plan 9 C, translated (above). No
   C++ is touched by this slice.
 
-Not in this slice: the rasteriser (`draw.c`), lines/polygons/text,
-memlayer, subfonts, compressed image I/O (`cload.c`/`cread.c`),
-the libdraw client protocol, and any guest presentation (#422).
+Not in this slice: lines/polygons/text, memlayer, subfonts,
+compressed image I/O (`cload.c`/`cread.c`), the colour map
+(`cmap.c`), the libdraw client protocol, and any guest
+presentation (#422).
