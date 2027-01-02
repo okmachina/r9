@@ -265,8 +265,7 @@ fn main() {
             let s3 = SmokeStep::new(m);
             let both = m.get_flag("std-smoke-both");
             let seeded = s3.entropy_smoke;
-            let _ = (s1, s2);
-            s3.validate().and_then(|_| {
+            s3.validate().and_then(|_| s1.run()).and_then(|_| s2.run()).and_then(|_| {
                 run_smoke_lanes(both, seeded, |entropy_smoke| {
                     let mut step = SmokeStep::new(m);
                     step.entropy_smoke = entropy_smoke;
