@@ -606,3 +606,15 @@ including the unused parent height and outside canvas, and compare it
 to the independently returned JetStream 9P compositor PNG. Indefinite
 percentage height, min/max overrides and overflow painting remain
 outside the bounded trusted profile.
+
+The `/render-minmax` trusted fixture exercises definite preferred sizes
+with definite min/max limits through the same original pinned
+`used_values.rs` clamping branch (maximum first, minimum wins).
+The root's preferred 207×120 border box is clamped to 200×132, supplying
+188×120 content percentage bases. Its children exercise conflicting
+percentage min/max widths/heights across border-box and content-box
+sizing, and an absolute maximum width. The geometry and independent
+pixel oracle cover the resulting sibling positions and painted edges;
+direct and detached PNGs must match. Auto/intrinsic preferred sizing
+with nontrivial limits and unresolved percentage bounds remain outside
+this restricted profile.

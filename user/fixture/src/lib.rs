@@ -110,6 +110,17 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
             ),
         ),
+        "/render-minmax" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native minmax fixture</title><style>",
+                "#scene {display:block; box-sizing:border-box; width:207px; max-width:200px; height:120px; min-height:132px; background-color:#e0e8f0; padding:4px; border:2px solid #263238}",
+                "#a {display:block; box-sizing:border-box; width:25%; min-width:50%; max-width:40%; height:50%; max-height:25%; padding:4px; border:2px solid #902020; background-color:#008040}",
+                "#b {display:block; box-sizing:content-box; width:75%; max-width:50%; height:10%; min-height:25%; max-height:20%; padding:4px; border:2px solid #1d4ed8; background-color:#f4e4c8}",
+                "#c {display:block; box-sizing:border-box; width:100%; max-width:90px; height:25%; min-height:35%; padding:1px; border:1px solid #263238; background-color:rgb(255 30 40)}",
+                r#"</style><section id="scene"><div id="a"></div><div id="b"></div><div id="c"></div></section>"#,
+            ),
+        ),
         "/render-sizing" => ok(
             "",
             concat!(
@@ -816,6 +827,15 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let minmax = get("/render-minmax", None);
+        assert!(minmax.contains("width:207px; max-width:200px; height:120px; min-height:132px"));
+        assert!(
+            minmax.contains("width:25%; min-width:50%; max-width:40%; height:50%; max-height:25%")
+        );
+        assert!(
+            minmax.contains("width:75%; max-width:50%; height:10%; min-height:25%; max-height:20%")
+        );
+        assert!(minmax.contains("max-width:90px; height:25%; min-height:35%"));
         let sizing = get("/render-sizing", None);
         assert!(sizing.contains("box-sizing:border-box; width:200px; height:132px"));
         assert!(sizing.contains("box-sizing:content-box; width:50%; height:25%"));
