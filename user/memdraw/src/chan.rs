@@ -19,6 +19,74 @@ pub const CMAP: u32 = 5;
 pub const CIGNORE: u32 = 6;
 pub const NCHAN: u32 = 7;
 
+/// A validated channel kind. The packed descriptor format is the
+/// upstream wire representation and is unchanged: descriptors are
+/// still `u32`s built with `dc`/`chan1`..`chan4`, and `ctype` /
+/// `nbits` still decode their bytes. This enum is the typed API
+/// surface for anything that *interprets* a descriptor, so callers
+/// never match on arbitrary numeric discriminants; conversion to
+/// and from the packed form happens only at this boundary, checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum Channel {
+    Red = CRED,
+    Green = CGREEN,
+    Blue = CBLUE,
+    Grey = CGREY,
+    Alpha = CALPHA,
+    Map = CMAP,
+    Ignore = CIGNORE,
+}
+
+impl Channel {
+    /// Checked conversion from a packed descriptor byte's type
+    /// field; `None` for values outside `CRed..CIgnore`.
+    pub const fn from_type(t: u32) -> Option<Channel> {
+        Some(match t {
+            CRED => Channel::Red,
+            CGREEN => Channel::Green,
+            CBLUE => Channel::Blue,
+            CGREY => Channel::Grey,
+            CALPHA => Channel::Alpha,
+            CMAP => Channel::Map,
+            CIGNORE => Channel::Ignore,
+            _ => return None,
+        })
+    }
+
+    /// The packed type field for this channel kind.
+    pub const fn to_type(self) -> u32 {
+        self as u32
+    }
+
+    /// The `chantostr`/`strtochan` name character for this kind.
+    pub const fn name_char(self) -> u8 {
+        match self {
+            Channel::Red => b'r',
+            Channel::Green => b'g',
+            Channel::Blue => b'b',
+            Channel::Grey => b'k',
+            Channel::Alpha => b'a',
+            Channel::Map => b'm',
+            Channel::Ignore => b'x',
+        }
+    }
+
+    /// The channel kind named by a `strtochan` character, if any.
+    fn from_name_char(b: u8) -> Option<Channel> {
+        Some(match b {
+            b'r' => Channel::Red,
+            b'g' => Channel::Green,
+            b'b' => Channel::Blue,
+            b'k' => Channel::Grey,
+            b'a' => Channel::Alpha,
+            b'm' => Channel::Map,
+            b'x' => Channel::Ignore,
+            _ => return None,
+        })
+    }
+}
+
 /// `__DC(type, nbits)`.
 pub const fn dc(ctype: u32, nbits: u32) -> u32 {
     ((ctype & 15) << 4) | (nbits & 15)
@@ -71,15 +139,13 @@ pub const BGR24: u32 = chan3(CBLUE, 8, CGREEN, 8, CRED, 8);
 pub const ABGR32: u32 = chan4(CALPHA, 8, CBLUE, 8, CGREEN, 8, CRED, 8);
 pub const XBGR32: u32 = chan4(CIGNORE, 8, CBLUE, 8, CGREEN, 8, CRED, 8);
 
-const CHANNAMES: &[u8; 7] = b"rgbkamx";
-
 /// `chantodepth(c)`: total bits per pixel for a descriptor, or 0 if
 /// the descriptor is invalid. Upstream returns `int`; 0 is its error
 /// value, preserved here.
 pub fn chantodepth(mut c: u32) -> u32 {
     let mut n = 0u32;
     while c != 0 {
-        if ctype(c) >= NCHAN || nbits(c) > 8 || nbits(c) == 0 {
+        if Channel::from_type(ctype(c)).is_none() || nbits(c) > 8 || nbits(c) == 0 {
             return 0;
         }
         n += nbits(c);
@@ -107,7 +173,9 @@ pub fn chantostr(cc: u32) -> Option<String> {
     let mut s = String::new();
     let mut c = rc;
     while c != 0 {
-        s.push(CHANNAMES[ctype(c) as usize] as char);
+        // chantodepth above already validated every type field.
+        let kind = Channel::from_type(ctype(c))?;
+        s.push(kind.name_char() as char);
         s.push(char::from(b'0' + nbits(c) as u8));
         c >>= 8;
     }
@@ -123,6 +191,16 @@ fn is_space(b: u8) -> bool {
 /// upstream. Upstream takes a NUL-terminated string; here the whole
 /// slice is the string, and parsing stops at the first space byte,
 /// as upstream.
+///
+/// Deliberate hardening over upstream (documented divergence):
+/// upstream's parser accepts a channel width digit of 0 or 9
+/// (`"r0g8"` parses to a 24-bit descriptor, `"r9g7"` to a nonsense
+/// one) and silently truncates a fifth channel, because it never
+/// re-validates the result with `chantodepth`. Here each width
+/// must be in 1..=8, at most four channels are admitted (the
+/// packed descriptor's capacity), and the result must round-trip:
+/// `chantodepth` of the parsed descriptor must equal the summed
+/// widths. Invalid input is 0, never a truncated descriptor.
 pub fn strtochan(s: &str) -> u32 {
     let bytes = s.as_bytes();
     let mut p = 0usize;
@@ -131,19 +209,30 @@ pub fn strtochan(s: &str) -> u32 {
     }
     let mut c = 0u32;
     let mut d = 0u32;
+    let mut nchan = 0u32;
     while p < bytes.len() && !is_space(bytes[p]) {
-        let Some(t) = CHANNAMES.iter().position(|&n| n == bytes[p]) else {
+        let Some(kind) = Channel::from_name_char(bytes[p]) else {
             return 0;
         };
         if p + 1 >= bytes.len() || !bytes[p + 1].is_ascii_digit() {
             return 0;
         }
         let n = u32::from(bytes[p + 1] - b'0');
+        if !(1..=8).contains(&n) {
+            return 0;
+        }
+        nchan += 1;
+        if nchan > 4 {
+            return 0;
+        }
         d += n;
-        c = (c << 8) | dc(t as u32, n);
+        c = (c << 8) | dc(kind.to_type(), n);
         p += 2;
     }
     if d == 0 || (d > 8 && d % 8 != 0) || (d < 8 && 8 % d != 0) {
+        return 0;
+    }
+    if chantodepth(c) != d {
         return 0;
     }
     c
@@ -201,5 +290,43 @@ mod tests {
         assert_eq!(strtochan("r9"), 0);
         assert_eq!(strtochan("  r8g8b8"), RGB24);
         assert_eq!(strtochan("r8g8b8 "), RGB24);
+    }
+
+    #[test]
+    fn strtochan_rejects_out_of_range_widths_and_overflow() {
+        // Upstream accepted both of these; the hardening documented
+        // on strtochan rejects them.
+        assert_eq!(strtochan("r0g8"), 0);
+        assert_eq!(strtochan("r9g7"), 0);
+        assert_eq!(strtochan("k0"), 0);
+        // A fifth channel exceeds the packed descriptor's capacity;
+        // upstream silently truncated it.
+        assert_eq!(strtochan("r8g8b8a8x8"), 0);
+        // Widths that sum to a non-viable depth stay rejected.
+        assert_eq!(strtochan("r8g8b8a8"), RGBA32);
+        assert_eq!(strtochan("r6g6"), 0);
+    }
+
+    #[test]
+    fn channel_typed_boundary() {
+        for (t, kind, name) in [
+            (CRED, Channel::Red, b'r'),
+            (CGREEN, Channel::Green, b'g'),
+            (CBLUE, Channel::Blue, b'b'),
+            (CGREY, Channel::Grey, b'k'),
+            (CALPHA, Channel::Alpha, b'a'),
+            (CMAP, Channel::Map, b'm'),
+            (CIGNORE, Channel::Ignore, b'x'),
+        ] {
+            assert_eq!(Channel::from_type(t), Some(kind));
+            assert_eq!(kind.to_type(), t);
+            assert_eq!(kind.name_char(), name);
+        }
+        assert_eq!(Channel::from_type(NCHAN), None);
+        assert_eq!(Channel::from_type(15), None);
+        // The typed API does not change the packed representation.
+        assert_eq!(dc(Channel::Red.to_type(), 8), 0x08);
+        assert_eq!(dc(Channel::Alpha.to_type(), 8), 0x48);
+        assert_eq!(ctype(RGBA32), CALPHA);
     }
 }

@@ -43,6 +43,26 @@ the standard definitions from `sys/src/libdraw/arith.c`/draw.h.
   ported with `cmap.c` in a later slice.
 - **Errors are values.** Upstream's `nil`/`-1` + `werrstr` becomes
   `Result<_, Error>`; the conditions are unchanged.
+- **Review hardening (#483, Dot's review).** This core will
+  consume draw input arriving over 9P, so several upstream
+  behaviours that are merely loose in C are fail-closed here:
+  `unitsperline` is computed in widened Euclidean arithmetic
+  (`ceil(max) - floor(min)`), fixing upstream's mis-sizing of
+  fully negative spans; all extent/offset arithmetic is checked
+  and widened, and allocation is fallible and capped
+  (`MAX_IMAGE_BYTES`) instead of wrapping `int` arithmetic;
+  `strtochan` rejects channel widths outside 1..=8 and more than
+  four channels and requires the result to round-trip through
+  `chantodepth` (upstream accepted `"r0g8"`/`"r9g7"` and silently
+  truncated a fifth channel); channel kinds are a typed `Channel`
+  enum at the API surface, with the packed descriptor bytes
+  unchanged on the wire; a `Memimage`'s layout is fixed at
+  allocation (no public `memsetchan` re-description) and its
+  layout fields are private; inverted load/unload rectangles are
+  rejected and empty ones are contained no-ops. Also documented
+  in `memimage.rs`: the shift tables index a little-endian word,
+  so RGBA32 memory bytes are A, B, G, R — not the surface
+  contract's R, G, B, A stream; presenters convert explicitly.
 - Translate-vs-vendor: this is Plan 9 C, translated (above). No
   C++ is touched by this slice.
 
