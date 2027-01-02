@@ -2851,6 +2851,9 @@ impl SmokeStep {
             Some("actual native LibCompositing replay guest smoke did not complete".to_string())
         } else if self.std_smoke
             && (!before(
+                "r9 native surface reader 9P: typed metadata, exact partial reads, stale generation and lease cleanup ok",
+                "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
+            ) || !before(
                 "r9 compositor atomic commit: rejected valid wire tape leaves both retained frames, directory and event sequence unchanged ok",
                 "r9 actual compositor 9P: delegated process, frame commit, immutable pixel/PNG leases, lazy PNG and busy retry ok",
             ) || (self.entropy_smoke
@@ -4260,6 +4263,14 @@ impl TestStep {
                 "--target".to_string(),
                 target.to_string(),
             ]);
+            all_cmd_args.push(vec![
+                "test".to_string(),
+                "--package".to_string(),
+                "r9-surface".to_string(),
+                "--lib".to_string(),
+                "--target".to_string(),
+                target.to_string(),
+            ]);
         }
 
         for cmd_args in all_cmd_args {
@@ -4529,7 +4540,7 @@ fn workspace() -> PathBuf {
 
 /// The user libraries and programs. The kernel and port's tests embed these
 /// programs after building them for the guest.
-const USER_LIBS: [&str; 3] = ["r9-libc", "r9-cabi", "r9-memdraw"];
+const USER_LIBS: [&str; 4] = ["r9-libc", "r9-cabi", "r9-memdraw", "r9-surface"];
 const USER_PROGRAMS: [&str; 18] = [
     "bind", "cat", "chmod", "echo", "elftest", "exectest", "exportfs", "factor", "fixture",
     "ladybird", "ls", "mount", "ndbdns", "ps", "rm", "sh", "sleep", "unmount",

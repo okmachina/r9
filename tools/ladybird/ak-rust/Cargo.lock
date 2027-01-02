@@ -1328,6 +1328,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "r9-surface"
+version = "0.1.0"
+
+[[package]]
 name = "r9-sys"
 version = "0.1.0"
 
@@ -1375,6 +1379,7 @@ dependencies = [
  "png",
  "r9-cabi",
  "r9-libc",
+ "r9-surface",
  "smallvec",
 ]
 

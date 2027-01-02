@@ -1710,6 +1710,38 @@ impl Drop for Fd {
         r9_native::close(self.0);
     }
 }
+// This adapter is intentionally read-only and scoped to its caller-supplied
+// mounted context. The trusted fixture currently holds the writer mount;
+// separate server-granted reader authority remains #299/#245.
+struct MountedSurface<'a> {
+    root: &'a str,
+}
+
+impl r9_surface::ReadAt for Fd {
+    fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize, r9_surface::Error> {
+        let off = i64::try_from(offset).map_err(|_| r9_surface::Error::TooLarge)?;
+        // Exercise partial reads across the actual native 9P mount.
+        let n = buffer.len().min(1031);
+        usize::try_from(r9_native::pread(self.0, &mut buffer[..n], off))
+            .map_err(|_| r9_surface::Error::Io)
+    }
+}
+
+impl r9_surface::ContextFiles for MountedSurface<'_> {
+    type File = Fd;
+
+    fn open_read(&mut self, file: r9_surface::ReaderFile) -> Result<Fd, r9_surface::Error> {
+        use r9_surface::ReaderFile;
+        let root = self.root;
+        let path = match file {
+            ReaderFile::ContextInfo => format!("{root}/info"),
+            ReaderFile::FrameInfo(generation) => format!("{root}/frames/{}/info", generation.get()),
+            ReaderFile::Pixels(generation) => format!("{root}/frames/{}/pixels", generation.get()),
+        };
+        Fd::open(&path, r9_native::OREAD).ok_or(r9_surface::Error::Io)
+    }
+}
+
 fn read_file(path: &str) -> Option<Vec<u8>> {
     Fd::open(path, r9_native::OREAD)?.bytes()
 }
@@ -2383,7 +2415,12 @@ fn client_fixture() -> Option<(Vec<u8>, Option<FontFrames>)> {
     )?;
     decoder.finish().ok()?;
     let old = Fd::open(&frame(first), r9_native::OREAD)?;
-    let first_pixels = read_file(&frame(first))?;
+    let completed = r9_surface::read_latest(&mut MountedSurface { root: &root }).ok()??;
+    check(
+        completed.info().generation.get() == first,
+        "surface reader exact first generation",
+    )?;
+    let first_pixels = completed.pixels();
     check(
         decoded == first_pixels,
         "9P PNG matches all independently read raster bytes",
@@ -2444,11 +2481,27 @@ fn client_fixture() -> Option<(Vec<u8>, Option<FontFrames>)> {
         Fd::open(&frame(first), r9_native::OREAD).is_none(),
         "evicted frame stale",
     )?;
-    let third_pixels = read_file(&frame(third))?;
+    let first_generation = r9_surface::Generation::new(first)?;
+    check(
+        r9_surface::read_generation(&mut MountedSurface { root: &root }, first_generation).is_err(),
+        "surface reader refuses evicted generation rather than substitution",
+    )?;
+    let latest = r9_surface::read_latest(&mut MountedSurface { root: &root }).ok()??;
+    check(
+        latest.info().generation.get() == third,
+        "surface reader reconciles latest",
+    )?;
+    let third_pixels = latest.pixels();
     check(
         third_pixels.len() == first_pixels.len() && third_pixels[..4] == [255, 255, 255, 255],
         "third rendered pixels",
     )?;
+    r9_native::fprint(
+        2,
+        format_args!(
+            "r9 native surface reader 9P: typed metadata, exact partial reads, stale generation and lease cleanup ok\n"
+        ),
+    );
     check(ctl("begin\n"), "begin malformed generation")?;
     let bad = current()?;
     let fd = display(bad)?;
@@ -2823,7 +2876,14 @@ pub(crate) fn render_fetched_compositor(
             ctl(&format!("commit {generation}\n")),
             "commit actual document tape",
         )?;
-        let pixels = read_file(&format!("{root}/frames/{generation}/pixels"))?;
+        let completed = r9_surface::read_latest(&mut MountedSurface { root: &root }).ok()??;
+        check(
+            completed.info().generation.get() == generation
+                && completed.info().extent.width() == w
+                && completed.info().extent.height() == h,
+            "typed document frame identity and extent",
+        )?;
+        let pixels = completed.pixels();
         check(
             pixels == reference.as_bytes(),
             "returned document pixels equal native replay",
