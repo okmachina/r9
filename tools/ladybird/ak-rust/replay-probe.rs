@@ -1321,6 +1321,7 @@ fn record_document_flow(
     width: i32,
     height: i32,
     fetched: bool,
+    canvas: u32,
 ) -> (RecordedDisplayList, Vec<(FontResourceId, &FontHandle)>) {
     use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
     use libweb_css_parser::css::css_pixels::CssPixelRect;
@@ -1336,10 +1337,7 @@ fn record_document_flow(
         background_color_animation_effect: EffectNodeIndex::NONE,
     };
     builder.append(
-        &fill(
-            IntRect::new(0, 0, width, height),
-            Color::from_rgb(255, 255, 255),
-        ),
+        &fill(IntRect::new(0, 0, width, height), color(canvas)),
         &[],
         ContextRef::default(),
     );
@@ -1415,7 +1413,7 @@ fn record_document_flow(
 
 pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     let wrapped = scene.wrapped();
-    let (tape, fonts) = record_document_flow(boxes, 127, 61, scene.fetched());
+    let (tape, fonts) = record_document_flow(boxes, 127, 61, scene.fetched(), 0xffffffff);
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
     assert!(unsafe {
@@ -1554,28 +1552,63 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
     }
 }
 
-pub(crate) fn paint_fetched_color_reftest(boxes: &[DocumentBox], reference: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ColorReftest {
+    Rgb,
+    Hwb,
+}
+
+impl ColorReftest {
+    pub(crate) fn rows(self) -> usize {
+        match self {
+            Self::Rgb => 4,
+            Self::Hwb => 8,
+        }
+    }
+}
+
+pub(crate) fn paint_fetched_color_reftest(
+    boxes: &[DocumentBox],
+    canvas: u32,
+    profile: ColorReftest,
+    reference: bool,
+) {
     let size = SurfaceSize {
         width: 240,
-        height: 110,
+        height: 30 + profile.rows() as i32 * 20,
         stride: 240,
     };
-    let (tape, fonts) = record_document_flow(boxes, size.width, size.height, true);
+    let (tape, fonts) = record_document_flow(boxes, size.width, size.height, true, canvas);
     assert_eq!(fonts.len(), 1);
     let pixels = render_resource_frame(&tape, size.width, size.height, &fonts)
         .expect("native reftest display list");
-    let mut ink = [0usize; 4];
+    let expected: &[[u8; 4]] = match profile {
+        ColorReftest::Rgb => &[[255, 30, 40, 255], [255; 4], [0, 255, 153, 255], [255; 4]],
+        ColorReftest::Hwb => &[
+            [102, 102, 102, 255],
+            [191, 255, 191, 255],
+            [191, 255, 191, 255],
+            [255; 4],
+            [255, 191, 191, 255],
+            [102, 255, 102, 255],
+            [191, 255, 191, 255],
+            [255; 4],
+        ],
+    };
+    let mut ink = vec![0usize; profile.rows()];
     for (i, pixel) in pixels.iter().enumerate() {
         let (x, y) = (i % size.stride, i / size.stride);
-        let base = match (x, y) {
-            (8..=207, 8..=27) => [255, 30, 40, 255],
-            (8..=207, 48..=67) => [0, 255, 153, 255],
-            _ => [255; 4],
+        let base = if (8..208).contains(&x) && (8..8 + profile.rows() * 20).contains(&y) {
+            expected[(y - 8) / 20]
+        } else {
+            [255; 4]
         };
         let actual = pixel.to_le_bytes();
         if actual != base {
             assert!(
-                (8..=20).contains(&x) && (8..88).contains(&y) && (y - 8) % 20 < 16,
+                (8..=20).contains(&x)
+                    && (8..8 + profile.rows() * 20).contains(&y)
+                    && (y - 8) % 20 < 16,
                 "unexpected reftest pixel {x},{y}: {actual:?} vs {base:?}"
             );
             assert_eq!(actual[3], 255);
@@ -1586,31 +1619,21 @@ pub(crate) fn paint_fetched_color_reftest(boxes: &[DocumentBox], reference: bool
             ink[(y - 8) / 20] += 1;
         }
     }
-    assert!(
-        ink.iter().all(|&n| n > 8),
-        "all four digits painted: {ink:?}"
-    );
-    emit_guest_png_sized(
-        if reference {
-            "css-fetched-color-ref-document"
-        } else {
-            "css-fetched-color-input-document"
-        },
-        &pixels,
-        size,
-        |x, y| pixels[y * size.stride + x].to_le_bytes(),
-    );
-    crate::compositor_probe::render_fetched_compositor(
-        &tape,
-        &fonts,
-        &pixels,
-        if reference {
-            crate::compositor_probe::FetchedFrame::ColorRef
-        } else {
-            crate::compositor_probe::FetchedFrame::ColorInput
-        },
-    )
-    .expect("native separate reftest compositor");
+    assert!(ink.iter().all(|&n| n > 8), "all digits painted: {ink:?}");
+    use crate::compositor_probe::FetchedFrame;
+    let (name, frame) = match (profile, reference) {
+        (ColorReftest::Rgb, false) => {
+            ("css-fetched-color-input-document", FetchedFrame::ColorInput)
+        }
+        (ColorReftest::Rgb, true) => ("css-fetched-color-ref-document", FetchedFrame::ColorRef),
+        (ColorReftest::Hwb, false) => ("css-fetched-hwb-input-document", FetchedFrame::HwbInput),
+        (ColorReftest::Hwb, true) => ("css-fetched-hwb-ref-document", FetchedFrame::HwbRef),
+    };
+    emit_guest_png_sized(name, &pixels, size, |x, y| {
+        pixels[y * size.stride + x].to_le_bytes()
+    });
+    crate::compositor_probe::render_fetched_compositor(&tape, &fonts, &pixels, frame)
+        .expect("native separate reftest compositor");
 }
 
 pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {

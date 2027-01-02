@@ -97,6 +97,8 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
         // against the pinned archive inside the native renderer.
         "/ref/input/color-rgb.html" => ok("", include_str!("ladybird-reftest/color-rgb.html")),
         "/ref/expected/color-rgb-ref.html" => ok("", include_str!("ladybird-reftest/color-rgb-ref.html")),
+        "/ref/input/color-hwb.html" => ok("", include_str!("ladybird-reftest/color-hwb.html")),
+        "/ref/expected/color-hwb-ref.html" => ok("", include_str!("ladybird-reftest/color-hwb-ref.html")),
         "/render-ua" => ok(
             "",
             concat!(
@@ -764,6 +766,14 @@ mod tests {
             (
                 "/ref/expected/color-rgb-ref.html",
                 include_str!("ladybird-reftest/color-rgb-ref.html"),
+            ),
+            (
+                "/ref/input/color-hwb.html",
+                include_str!("ladybird-reftest/color-hwb.html"),
+            ),
+            (
+                "/ref/expected/color-hwb-ref.html",
+                include_str!("ladybird-reftest/color-hwb-ref.html"),
             ),
         ] {
             let response = get(path, None);

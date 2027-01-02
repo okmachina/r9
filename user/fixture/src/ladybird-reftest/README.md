@@ -1,11 +1,13 @@
 # Native Ladybird reference fixture
-These two HTML files are unmodified copies of Ladybird's
+These four HTML files are unmodified copies of Ladybird's
 `Tests/LibWeb/Ref/input/color-rgb.html` and
-`Tests/LibWeb/Ref/expected/color-rgb-ref.html` at pinned commit
+`Tests/LibWeb/Ref/expected/color-rgb-ref.html`,
+`Tests/LibWeb/Ref/input/color-hwb.html`, and
+`Tests/LibWeb/Ref/expected/color-hwb-ref.html` at pinned commit
 `0c23a87c218d70221dbcd3380a990470c8609e74`. The license is copied
 from that same commit. This guest HTTP fixture needs the tiny copies
 even in ordinary builds without the Ladybird source tree; native CI
 verifies the original pinned archive files and rejects any difference
-between the fetched HTML bytes and the original files. The two
+between the fetched HTML bytes and the original files. Each pair of
 documents must be independently fetched, parsed, laid out, rendered
 and compared, not replaced by fixture-specific drawing instructions.

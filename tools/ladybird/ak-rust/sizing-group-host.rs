@@ -4778,14 +4778,20 @@ pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: 
 
 // The original color-rgb reference pair uses the same deterministic,
 // explicitly admitted test font environment for both independent runs.
-pub(crate) fn verify_fetched_color_reftest(document: &[NativeDocumentElement], reference: bool) {
+pub(crate) fn verify_fetched_color_reftest(
+    document: &[NativeDocumentElement],
+    canvas_background: Option<RetainedStyleValueData>,
+    profile: crate::replay_probe::ColorReftest,
+    reference: bool,
+) {
+    use crate::css::computed_value_views::ComputedValuesView;
     use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
     use libgfx_rust::font_data::FontData;
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
-    assert_eq!(
-        document.iter().map(|e| e.parent).collect::<Vec<_>>(),
-        [None, Some(0), Some(0), Some(0), Some(0)]
-    );
+    let rows = profile.rows();
+    assert_eq!(document.len(), rows + 1);
+    assert_eq!(document[0].parent, None);
+    assert!(document[1..].iter().all(|entry| entry.parent == Some(0)));
     assert!(document[0].text.is_empty());
     for (index, entry) in document[1..].iter().enumerate() {
         assert_eq!(entry.text.len(), 1);
@@ -4799,6 +4805,28 @@ pub(crate) fn verify_fetched_color_reftest(document: &[NativeDocumentElement], r
     builder.set_last_resort_font(font.clone());
     let frozen = FrozenFontListRef::new(builder.build());
     let inputs = native_fixture_font_inputs(&document[0].winners, &font, &frozen);
+    // A root background is painted over the viewport rather than confined
+    // to the body margin box. Only opaque root colors (or no root
+    // declaration, with a transparent body) are admitted in this profile.
+    let canvas = match canvas_background {
+        Some(value) => {
+            use libweb_css_parser::css::property_metadata::property_id as p;
+            // SAFETY: this style resolves only an absolute background color;
+            // it does not request a font or glyph metrics.
+            let root = unsafe {
+                assemble_native_style(&[(p::BACKGROUND_COLOR, value)], None, None, false)
+            };
+            let color = ComputedValuesView::of(&root).background_color();
+            assert_eq!(color >> 24, 255, "opaque document canvas");
+            assert_eq!(profile, crate::replay_probe::ColorReftest::Hwb);
+            assert_eq!(color, 0xffffffff, "authored HTML background");
+            color
+        }
+        None => {
+            assert_eq!(profile, crate::replay_probe::ColorReftest::Rgb);
+            0xffffffff
+        }
+    };
     let mut styles = Vec::new();
     for entry in document {
         let parent = entry.parent.map(|index| &styles[index]);
@@ -4827,31 +4855,43 @@ pub(crate) fn verify_fetched_color_reftest(document: &[NativeDocumentElement], r
         px(240.0),
         &mut boxes,
     );
-    assert_eq!(outer, px(96.0));
+    let body_height = rows as i32 * 20;
+    assert_eq!(outer, px(f64::from(body_height + 16)));
+    assert_eq!(boxes[0].background >> 24, 0, "transparent body");
     assert_eq!(
-        boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
-        [
-            libgfx_rust::IntRect::new(8, 8, 224, 80),
-            libgfx_rust::IntRect::new(8, 8, 200, 20),
-            libgfx_rust::IntRect::new(8, 28, 200, 20),
-            libgfx_rust::IntRect::new(8, 48, 200, 20),
-            libgfx_rust::IntRect::new(8, 68, 200, 20),
-        ]
+        boxes[0].rect,
+        libgfx_rust::IntRect::new(8, 8, 224, body_height)
     );
+    assert_eq!(boxes.len(), rows + 1);
+    for (index, b) in boxes[1..].iter().enumerate() {
+        assert_eq!(
+            b.rect,
+            libgfx_rust::IntRect::new(8, 8 + index as i32 * 20, 200, 20)
+        );
+    }
     for b in &boxes[1..] {
         assert_eq!(b.text.len(), 1);
         assert_eq!(b.text[0].glyph_run.as_ref().unwrap().font.id(), font.id());
     }
-    assert_eq!(boxes[1].background, 0xffff1e28);
-    assert_eq!(boxes[3].background, 0xff00ff99);
-    for b in [&boxes[2], &boxes[4]] {
-        if reference {
-            assert_eq!(b.background, 0xffffffff);
-        } else {
-            assert_eq!(b.background >> 24, 0, "none alpha is transparent");
+    if profile == crate::replay_probe::ColorReftest::Rgb {
+        assert_eq!(boxes[1].background, 0xffff1e28);
+        assert_eq!(boxes[3].background, 0xff00ff99);
+        for b in [&boxes[2], &boxes[4]] {
+            if reference {
+                assert_eq!(b.background, 0xffffffff);
+            } else {
+                assert_eq!(b.background >> 24, 0, "none alpha is transparent");
+            }
         }
+    } else if !reference {
+        // Partial and missing alpha must survive CSS computation and be
+        // composited by Skia, not pre-flattened into expected hex values.
+        assert_eq!(boxes[2].background >> 24, 128);
+        assert_eq!(boxes[4].background >> 24, 0);
+        assert_eq!(boxes[6].background >> 24, 153);
+        assert_eq!(boxes[8].background >> 24, 0);
     }
-    crate::replay_probe::paint_fetched_color_reftest(&boxes, reference);
+    crate::replay_probe::paint_fetched_color_reftest(&boxes, canvas, profile, reference);
     drop(boxes);
     libgfx_rust::text_layout::clear_shaping_cache();
 }

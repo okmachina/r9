@@ -545,3 +545,17 @@ must have matching actual PNG bytes, enforced in xtask before upload.
 Missing or differing captures are rejected; no host-side render or
 substituted reference image. This is one upstream reference pair in
 a bounded trusted rendering profile, not a general test runner.
+
+The second original pair, `color-hwb.html` and `color-hwb-ref.html`,
+uses the same pipeline with eight 200×20 digit blocks and a 240×190
+viewport. The HTML document element's authored opaque background is
+cascaded and materialized separately from its transparent body; the
+result fills the canvas, including the body margin and area below the
+content. The bounded profile admits an opaque root background or the
+previous default white canvas, not general CSS background propagation.
+The input retains computed partial and missing alpha through display
+list recording and native Skia blending. The independent opaque-hex
+reference and both detached 9P PNGs must match all pixels and bytes;
+the fixed pixel oracle also checks the eight expected rendered rows
+and the glyph ink. The original HTML files are independently pinned
+and fetched, with no author stylesheet rewrite.

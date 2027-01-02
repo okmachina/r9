@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 35] = [
+const GUEST_PNG_NAMES: [&str; 39] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1561,6 +1561,10 @@ const GUEST_PNG_NAMES: [&str; 35] = [
     "css-fetched-color-input-compositor",
     "css-fetched-color-ref-document",
     "css-fetched-color-ref-compositor",
+    "css-fetched-hwb-input-document",
+    "css-fetched-hwb-input-compositor",
+    "css-fetched-hwb-ref-document",
+    "css-fetched-hwb-ref-compositor",
     "css-fetched-ua-document",
     "css-fetched-ua-compositor",
     "css-fetched-fixed-document",
@@ -1585,6 +1589,10 @@ fn fetched_capture_name(name: &str) -> bool {
             | "css-fetched-color-input-compositor"
             | "css-fetched-color-ref-document"
             | "css-fetched-color-ref-compositor"
+            | "css-fetched-hwb-input-document"
+            | "css-fetched-hwb-input-compositor"
+            | "css-fetched-hwb-ref-document"
+            | "css-fetched-hwb-ref-compositor"
             | "css-fetched-ua-document"
             | "css-fetched-ua-compositor"
             | "css-fetched-fixed-document"
@@ -1594,37 +1602,27 @@ fn fetched_capture_name(name: &str) -> bool {
     )
 }
 
-fn verify_color_reftest_captures(lines: &[String]) -> Result<()> {
+fn verify_color_reftest_captures(lines: &[String], profile: &str) -> Result<()> {
     let names = [
-        "css-fetched-color-input-document",
-        "css-fetched-color-input-compositor",
-        "css-fetched-color-ref-document",
-        "css-fetched-color-ref-compositor",
+        "input-document",
+        "input-compositor",
+        "ref-document",
+        "ref-compositor",
     ];
-    let captures = names.map(|name| guest_png_capture(lines, name));
+    let captures =
+        names.map(|suffix| guest_png_capture(lines, &format!("css-fetched-{profile}-{suffix}")));
     let [input, detached_input, reference, detached_reference] = captures;
     let input = input?;
     if input != detached_input? || input != reference? || input != detached_reference? {
-        return Err("native upstream color-rgb reftest images differ".into());
+        return Err(format!("native upstream {profile} reftest images differ").into());
     }
     Ok(())
 }
 
 fn fetched_capture_record(line: &str) -> bool {
-    line.starts_with("r9 guest-png css-fetched-document ")
-        || line.starts_with("r9 guest-png css-fetched-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-multi-document ")
-        || line.starts_with("r9 guest-png css-fetched-multi-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-color-input-document ")
-        || line.starts_with("r9 guest-png css-fetched-color-input-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-color-ref-document ")
-        || line.starts_with("r9 guest-png css-fetched-color-ref-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-ua-document ")
-        || line.starts_with("r9 guest-png css-fetched-ua-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-fixed-document ")
-        || line.starts_with("r9 guest-png css-fetched-fixed-compositor ")
-        || line.starts_with("r9 guest-png css-fetched-boxes-document ")
-        || line.starts_with("r9 guest-png css-fetched-boxes-compositor ")
+    line.strip_prefix("r9 guest-png ")
+        .and_then(|record| record.split_once(' '))
+        .is_some_and(|(name, _)| fetched_capture_name(name))
 }
 
 /// Read named captures from boot-time stdgfx or the bounded shell render.
@@ -1641,6 +1639,16 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
             (
                 "% stdgfx color-ref",
                 "r9 upstream color reference: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-hwb-input-") {
+            (
+                "% stdgfx hwb-input",
+                "r9 upstream hwb input: original fetched HTML, native layout and replay ok",
+            )
+        } else if name.starts_with("css-fetched-hwb-ref-") {
+            (
+                "% stdgfx hwb-ref",
+                "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
             )
         } else if name.starts_with("css-fetched-ua-") {
             (
@@ -1913,6 +1921,12 @@ impl SmokeStep {
                     b"echo http://fixture.r9.test/ref/expected/color-rgb-ref.html > /proc/tabs/1/url\r".as_slice(),
                     b"stdgfx color-ref\r".as_slice(),
                     b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx hwb-input\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url\r".as_slice(),
+                    b"stdgfx hwb-ref\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
                     b"echo http://fixture.r9.test/render-boxes > /proc/tabs/1/url\r".as_slice(),
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched-boxes\r".as_slice(),
@@ -2146,6 +2160,34 @@ impl SmokeStep {
                 ]);
             } else {
                 fetched.push("r9 upstream color reference: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/input/color-hwb.html > /proc/tabs/1/url",
+                "% stdgfx hwb-input",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream hwb input: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream hwb input: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/ref/expected/color-hwb-ref.html > /proc/tabs/1/url",
+                "% stdgfx hwb-ref",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok",
+                    "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 upstream hwb reference: unseeded rejected before open");
             }
             fetched.extend([
                 "% cat /env/status",
@@ -3423,7 +3465,8 @@ impl SmokeStep {
                         .map(|name| guest_png_capture(&lines, name))
                         .collect::<Result<Vec<_>>>()?;
                     if self.entropy_smoke {
-                        verify_color_reftest_captures(&lines)?;
+                        verify_color_reftest_captures(&lines, "color")?;
+                        verify_color_reftest_captures(&lines, "hwb")?;
                     }
                     std::fs::create_dir_all(&screenshot_dir)?;
                     for (name, bytes) in required_guest_png_names(self.entropy_smoke).zip(captures)
@@ -4195,9 +4238,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publisher_lists_every_required_guest_capture() {
+        // The privileged publisher does not check out or execute PR code.
+        // Its explicit allowlist must match xtask's guest capture contract.
+        let workflow = include_str!("../../.github/workflows/xtask.yml");
+        let names = |prefix: &str| {
+            let mut lists = workflow.lines().filter_map(|line| {
+                line.trim()
+                    .strip_prefix(prefix)
+                    .and_then(|list| list.strip_suffix(')'))
+            });
+            let list = lists.next().expect("publisher capture allowlist");
+            assert!(lists.next().is_none(), "ambiguous publisher capture list");
+            list.split_whitespace().collect::<Vec<_>>()
+        };
+        let common = names("images=(");
+        let mut seeded = common.clone();
+        seeded.extend(names("images+=("));
+        for (mut actual, entropy) in [(common, false), (seeded, true)] {
+            actual.sort_unstable();
+            let mut expected: Vec<_> = required_guest_png_names(entropy).collect();
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "exact publisher capture set");
+        }
+    }
+
+    #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 35);
+        assert_eq!(required_guest_png_names(true).count(), 39);
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
@@ -4209,6 +4278,10 @@ mod tests {
             "css-fetched-color-input-compositor",
             "css-fetched-color-ref-document",
             "css-fetched-color-ref-compositor",
+            "css-fetched-hwb-input-document",
+            "css-fetched-hwb-input-compositor",
+            "css-fetched-hwb-ref-document",
+            "css-fetched-hwb-ref-compositor",
             "css-fetched-ua-document",
             "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
@@ -4284,25 +4357,29 @@ mod tests {
     fn reftest_requires_all_four_independent_matching_captures() {
         let a = "89504e470d0a1a0a0000000049454e44ae426082";
         let b = "89504e470d0a1a0a0100000049454e44ae426082";
-        let mut lines = vec![
-            "% stdgfx color-input".to_string(),
-            format!("r9 guest-png css-fetched-color-input-document {a}"),
-            format!("r9 guest-png css-fetched-color-input-compositor {a}"),
-            "r9 upstream color input: original fetched HTML, native layout and replay ok"
-                .to_string(),
-            "% stdgfx color-ref".to_string(),
-            format!("r9 guest-png css-fetched-color-ref-document {a}"),
-            format!("r9 guest-png css-fetched-color-ref-compositor {a}"),
-            "r9 upstream color reference: original fetched HTML, native layout and replay ok"
-                .to_string(),
-        ];
-        assert!(verify_color_reftest_captures(&lines).is_ok());
-        let previous = lines[6].clone();
-        lines[6] = format!("r9 guest-png css-fetched-color-ref-compositor {b}");
-        assert!(verify_color_reftest_captures(&lines).is_err());
-        lines[6] = previous;
-        lines.remove(5);
-        assert!(verify_color_reftest_captures(&lines).is_err());
+        for profile in ["color", "hwb"] {
+            let mut lines = vec![
+                format!("% stdgfx {profile}-input"),
+                format!("r9 guest-png css-fetched-{profile}-input-document {a}"),
+                format!("r9 guest-png css-fetched-{profile}-input-compositor {a}"),
+                format!(
+                    "r9 upstream {profile} input: original fetched HTML, native layout and replay ok"
+                ),
+                format!("% stdgfx {profile}-ref"),
+                format!("r9 guest-png css-fetched-{profile}-ref-document {a}"),
+                format!("r9 guest-png css-fetched-{profile}-ref-compositor {a}"),
+                format!(
+                    "r9 upstream {profile} reference: original fetched HTML, native layout and replay ok"
+                ),
+            ];
+            assert!(verify_color_reftest_captures(&lines, profile).is_ok());
+            let previous = lines[6].clone();
+            lines[6] = format!("r9 guest-png css-fetched-{profile}-ref-compositor {b}");
+            assert!(verify_color_reftest_captures(&lines, profile).is_err());
+            lines[6] = previous;
+            lines.remove(5);
+            assert!(verify_color_reftest_captures(&lines, profile).is_err());
+        }
     }
 
     #[test]
@@ -4316,6 +4393,10 @@ mod tests {
             "css-fetched-color-input-compositor",
             "css-fetched-color-ref-document",
             "css-fetched-color-ref-compositor",
+            "css-fetched-hwb-input-document",
+            "css-fetched-hwb-input-compositor",
+            "css-fetched-hwb-ref-document",
+            "css-fetched-hwb-ref-compositor",
             "css-fetched-ua-document",
             "css-fetched-ua-compositor",
             "css-fetched-fixed-document",
@@ -4334,6 +4415,18 @@ mod tests {
                     "% stdgfx color-ref",
                     "r9 upstream color reference: original fetched HTML, native layout and replay ok",
                     "% stdgfx color-input",
+                )
+            } else if name.starts_with("css-fetched-hwb-input-") {
+                (
+                    "% stdgfx hwb-input",
+                    "r9 upstream hwb input: original fetched HTML, native layout and replay ok",
+                    "% stdgfx hwb-ref",
+                )
+            } else if name.starts_with("css-fetched-hwb-ref-") {
+                (
+                    "% stdgfx hwb-ref",
+                    "r9 upstream hwb reference: original fetched HTML, native layout and replay ok",
+                    "% stdgfx hwb-input",
                 )
             } else if name.starts_with("css-fetched-ua-") {
                 (

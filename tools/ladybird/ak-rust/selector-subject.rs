@@ -414,11 +414,12 @@ fn default_block_rules() -> String {
     css
 }
 
-fn parse_document(
-    html: &str,
-    ua_body: bool,
-    reftest_font: bool,
-) -> Vec<crate::css::computed_values::NativeDocumentElement> {
+struct ParsedDocument {
+    elements: Vec<crate::css::computed_values::NativeDocumentElement>,
+    canvas_background: Option<libweb_css_parser::css::style_value::RetainedStyleValueData>,
+}
+
+fn parse_document(html: &str, ua_body: bool, reftest_font: bool) -> ParsedDocument {
     use crate::css::cascaded_properties::CascadeOrigin::{Author, UserAgent};
     use libweb_css_parser::css::{
         property_metadata::property_id_from_name, style_value::RetainedStyleValueData,
@@ -483,6 +484,24 @@ fn parse_document(
         sources.push(("body {font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:16px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:0}", UserAgent, 0));
     }
     sources.push((document_css.as_str(), Author, 0));
+    let canvas_background = reftest_font
+        .then(|| {
+            let html = document_dom
+                .nodes
+                .iter()
+                .enumerate()
+                .find_map(|(node, _)| {
+                    let (name, _) = html_parts(document_dom, node)?;
+                    name.iter()
+                        .copied()
+                        .eq("html".encode_utf16())
+                        .then_some(node)
+                })
+                .expect("parsed HTML document element");
+            let id = property_id_from_name(b"background-color").unwrap();
+            cascaded_winner(document_dom, html, &sources, id).map(RetainedStyleValueData::from_arc)
+        })
+        .flatten();
     let mut document = Vec::new();
     let mut pending = vec![(root, None)];
     while let Some((node, parent)) = pending.pop() {
@@ -557,13 +576,19 @@ fn parse_document(
                 .map(|&child| (child, Some(index))),
         );
     }
-    document
+    ParsedDocument {
+        elements: document,
+        canvas_background,
+    }
 }
 
 // This is only the trusted CI route. It is not an untrusted WebContent API.
 pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
-    let reftest = matches!(mode, 5 | 6);
-    let document = parse_document(html, mode >= 4, reftest);
+    let reftest = matches!(mode, 5..=8);
+    let ParsedDocument {
+        elements: document,
+        canvas_background,
+    } = parse_document(html, mode >= 4, reftest);
     match mode {
         0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
             &document,
@@ -574,14 +599,38 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
             },
         ),
         2 | 4 => crate::css::computed_values::verify_fetched_boxes(&document, mode == 4),
-        5 | 6 => {
-            let source = if mode == 5 {
-                include_str!("../../Tests/LibWeb/Ref/input/color-rgb.html")
-            } else {
-                include_str!("../../Tests/LibWeb/Ref/expected/color-rgb-ref.html")
+        5..=8 => {
+            use crate::replay_probe::ColorReftest;
+            let (source, profile, reference) = match mode {
+                5 => (
+                    include_str!("../../Tests/LibWeb/Ref/input/color-rgb.html"),
+                    ColorReftest::Rgb,
+                    false,
+                ),
+                6 => (
+                    include_str!("../../Tests/LibWeb/Ref/expected/color-rgb-ref.html"),
+                    ColorReftest::Rgb,
+                    true,
+                ),
+                7 => (
+                    include_str!("../../Tests/LibWeb/Ref/input/color-hwb.html"),
+                    ColorReftest::Hwb,
+                    false,
+                ),
+                8 => (
+                    include_str!("../../Tests/LibWeb/Ref/expected/color-hwb-ref.html"),
+                    ColorReftest::Hwb,
+                    true,
+                ),
+                _ => unreachable!(),
             };
             assert_eq!(html, source, "actual fetched upstream reftest bytes differ");
-            crate::css::computed_values::verify_fetched_color_reftest(&document, mode == 6);
+            crate::css::computed_values::verify_fetched_color_reftest(
+                &document,
+                canvas_background,
+                profile,
+                reference,
+            );
         }
         _ => panic!("unsupported trusted document fixture"),
     }
@@ -1240,11 +1289,11 @@ pub(crate) fn run_cascade_fixture() {
             "#scene {color:#123456; width:80px; display:block; font-family:'Fira Code'; font-size:16px; font-weight:400; font-width:100%; line-height:24px; font-variant-emoji:text; math-style:normal; math-shift:normal; math-depth:2} #scene {background-color:#dce6ef; padding:2px} #middle {width:60px; display:block; background-color:#7495b3; padding:2px} #leaf {width:inherit; color:inherit; display:block; background-color:#ffffff} #outside {width:initial; color:#aabbcc; display:block; background-color:#24384a; padding:2px}",
             r#"</style><section id="scene"><article id="middle"><p id="leaf">inner</p></article><p id="outside">outer</p></section>"#,
         );
-        let document = parse_document(html, false, false);
+        let document = parse_document(html, false, false).elements;
         let wrapped_document_html = html
             .replace("line-height:24px", "line-height:16px")
             .replace(">inner<", ">hello world<");
-        let wrapped_document = parse_document(&wrapped_document_html, false, false);
+        let wrapped_document = parse_document(&wrapped_document_html, false, false).elements;
         crate::css::computed_values::verify_native_font_group(
             entries("main"),
             entries("other"),
