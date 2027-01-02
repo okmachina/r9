@@ -5018,7 +5018,10 @@ pub(crate) fn verify_fetched_color_reftest(
             };
             let color = ComputedValuesView::of(&root).background_color();
             assert_eq!(color >> 24, 255, "opaque document canvas");
-            assert_eq!(profile, crate::replay_probe::ColorReftest::Hwb);
+            assert!(matches!(
+                profile,
+                crate::replay_probe::ColorReftest::Hwb | crate::replay_probe::ColorReftest::Oklch
+            ));
             assert_eq!(color, 0xffffffff, "authored HTML background");
             color
         }
@@ -5086,10 +5089,22 @@ pub(crate) fn verify_fetched_color_reftest(
     } else if !reference {
         // Partial and missing alpha must survive CSS computation and be
         // composited by Skia, not pre-flattened into expected hex values.
-        assert_eq!(boxes[2].background >> 24, 128);
-        assert_eq!(boxes[4].background >> 24, 0);
-        assert_eq!(boxes[6].background >> 24, 153);
-        assert_eq!(boxes[8].background >> 24, 0);
+        use crate::replay_probe::ColorReftest;
+        match profile {
+            ColorReftest::Hwb => {
+                assert_eq!(boxes[2].background >> 24, 128);
+                assert_eq!(boxes[4].background >> 24, 0);
+                assert_eq!(boxes[6].background >> 24, 153);
+                assert_eq!(boxes[8].background >> 24, 0);
+            }
+            ColorReftest::Oklch => {
+                assert_eq!(boxes[4].background >> 24, 0);
+                assert_eq!(boxes[5].background >> 24, 153);
+                assert_eq!(boxes[6].background >> 24, 128);
+                assert_eq!(boxes[7].background >> 24, 0);
+            }
+            ColorReftest::Rgb => unreachable!(),
+        }
     }
     crate::replay_probe::paint_fetched_color_reftest(&boxes, canvas, profile, reference);
     drop(boxes);

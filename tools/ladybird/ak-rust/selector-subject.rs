@@ -601,11 +601,11 @@ fn parse_document(html: &str, ua_body: bool, reftest_font: bool) -> ParsedDocume
 
 // This is only the trusted CI route. It is not an untrusted WebContent API.
 pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
-    let reftest = matches!(mode, 5..=8);
+    let reftest = matches!(mode, 5..=8 | 13..=14);
     let ParsedDocument {
         elements: document,
         canvas_background,
-    } = parse_document(html, (4..=8).contains(&mode), reftest);
+    } = parse_document(html, mode == 4 || reftest, reftest);
     match mode {
         0 | 1 | 3 => crate::css::computed_values::verify_fetched_document(
             &document,
@@ -626,7 +626,7 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
                 _ => crate::replay_probe::BoxesScene::MinMax,
             },
         ),
-        5..=8 => {
+        5..=8 | 13..=14 => {
             use crate::replay_probe::ColorReftest;
             let (source, profile, reference) = match mode {
                 5 => (
@@ -647,6 +647,16 @@ pub(crate) fn run_fetched_document_fixture(html: &str, mode: u32) {
                 8 => (
                     include_str!("../../Tests/LibWeb/Ref/expected/color-hwb-ref.html"),
                     ColorReftest::Hwb,
+                    true,
+                ),
+                13 => (
+                    include_str!("../../Tests/LibWeb/Ref/input/color-oklch.html"),
+                    ColorReftest::Oklch,
+                    false,
+                ),
+                14 => (
+                    include_str!("../../Tests/LibWeb/Ref/expected/color-oklch-ref.html"),
+                    ColorReftest::Oklch,
                     true,
                 ),
                 _ => unreachable!(),

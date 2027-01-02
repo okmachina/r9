@@ -1594,6 +1594,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
 pub(crate) enum ColorReftest {
     Rgb,
     Hwb,
+    Oklch,
 }
 
 impl ColorReftest {
@@ -1601,6 +1602,7 @@ impl ColorReftest {
         match self {
             Self::Rgb => 4,
             Self::Hwb => 8,
+            Self::Oklch => 7,
         }
     }
 }
@@ -1622,6 +1624,15 @@ pub(crate) fn paint_fetched_color_reftest(
         .expect("native reftest display list");
     let expected: &[[u8; 4]] = match profile {
         ColorReftest::Rgb => &[[255, 30, 40, 255], [255; 4], [0, 255, 153, 255], [255; 4]],
+        ColorReftest::Oklch => &[
+            [0, 128, 0, 255],
+            [59, 81, 211, 255],
+            [0, 128, 0, 255],
+            [255; 4],
+            [102, 102, 102, 255],
+            [255; 4],
+            [255; 4],
+        ],
         ColorReftest::Hwb => &[
             [102, 102, 102, 255],
             [191, 255, 191, 255],
@@ -1666,6 +1677,10 @@ pub(crate) fn paint_fetched_color_reftest(
         (ColorReftest::Rgb, true) => ("css-fetched-color-ref-document", FetchedFrame::ColorRef),
         (ColorReftest::Hwb, false) => ("css-fetched-hwb-input-document", FetchedFrame::HwbInput),
         (ColorReftest::Hwb, true) => ("css-fetched-hwb-ref-document", FetchedFrame::HwbRef),
+        (ColorReftest::Oklch, false) => {
+            ("css-fetched-oklch-input-document", FetchedFrame::OklchInput)
+        }
+        (ColorReftest::Oklch, true) => ("css-fetched-oklch-ref-document", FetchedFrame::OklchRef),
     };
     emit_guest_png_sized(name, &pixels, size, |x, y| {
         pixels[y * size.stride + x].to_le_bytes()
