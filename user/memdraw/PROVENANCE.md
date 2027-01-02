@@ -52,17 +52,37 @@ the standard definitions from `sys/src/libdraw/arith.c`/draw.h.
   and widened, and allocation is fallible and capped
   (`MAX_IMAGE_BYTES`) instead of wrapping `int` arithmetic;
   `strtochan` rejects channel widths outside 1..=8 and more than
-  four channels and requires the result to round-trip through
-  `chantodepth` (upstream accepted `"r0g8"`/`"r9g7"` and silently
-  truncated a fifth channel); channel kinds are a typed `Channel`
-  enum at the API surface, with the packed descriptor bytes
-  unchanged on the wire; a `Memimage`'s layout is fixed at
-  allocation (no public `memsetchan` re-description) and its
-  layout fields are private; inverted load/unload rectangles are
-  rejected and empty ones are contained no-ops. Also documented
-  in `memimage.rs`: the shift tables index a little-endian word,
-  so RGBA32 memory bytes are A, B, G, R — not the surface
-  contract's R, G, B, A stream; presenters convert explicitly.
+  four channels and requires the summed widths to form a
+  representable depth (upstream accepted `"r0g8"`/`"r9g7"` and
+  silently truncated a fifth channel); a `Memimage`'s layout is
+  fixed at allocation (no public `memsetchan` re-description)
+  and its layout fields are private; inverted load/unload
+  rectangles are rejected and empty ones are contained no-ops.
+  Also documented in `memimage.rs`: the shift tables index a
+  little-endian word, so RGBA32 memory bytes are A, B, G, R —
+  not the surface contract's R, G, B, A stream; presenters
+  convert explicitly.
+- **Typed interfaces (#485 rule, #483 re-review).** Finite
+  semantic choices are Rust types, not C integers: channel kinds
+  are the `ChannelKind` enum, a kind plus validated width is a
+  `ChannelComponent`, and the packed descriptor itself is the
+  validated newtype `ChannelDescriptor` with named constants
+  (`ChannelDescriptor::RGBA32`, …). There are no public raw
+  constructors — upstream's `__DC`/`CHANn` macros masked both
+  fields (a type of 16 or a width of 24 silently became valid),
+  and that whole class of bypass is gone. Raw values cross only
+  at the boundary, through checked conversions that preserve the
+  exact upstream discriminants, packed layout and byte order:
+  `TryFrom<u32>`/`From<ChannelDescriptor> for u32`,
+  `FromStr`/`Display` for the textual form. `Memimage` carries
+  the typed types through the domain (`alloc` takes a
+  `ChannelDescriptor`, `chan()` returns it, per-kind accessors
+  take `ChannelKind`, the `F*` bits are the `ImageFlags`
+  bitflags type), and line layout takes a validated `Depth`
+  newtype (1..=32) and rejects inverted spans explicitly rather
+  than relying on a `debug_assert`. Every supported encoding,
+  the invalid/reserved encodings and the round-trips are
+  exercised by the crate tests that CI runs.
 - Translate-vs-vendor: this is Plan 9 C, translated (above). No
   C++ is touched by this slice.
 

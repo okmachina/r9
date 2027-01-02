@@ -25,6 +25,9 @@ pub mod chan;
 pub mod geom;
 pub mod memimage;
 
-pub use chan::{Channel, chantodepth, chantostr, strtochan};
+pub use chan::{
+    ChannelComponent, ChannelDescriptor, ChannelKind, InvalidChannelDescriptor, chantostr,
+    strtochan,
+};
 pub use geom::{Point, Rectangle, rectclip};
-pub use memimage::Memimage;
+pub use memimage::{Depth, ImageFlags, InvalidDepth, Memimage, bytesperline, wordsperline};

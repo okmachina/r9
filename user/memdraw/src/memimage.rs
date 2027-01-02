@@ -55,22 +55,136 @@
 //! performs that conversion implicitly.
 
 use alloc::vec::Vec;
+use core::fmt;
 
-use crate::chan::{self, Channel, NCHAN};
+use crate::chan::{ChannelDescriptor, ChannelKind, NCHAN};
 use crate::geom::{Point, Rectangle, rect_in_rect};
 
-/// `Frepl`: the image is replicated (tiled).
-pub const FREPL: u32 = 1 << 0;
-/// `Fsimple`: the image is 1x1.
-pub const FSIMPLE: u32 = 1 << 1;
-/// `Fgrey`: the image has a grey channel.
-pub const FGREY: u32 = 1 << 2;
-/// `Falpha`: the image has an explicit alpha channel.
-pub const FALPHA: u32 = 1 << 3;
-/// `Fcmap`: the image has a colour-map channel.
-pub const FCMAP: u32 = 1 << 4;
-/// `Fbytes`: every channel is 8 bits wide.
-pub const FBYTES: u32 = 1 << 5;
+/// The `F*` flags of a `Memimage` (memdraw.h): independent bits
+/// describing the image's channel layout, so a typed flag set
+/// rather than an enum or a raw `u32` callers could put arbitrary
+/// bits into. The bit values are upstream's, preserved exactly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ImageFlags(u32);
+
+impl ImageFlags {
+    /// `Frepl`: the image is replicated (tiled).
+    pub const REPL: ImageFlags = ImageFlags(1 << 0);
+    /// `Fsimple`: the image is 1x1.
+    pub const SIMPLE: ImageFlags = ImageFlags(1 << 1);
+    /// `Fgrey`: the image has a grey channel.
+    pub const GREY: ImageFlags = ImageFlags(1 << 2);
+    /// `Falpha`: the image has an explicit alpha channel.
+    pub const ALPHA: ImageFlags = ImageFlags(1 << 3);
+    /// `Fcmap`: the image has a colour-map channel.
+    pub const CMAP: ImageFlags = ImageFlags(1 << 4);
+    /// `Fbytes`: every channel is 8 bits wide.
+    pub const BYTES: ImageFlags = ImageFlags(1 << 5);
+
+    /// The empty flag set.
+    pub const fn empty() -> ImageFlags {
+        ImageFlags(0)
+    }
+
+    /// Whether every flag in `other` is set in `self`.
+    pub const fn contains(self, other: ImageFlags) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// The raw bit pattern, for the wire/ABI boundary only.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl core::ops::BitOr for ImageFlags {
+    type Output = ImageFlags;
+
+    fn bitor(self, rhs: ImageFlags) -> ImageFlags {
+        ImageFlags(self.0 | rhs.0)
+    }
+}
+
+impl core::ops::BitOrAssign for ImageFlags {
+    fn bitor_assign(&mut self, rhs: ImageFlags) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl core::ops::BitAnd for ImageFlags {
+    type Output = ImageFlags;
+
+    fn bitand(self, rhs: ImageFlags) -> ImageFlags {
+        ImageFlags(self.0 & rhs.0)
+    }
+}
+
+impl core::ops::BitAndAssign for ImageFlags {
+    fn bitand_assign(&mut self, rhs: ImageFlags) {
+        self.0 &= rhs.0;
+    }
+}
+
+impl core::ops::Not for ImageFlags {
+    type Output = ImageFlags;
+
+    fn not(self) -> ImageFlags {
+        ImageFlags(!self.0)
+    }
+}
+
+/// A validated pixel depth: bits of storage per pixel, in
+/// 1..=32. Line layout (`wordsperline`/`bytesperline`) takes
+/// this type rather than a raw integer whose range was only a
+/// `debug_assert`, so an out-of-range depth is unrepresentable
+/// in release builds too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Depth(u32);
+
+/// The error returned when a raw integer is not a depth in
+/// 1..=32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InvalidDepth;
+
+impl fmt::Display for InvalidDepth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid pixel depth")
+    }
+}
+
+impl core::error::Error for InvalidDepth {}
+
+impl Depth {
+    /// A depth of `depth` bits per pixel, or `None` unless it is
+    /// in 1..=32.
+    pub const fn new(depth: u32) -> Option<Depth> {
+        if depth == 0 || depth > 32 {
+            return None;
+        }
+        Some(Depth(depth))
+    }
+
+    /// The depth in bits per pixel, in 1..=32.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl From<ChannelDescriptor> for Depth {
+    /// The depth of a validated descriptor is always in 1..=32,
+    /// by the descriptor's own construction.
+    fn from(desc: ChannelDescriptor) -> Depth {
+        Depth(desc.depth())
+    }
+}
+
+impl TryFrom<u32> for Depth {
+    type Error = InvalidDepth;
+
+    fn try_from(depth: u32) -> Result<Depth, InvalidDepth> {
+        Depth::new(depth).ok_or(InvalidDepth)
+    }
+}
 
 /// Bytes in an image word. See the module comment.
 pub const WORDBYTES: i32 = 4;
@@ -84,9 +198,6 @@ pub const MAX_IMAGE_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// `chantodepth` rejected the channel descriptor
-    /// ("bad channel descriptor").
-    BadChannel,
     /// The rectangle is inverted, or has no positive area where
     /// area is required ("bad rectangle").
     BadRectangle,
@@ -104,13 +215,20 @@ pub enum Error {
 /// `unitsperline(r, d, bitsperunit)` from bytesperline.c, in
 /// widened Euclidean arithmetic: `ceil(max*d/unit) -
 /// floor(min*d/unit)`. Upstream aborts on a non-positive or
-/// over-32 depth ("being called wrong"); depths here always come
-/// from `chantodepth`, which only yields 1..=32, and the debug
-/// assertion records that contract. Returns `None` for an inverted
-/// span or a count that cannot be represented.
-fn unitsperline(r: Rectangle, d: i32, bitsperunit: i32) -> Option<i64> {
-    debug_assert!((1..=32).contains(&d));
-    let d = i64::from(d);
+/// over-32 depth ("being called wrong"); here the depth arrives
+/// as a validated [`Depth`] and the span is validated explicitly:
+/// an inverted span (`min.x > max.x`) returns `None` rather than
+/// falling out of the rounded count, which for an inversion
+/// within one unit could otherwise read as a plausible zero.
+/// (The y extent is the callers' concern: `alloc` and the
+/// load/unload validation reject inverted and empty y spans
+/// before sizing.) Returns `None` for an inverted span or a
+/// count that cannot be represented.
+fn unitsperline(r: Rectangle, d: Depth, bitsperunit: i32) -> Option<i64> {
+    if r.min.x > r.max.x {
+        return None;
+    }
+    let d = i64::from(d.get());
     let unit = i64::from(bitsperunit);
     // ceil(a/unit) = -floor(-a/unit); div_euclid is floor for a
     // positive divisor, for numerators of either sign.
@@ -123,13 +241,13 @@ fn unitsperline(r: Rectangle, d: i32, bitsperunit: i32) -> Option<i64> {
 /// `wordsperline(r, d)`: 32-bit words per scanline. See the module
 /// comment for the word-size decision. `None` where the count
 /// overflows `i32` or the span is inverted.
-pub fn wordsperline(r: Rectangle, d: i32) -> Option<i32> {
+pub fn wordsperline(r: Rectangle, d: Depth) -> Option<i32> {
     i32::try_from(unitsperline(r, d, 8 * WORDBYTES)?).ok()
 }
 
 /// `bytesperline(r, d)`: bytes per scanline. `None` where the
 /// count overflows `i32` or the span is inverted.
-pub fn bytesperline(r: Rectangle, d: i32) -> Option<i32> {
+pub fn bytesperline(r: Rectangle, d: Depth) -> Option<i32> {
     i32::try_from(unitsperline(r, d, 8)?).ok()
 }
 
@@ -150,11 +268,11 @@ pub struct Memimage {
     /// Clipping region.
     clipr: Rectangle,
     /// Bits of storage per pixel.
-    depth: i32,
+    depth: Depth,
     /// Number of channels.
     nchan: i32,
     /// Channel descriptor.
-    chan: u32,
+    chan: ChannelDescriptor,
     /// Byte offset such that `data[zero + ...]` addresses (0,0);
     /// negative in general. Widened to `i64` (upstream stores an
     /// `int`); see the fail-closed note in the module comment.
@@ -162,26 +280,26 @@ pub struct Memimage {
     /// Width of one scanline, in 32-bit words.
     width: u32,
     /// `F*` flags.
-    flags: u32,
-    /// Per-channel-type bit shift, indexed by channel type.
-    shift: [i32; NCHAN as usize],
-    /// Per-channel-type mask, indexed by channel type.
-    mask: [i32; NCHAN as usize],
-    /// Per-channel-type bit width, indexed by channel type.
-    nbits: [i32; NCHAN as usize],
+    flags: ImageFlags,
+    /// Per-channel-kind bit shift, indexed by channel kind.
+    shift: [i32; NCHAN],
+    /// Per-channel-kind mask, indexed by channel kind.
+    mask: [i32; NCHAN],
+    /// Per-channel-kind bit width, indexed by channel kind.
+    nbits: [i32; NCHAN],
     /// Pixel data: `width * Dy(r)` words, zeroed at allocation.
     data: Vec<u8>,
 }
 
 impl Memimage {
     /// `allocmemimage(r, chan)`: allocate a zeroed image, or fail
-    /// where upstream returns `nil` (bad descriptor, bad
-    /// rectangle, or allocation failure).
-    pub fn alloc(r: Rectangle, chan_desc: u32) -> Result<Memimage, Error> {
-        let d = chan::chantodepth(chan_desc);
-        if d == 0 {
-            return Err(Error::BadChannel);
-        }
+    /// where upstream returns `nil` (bad rectangle, or allocation
+    /// failure). The descriptor arrives already validated as a
+    /// [`ChannelDescriptor`] — upstream's "bad channel descriptor"
+    /// failure is unrepresentable here, rejected at the checked
+    /// conversion that produced the descriptor.
+    pub fn alloc(r: Rectangle, chan_desc: ChannelDescriptor) -> Result<Memimage, Error> {
+        let d = Depth::from(chan_desc);
         // Widened extents: dx()/dy() on the raw i32 coordinates
         // would overflow for spans like (i32::MIN, i32::MAX).
         let dx = i64::from(r.max.x) - i64::from(r.min.x);
@@ -189,7 +307,7 @@ impl Memimage {
         if dx <= 0 || dy <= 0 {
             return Err(Error::BadRectangle);
         }
-        let l = unitsperline(r, d as i32, 8 * WORDBYTES).ok_or(Error::TooBig)?;
+        let l = unitsperline(r, d, 8 * WORDBYTES).ok_or(Error::TooBig)?;
         let nbytes = l
             .checked_mul(dy)
             .and_then(|w| w.checked_mul(i64::from(WORDBYTES)))
@@ -207,29 +325,30 @@ impl Memimage {
         let mut i = Memimage {
             r,
             clipr: r,
-            depth: 0,
+            depth: d,
             nchan: 0,
-            chan: 0,
+            chan: chan_desc,
             zero: 0,
             width,
-            flags: 0,
-            shift: [0; NCHAN as usize],
-            mask: [0; NCHAN as usize],
-            nbits: [0; NCHAN as usize],
+            flags: ImageFlags::empty(),
+            shift: [0; NCHAN],
+            mask: [0; NCHAN],
+            nbits: [0; NCHAN],
             data,
         };
         // Upstream: zero = wordsize*l*r.min.y, adjusted by the
         // min.x bit offset, then negated. Widened throughout; the
         // products are bounded by the allocation size and the
         // coordinate range, and i64 holds all of them.
+        let d = i64::from(d.get());
         let mut zero = i64::from(WORDBYTES) * l * i64::from(r.min.y);
         if r.min.x >= 0 {
-            zero += (i64::from(r.min.x) * i64::from(d)) / 8;
+            zero += (i64::from(r.min.x) * d) / 8;
         } else {
-            zero -= (-i64::from(r.min.x) * i64::from(d) + 7) / 8;
+            zero -= (-i64::from(r.min.x) * d + 7) / 8;
         }
         i.zero = -zero;
-        i.set_chan(chan_desc)?;
+        i.set_chan(chan_desc);
         Ok(i)
     }
 
@@ -243,54 +362,47 @@ impl Memimage {
     /// called on a fresh image by `allocmemimaged`), so the only
     /// caller is `alloc`. The tables are reset first, so no stale
     /// per-type entry can survive a re-description.
-    fn set_chan(&mut self, chan_desc: u32) -> Result<(), Error> {
-        let d = chan::chantodepth(chan_desc);
-        if d == 0 {
-            return Err(Error::BadChannel);
-        }
-        self.depth = d as i32;
+    fn set_chan(&mut self, chan_desc: ChannelDescriptor) {
+        self.depth = Depth::from(chan_desc);
         self.chan = chan_desc;
-        self.flags &= !(FGREY | FALPHA | FCMAP | FBYTES);
-        self.shift = [0; NCHAN as usize];
-        self.mask = [0; NCHAN as usize];
-        self.nbits = [0; NCHAN as usize];
+        self.flags &=
+            !(ImageFlags::GREY | ImageFlags::ALPHA | ImageFlags::CMAP | ImageFlags::BYTES);
+        self.shift = [0; NCHAN];
+        self.mask = [0; NCHAN];
+        self.nbits = [0; NCHAN];
         let mut bytes = true;
-        let mut cc = chan_desc;
         let mut j = 0i32;
-        let mut k = 0i32;
-        while cc != 0 {
-            let t = chan::ctype(cc);
-            let Some(kind) = Channel::from_type(t) else {
-                return Err(Error::BadChannel);
-            };
-            if kind == Channel::Grey {
-                self.flags |= FGREY;
+        // Upstream's loop walks the descriptor from its least
+        // significant byte, i.e. from the last-named component
+        // backwards, so the last-named channel gets shift 0.
+        for index in (0..chan_desc.len()).rev() {
+            let part = chan_desc.component(index).expect("component within len");
+            let kind = part.kind();
+            match kind {
+                ChannelKind::Grey => self.flags |= ImageFlags::GREY,
+                ChannelKind::Alpha => self.flags |= ImageFlags::ALPHA,
+                ChannelKind::Map => {
+                    // Upstream sets Fcmap only when the image has
+                    // no map yet; allocation always installs the
+                    // default map first (see the struct comment),
+                    // so the flag is not set on this path.
+                }
+                _ => {}
             }
-            if kind == Channel::Alpha {
-                self.flags |= FALPHA;
-            }
-            if kind == Channel::Map {
-                // Upstream sets Fcmap only when the image has no
-                // map yet; allocation always installs the default
-                // map first (see the struct comment), so the flag
-                // is not set on this path.
-            }
-            let nb = chan::nbits(cc) as i32;
-            self.shift[t as usize] = j;
-            self.mask[t as usize] = (1 << nb) - 1;
-            self.nbits[t as usize] = nb;
+            let nb = part.nbits() as i32;
+            let slot = kind.to_wire() as usize;
+            self.shift[slot] = j;
+            self.mask[slot] = (1 << nb) - 1;
+            self.nbits[slot] = nb;
             if nb != 8 {
                 bytes = false;
             }
             j += nb;
-            cc >>= 8;
-            k += 1;
         }
-        self.nchan = k;
+        self.nchan = chan_desc.len() as i32;
         if bytes {
-            self.flags |= FBYTES;
+            self.flags |= ImageFlags::BYTES;
         }
-        Ok(())
     }
 
     /// The image's rectangle in the data area.
@@ -304,7 +416,7 @@ impl Memimage {
     }
 
     /// Bits of storage per pixel.
-    pub fn depth(&self) -> i32 {
+    pub fn depth(&self) -> Depth {
         self.depth
     }
 
@@ -314,7 +426,7 @@ impl Memimage {
     }
 
     /// The channel descriptor.
-    pub fn chan(&self) -> u32 {
+    pub fn chan(&self) -> ChannelDescriptor {
         self.chan
     }
 
@@ -324,23 +436,23 @@ impl Memimage {
     }
 
     /// The `F*` flags.
-    pub fn flags(&self) -> u32 {
+    pub fn flags(&self) -> ImageFlags {
         self.flags
     }
 
-    /// Per-channel-type bit shift, indexed by channel type.
-    pub fn shift(&self) -> &[i32; NCHAN as usize] {
-        &self.shift
+    /// Bit shift of the `kind` channel within a pixel word.
+    pub fn shift_for(&self, kind: ChannelKind) -> i32 {
+        self.shift[kind.to_wire() as usize]
     }
 
-    /// Per-channel-type mask, indexed by channel type.
-    pub fn mask(&self) -> &[i32; NCHAN as usize] {
-        &self.mask
+    /// Bit mask of the `kind` channel within a pixel word.
+    pub fn mask_for(&self, kind: ChannelKind) -> i32 {
+        self.mask[kind.to_wire() as usize]
     }
 
-    /// Per-channel-type bit width, indexed by channel type.
-    pub fn nbits(&self) -> &[i32; NCHAN as usize] {
-        &self.nbits
+    /// Bit width of the `kind` channel within a pixel word.
+    pub fn nbits_for(&self, kind: ChannelKind) -> i32 {
+        self.nbits[kind.to_wire() as usize]
     }
 
     /// The raw pixel buffer, row-major, `width` words per scanline.
@@ -357,18 +469,19 @@ impl Memimage {
     /// callers indexing the buffer must use points inside `r`, as
     /// upstream's callers do.
     pub fn byte_offset(&self, p: Point) -> i64 {
+        let depth = self.depth.get() as i32;
         let mut a = self.zero + i64::from(WORDBYTES) * i64::from(p.y) * i64::from(self.width);
-        if self.depth < 8 {
+        if depth < 8 {
             // We need to always round down, but Rust (like C) rounds
             // toward zero.
-            let np = i64::from(8 / self.depth);
+            let np = i64::from(8 / depth);
             if p.x < 0 {
                 a += (i64::from(p.x) - np + 1) / np;
             } else {
                 a += i64::from(p.x) / np;
             }
         } else {
-            a += i64::from(p.x) * i64::from(self.depth / 8);
+            a += i64::from(p.x) * i64::from(depth / 8);
         }
         a
     }
@@ -441,7 +554,8 @@ impl Memimage {
         let mut q = self.byte_index(r.min).ok_or(Error::OutOfBounds)?;
         self.check_span(q, l, r)?;
         let mut src = 0usize;
-        if self.depth >= 8 {
+        let depth = self.depth.get() as i32;
+        if depth >= 8 {
             for _y in r.min.y..r.max.y {
                 self.data[q..q + l].copy_from_slice(&data[src..src + l]);
                 q += stride;
@@ -449,9 +563,9 @@ impl Memimage {
             }
             return Ok(ndata);
         }
-        let mx = 7 / self.depth;
-        let lpart = (r.min.x & mx) * self.depth;
-        let rpart = (r.max.x & mx) * self.depth;
+        let mx = 7 / depth;
+        let lpart = (r.min.x & mx) * depth;
+        let rpart = (r.max.x & mx) * depth;
         let m: u8 = 0xFF >> lpart;
         if l == 1 {
             // All in one byte.
@@ -521,21 +635,33 @@ impl Memimage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chan::{ARGB32, CMAP8, GREY1, GREY4, GREY8, RGB16, RGBA32};
+    use crate::chan::InvalidChannelDescriptor;
     use crate::geom::{pt, rect};
+
+    const GREY1: ChannelDescriptor = ChannelDescriptor::GREY1;
+    const GREY4: ChannelDescriptor = ChannelDescriptor::GREY4;
+    const GREY8: ChannelDescriptor = ChannelDescriptor::GREY8;
+    const CMAP8: ChannelDescriptor = ChannelDescriptor::CMAP8;
+    const RGB16: ChannelDescriptor = ChannelDescriptor::RGB16;
+    const RGBA32: ChannelDescriptor = ChannelDescriptor::RGBA32;
+    const ARGB32: ChannelDescriptor = ChannelDescriptor::ARGB32;
+
+    fn d(n: u32) -> Depth {
+        Depth::new(n).unwrap()
+    }
 
     #[test]
     fn scanline_sizing() {
         // 32-bit words: ceil(min-adjusted span).
-        assert_eq!(wordsperline(rect(0, 0, 10, 1), 32), Some(10));
-        assert_eq!(wordsperline(rect(0, 0, 10, 1), 8), Some(3));
-        assert_eq!(bytesperline(rect(0, 0, 10, 1), 8), Some(10));
-        assert_eq!(bytesperline(rect(0, 0, 10, 1), 1), Some(2));
+        assert_eq!(wordsperline(rect(0, 0, 10, 1), d(32)), Some(10));
+        assert_eq!(wordsperline(rect(0, 0, 10, 1), d(8)), Some(3));
+        assert_eq!(bytesperline(rect(0, 0, 10, 1), d(8)), Some(10));
+        assert_eq!(bytesperline(rect(0, 0, 10, 1), d(1)), Some(2));
         // Negative origins size by span, not by max coordinate.
-        assert_eq!(wordsperline(rect(-4, 0, 4, 1), 32), Some(8));
+        assert_eq!(wordsperline(rect(-4, 0, 4, 1), d(32)), Some(8));
         // A span crossing x=0 touches two unit-aligned bytes:
         // pixel -1 lives in byte -1, pixel 0 in byte 0.
-        assert_eq!(bytesperline(rect(-1, 0, 1, 1), 4), Some(2));
+        assert_eq!(bytesperline(rect(-1, 0, 1, 1), d(4)), Some(2));
     }
 
     #[test]
@@ -543,12 +669,33 @@ mod tests {
         // Review witnesses (#483): upstream's make-positive
         // division ceils the wrong endpoint for spans wholly left
         // of zero. Euclidean floor(min)/ceil(max) is exact.
-        assert_eq!(bytesperline(rect(-4, 0, -2, 1), 8), Some(2));
-        assert_eq!(wordsperline(rect(-32, 0, -16, 1), 8), Some(4));
-        assert_eq!(bytesperline(rect(-8, 0, 0, 1), 8), Some(8));
-        assert_eq!(bytesperline(rect(-7, 0, -1, 1), 1), Some(1));
+        assert_eq!(bytesperline(rect(-4, 0, -2, 1), d(8)), Some(2));
+        assert_eq!(wordsperline(rect(-32, 0, -16, 1), d(8)), Some(4));
+        assert_eq!(bytesperline(rect(-8, 0, 0, 1), d(8)), Some(8));
+        assert_eq!(bytesperline(rect(-7, 0, -1, 1), d(1)), Some(1));
         // Inverted spans have no size.
-        assert_eq!(bytesperline(rect(3, 0, 1, 1), 8), None);
+        assert_eq!(bytesperline(rect(3, 0, 1, 1), d(8)), None);
+    }
+
+    #[test]
+    fn scanline_sizing_validates_inputs() {
+        // An inversion within one unit (both endpoints in byte 0
+        // at depth 8) used to read as a plausible Some(0) because
+        // only the rounded count was tested; it is rejected
+        // explicitly now.
+        assert_eq!(bytesperline(rect(1, 0, 0, 1), d(8)), None);
+        assert_eq!(wordsperline(rect(1, 0, 0, 1), d(8)), None);
+        // An empty span is a legitimate zero.
+        assert_eq!(bytesperline(rect(2, 0, 2, 1), d(8)), Some(0));
+        // Depths outside 1..=32 are unrepresentable, in release
+        // builds too — there is no debug_assert left to rely on.
+        assert_eq!(Depth::new(0), None);
+        assert_eq!(Depth::new(33), None);
+        assert_eq!(Depth::try_from(0), Err(InvalidDepth));
+        assert_eq!(Depth::try_from(32), Ok(d(32)));
+        // A descriptor's depth converts infallibly.
+        assert_eq!(Depth::from(RGBA32), d(32));
+        assert_eq!(Depth::from(GREY1), d(1));
     }
 
     #[test]
@@ -595,19 +742,23 @@ mod tests {
     #[test]
     fn alloc_rgba32_tables() {
         let i = Memimage::alloc(rect(0, 0, 4, 3), RGBA32).unwrap();
-        assert_eq!(i.depth(), 32);
+        assert_eq!(i.depth(), d(32));
+        assert_eq!(i.chan(), RGBA32);
         assert_eq!(i.nchan(), 4);
         assert_eq!(i.width(), 4);
         assert_eq!(i.data().len(), 4 * 4 * 3);
-        assert!(i.flags() & FBYTES != 0);
-        assert!(i.flags() & FALPHA != 0);
+        assert!(i.flags().contains(ImageFlags::BYTES));
+        assert!(i.flags().contains(ImageFlags::ALPHA));
+        assert!(!i.flags().contains(ImageFlags::GREY));
+        // The flag bits are upstream's F* values, preserved.
+        assert_eq!(i.flags().bits(), ImageFlags::BYTES.bits() | ImageFlags::ALPHA.bits());
         // Descriptor order r,g,b,a; the loop walks from the low
         // byte, so alpha (last named) sits at shift 0.
-        assert_eq!(i.shift()[chan::CALPHA as usize], 0);
-        assert_eq!(i.shift()[chan::CBLUE as usize], 8);
-        assert_eq!(i.shift()[chan::CGREEN as usize], 16);
-        assert_eq!(i.shift()[chan::CRED as usize], 24);
-        assert_eq!(i.mask()[chan::CRED as usize], 0xFF);
+        assert_eq!(i.shift_for(ChannelKind::Alpha), 0);
+        assert_eq!(i.shift_for(ChannelKind::Blue), 8);
+        assert_eq!(i.shift_for(ChannelKind::Green), 16);
+        assert_eq!(i.shift_for(ChannelKind::Red), 24);
+        assert_eq!(i.mask_for(ChannelKind::Red), 0xFF);
         assert_eq!(i.clipr(), i.r());
     }
 
@@ -620,11 +771,11 @@ mod tests {
         let mut i = Memimage::alloc(rect(0, 0, 1, 1), RGBA32).unwrap();
         i.load(rect(0, 0, 1, 1), &[0x10, 0x20, 0x30, 0x40]).unwrap();
         let word = u32::from_le_bytes(i.data()[0..4].try_into().unwrap());
-        let extract = |t: u32| (word >> i.shift()[t as usize]) & i.mask()[t as usize] as u32;
-        assert_eq!(extract(chan::CALPHA), 0x10);
-        assert_eq!(extract(chan::CBLUE), 0x20);
-        assert_eq!(extract(chan::CGREEN), 0x30);
-        assert_eq!(extract(chan::CRED), 0x40);
+        let extract = |kind: ChannelKind| (word >> i.shift_for(kind)) & i.mask_for(kind) as u32;
+        assert_eq!(extract(ChannelKind::Alpha), 0x10);
+        assert_eq!(extract(ChannelKind::Blue), 0x20);
+        assert_eq!(extract(ChannelKind::Green), 0x30);
+        assert_eq!(extract(ChannelKind::Red), 0x40);
         // So the R byte of the contract stream is data()[3], and
         // data()[0] is A.
         assert_eq!(i.data()[3], 0x40);
@@ -634,21 +785,20 @@ mod tests {
     #[test]
     fn alloc_rgb16_tables() {
         let i = Memimage::alloc(rect(0, 0, 3, 1), RGB16).unwrap();
-        assert_eq!(i.depth(), 16);
+        assert_eq!(i.depth(), d(16));
         assert_eq!(i.width(), 2); // 3 px * 16 b = 48 b = 1.5 words
-        assert!(i.flags() & FBYTES == 0);
-        assert_eq!(i.nbits()[chan::CGREEN as usize], 6);
-        assert_eq!(i.mask()[chan::CGREEN as usize], 0x3F);
+        assert!(!i.flags().contains(ImageFlags::BYTES));
+        assert_eq!(i.nbits_for(ChannelKind::Green), 6);
+        assert_eq!(i.mask_for(ChannelKind::Green), 0x3F);
     }
 
     #[test]
     fn alloc_rejects_bad_inputs() {
         assert_eq!(Memimage::alloc(rect(0, 0, 0, 4), RGBA32).err(), Some(Error::BadRectangle));
-        assert_eq!(Memimage::alloc(rect(0, 0, 4, 4), 0).err(), Some(Error::BadChannel));
-        assert_eq!(
-            Memimage::alloc(rect(0, 0, 4, 4), chan::chan1(chan::CGREY, 7)).err(),
-            Some(Error::BadChannel)
-        );
+        // A bad channel descriptor is no longer an alloc error
+        // case: it cannot be constructed. The checked boundary
+        // conversions reject it instead (see chan::tests).
+        assert_eq!(ChannelDescriptor::try_from(0), Err(InvalidChannelDescriptor));
     }
 
     #[test]
@@ -744,15 +894,15 @@ mod tests {
     #[test]
     fn cmap8_alloc() {
         let i = Memimage::alloc(rect(0, 0, 2, 2), CMAP8).unwrap();
-        assert_eq!(i.depth(), 8);
+        assert_eq!(i.depth(), d(8));
         assert_eq!(i.nchan(), 1);
         // The per-type tables describe exactly this descriptor:
         // the map channel is populated and no stale grey entry
         // (mask 255) survives from any other description.
-        assert_eq!(i.mask()[chan::CMAP as usize], 0xFF);
-        assert_eq!(i.nbits()[chan::CMAP as usize], 8);
-        assert_eq!(i.mask()[chan::CGREY as usize], 0);
-        assert_eq!(i.nbits()[chan::CGREY as usize], 0);
+        assert_eq!(i.mask_for(ChannelKind::Map), 0xFF);
+        assert_eq!(i.nbits_for(ChannelKind::Map), 8);
+        assert_eq!(i.mask_for(ChannelKind::Grey), 0);
+        assert_eq!(i.nbits_for(ChannelKind::Grey), 0);
     }
 
     #[test]
