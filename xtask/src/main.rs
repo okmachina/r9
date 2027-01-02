@@ -143,6 +143,7 @@ fn main() {
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
                 clap::arg!(--verbose "Print commands"),
+                clap::arg!(--"input-smoke" "Build opt-in native x86-64 i8042 input witness"),
             ]),
         )
         .subcommand(
@@ -173,6 +174,7 @@ fn main() {
                     .value_parser(clap::builder::NonEmptyStringValueParser::new())
                     .default_value("default"),
                 clap::arg!(--verbose "Print commands"),
+                clap::arg!(--"input-smoke" "Build opt-in native x86-64 i8042 input witness"),
             ]),
         )
         .subcommand(clap::Command::new("test").about("Runs unit tests").args(&[
@@ -194,6 +196,7 @@ fn main() {
                 clap::arg!(--semihosting "Lint the kernel with its semihosting feature, as smoke --semihosting builds it"),
                 clap::arg!(--"network-smoke" "Lint opt-in GENET networking smoke"),
                 clap::arg!(--"std-smoke" "Lint opt-in restricted Rust std guest"),
+                clap::arg!(--"input-smoke" "Lint opt-in native x86-64 i8042 input witness"),
             ]),
         )
         .subcommand(clap::Command::new("check").about("Runs check").args(&[
@@ -355,6 +358,10 @@ fn std_smoke(matches: &clap::ArgMatches) -> bool {
     matches.try_get_one::<bool>("std-smoke").ok().flatten().copied().unwrap_or(false)
 }
 
+fn input_smoke(matches: &clap::ArgMatches) -> bool {
+    matches.try_get_one::<bool>("input-smoke").ok().flatten().copied().unwrap_or(false)
+}
+
 /// Build the guest with the isolated Rust std PAL; do not modify installed rust-src.
 fn build_std_probe(lint: bool, verbose: bool) -> Result<PathBuf> {
     let mut cmd = Command::new("sh");
@@ -462,6 +469,7 @@ struct BuildStep {
     semihosting: bool,
     network_smoke: bool,
     std_smoke: bool,
+    input_smoke: bool,
     verbose: bool,
 }
 
@@ -473,12 +481,16 @@ impl BuildStep {
         let semihosting = semihosting(matches);
         let network_smoke = network_smoke(matches);
         let std_smoke = std_smoke(matches);
+        let input_smoke = input_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, network_smoke, std_smoke, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, std_smoke, input_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
+        if self.input_smoke && self.arch != Arch::X86_64 {
+            return Err("input-smoke requires x86-64".into());
+        }
         let user_bin = build_user(self.arch, self.profile, self.verbose)?;
 
         let mut cmd = Command::new(cargo());
@@ -518,6 +530,9 @@ impl BuildStep {
         }
         if self.network_smoke {
             cmd.arg("--features").arg("aarch64/network-smoke");
+        }
+        if self.input_smoke {
+            cmd.arg("--features").arg("x86_64/input-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
@@ -4277,6 +4292,7 @@ struct ClippyStep {
     semihosting: bool,
     network_smoke: bool,
     std_smoke: bool,
+    input_smoke: bool,
     verbose: bool,
 }
 
@@ -4288,12 +4304,16 @@ impl ClippyStep {
         let semihosting = semihosting(matches);
         let network_smoke = network_smoke(matches);
         let std_smoke = std_smoke(matches);
+        let input_smoke = input_smoke(matches);
         let verbose = verbose(matches);
 
-        Self { arch, config, profile, semihosting, network_smoke, std_smoke, verbose }
+        Self { arch, config, profile, semihosting, network_smoke, std_smoke, input_smoke, verbose }
     }
 
     fn run(self) -> Result<()> {
+        if self.input_smoke && self.arch != Arch::X86_64 {
+            return Err("input-smoke requires x86-64".into());
+        }
         if self.std_smoke && (self.arch != Arch::Aarch64 || !self.semihosting) {
             return Err("std-smoke requires aarch64 and semihosting".into());
         }
@@ -4341,6 +4361,9 @@ impl ClippyStep {
         }
         if self.network_smoke {
             cmd.arg("--features").arg("aarch64/network-smoke");
+        }
+        if self.input_smoke {
+            cmd.arg("--features").arg("x86_64/input-smoke");
         }
         if self.profile == Profile::Release {
             cmd.arg("--release");
