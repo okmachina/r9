@@ -205,11 +205,19 @@ extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
     if (argc == 3 && strcmp(argv[1], "compositor-fixture") == 0)
         return r9_compositor_child(argv[2]);
-    if (argc == 2 && (strcmp(argv[1], "fetched") == 0 || strcmp(argv[1], "fetched-multi") == 0 || strcmp(argv[1], "fetched-boxes") == 0 || strcmp(argv[1], "fetched-fixed") == 0 || strcmp(argv[1], "fetched-ua") == 0)) {
-        u32 mode = strcmp(argv[1], "fetched-ua") == 0 ? 4 : (strcmp(argv[1], "fetched-fixed") == 0 ? 3 : (strcmp(argv[1], "fetched-boxes") == 0 ? 2 : (strcmp(argv[1], "fetched-multi") == 0 ? 1 : 0)));
+    if (argc == 2 && (strcmp(argv[1], "fetched") == 0 || strcmp(argv[1], "fetched-multi") == 0 || strcmp(argv[1], "fetched-boxes") == 0 || strcmp(argv[1], "fetched-fixed") == 0 || strcmp(argv[1], "fetched-ua") == 0 || strcmp(argv[1], "color-input") == 0 || strcmp(argv[1], "color-ref") == 0)) {
+        u32 mode = strcmp(argv[1], "color-ref") == 0 ? 6 : (strcmp(argv[1], "color-input") == 0 ? 5 : (strcmp(argv[1], "fetched-ua") == 0 ? 4 : (strcmp(argv[1], "fetched-fixed") == 0 ? 3 : (strcmp(argv[1], "fetched-boxes") == 0 ? 2 : (strcmp(argv[1], "fetched-multi") == 0 ? 1 : 0)))));
         auto result = r9_fetched_document_probe(mode);
         expect(result == 0 || result == 1, "native fetched document fixture");
-        if (mode == 4)
+        if (mode == 5)
+            puts(result == 1
+                ? "r9 upstream color input: original fetched HTML, native layout and replay ok"
+                : "r9 upstream color input: unseeded rejected before open");
+        else if (mode == 6)
+            puts(result == 1
+                ? "r9 upstream color reference: original fetched HTML, native layout and replay ok"
+                : "r9 upstream color reference: unseeded rejected before open");
+        else if (mode == 4)
             puts(result == 1
                 ? "r9 fetched UA document: pinned default CSS, author override and native layout ok"
                 : "r9 fetched UA document: unseeded rejected before open");

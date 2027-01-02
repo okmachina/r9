@@ -2693,6 +2693,8 @@ pub(crate) enum FetchedFrame {
     Fixed,
     Boxes,
     Ua,
+    ColorInput,
+    ColorRef,
 }
 
 pub(crate) fn render_fetched_compositor(
@@ -2706,6 +2708,8 @@ pub(crate) fn render_fetched_compositor(
         FetchedFrame::Multi => (127, 61, 2, "css-fetched-multi-compositor"),
         FetchedFrame::Boxes => (207, 85, 0, "css-fetched-boxes-compositor"),
         FetchedFrame::Ua => (207, 85, 0, "css-fetched-ua-compositor"),
+        FetchedFrame::ColorInput => (240, 110, 1, "css-fetched-color-input-compositor"),
+        FetchedFrame::ColorRef => (240, 110, 1, "css-fetched-color-ref-compositor"),
         FetchedFrame::Fixed => (127, 61, 2, "css-fetched-fixed-compositor"),
     };
     let multi = matches!(frame, FetchedFrame::Multi | FetchedFrame::Fixed);
@@ -2842,7 +2846,11 @@ pub(crate) fn render_fetched_compositor(
         write!(&mut hex, "{byte:02x}").unwrap();
     }
     println!("r9 guest-png {name} {hex}");
-    if matches!(frame, FetchedFrame::Ua) {
+    if matches!(frame, FetchedFrame::ColorInput | FetchedFrame::ColorRef) {
+        println!(
+            "r9 upstream color reftest compositor: native font and detached PNG pixels equal ok"
+        );
+    } else if matches!(frame, FetchedFrame::Ua) {
         println!(
             "r9 fetched UA compositor: default block display, margins and detached pixels equal ok"
         );

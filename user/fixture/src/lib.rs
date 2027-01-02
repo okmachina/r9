@@ -93,6 +93,10 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><section id="scene"><article id="middle"><p id="leaf">world hello</p></article><p id="outside">hello</p></section>"#,
             ).replace("{extra}", match path { "/render-multi" => "#middle {font-size:12px; line-height:12px}", "/render-fixed" => "#middle {font-size:12px; line-height:12px} #leaf {height:28px}", _ => "" }),
         ),
+        // Unmodified upstream reftest bytes; verified again independently
+        // against the pinned archive inside the native renderer.
+        "/ref/input/color-rgb.html" => ok("", include_str!("ladybird-reftest/color-rgb.html")),
+        "/ref/expected/color-rgb-ref.html" => ok("", include_str!("ladybird-reftest/color-rgb-ref.html")),
         "/render-ua" => ok(
             "",
             concat!(
@@ -752,6 +756,19 @@ mod tests {
         let fixed = get("/render-fixed", None);
         assert!(fixed.contains("#leaf {height:28px}"));
         assert_eq!(fixed.replace(" #leaf {height:28px}", ""), multi);
+        for (path, source) in [
+            (
+                "/ref/input/color-rgb.html",
+                include_str!("ladybird-reftest/color-rgb.html"),
+            ),
+            (
+                "/ref/expected/color-rgb-ref.html",
+                include_str!("ladybird-reftest/color-rgb-ref.html"),
+            ),
+        ] {
+            let response = get(path, None);
+            assert_eq!(response.split_once("\r\n\r\n").unwrap().1, source);
+        }
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));

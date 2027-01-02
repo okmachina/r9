@@ -1316,8 +1316,12 @@ impl DocumentScene {
     }
 }
 
-pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
-    let wrapped = scene.wrapped();
+fn record_document_flow(
+    boxes: &[DocumentBox],
+    width: i32,
+    height: i32,
+    fetched: bool,
+) -> (RecordedDisplayList, Vec<(FontResourceId, &FontHandle)>) {
     use crate::layout::{glyph_emission::emission_of_glyphs, glyph_payload::CommandPayloadBuilder};
     use libweb_css_parser::css::css_pixels::CssPixelRect;
     let mut builder = DisplayListBuilder::new();
@@ -1332,7 +1336,10 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
         background_color_animation_effect: EffectNodeIndex::NONE,
     };
     builder.append(
-        &fill(IntRect::new(0, 0, 127, 61), Color::from_rgb(255, 255, 255)),
+        &fill(
+            IntRect::new(0, 0, width, height),
+            Color::from_rgb(255, 255, 255),
+        ),
         &[],
         ContextRef::default(),
     );
@@ -1350,7 +1357,7 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
                     *id
                 } else {
                     assert!(fonts.len() < 2, "bounded document font profile");
-                    let id = if scene.fetched() {
+                    let id = if fetched {
                         FontResourceId(17777 + fonts.len() as u64)
                     } else {
                         FontResourceId(run.font.id().0)
@@ -1403,7 +1410,12 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             );
         }
     }
-    let tape = builder.finish();
+    (builder.finish(), fonts)
+}
+
+pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
+    let wrapped = scene.wrapped();
+    let (tape, fonts) = record_document_flow(boxes, 127, 61, scene.fetched());
     let mut pixels = vec![0xdeadbeef; 131 * 61];
     // SAFETY: exclusive full-stride surface and retained same-process font.
     assert!(unsafe {
@@ -1540,6 +1552,65 @@ pub(crate) fn paint_document_flow(boxes: &[DocumentBox], scene: DocumentScene) {
             .expect("actual fetched document through native compositor");
         }
     }
+}
+
+pub(crate) fn paint_fetched_color_reftest(boxes: &[DocumentBox], reference: bool) {
+    let size = SurfaceSize {
+        width: 240,
+        height: 110,
+        stride: 240,
+    };
+    let (tape, fonts) = record_document_flow(boxes, size.width, size.height, true);
+    assert_eq!(fonts.len(), 1);
+    let pixels = render_resource_frame(&tape, size.width, size.height, &fonts)
+        .expect("native reftest display list");
+    let mut ink = [0usize; 4];
+    for (i, pixel) in pixels.iter().enumerate() {
+        let (x, y) = (i % size.stride, i / size.stride);
+        let base = match (x, y) {
+            (8..=207, 8..=27) => [255, 30, 40, 255],
+            (8..=207, 48..=67) => [0, 255, 153, 255],
+            _ => [255; 4],
+        };
+        let actual = pixel.to_le_bytes();
+        if actual != base {
+            assert!(
+                (8..=20).contains(&x) && (8..88).contains(&y) && (y - 8) % 20 < 16,
+                "unexpected reftest pixel {x},{y}: {actual:?} vs {base:?}"
+            );
+            assert_eq!(actual[3], 255);
+            assert!(
+                (0..3).all(|c| actual[c] <= base[c]),
+                "nonblack reftest glyph"
+            );
+            ink[(y - 8) / 20] += 1;
+        }
+    }
+    assert!(
+        ink.iter().all(|&n| n > 8),
+        "all four digits painted: {ink:?}"
+    );
+    emit_guest_png_sized(
+        if reference {
+            "css-fetched-color-ref-document"
+        } else {
+            "css-fetched-color-input-document"
+        },
+        &pixels,
+        size,
+        |x, y| pixels[y * size.stride + x].to_le_bytes(),
+    );
+    crate::compositor_probe::render_fetched_compositor(
+        &tape,
+        &fonts,
+        &pixels,
+        if reference {
+            crate::compositor_probe::FetchedFrame::ColorRef
+        } else {
+            crate::compositor_probe::FetchedFrame::ColorInput
+        },
+    )
+    .expect("native separate reftest compositor");
 }
 
 pub(crate) fn paint_fetched_boxes(boxes: &[DocumentBox], ua_body: bool) {

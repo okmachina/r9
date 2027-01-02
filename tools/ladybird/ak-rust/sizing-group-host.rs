@@ -4776,6 +4776,86 @@ pub(crate) fn verify_fetched_boxes(document: &[NativeDocumentElement], ua_body: 
     crate::replay_probe::paint_fetched_boxes(&boxes, ua_body);
 }
 
+// The original color-rgb reference pair uses the same deterministic,
+// explicitly admitted test font environment for both independent runs.
+pub(crate) fn verify_fetched_color_reftest(document: &[NativeDocumentElement], reference: bool) {
+    use libgfx_rust::font::{FfiFontRequest, FontCascadeListBuilder, FrozenFontListRef};
+    use libgfx_rust::font_data::FontData;
+    use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
+    assert_eq!(
+        document.iter().map(|e| e.parent).collect::<Vec<_>>(),
+        [None, Some(0), Some(0), Some(0), Some(0)]
+    );
+    assert!(document[0].text.is_empty());
+    for (index, entry) in document[1..].iter().enumerate() {
+        assert_eq!(entry.text.len(), 1);
+        assert_eq!(entry.text[0].1, [u16::from(b'1') + index as u16]);
+    }
+    let data = FontData::unpack(crate::font_unpack_probe::FIRA).expect("pinned test face");
+    let face = data.typeface(0, None).expect("native HarfBuzz face");
+    let font = face.font_for(&FfiFontRequest::at_size(12.0));
+    let mut builder = FontCascadeListBuilder::default();
+    builder.add(font.clone(), &[]);
+    builder.set_last_resort_font(font.clone());
+    let frozen = FrozenFontListRef::new(builder.build());
+    let inputs = native_fixture_font_inputs(&document[0].winners, &font, &frozen);
+    let mut styles = Vec::new();
+    for entry in document {
+        let parent = entry.parent.map(|index| &styles[index]);
+        // SAFETY: the actual face and frozen cascade remain alive throughout
+        // layout, paint and detached resource descriptor construction.
+        let style = unsafe { assemble_native_style(&entry.winners, Some(&inputs), parent, false) };
+        assert!(
+            style
+                .group(StyleGroupIndex::new(group_index::BOX))
+                .values::<BoxValues>()
+                .display
+                .is_block_outside()
+        );
+        styles.push(style);
+    }
+    let px = CssPixels::nearest_value_for;
+    let mut boxes = Vec::new();
+    let outer = layout_native_document(
+        0,
+        document,
+        &styles,
+        FfiCssPixelPoint {
+            x: px(0.0),
+            y: px(0.0),
+        },
+        px(240.0),
+        &mut boxes,
+    );
+    assert_eq!(outer, px(96.0));
+    assert_eq!(
+        boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
+        [
+            libgfx_rust::IntRect::new(8, 8, 224, 80),
+            libgfx_rust::IntRect::new(8, 8, 200, 20),
+            libgfx_rust::IntRect::new(8, 28, 200, 20),
+            libgfx_rust::IntRect::new(8, 48, 200, 20),
+            libgfx_rust::IntRect::new(8, 68, 200, 20),
+        ]
+    );
+    for b in &boxes[1..] {
+        assert_eq!(b.text.len(), 1);
+        assert_eq!(b.text[0].glyph_run.as_ref().unwrap().font.id(), font.id());
+    }
+    assert_eq!(boxes[1].background, 0xffff1e28);
+    assert_eq!(boxes[3].background, 0xff00ff99);
+    for b in [&boxes[2], &boxes[4]] {
+        if reference {
+            assert_eq!(b.background, 0xffffffff);
+        } else {
+            assert_eq!(b.background >> 24, 0, "none alpha is transparent");
+        }
+    }
+    crate::replay_probe::paint_fetched_color_reftest(&boxes, reference);
+    drop(boxes);
+    libgfx_rust::text_layout::clear_shaping_cache();
+}
+
 pub(crate) struct NativeFlowFixtures {
     pub integrated: [Vec<(u16, RetainedStyleValueData)>; 2],
     pub wrapped: Vec<(u16, RetainedStyleValueData)>,
