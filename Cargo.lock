@@ -772,6 +772,7 @@ version = "0.1.0"
 dependencies = [
  "jetstream_9p",
  "jetstream_wireformat",
+ "r9-memdraw",
  "r9-sys",
  "rand_chacha",
 ]

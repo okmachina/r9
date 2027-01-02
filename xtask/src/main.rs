@@ -2606,6 +2606,8 @@ impl SmokeStep {
             Some("the guest nonconsuming pipe readiness smoke test did not pass".to_string())
         } else if !has("pipe smoke: ok") {
             Some("the guest pipe syscall smoke test did not pass".to_string())
+        } else if self.qemu.arch == Arch::Aarch64 && !has("draw smoke: ok") {
+            Some("the guest draw device smoke test did not pass".to_string())
         } else if !factor_exact {
             Some("factor's output isn't exactly right".to_string())
         } else if !has("factor: exited") {

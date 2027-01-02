@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 r9-sys = { path = "../sys" }
+memdraw = { package = "r9-memdraw", path = "../user/memdraw" }
 jetstream_9p = { path = "../vendor/jetstream/components/jetstream_9p", default-features = false, features = ["alloc"] }
 jetstream_wireformat = { path = "../vendor/jetstream/components/jetstream_wireformat", default-features = false, features = ["alloc"] }
 rand_chacha = { version = "=0.9.0", default-features = false }

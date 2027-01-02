@@ -11,7 +11,7 @@ use crate::chan::{
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devdup, devenv, devip, devmnt, devpipe, devproc, devroot, devsrv};
+use crate::{devcons, devdraw, devdup, devenv, devip, devmnt, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A nonconsuming read-ready snapshot. A native polled NIC also
@@ -165,6 +165,7 @@ pub trait Dev: Sync {
 static DEVS: &[&dyn Dev] = &[
     &devroot::ROOT,
     &devcons::CONS,
+    &devdraw::DRAW,
     &devpipe::PIPE,
     &devmnt::MNT,
     &devproc::PROC,
