@@ -1,0 +1,30 @@
+//! libmemdraw core for r9: channel descriptors, image geometry,
+//! `Memimage` allocation/addressing and raw load/unload.
+//!
+//! Cleaned-up Rust translation of Plan 9's `sys/src/libmemdraw` and
+//! the parts of `sys/src/libdraw` it stands on, produced with c2rust
+//! 0.22.1 from the pinned upstream sources and then rewritten into
+//! idiomatic r9 Rust (no verbatim c2rust output). See
+//! `PROVENANCE.md` in this crate for the upstream pin, per-file
+//! checksums and the translate-vs-vendor assessment.
+//!
+//! This slice is the deterministic core only: channel descriptors
+//! (`chan.c`), scanline sizing (`bytesperline.c`), clipping
+//! (`rectclip.c`), allocation and addressing (`alloc.c`) and raw
+//! pixel transfer (`load.c`, `unload.c`). The rasteriser (`draw.c`),
+//! layers, subfonts and the libdraw client protocol are later slices
+//! under #421. `Memimage` here is an in-memory image; presenting it
+//! is the framebuffer sink's job (#422), over the 9P surface
+//! contract frozen on #420/#475 — this crate introduces no IPC.
+
+#![no_std]
+
+extern crate alloc;
+
+pub mod chan;
+pub mod geom;
+pub mod memimage;
+
+pub use chan::{chantodepth, chantostr, strtochan};
+pub use geom::{Point, Rectangle, rectclip};
+pub use memimage::Memimage;
