@@ -761,6 +761,7 @@ libipc_rust = {{ path = "../Libraries/LibIPC/Rust", default-features = false, fe
 png = "=0.18.1"
 libhttp_rust = {{ path = "../Libraries/LibHTTP/Rust", default-features = false, features = ["cpp"] }}
 r9_native = {{ package = "r9-libc", path = "{native.as_posix()}" }}
+r9-surface = {{ path = "{(native.parent / "surface").as_posix()}" }}
 jetstream_9p = {{ path = "{(jetstream / 'jetstream_9p').as_posix()}", default-features = false, features = ["alloc"] }}
 jetstream_wireformat = {{ path = "{(jetstream / 'jetstream_wireformat').as_posix()}", default-features = false, features = ["alloc"] }}
 ak = {{ path = "../AK/Rust" }}

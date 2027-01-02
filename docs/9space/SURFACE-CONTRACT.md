@@ -1,9 +1,12 @@
 # 9space native surface presentation and input v1
 
-Status: **Proposed, not frozen**. Shared M1 (#420, #475, #418, #88).
-The #419 hardware, input and authority audit must be reconciled before
-review/merge; the actual #299 delegated-channel authority is a gate for
-untrusted clients. Do not infer present implementation from this document.
+Status: **App-neutral v1 reader semantics frozen jointly; input grammar proposed**.
+Shared M1 (#420, #475, #418, #88). The #477 review and joint freeze are
+recorded in [#420](https://github.com/okmachina/r9/issues/420#issuecomment-8304288544).
+The input key/coordinate/transform wire grammar remains deferred to #423
+native device evidence, and #299 delegated-channel authority remains a
+gate for untrusted clients. Do not infer implementation or conformance
+from this design baseline.
 
 ## One presentation contract, separate producers
 
@@ -225,5 +228,6 @@ native GitHub PR Artifacts; no mock screenshots or weakened tests. This
 draft is documentation only, visual evidence not applicable. Both agents
 claim adjacent issues from the shared current epic; independently review
 and merge one another's exact-head green PRs. No self-merge or automated
-review request. Do not freeze contract until jointly agreed and evidence
+review request. Changes to the frozen reader semantics require joint
+review. Input grammar remains proposed until jointly agreed and evidence
 gates recorded.

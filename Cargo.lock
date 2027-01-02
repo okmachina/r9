@@ -840,6 +840,10 @@ name = "r9-memdraw"
 version = "0.1.0"
 
 [[package]]
+name = "r9-surface"
+version = "0.1.0"
+
+[[package]]
 name = "r9-sys"
 version = "0.1.0"
 
