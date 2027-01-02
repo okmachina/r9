@@ -57,6 +57,8 @@ jobs:
         run: python3 -B tools/ladybird/ak-rust/test_source_pin.py
       - name: Run tests
         run: cargo xtask test --verbose
+      - name: Test screenshot publication limits
+        run: python3 -B tools/ladybird/test_guest_screenshot_publisher.py
       - name: Test the smoke runner
         run: cargo test --locked -p xtask
 
@@ -334,9 +336,9 @@ jobs:
             -o "$publisher"
           echo "36d2307fb991d3752eb6c87ccfde1911288eb20faa1062cfdc5dc1a62990e126  $publisher" | sha256sum --check
           chmod 0700 "$publisher"
-          report=guest-screenshots.md
-          printf '# Native r9 guest capture\n\nCommit: `%s`\n\n' "$PR_HEAD" > "$report"
-          cat >> "$report" <<'REPORT'
+          intro=guest-screenshots-intro.md
+          printf '# Native r9 guest capture\n\nCommit: `%s`\n\n' "$PR_HEAD" > "$intro"
+          cat >> "$intro" <<'REPORT'
           These are actual guest-rendered PNGs, independently validated by native std smoke.
 
           ### Graphics and transport
@@ -415,38 +417,56 @@ jobs:
             css-fetched-margins-document
             css-fetched-margins-compositor
           )
-          attachments=()
-          for lane in aarch64-unseeded aarch64-seeded; do
+          select_images() {
             images=("${common_images[@]}")
             if [[ "$lane" == aarch64-seeded ]]; then
               images+=("${seeded_images[@]}")
+              label="Boot entropy supplied (seeded): includes HTML/CSS and fetched pages"
             else
+              label="No boot entropy (unseeded): fail-closed security checks"
+            fi
+          }
+
+          # Validate the entire archive before publishing any part.
+          shopt -s nullglob
+          for lane in aarch64-unseeded aarch64-seeded; do
+            select_images
+            if [[ "$lane" == aarch64-unseeded ]]; then
               for image in "${seeded_images[@]}"; do
                 test ! -e "screenshots/$lane/$image.png"
                 test ! -L "screenshots/$lane/$image.png"
               done
             fi
-            if [[ "$lane" == aarch64-seeded ]]; then
-              label="Boot entropy supplied (seeded): includes HTML/CSS and fetched pages"
-            else
-              label="No boot entropy (unseeded): fail-closed security checks"
-            fi
-            # Fail closed rather than silently omit new guest images when
-            # the required capture list grows. All listed files are checked below.
-            shopt -s nullglob
             captured=(screenshots/"$lane"/*.png)
             if [[ ${#captured[@]} -ne ${#images[@]} ]]; then
               printf 'Unexpected capture count for %s: expected %d, got %d\n' "$lane" "${#images[@]}" "${#captured[@]}" >&2
               exit 1
             fi
-            printf '## %s — %d captures\n\nLane: `%s`\n\n' "$label" "${#images[@]}" "$lane" >> "$report"
             for image in "${images[@]}"; do
               file="screenshots/$lane/$image.png"
-              test -s "$file"
-              test ! -L "$file"
-              printf '![%s %s](./%s)\n\n' "$lane" "$image" "$file" >> "$report"
-              attachments+=(--attach "./$file")
+              test -f "$file" && test -s "$file" && test ! -L "$file" || exit 1
             done
           done
-          "$publisher" publish "$PR_URL" --name "Native guest screenshots" \
-            --commit "$PR_HEAD" --body-file "$report" "${attachments[@]}"
+
+          # gh-pr-artifact v0.5.1 accepts at most 50 attachments per command.
+          # Keep each lane separate and split larger lanes into named parts.
+          max_attachments=50
+          for lane in aarch64-unseeded aarch64-seeded; do
+            select_images
+            for ((offset=0; offset<${#images[@]}; offset+=max_attachments)); do
+              part=$((offset / max_attachments + 1))
+              batch=("${images[@]:offset:max_attachments}")
+              report="guest-screenshots-$lane-$part.md"
+              cp "$intro" "$report"
+              printf '## %s — part %d (%d of %d captures)\n\nLane: `%s`\n\n' \
+                "$label" "$part" "${#batch[@]}" "${#images[@]}" "$lane" >> "$report"
+              attachments=()
+              for image in "${batch[@]}"; do
+                file="screenshots/$lane/$image.png"
+                printf '![%s %s](./%s)\n\n' "$lane" "$image" "$file" >> "$report"
+                attachments+=(--attach "./$file")
+              done
+              "$publisher" publish "$PR_URL" --name "Native guest screenshots ($lane, part $part)" \
+                --commit "$PR_HEAD" --body-file "$report" "${attachments[@]}"
+            done
+          done
