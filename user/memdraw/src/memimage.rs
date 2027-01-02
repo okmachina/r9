@@ -219,7 +219,10 @@ pub enum Error {
 /// as a validated [`Depth`] and the span is validated explicitly:
 /// an inverted span (`min.x > max.x`) returns `None` rather than
 /// falling out of the rounded count, which for an inversion
-/// within one unit could otherwise read as a plausible zero.
+/// within one unit could otherwise read as a plausible zero. An
+/// empty span (`min.x == max.x`) is exactly zero units: the
+/// rounded formula would charge one unit for an unaligned empty
+/// span such as x in [1, 1), which has no pixels to store (#492).
 /// (The y extent is the callers' concern: `alloc` and the
 /// load/unload validation reject inverted and empty y spans
 /// before sizing.) Returns `None` for an inverted span or a
@@ -227,6 +230,9 @@ pub enum Error {
 fn unitsperline(r: Rectangle, d: Depth, bitsperunit: i32) -> Option<i64> {
     if r.min.x > r.max.x {
         return None;
+    }
+    if r.min.x == r.max.x {
+        return Some(0);
     }
     let d = i64::from(d.get());
     let unit = i64::from(bitsperunit);
@@ -687,6 +693,12 @@ mod tests {
         assert_eq!(wordsperline(rect(1, 0, 0, 1), d(8)), None);
         // An empty span is a legitimate zero.
         assert_eq!(bytesperline(rect(2, 0, 2, 1), d(8)), Some(0));
+        // #492 witness: an unaligned empty span ([1, 1) at depth 8)
+        // was charged one word by the rounded formula; an empty
+        // span stores no pixels and is exactly zero of any unit.
+        assert_eq!(wordsperline(rect(1, 0, 1, 1), d(8)), Some(0));
+        assert_eq!(wordsperline(rect(2, 0, 2, 1), d(8)), Some(0));
+        assert_eq!(bytesperline(rect(1, 0, 1, 1), d(1)), Some(0));
         // Depths outside 1..=32 are unrepresentable, in release
         // builds too — there is no debug_assert left to rely on.
         assert_eq!(Depth::new(0), None);
