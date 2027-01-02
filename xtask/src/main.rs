@@ -1532,7 +1532,7 @@ fn proc_output_ok(lines: &[String], at: usize) -> Option<usize> {
 /// shell has exited, a program has failed, the kernel has panicked, or
 /// SMOKE_TIMEOUT has passed.  With semihosting, the kernel makes QEMU exit,
 /// with status 0 only if all succeeded, and that status must be 0 too.
-const GUEST_PNG_NAMES: [&str; 41] = [
+const GUEST_PNG_NAMES: [&str; 43] = [
     "bitmap-rgba",
     "bitmap-bgra",
     "skia-raster",
@@ -1573,6 +1573,8 @@ const GUEST_PNG_NAMES: [&str; 41] = [
     "css-fetched-boxes-compositor",
     "css-fetched-borders-document",
     "css-fetched-borders-compositor",
+    "css-fetched-margins-document",
+    "css-fetched-margins-compositor",
     "css-layout-primitives",
 ];
 
@@ -1603,6 +1605,8 @@ fn fetched_capture_name(name: &str) -> bool {
             | "css-fetched-boxes-compositor"
             | "css-fetched-borders-document"
             | "css-fetched-borders-compositor"
+            | "css-fetched-margins-document"
+            | "css-fetched-margins-compositor"
     )
 }
 
@@ -1663,6 +1667,11 @@ fn guest_png_capture(lines: &[String], name: &str) -> Result<Vec<u8>> {
             (
                 "% stdgfx fetched-fixed",
                 "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",
+            )
+        } else if name.starts_with("css-fetched-margins-") {
+            (
+                "% stdgfx fetched-margins",
+                "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok",
             )
         } else if name.starts_with("css-fetched-borders-") {
             (
@@ -1943,6 +1952,10 @@ impl SmokeStep {
                     b"echo http://fixture.r9.test/render-borders > /proc/tabs/1/url\r".as_slice(),
                     b"cat /proc/tabs/1/title\r".as_slice(),
                     b"stdgfx fetched-borders\r".as_slice(),
+                    b"cat /env/status\r".as_slice(),
+                    b"echo http://fixture.r9.test/render-margins > /proc/tabs/1/url\r".as_slice(),
+                    b"cat /proc/tabs/1/title\r".as_slice(),
+                    b"stdgfx fetched-margins\r".as_slice(),
                     b"cat /env/status\r".as_slice(),
                 ],
             );
@@ -2233,6 +2246,22 @@ impl SmokeStep {
                 ]);
             } else {
                 fetched.push("r9 fetched borders document: unseeded rejected before open");
+            }
+            fetched.extend([
+                "% cat /env/status",
+                "% echo http://fixture.r9.test/render-margins > /proc/tabs/1/url",
+                "% cat /proc/tabs/1/title",
+                "Native margins fixture",
+                "% stdgfx fetched-margins",
+            ]);
+            if self.entropy_smoke {
+                fetched.extend([
+                    "compositor fixture: peer closed",
+                    "r9 fetched margins compositor: collapsed signed margins and detached pixels equal ok",
+                    "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok",
+                ]);
+            } else {
+                fetched.push("r9 fetched margins document: unseeded rejected before open");
             }
             fetched.push("% cat /env/status");
             serve_output.splice(at..at, fetched);
@@ -4295,7 +4324,7 @@ mod tests {
     #[test]
     fn css_paint_capture_is_required_only_with_entropy() {
         assert_eq!(required_guest_png_names(false).count(), 9);
-        assert_eq!(required_guest_png_names(true).count(), 41);
+        assert_eq!(required_guest_png_names(true).count(), 43);
         assert!(!required_guest_png_names(false).any(|name| name == "compositor-multi-font-frame"));
         assert!(required_guest_png_names(true).any(|name| name == "compositor-multi-font-frame"));
         assert!(!required_guest_png_names(false).any(|name| name == "css-fetched-compositor"));
@@ -4319,6 +4348,8 @@ mod tests {
             "css-fetched-boxes-compositor",
             "css-fetched-borders-document",
             "css-fetched-borders-compositor",
+            "css-fetched-margins-document",
+            "css-fetched-margins-compositor",
         ] {
             assert!(!required_guest_png_names(false).any(|n| name == n));
             assert!(required_guest_png_names(true).any(|n| name == n));
@@ -4436,6 +4467,8 @@ mod tests {
             "css-fetched-boxes-compositor",
             "css-fetched-borders-document",
             "css-fetched-borders-compositor",
+            "css-fetched-margins-document",
+            "css-fetched-margins-compositor",
         ] {
             let (start, end, wrong) = if name.starts_with("css-fetched-color-input-") {
                 (
@@ -4472,6 +4505,12 @@ mod tests {
                     "% stdgfx fetched-fixed",
                     "r9 fetched fixed document: mounted tab HTML, definite text height and replay ok",
                     "% stdgfx fetched-boxes",
+                )
+            } else if name.starts_with("css-fetched-margins-") {
+                (
+                    "% stdgfx fetched-margins",
+                    "r9 fetched margins document: mounted tab HTML, native signed sibling collapse and replay ok",
+                    "% stdgfx fetched-borders",
                 )
             } else if name.starts_with("css-fetched-borders-") {
                 (

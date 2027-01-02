@@ -110,6 +110,18 @@ pub fn http_response(request: &[u8]) -> Vec<u8> {
                 r#"</style><body><div id="a"></div><div id="b"></div><div id="c"></div></body>"#,
             ),
         ),
+        "/render-margins" => ok(
+            "",
+            concat!(
+                "<!doctype html><title>Native margins fixture</title><style>",
+                "#scene {display:block; width:auto; background-color:#e0e8f0; padding:4px}",
+                "#a {display:block; width:100px; height:20px; margin:3px 0 8px 6px; background-color:#008040}",
+                "#b {display:block; width:auto; height:20px; margin:12px 7px 9px 20px; background-color:#1d4ed8}",
+                "#c {display:block; width:160px; height:20px; margin:-4px 0 -6px 4px; background-color:rgb(255 30 40)}",
+                "#d {display:block; width:120px; height:18px; margin:-3px 0 5px 0; background-color:#fcba03}",
+                r#"</style><section id="scene"><div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div></section>"#,
+            ),
+        ),
         "/render-borders" => ok(
             "",
             concat!(
@@ -793,6 +805,10 @@ mod tests {
         let ua = get("/render-ua", None);
         assert!(ua.contains("body {margin-left:12px}"));
         assert!(!ua.contains("display:block") && !ua.contains("margin:8px"));
+        let margins = get("/render-margins", None);
+        assert!(margins.contains("margin:12px 7px 9px 20px"));
+        assert!(margins.contains("margin:-4px 0 -6px 4px"));
+        assert!(margins.contains("margin:-3px 0 5px 0"));
         let borders = get("/render-borders", None);
         assert!(borders.contains("border-width:2px 3px 4px 5px"));
         assert!(borders.contains("border-color:currentColor"));

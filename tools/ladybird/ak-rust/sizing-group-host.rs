@@ -4477,7 +4477,7 @@ fn verify_native_document_styles(
 // Recursively place a bounded, horizontal normal-flow DOM tree. This
 // adapter uses actual retained style cells and native shaping/line records;
 // it admits no mixed inline/block children, floats, positioned boxes,
-// nonzero descendant margins, or text outside the collapsed ASCII profile.
+// parent/child margin collapse, or text outside the collapsed ASCII profile.
 fn layout_native_document(
     index: usize,
     document: &[NativeDocumentElement],
@@ -4486,7 +4486,23 @@ fn layout_native_document(
     basis: libweb_css_parser::css::css_pixels::CssPixels,
     boxes: &mut Vec<crate::replay_probe::DocumentBox>,
 ) -> libweb_css_parser::css::css_pixels::CssPixels {
+    layout_document_box(index, document, styles, origin, basis, boxes, None)
+}
+
+fn layout_document_box(
+    index: usize,
+    document: &[NativeDocumentElement],
+    styles: &[StyleGroups],
+    origin: libweb_css_parser::css::css_pixels::FfiCssPixelPoint,
+    basis: libweb_css_parser::css::css_pixels::CssPixels,
+    boxes: &mut Vec<crate::replay_probe::DocumentBox>,
+    mut parent_flow: Option<(
+        &mut crate::layout::collapsed_margins::BlockMarginState,
+        bool,
+    )>,
+) -> libweb_css_parser::css::css_pixels::CssPixels {
     use crate::css::computed_value_views::ComputedValuesView;
+    use crate::layout::collapsed_margins::BlockMarginState;
     use crate::layout::used_values::{BoxMetricCells, native_cells_before_sizing};
     use crate::replay_probe::DocumentBox;
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
@@ -4539,19 +4555,29 @@ fn layout_native_document(
     assert!(view.min_width().is_auto() && view.max_width().is_none());
     let mut cells = native_cells_before_sizing(view, Some(basis), None);
     cells.resolve_box_model(&view, basis);
-    // Only the document root may have nonzero definite nonnegative margins.
-    // Child/collapsing margins remain outside this bounded flow profile.
-    let margins = [
-        cells.margin_left(),
-        cells.margin_right(),
-        cells.margin_top(),
-        cells.margin_bottom(),
-    ];
-    assert!(margins.iter().all(|&m| m >= px(0.0)));
-    if index != 0 {
-        assert_eq!(margins, [px(0.0); 4]);
-    }
+    // Horizontal margins do not collapse. For vertical nonzero margins
+    // on descendants, admit only definite nonempty leaf boxes, inside
+    // a parent with block-start and block-end border/padding barriers.
+    // No parent/child or through-empty-box collapsing in this profile.
+    assert!(cells.margin_left() >= px(0.0) && cells.margin_right() >= px(0.0));
     assert!(!view.margin_left().is_auto() && !view.margin_right().is_auto());
+    let before = if let Some((state, edges)) = parent_flow.as_mut() {
+        assert!(!state.has_open_top_margin_group());
+        state.add_margin_of_box(cells.margin_top(), false);
+        let before = state.pending_margin_for_next_box();
+        if before != px(0.0) || cells.margin_top() != px(0.0) || cells.margin_bottom() != px(0.0) {
+            assert!(
+                *edges,
+                "nonzero sibling margins require enclosing border/padding barriers"
+            );
+            assert!(cells.has_definite_block_size && cells.content_block_size() > px(0.0));
+            assert!(document.iter().all(|entry| entry.parent != Some(index)));
+        }
+        before
+    } else {
+        assert!(cells.margin_top() >= px(0.0) && cells.margin_bottom() >= px(0.0));
+        cells.margin_top()
+    };
     // Original block_formatting_context.rs CSS 2.2 10.3.3
     // underflow rule, specialized to LTR, definite margins and
     // no floats or min/max overrides.
@@ -4567,7 +4593,7 @@ fn layout_native_document(
     assert!(cells.has_definite_inline_size);
     let origin = FfiCssPixelPoint {
         x: origin.x + cells.margin_left(),
-        y: origin.y + cells.margin_top(),
+        y: origin.y + before,
     };
     let content = FfiCssPixelPoint {
         x: origin.x + cells.border_box_left(false),
@@ -4617,8 +4643,15 @@ fn layout_native_document(
         height = cells.content_block_size();
     } else {
         assert!(view.height().is_auto() && document[index].text.is_empty() && !children.is_empty());
+        // The original closed top-group branch of BlockMarginState
+        // handles adjacent siblings (including mixtures of positive
+        // and negative margins). The final pending margin stays inside
+        // this bounded parent if nonzero because its end edge stops it.
+        let mut state = BlockMarginState::of_flow_root(document[index].node);
+        let edges =
+            cells.border_box_top(false) > px(0.0) && cells.border_box_bottom(false) > px(0.0);
         for child in children {
-            height += layout_native_document(
+            height += layout_document_box(
                 child,
                 document,
                 styles,
@@ -4628,8 +4661,11 @@ fn layout_native_document(
                 },
                 cells.content_inline_size(),
                 boxes,
+                Some((&mut state, edges)),
             );
         }
+        height += state.pending_margin_for_next_box();
+        assert!(height >= px(0.0));
     }
     if !cells.has_definite_block_size {
         cells.set_content_block_size(height);
@@ -4642,7 +4678,19 @@ fn layout_native_document(
         cells.border_box_inline_size(false).to_int(),
         cells.border_box_block_size(false).to_int(),
     );
-    cells.margin_top() + cells.border_box_block_size(false) + cells.margin_bottom()
+    let extent = cells.border_box_block_size(false);
+    if let Some((state, _)) = parent_flow {
+        state.collapse_margins_after_block_level_box(
+            None,
+            false,
+            false,
+            cells.margin_bottom(),
+            false,
+        );
+        before + extent
+    } else {
+        before + extent + cells.margin_bottom()
+    }
 }
 
 fn verify_native_document_flow(
@@ -4747,11 +4795,14 @@ pub(crate) fn verify_fetched_boxes(
     document: &[NativeDocumentElement],
     scene: crate::replay_probe::BoxesScene,
 ) {
+    use crate::replay_probe::BoxesScene;
     use libweb_css_parser::css::css_pixels::{CssPixels, FfiCssPixelPoint};
     assert_eq!(
-        document.iter().map(|e| e.parent).collect::<Vec<_>>(),
-        [None, Some(0), Some(0), Some(0)]
+        document.len(),
+        if scene == BoxesScene::Margins { 5 } else { 4 }
     );
+    assert_eq!(document[0].parent, None);
+    assert!(document[1..].iter().all(|e| e.parent == Some(0)));
     assert!(document.iter().all(|e| e.text.is_empty()));
     let mut styles = Vec::new();
     for entry in document {
@@ -4780,35 +4831,42 @@ pub(crate) fn verify_fetched_boxes(
         px(207.0),
         &mut boxes,
     );
-    use crate::replay_probe::BoxesScene;
     assert_eq!(
         height,
         px(match scene {
             BoxesScene::Ua => 81.0,
             BoxesScene::Plain => 73.0,
             BoxesScene::Borders => 93.0,
+            BoxesScene::Margins => 105.0,
         })
     );
     assert_eq!(
         boxes.iter().map(|b| b.rect).collect::<Vec<_>>(),
         match scene {
-            BoxesScene::Ua => [
+            BoxesScene::Ua => vec![
                 libgfx_rust::IntRect::new(12, 8, 187, 65),
                 libgfx_rust::IntRect::new(12, 8, 100, 20),
                 libgfx_rust::IntRect::new(12, 28, 187, 25),
                 libgfx_rust::IntRect::new(12, 53, 160, 20),
             ],
-            BoxesScene::Plain => [
+            BoxesScene::Plain => vec![
                 libgfx_rust::IntRect::new(0, 0, 207, 73),
                 libgfx_rust::IntRect::new(4, 4, 100, 20),
                 libgfx_rust::IntRect::new(4, 24, 199, 25),
                 libgfx_rust::IntRect::new(4, 49, 160, 20),
             ],
-            BoxesScene::Borders => [
+            BoxesScene::Borders => vec![
                 libgfx_rust::IntRect::new(0, 0, 207, 93),
                 libgfx_rust::IntRect::new(9, 6, 110, 28),
                 libgfx_rust::IntRect::new(9, 34, 191, 31),
                 libgfx_rust::IntRect::new(9, 65, 160, 20),
+            ],
+            BoxesScene::Margins => vec![
+                libgfx_rust::IntRect::new(0, 0, 207, 105),
+                libgfx_rust::IntRect::new(10, 7, 100, 20),
+                libgfx_rust::IntRect::new(24, 39, 172, 20),
+                libgfx_rust::IntRect::new(8, 64, 160, 20),
+                libgfx_rust::IntRect::new(4, 78, 120, 18),
             ],
         }
     );
