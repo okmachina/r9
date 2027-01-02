@@ -32,6 +32,21 @@ class TestCapture(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_scanout(candidate)
 
+    def test_surface_scene_distinct_and_rejects_mutations(self):
+        edge = bytes(3 * WIDTH)
+        black = bytes(3 * 4)
+        top = black + bytes((0, 252, 0)) * 156 + bytes((128, 0, 0)) * 156 + black
+        bottom = black + bytes((0, 0, 248)) * 156 + bytes((248, 252, 248)) * 156 + black
+        rgb = edge * 4 + top * 116 + bottom * 116 + edge * 4
+        ppm = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode() + rgb
+        self.assertEqual(parse_scanout(ppm, "surface"), rgb)
+        with self.assertRaises(ValueError):
+            parse_scanout(self.ppm, "surface")
+        with self.assertRaises(ValueError):
+            parse_scanout(ppm, "kernel")
+        with self.assertRaises(ValueError):
+            parse_scanout(ppm[:-1] + b"x", "surface")
+
     def test_png_preserves_captured_pixels(self):
         png = encode_png(self.rgb)
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")

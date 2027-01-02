@@ -11,6 +11,7 @@ aarch64-cpu = "11.2"
 bitstruct = "0.1"
 port = { path = "../port" }
 r9-sys = { path = "../sys" }
+r9-surface = { path = "../user/surface", optional = true }
 num_enum = { version = "0.7", default-features = false }
 
 [features]
@@ -25,4 +26,4 @@ network-smoke = ["semihosting"]
 std-smoke = ["semihosting", "framebuffer-smoke"]
 
 # Opt-in real framebuffer scanout fixture, kept separate from normal boot.
-framebuffer-smoke = ["semihosting"]
+framebuffer-smoke = ["semihosting", "dep:r9-surface"]

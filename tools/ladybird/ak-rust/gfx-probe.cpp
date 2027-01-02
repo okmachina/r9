@@ -198,13 +198,18 @@ static void check_path()
     puts("r9 actual C++ Path FFI: native decoded contours and lifetime ok");
 }
 
-extern "C" int r9_compositor_child(char const*);
+extern "C" int r9_compositor_child(char const*, bool);
+extern "C" bool r9_private_scanout_probe();
 extern "C" bool r9_compositor_probe();
 
 extern "C" int r9_mixed_main(int argc, char const* const* argv)
 {
     if (argc == 3 && strcmp(argv[1], "compositor-fixture") == 0)
-        return r9_compositor_child(argv[2]);
+        return r9_compositor_child(argv[2], false);
+    if (argc == 3 && strcmp(argv[1], "compositor-scanout-fixture") == 0)
+        return r9_compositor_child(argv[2], true);
+    if (argc == 2 && strcmp(argv[1], "private-scanout") == 0)
+        return r9_private_scanout_probe() ? 0 : 1;
     // The array index is the Rust trusted document fixture mode.
     static constexpr char const* fetched_modes[] = {
         "fetched", "fetched-multi", "fetched-boxes", "fetched-fixed",

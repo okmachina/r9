@@ -458,6 +458,8 @@ fn run_user() -> bool {
             ok = false;
         }
     }
+    #[cfg(all(feature = "std-smoke", not(test)))]
+    let ok = ok && run_private_scanout();
     #[cfg(feature = "std-smoke")]
     let ok = ok
         && run_program("stdprobe", stdprobe_start)
@@ -645,6 +647,36 @@ static FONTSRV: &[u8] = include_bytes!(env!("R9_FONTSRV_PROBE"));
 #[cfg(feature = "std-smoke")]
 fn stdgfx_start() {
     exec(STDGFX, &[b"stdgfx"]);
+}
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+fn run_private_scanout() -> bool {
+    let p = match port::proc::newproc_with_private_writer::<Aarch64>(
+        scanout_start,
+        framebuffer::private_writer(),
+        0,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            println!("stdgfx scanout: couldn't create a process: {err:?}");
+            return false;
+        }
+    };
+    let status = port::proc::run(p);
+    if !status.is_empty() {
+        println!(
+            "stdgfx scanout: exited with status {}",
+            alloc::string::String::from_utf8_lossy(&status)
+        );
+        return false;
+    }
+    println!("stdgfx scanout: exited");
+    true
+}
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+fn scanout_start() {
+    exec(STDGFX, &[b"stdgfx", b"private-scanout"]);
 }
 
 #[cfg(feature = "std-smoke")]

@@ -1,7 +1,7 @@
 //! Initial opt-in native scanout witness. The framebuffer allocation layout
 //! and legacy channel derive from Plan 9 bcm/vcore.c fbinit (C2Rust source
-//! translation); bcm/screen.c selects RGB16 at 16 bpp. No userspace device
-//! or global service is exposed yet.
+//! translation); bcm/screen.c selects RGB16 at 16 bpp. No globally named
+//! device or service is exposed; the trusted presenter gets one private file.
 use port::Result;
 use port::mem::{PAGE_SIZE_4K, PhysRange};
 
@@ -197,7 +197,107 @@ pub(crate) fn smoke(dt: &port::fdt::DeviceTree) -> Result<()> {
         HEIGHT,
         fb.pitch
     );
+    // The kernel-only validation above and the subsequently delegated
+    // producer use distinct generation epochs. The early scene remains
+    // visible until the private presenter commits a real frame.
+    sink.last_generation = 0;
+    let node = port::mcslock::LockNode::new();
+    let mut granted = SCANOUT.lock(&node);
+    assert!(granted.is_none());
+    *granted = Some(sink);
     Ok(())
+}
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+static SINK: PrivateSink = PrivateSink;
+#[cfg(all(feature = "framebuffer-smoke", not(test)))]
+static SCANOUT: port::mcslock::Lock<Option<Scanout>> =
+    port::mcslock::Lock::new("private scanout", None);
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+struct PrivateSink;
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+impl port::dev::Dev for PrivateSink {
+    // Never registered in port's device table; no attach or walk can
+    // create an additional writer. The character is descriptive only.
+    fn dc(&self) -> char {
+        'F'
+    }
+    fn attach(&self, _: &str) -> Result<alloc::sync::Arc<port::chan::Chan>> {
+        Err("private framebuffer has no attach")
+    }
+    fn walk(
+        &self,
+        _: &alloc::sync::Arc<port::chan::Chan>,
+        _: &[&str],
+    ) -> Result<alloc::sync::Arc<port::chan::Chan>> {
+        Err("private framebuffer has no walk")
+    }
+    fn open(
+        &self,
+        _: &alloc::sync::Arc<port::chan::Chan>,
+        _: u32,
+    ) -> Result<alloc::sync::Arc<port::chan::Chan>> {
+        Err("private framebuffer has no open")
+    }
+    fn read(&self, _: &alloc::sync::Arc<port::chan::Chan>, _: &mut [u8], _: u64) -> Result<u64> {
+        Err("private framebuffer is write-only")
+    }
+    fn write_unit(&self, _: &alloc::sync::Arc<port::chan::Chan>) -> Option<usize> {
+        // syspwrite checks this bound before allocating or copying input,
+        // and invokes the device exactly once for any admitted write.
+        Some((WIDTH * HEIGHT * 4) as usize + 512)
+    }
+    fn write(
+        &self,
+        _: &alloc::sync::Arc<port::chan::Chan>,
+        buf: &[u8],
+        offset: u64,
+    ) -> Result<u64> {
+        if offset != 0 {
+            return Err("private framebuffer requires offset zero");
+        }
+        let (info, pixels) = r9_surface::FrameInfo::split_device_write(buf)
+            .map_err(|_| "invalid private framebuffer record")?;
+        let node = port::mcslock::LockNode::new();
+        let mut granted = SCANOUT.lock(&node);
+        let scanout = granted.as_mut().ok_or("private framebuffer grant closed")?;
+        scanout.present(Frame {
+            generation: info.generation.get(),
+            width: info.extent.width(),
+            height: info.extent.height(),
+            stride: info.extent.stride(),
+            format: match info.format {
+                r9_surface::PixelFormat::Rgba8888 => "RGBA8888",
+            },
+            pixels,
+        })?;
+        Ok(buf.len() as u64)
+    }
+    fn write_append(
+        &self,
+        c: &alloc::sync::Arc<port::chan::Chan>,
+        buf: &[u8],
+        offset: u64,
+        append: bool,
+    ) -> Result<u64> {
+        if append {
+            return Err("private framebuffer cannot append");
+        }
+        self.write(c, buf, offset)
+    }
+    fn close(&self, _: &port::chan::Chan) {
+        // Last descriptor drops the sole grant. Device memory remains
+        // mapped and the last complete frame remains on the screen.
+        let node = port::mcslock::LockNode::new();
+        SCANOUT.lock(&node).take();
+    }
+}
+
+#[cfg(all(feature = "std-smoke", not(test)))]
+pub(crate) fn private_writer() -> &'static dyn port::dev::Dev {
+    &SINK
 }
 
 fn test_response() -> [u32; 10] {

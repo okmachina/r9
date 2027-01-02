@@ -26,8 +26,8 @@ const MAXRPC: usize = crate::fontsrv_classic_server::MAXRPC;
 const MAX_EXTENT: u32 = 256;
 const MAX_STAGE: usize = 64 * 1024;
 const MAX_FONTS: usize = 2;
-// Two retained encodings, at most 512 KiB apiece; the restricted 256²
-// extent permits even incompressible RGBA within this output cap.
+// Two retained encodings, at most 512 KiB apiece. Both trusted fixture
+// extent caps (256 and 320) fit even incompressible RGBA in this bound.
 const MAX_PNG: usize = 512 * 1024;
 const MAX_FIDS: usize = 64;
 const MAX_EVENTS: usize = 64;
@@ -324,7 +324,7 @@ impl PngState {
         }
     }
 }
-fn encode_png(frame: &Frame) -> Result<Vec<u8>, &'static str> {
+fn encode_png(frame: &Frame, max_extent: u32) -> Result<Vec<u8>, &'static str> {
     use core::ffi::c_void;
     use libgfx_rust::png_encoder::{PNGEncodeOptions, png_rust_encode};
     struct Sink {
@@ -349,8 +349,8 @@ fn encode_png(frame: &Frame) -> Result<Vec<u8>, &'static str> {
     let (w, h) = frame.extent;
     if w == 0
         || h == 0
-        || w > MAX_EXTENT
-        || h > MAX_EXTENT
+        || w > max_extent
+        || h > max_extent
         || frame.pixels.len() != w as usize * h as usize
     {
         return Err("invalid");
@@ -456,6 +456,7 @@ struct Fid {
     open_qid: Option<p9::Qid>,
 }
 struct Server {
+    max_extent: u32,
     negotiated: bool,
     attached: bool,
     msize: u32,
@@ -486,8 +487,9 @@ fn allocate(next: &mut u64) -> Option<u64> {
     Some(id)
 }
 impl Server {
-    fn new() -> Self {
+    fn new(max_extent: u32) -> Self {
         Self {
+            max_extent,
             negotiated: false,
             attached: false,
             msize: 0,
@@ -709,7 +711,7 @@ impl Server {
             ["resize", w, h] => {
                 let w = u32::try_from(parse_id(w)?).map_err(|_| "too-large")?;
                 let h = u32::try_from(parse_id(h)?).map_err(|_| "too-large")?;
-                if w == 0 || h == 0 || w > MAX_EXTENT || h > MAX_EXTENT {
+                if w == 0 || h == 0 || w > self.max_extent || h > self.max_extent {
                     return Err("too-large");
                 }
                 let seq = c.seq.checked_add(1).ok_or("too-large")?;
@@ -871,7 +873,7 @@ impl Server {
                     .find(|f| f.id == n.generation)
                     .unwrap();
                 if matches!(frame.png, PngState::Lazy) {
-                    match encode_png(frame) {
+                    match encode_png(frame, self.max_extent) {
                         Ok(bytes) => {
                             frame.png = PngState::Ready(Arc::new(bytes));
                             self.version = self.version.wrapping_add(1);
@@ -2614,22 +2616,26 @@ fn client_fixture() -> Option<(Vec<u8>, Option<FontFrames>)> {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn r9_compositor_child(number: *const core::ffi::c_char) -> i32 {
+unsafe extern "C" fn r9_compositor_child(number: *const core::ffi::c_char, scanout: bool) -> i32 {
     if number.is_null() {
         return 1;
     }
     // SAFETY: C++ entry passes the live exec argument.
-    let Some(fd) = unsafe { CStr::from_ptr(number) }
-        .to_str()
-        .ok()
-        .and_then(|s| s.parse::<i32>().ok())
+    let Some(fd) =
+        unsafe { CStr::from_ptr(number) }.to_str().ok().and_then(|s| s.parse::<i32>().ok())
     else {
         return 1;
     };
     if !(3..64).contains(&fd) {
         return 1;
     }
-    match serve_stream(fd, Server::new()) {
+    if scanout
+        && (r9_native::fdctl_cexec(3, true) >= 0 || r9_native::open(c"#F", r9_native::OWRITE) >= 0)
+    {
+        return 1;
+    }
+    let max_extent = if scanout { 320 } else { MAX_EXTENT };
+    match serve_stream(fd, Server::new(max_extent)) {
         Ok(()) => {
             r9_native::fprint(2, format_args!("compositor fixture: peer closed\n"));
             0
@@ -2646,6 +2652,14 @@ unsafe extern "C" fn r9_compositor_child(number: *const core::ffi::c_char) -> i3
 // returning to the original caller, including on a failed transaction.
 fn with_compositor_mount<T>(
     exercise_protocol: bool,
+    action: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    with_compositor_mount_mode(exercise_protocol, false, action)
+}
+
+fn with_compositor_mount_mode<T>(
+    exercise_protocol: bool,
+    scanout: bool,
     action: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     use r9_native::{MREPL, RFNAMEG, close, exec, exits, fork, mount, pipe, rfork, unmount, wait};
@@ -2666,12 +2680,21 @@ fn with_compositor_mount<T>(
     }
     if pid == 0 {
         close(client);
+        // The trusted kernel writer belongs to the presenter only.
+        // Close the fork copy before entering the compositor executable.
+        if scanout && close(3) != 0 {
+            exits("compositor inherited private writer close failed");
+        }
         if rfork(RFNAMEG) < 0 {
             exits("compositor private namespace failed");
         }
         exec(
             c"/bin/stdgfx",
-            &[c"stdgfx", c"compositor-fixture", &argument],
+            &[
+                c"stdgfx",
+                if scanout { c"compositor-scanout-fixture" } else { c"compositor-fixture" },
+                &argument,
+            ],
         );
         exits("compositor fixture exec failed");
     }
@@ -2705,6 +2728,170 @@ fn with_compositor_mount<T>(
         return None;
     }
     result
+}
+
+// A separate trusted compositor instance has a 320-pixel extent cap.
+// Ordinary service tests retain their existing, smaller admission limit.
+fn encode_scanout_tape(first: bool) -> Vec<u8> {
+    let mut builder = DisplayListBuilder::new();
+    let mut fill = |rect, color| {
+        builder.append(
+            &FillRect {
+                rect,
+                color,
+                compositing_and_blending_operator: CompositingAndBlendingOperator::Normal,
+                background_color_animation_effect: EffectNodeIndex::NONE,
+            },
+            &[],
+            ContextRef::default(),
+        );
+    };
+    if first {
+        fill(IntRect::new(0, 0, 320, 240), Color::from_rgb(255, 0, 255));
+    } else {
+        fill(IntRect::new(4, 4, 156, 116), Color::from_rgb(0, 255, 0));
+        fill(IntRect::new(160, 4, 156, 116), Color::from_rgba(255, 0, 0, 128));
+        fill(IntRect::new(4, 120, 156, 116), Color::from_rgb(0, 0, 255));
+        fill(IntRect::new(160, 120, 156, 116), Color::from_rgb(255, 255, 255));
+    }
+    let tape = builder.finish();
+    let mut encoder = Encoder::new();
+    encoder
+        .encode(&PackedChunkSize {
+            record_bytes: tape.bytes.len() as u64,
+            run_count: tape.command_runs.len() as u64,
+        })
+        .unwrap();
+    let (mut bytes, attachments) = encoder.finish();
+    assert!(attachments.is_empty());
+    bytes.extend_from_slice(&tape.bytes);
+    bytes.extend_from_slice(tape.command_runs.as_slice().as_bytes());
+    bytes
+}
+
+fn scanout_fixture() -> Option<()> {
+    use r9_native::{OWRITE, pwrite, write};
+    const SINK: i32 = 3;
+    let raw = read_file("/env/contexts/new")?;
+    let id = std::str::from_utf8(&raw).ok()?.trim().parse::<u64>().ok()?;
+    let root = format!("/env/contexts/{id}");
+    let ctl = |command: &str| {
+        Fd::open(&format!("{root}/ctl"), OWRITE)
+            .is_some_and(|fd| write(fd.0, command.as_bytes()) == command.len() as isize)
+    };
+    if !ctl("resize 320 240\n") {
+        return None;
+    }
+    let publish = |first: bool| -> Option<r9_surface::CompletedFrame> {
+        if !ctl("begin\n") {
+            return None;
+        }
+        let raw = read_file(&format!("{root}/staging/current"))?;
+        let generation = std::str::from_utf8(&raw).ok()?.trim().parse::<u64>().ok()?;
+        let tape = encode_scanout_tape(first);
+        let fd = Fd::open(&format!("{root}/staging/{generation}/display-list"), OWRITE)?;
+        if write(fd.0, &tape) != tape.len() as isize {
+            return None;
+        }
+        drop(fd);
+        if !ctl(&format!("commit {generation}\n")) {
+            return None;
+        }
+        let frame = r9_surface::read_latest(&mut MountedSurface { root: &root }).ok()??;
+        (frame.info().generation.get() == generation).then_some(frame)
+    };
+    let packet = |info: r9_surface::FrameInfo, pixels: &[u8]| -> Option<Vec<u8>> {
+        let mut record = String::new();
+        info.write_record(&mut record).ok()?;
+        let mut bytes = record.into_bytes();
+        bytes.try_reserve_exact(pixels.len()).ok()?;
+        bytes.extend_from_slice(pixels);
+        Some(bytes)
+    };
+
+    let first = publish(true)?;
+    if first.pixels().as_chunks::<4>().0.iter().any(|p| *p != [255, 0, 255, 255]) {
+        return None;
+    }
+    let old = packet(first.info(), first.pixels())?;
+    if pwrite(SINK, &old, 0) != old.len() as isize {
+        return None;
+    }
+    let second = publish(false)?;
+    let info = second.info();
+    if (info.extent.width(), info.extent.height()) != (320, 240) {
+        return None;
+    }
+    for (i, p) in second.pixels().as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i % 320, i / 320);
+        let expected = if !(4..316).contains(&x) || !(4..236).contains(&y) {
+            [0, 0, 0, 0]
+        } else {
+            match (x < 160, y < 120) {
+                (true, true) => [0, 255, 0, 255],
+                (false, true) => [128, 0, 0, 128],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 255, 255],
+            }
+        };
+        if *p != expected {
+            r9_native::fprint(2, format_args!("private scanout pixels differ at {x},{y}: {p:?}\n"));
+            return None;
+        }
+    }
+    let valid = packet(info, second.pixels())?;
+    if pwrite(SINK, &valid, 0) != valid.len() as isize {
+        return None;
+    }
+    // The next legitimate compositor generation must survive every
+    // malformed write attempt. Its same scene provides a stable oracle.
+    let third = publish(false)?;
+    let next = packet(third.info(), third.pixels())?;
+    let mut malformed = next.clone();
+    let pixel = malformed.iter().position(|&b| b == b'\n')? + 1;
+    malformed[pixel..pixel + 4].copy_from_slice(&[255, 255, 255, 255]);
+    let end = malformed.len();
+    malformed[end - 4..].copy_from_slice(&[255, 0, 0, 0]);
+    if pwrite(SINK, &old, 0) >= 0
+        || pwrite(SINK, &next[..next.len() - 1], 0) >= 0
+        || pwrite(SINK, &malformed, 0) >= 0
+        || pwrite(SINK, &next, 1) >= 0
+        || pwrite(SINK, &next, 0) != next.len() as isize
+    {
+        return None;
+    }
+    // A distinct later bad-generation write would change the first and
+    // last pixels if the sink performed any stores before validation.
+    let fourth = publish(false)?;
+    let mut rejected = packet(fourth.info(), fourth.pixels())?;
+    let first_pixel = rejected.iter().position(|&b| b == b'\n')? + 1;
+    rejected[first_pixel..first_pixel + 4].copy_from_slice(&[255, 255, 255, 255]);
+    let end = rejected.len();
+    rejected[end - 4..].copy_from_slice(&[255, 0, 0, 0]);
+    if pwrite(SINK, &rejected, 0) >= 0 || pwrite(SINK, &old, 0) >= 0 || !ctl("release\n") {
+        return None;
+    }
+    Some(())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn r9_private_scanout_probe() -> bool {
+    if r9_native::fdctl_cexec(3, true) != 0 || r9_native::open(c"#F", r9_native::OWRITE) >= 0 {
+        return false;
+    }
+    let passed = with_compositor_mount_mode(false, true, scanout_fixture).is_some();
+    let closed = r9_native::close(3) == 0;
+    if passed && closed {
+        r9_native::fprint(
+            2,
+            format_args!(
+                "native 9P surface private scanout: 320x240 RGB565 complete frame, invalid writes and teardown ok\n"
+            ),
+        );
+        true
+    } else {
+        false
+    }
 }
 
 #[unsafe(no_mangle)]

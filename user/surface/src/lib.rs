@@ -181,6 +181,46 @@ impl ContextInfo {
 }
 
 impl FrameInfo {
+    /// Write the canonical v1 record without changing its meaning.
+    pub fn write_record(&self, out: &mut impl core::fmt::Write) -> core::fmt::Result {
+        let format = match self.format {
+            PixelFormat::Rgba8888 => "RGBA8888",
+        };
+        let png = match self.png {
+            PngState::Lazy => "lazy",
+            PngState::Ready => "ready",
+            PngState::Unsupported => "unsupported",
+        };
+        writeln!(
+            out,
+            "v1 generation={} width={} height={} stride={} format={} bytes={} png={} commit-time={}",
+            self.generation.get(),
+            self.extent.width(),
+            self.extent.height(),
+            self.extent.stride(),
+            format,
+            self.extent.bytes(),
+            png,
+            self.commit_time
+        )
+    }
+
+    /// The trusted kernel scanout resource consumes one exact v1 record
+    /// followed by its pixel bytes in a single device write, not IPC.
+    /// The sink independently validates geometry, generation and pixels
+    /// before physical stores. Never scan more than the bounded metadata.
+    pub fn split_device_write(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        let prefix = &bytes[..bytes.len().min(MAX_METADATA)];
+        let end = prefix.iter().position(|&b| b == b'\n').ok_or(Error::Malformed)? + 1;
+        let (record, pixels) = bytes.split_at(end);
+        let info = Self::parse(record)?;
+        match pixels.len().cmp(&info.extent.bytes()) {
+            core::cmp::Ordering::Less => Err(Error::Truncated),
+            core::cmp::Ordering::Greater => Err(Error::Trailing),
+            core::cmp::Ordering::Equal => Ok((info, pixels)),
+        }
+    }
+
     pub fn parse(line: &[u8]) -> Result<Self, Error> {
         let mut f = fields(line)?;
         let generation =
@@ -357,6 +397,27 @@ mod tests {
         assert_eq!(Extent::new(2049, 2048), Err(Error::TooLarge));
         assert_eq!(Extent::new(0, 1), Err(Error::Malformed));
         assert_eq!(Extent::new(u32::MAX, u32::MAX), Err(Error::TooLarge));
+    }
+
+    #[test]
+    fn private_device_write_is_one_exact_record_and_extent() {
+        use alloc::string::String;
+        let info = FrameInfo::parse(META).unwrap();
+        let mut record = String::new();
+        info.write_record(&mut record).unwrap();
+        assert_eq!(record.as_bytes(), META);
+        let mut bytes = record.into_bytes();
+        bytes.extend_from_slice(PIXELS);
+        assert_eq!(FrameInfo::split_device_write(&bytes), Ok((info, PIXELS)));
+        assert_eq!(FrameInfo::split_device_write(&bytes[..bytes.len() - 1]), Err(Error::Truncated));
+        bytes.push(0);
+        assert_eq!(FrameInfo::split_device_write(&bytes), Err(Error::Trailing));
+        assert!(FrameInfo::split_device_write(&[b' '; MAX_METADATA + 1]).is_err());
+        let mut wrong_size = META.to_vec();
+        wrong_size.extend_from_slice(PIXELS);
+        let i = wrong_size.iter().position(|&b| b == b'8').unwrap();
+        wrong_size[i] = b'9';
+        assert!(FrameInfo::split_device_write(&wrong_size).is_err());
     }
 
     #[test]

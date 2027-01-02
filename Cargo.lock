@@ -10,6 +10,7 @@ dependencies = [
  "bitstruct",
  "num_enum",
  "port",
+ "r9-surface",
  "r9-sys",
 ]
 

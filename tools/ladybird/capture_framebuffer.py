@@ -18,6 +18,7 @@ import zlib
 
 WIDTH, HEIGHT = 320, 240
 MARKER = b"native framebuffer scanout ready: 320x240 RGB565 pitch 640"
+SURFACE_MARKER = b"native 9P surface private scanout: 320x240 RGB565 complete frame, invalid writes and teardown ok"
 
 
 def rgb_at(x, y):
@@ -32,7 +33,15 @@ def rgb_at(x, y):
     )
 
 
-def parse_scanout(ppm):
+def surface_rgb_at(x, y):
+    if x < 4 or y < 4 or x >= WIDTH - 4 or y >= HEIGHT - 4:
+        return (0, 0, 0)
+    if y < HEIGHT // 2:
+        return (0, 252, 0) if x < WIDTH // 2 else (128, 0, 0)
+    return (0, 0, 248) if x < WIDTH // 2 else (248, 252, 248)
+
+
+def parse_scanout(ppm, scene="kernel"):
     # QMP screendump uses a binary P6 PPM with one exact RGB triplet/pixel.
     # Read only a bounded header and fixed-size payload; never create pixels.
     parts = ppm.split(b"\n", 3)
@@ -41,10 +50,11 @@ def parse_scanout(ppm):
     if len(parts) != 4 or len(parts[3]) != WIDTH * HEIGHT * 3:
         raise ValueError("unexpected QEMU scanout byte count")
     rgb = parts[3]
+    oracle = {"kernel": rgb_at, "surface": surface_rgb_at}[scene]
     for y in range(HEIGHT):
         for x in range(WIDTH):
             offset = (y * WIDTH + x) * 3
-            if tuple(rgb[offset:offset + 3]) != rgb_at(x, y):
+            if tuple(rgb[offset:offset + 3]) != oracle(x, y):
                 raise ValueError(f"scanout pixel {x},{y} differs")
     return rgb
 
@@ -96,7 +106,8 @@ class Qmp:
             return response["return"]
 
 
-def capture(kernel, dtb, output):
+def capture(kernel, dtb, output, scene="kernel"):
+    marker = {"kernel": MARKER, "surface": SURFACE_MARKER}[scene]
     with tempfile.TemporaryDirectory(prefix="r9-scanout-") as tmp:
         root = Path(tmp)
         serial = root / "serial.log"
@@ -121,7 +132,7 @@ def capture(kernel, dtb, output):
                     if serial.exists():
                         if serial.stat().st_size > 4 * 1024 * 1024:
                             raise RuntimeError("serial too large before marker")
-                        if MARKER in serial.read_bytes().splitlines():
+                        if marker in serial.read_bytes().splitlines():
                             break
                     time.sleep(.05)
                 else:
@@ -129,7 +140,7 @@ def capture(kernel, dtb, output):
                 qmp.command("screendump", {"filename": str(ppm)})
                 if not ppm.is_file() or ppm.stat().st_size > WIDTH * HEIGHT * 3 + 128:
                     raise ValueError("missing/oversize QMP screenshot")
-                rgb = parse_scanout(ppm.read_bytes())
+                rgb = parse_scanout(ppm.read_bytes(), scene)
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_bytes(encode_png(rgb))
             except (OSError, RuntimeError, ValueError):
@@ -154,9 +165,10 @@ def main():
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--dtb", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--scene", choices=("kernel", "surface"), default="kernel")
     args = parser.parse_args()
     args.output.unlink(missing_ok=True)  # no stale successful artifact
-    capture(args.kernel, args.dtb, args.output)
+    capture(args.kernel, args.dtb, args.output, args.scene)
 
 
 if __name__ == "__main__":
