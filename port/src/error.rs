@@ -52,6 +52,10 @@ pub const EPERM: &str = "permission denied";
 /// The process died, as Plan 9's Eprocdied: a /proc file's process
 /// exited, or its slot was taken by another.
 pub const EPROCDIED: &str = "process died";
+/// A read or write shorter than the file's fixed record, as Plan 9's
+/// Eshort: the cursor file read into a buffer under its 72 bytes, and a
+/// mousein write with a field missing.
+pub const ESHORT: &str = "short read";
 pub const ESOVERLAP: &str = "segments overlap";
 /// The name is not mounted, as Plan 9's Eunmount, "not mounted"
 /// (error.h).

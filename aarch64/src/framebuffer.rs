@@ -191,6 +191,10 @@ pub(crate) fn smoke(dt: &port::fdt::DeviceTree) -> Result<()> {
     // SAFETY: the first pixel is within the checked private device mapping.
     assert_eq!(unsafe { sink.base.read_volatile() }, 0);
     port::println!("native framebuffer rejected stale and malformed completed frames: ok");
+    // Register the scanout as the mouse device's screen (#486), so its
+    // clamping and warp bounds are this display's until Rio registers
+    // a screen of its own.
+    port::devmouse::set_screen(port::devmouse::Rect::new(0, 0, WIDTH as i32, HEIGHT as i32));
     port::println!(
         "native framebuffer scanout ready: {}x{} RGB565 pitch {}",
         WIDTH,

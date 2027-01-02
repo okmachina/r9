@@ -11,7 +11,7 @@ use crate::chan::{
 use crate::error::{EBADARG, EBADSHARP, EEMPTYNAME, EEXECDIR, EISMTPT, ENOTDIR, ENOTSUP, Error};
 use crate::fcall::Stat;
 use crate::pgrp::{Pgrp, same_dir};
-use crate::{devcons, devdup, devenv, devip, devmnt, devpipe, devproc, devroot, devsrv};
+use crate::{devcons, devdup, devenv, devip, devmnt, devmouse, devpipe, devproc, devroot, devsrv};
 use sys::{DMDIR, ERRMAX};
 
 /// A nonconsuming read-ready snapshot. A native polled NIC also
@@ -172,6 +172,7 @@ static DEVS: &[&dyn Dev] = &[
     &devenv::ENV,
     &devdup::DUP,
     &devip::IP,
+    &devmouse::MOUSE,
 ];
 
 /// The device with dc `dc`, as Plan 9's devno scans its table.

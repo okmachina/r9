@@ -18,6 +18,7 @@ pub mod devdup;
 pub mod devenv;
 pub mod devip;
 pub mod devmnt;
+pub mod devmouse;
 pub mod devpipe;
 pub mod devproc;
 pub mod devroot;
