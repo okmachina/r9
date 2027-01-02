@@ -176,6 +176,34 @@ pub enum NewprocError {
 /// and on 1 and 2, OWRITE, as Plan 9's opencons, and its current
 /// directory is the name space root.
 pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
+    newproc_inner(start, None)
+}
+
+/// Kernel-only bootstrap of a private device file. This is a local
+/// kernel resource, not a new IPC mechanism or a userspace grant API.
+/// The caller owns the device admission: the file must not be attached
+/// through the global device table. The newly created process receives
+/// it at descriptor 3, write-only, and no other newproc receives it.
+pub fn newproc_with_private_writer<A: ProcArch>(
+    start: fn(),
+    dev: &'static dyn crate::dev::Dev,
+    path: u64,
+) -> Result<Box<Proc<A>>, NewprocError> {
+    newproc_inner(
+        start,
+        Some(crate::chan::Chan::opened(
+            dev,
+            crate::chan::Qid { path, kind: crate::chan::QTFILE },
+            OWRITE,
+            0,
+        )),
+    )
+}
+
+fn newproc_inner<A: ProcArch>(
+    start: fn(),
+    private_writer: Option<Arc<crate::chan::Chan>>,
+) -> Result<Box<Proc<A>>, NewprocError> {
     // A new process starts in a new, empty name space, as Plan 9's
     // newproc gives it a new pgrp.
     let pgrp = Arc::new(Pgrp::new());
@@ -189,6 +217,7 @@ pub fn newproc<A: ProcArch>(start: fn()) -> Result<Box<Proc<A>>, NewprocError> {
              it, cons is in the table, and 0660's group bits grant both modes",
         ));
     }
+    fds[3] = private_writer;
     // And a new, empty environment, as Plan 9's newproc gives it a
     // new egrp.
     alloc::<A>(
@@ -1192,6 +1221,56 @@ mod tests {
         // SAFETY: nothing runs in the fake process.
         unsafe { reap(*p) };
         assert_eq!(Arc::strong_count(&keep), 1);
+        assert_eq!(held(), (0, 0));
+    }
+
+    #[test]
+    fn private_bootstrap_writer_is_not_in_other_new_processes() {
+        use crate::chan::Chan;
+        struct PrivateWriter;
+        static WRITER: PrivateWriter = PrivateWriter;
+        static CLOSED: AtomicU64 = AtomicU64::new(0);
+        impl crate::dev::Dev for PrivateWriter {
+            fn dc(&self) -> char {
+                'F'
+            }
+            fn attach(&self, _: &str) -> crate::Result<Arc<Chan>> {
+                Err(EBADARG)
+            }
+            fn walk(&self, _: &Arc<Chan>, _: &[&str]) -> crate::Result<Arc<Chan>> {
+                Err(EBADARG)
+            }
+            fn open(&self, _: &Arc<Chan>, _: u32) -> crate::Result<Arc<Chan>> {
+                Err(EBADARG)
+            }
+            fn read(&self, _: &Arc<Chan>, _: &mut [u8], _: u64) -> crate::Result<u64> {
+                Err(EBADARG)
+            }
+            fn write(&self, _: &Arc<Chan>, buf: &[u8], _: u64) -> crate::Result<u64> {
+                Ok(buf.len() as u64)
+            }
+            fn close(&self, _: &Chan) {
+                CLOSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut p = newproc_with_private_writer::<Fake>(start, &WRITER, 17).unwrap();
+        let q = newproc::<Fake>(start).unwrap();
+        let granted = p.fds().with(|fds| {
+            assert!(crate::chan::fdtochan(fds, 3, Some(OREAD)).is_err());
+            crate::chan::fdtochan(fds, 3, Some(OWRITE)).unwrap()
+        });
+        assert_eq!(granted.qid().path, 17);
+        assert!(q.fds().with(|fds| fds[3].is_none()));
+        assert!(open_name("#F", OWRITE, &q.pgrp, &root()).is_err());
+        close_on_exit(&mut p);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 0);
+        drop(granted);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 1);
+        // SAFETY: neither fake process runs.
+        unsafe {
+            reap(*p);
+            reap(*q);
+        }
         assert_eq!(held(), (0, 0));
     }
 

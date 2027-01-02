@@ -377,6 +377,11 @@ jobs:
             --dtb aarch64/lib/bcm2711-rpi-4-b.dtb \
             --output target/r9-screenshots/aarch64-framebuffer/framebuffer-rgb565-qmp.png \
             2>&1 | tee target/r9-framebuffer-capture.log
+          python3 -B tools/ladybird/capture_framebuffer.py --scene surface \
+            --kernel target/aarch64-unknown-none-elf/debug/aarch64-qemu.gz \
+            --dtb aarch64/lib/bcm2711-rpi-4-b.dtb \
+            --output target/r9-screenshots/aarch64-framebuffer/surface-rgb565-qmp.png \
+            2>&1 | tee -a target/r9-framebuffer-capture.log
       - name: Collect exact native smoke failure evidence
         if: failure() && (steps.native-smoke.outcome == 'failure' || steps.scanout.outcome == 'failure')
         shell: bash
@@ -476,8 +481,8 @@ jobs:
           printf '# Native r9 guest capture\n\nCommit: `%s`\n\n' "$PR_HEAD" > "$intro"
           cat >> "$intro" <<'REPORT'
           These are actual guest-rendered PNGs, independently validated by native std smoke, and
-          a separate actual QEMU scanout capture of the live mailbox-allocated framebuffer.
-          The scanout is verified pixel-by-pixel after QMP screendump, not generated on the host.
+          separate actual QEMU scanout captures of the live mailbox-allocated framebuffer.
+          Both scanout scenes are verified pixel-by-pixel after QMP screendump, not generated on the host.
 
           ### Graphics and transport
 
@@ -490,6 +495,9 @@ jobs:
 
           - Actual BCM2711 legacy mailbox framebuffer scanout (320×240 RGB565): four color
             quadrants with black border, RGB expansion validated by the host capture oracle.
+          - Actual private 9P-compositor-to-framebuffer scanout (320×240 RGB565):
+            complete immutable frame through a separate presenter; invalid writes leave the
+            physical scene unchanged. Separate live QMP capture, not a host-rendered image.
 
           ### CSS and layout (seeded only)
 
@@ -578,6 +586,7 @@ jobs:
           )
           framebuffer_images=(
             framebuffer-rgb565-qmp
+            surface-rgb565-qmp
           )
           select_images() {
             if [[ "$lane" == aarch64-framebuffer ]]; then

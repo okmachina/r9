@@ -84,6 +84,38 @@ model, upstream comparison and per-architecture gap table. #422 must prove
 actual device presentation and #423 actual input routing; choose real device
 path and key mapping with that audit, not a guessed host protocol.
 
+## Trusted physical sink witness (#498)
+
+The opt-in aarch64 native integration fixture uses the real mailbox
+RGB565 device validated in #487. The separate native compositor and
+presenter communicate only over the existing JetStream 9P projection and
+the presenter obtains an owned completed generation via the bounded
+reader in #494. The device-side operation is a local kernel file write,
+not a service-to-service protocol: only the selected trusted presenter
+starts with a private write-only channel. There is no globally attachable
+device name, process-memory address or exported raw framebuffer mapping.
+The presenter closes the fork copy before the compositor execs, marks
+its own channel close-on-exec and closes it on teardown.
+
+For this full-frame witness, one offset-zero indivisible device write
+contains the existing canonical v1 frame metadata line followed
+immediately by exactly its advertised RGBA8888 bytes. The maximum
+is 512 metadata bytes plus one 320×240 frame. The kernel validates the
+complete record, exact geometry and byte count, strictly increasing
+generation within this grant, and every premultiplied pixel before
+physical stores. Unsupported/partial/stale/invalid writes do not
+publish, change the generation or touch the previous scanout. No
+append or partial-update semantics are admitted. RGB565 conversion
+over black uses premultiplied RGB without multiplying alpha again.
+Closing the final writer ends this grant; the last complete physical
+scene remains visible.
+
+This trusted witness deliberately does not implement scoped untrusted
+service grants, independent producer/reader authorization, Rio focus or
+partial damage. #299 remains mandatory before exposing any of these
+resources to untrusted processes. The live QMP capture validates the
+actual native 9P-to-hardware path separately from offscreen guest PNGs.
+
 ## Generation, leases, backpressure
 
 - Context and generation identifiers are monotonic, non-reused for service
